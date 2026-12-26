@@ -5,7 +5,7 @@ namespace bh_bpf
 // Every program's layout of its maps is in README.md. Written for x86_64 (pt_regs offsets below).
 
 pub const SPAN_BYTES: u64 = 80u64
-pub const INFLIGHT_BYTES: u64 = 64u64
+pub const INFLIGHT_BYTES: u64 = 72u64
 pub const RING_BYTES: u64 = 1048576u64
 pub const STACK_USER: i64 = 256i64
 pub const NR_LIMIT: i64 = 512i64
@@ -83,8 +83,9 @@ priv fn pid_tgid_into(mut a: bh_bpfasm.Asm, dst: bh_bpfasm.Reg) {
 }
 
 // raw_tracepoint/sys_enter (args[0] = pt_regs, args[1] = syscall number). A target's syscall gets an
-// in-flight record: the number, the start time, the stack id (when asked) and, in events mode, the
-// first four arguments, read from pt_regs in one 64-byte read. The record is updated in place when the
+// in-flight record: the number, the start time, the stack id (when asked) and, in events mode, the first
+// four arguments, read from pt_regs in one 64-byte read. The record is found first by tid: a record that
+// carries this tgid is the target's, so the targets lookup is skipped. A record is updated in place when the
 // thread already has one, so the hot path does lookups only (no hash insert or delete).
 pub fn sys_enter_prog(f: Fds, o: TaskOffsets, stacks: bool, events: bool) -> Vec<u8> fails { BpfError } {
     let a = bh_bpfasm.Asm.new()
@@ -99,21 +100,36 @@ pub fn sys_enter_prog(f: Fds, o: TaskOffsets, stacks: bool, events: bool) -> Vec
     let s_zero = a.slot(INFLIGHT_BYTES)
     let s_args = a.slot(64u64)
     let done = a.label()
+    let slow = a.label()
     let tracked = a.label()
+    let found = a.label()
+    let have = a.label()
     let lazy = a.label()
     let nocache = a.label()
     let addneg = a.label()
-    let have = a.label()
 
     a.mov64_reg(bh_bpfasm.r7(), bh_bpfasm.r1())
     pid_tgid_into(mut a, bh_bpfasm.r9())
+    a.mov64_reg(bh_bpfasm.r8(), bh_bpfasm.r9())
+    a.rsh64_imm(bh_bpfasm.r8(), 32i64)
+    a.stx(.DW, bh_bpfasm.r10(), s_key, bh_bpfasm.r8())
+    a.lsh64_imm(bh_bpfasm.r9(), 32i64)
     a.rsh64_imm(bh_bpfasm.r9(), 32i64)
-    a.stx(.DW, bh_bpfasm.r10(), s_key, bh_bpfasm.r9())
+    a.stx(.DW, bh_bpfasm.r10(), s_tid, bh_bpfasm.r9())
+    a.lookup(f.inflight, s_tid)
+    a.jmp_imm(.Jeq, bh_bpfasm.r0(), 0i64, slow)
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r0(), 64i64)
+    a.ldx(.DW, bh_bpfasm.r2(), bh_bpfasm.r10(), s_key)
+    a.jmp_reg(.Jne, bh_bpfasm.r1(), bh_bpfasm.r2(), slow)
+    a.mov64_reg(bh_bpfasm.r8(), bh_bpfasm.r0())
+    a.ja(have)
+
+    // Not known by its record: a target by its tgid, or a child that follows its real parent (current->real_parent->tgid,
+    // read at the task offsets). A tgid whose parent is not a target goes in negcache with its task pointer.
+    a.bind(slow)
     a.lookup_or_jump(f.targets, s_key, lazy)
     a.ja(tracked)
 
-    // Not a target yet: a child follows its real parent (current->real_parent->tgid), which is read at
-    // the task offsets. A tgid whose parent is not a target goes in negcache with its task pointer.
     a.bind(lazy)
     a.call_helper("get_current_task")
     a.mov64_reg(bh_bpfasm.r9(), bh_bpfasm.r0())
@@ -151,15 +167,24 @@ pub fn sys_enter_prog(f: Fds, o: TaskOffsets, stacks: bool, events: bool) -> Vec
     a.update(f.negcache, s_key, s_one, 0i64)
     a.ja(done)
 
+    // A target with no record yet: insert a zeroed one (the first syscall of this thread), then find it.
     a.bind(tracked)
-    pid_tgid_into(mut a, bh_bpfasm.r9())
-    a.lsh64_imm(bh_bpfasm.r9(), 32i64)
-    a.rsh64_imm(bh_bpfasm.r9(), 32i64)
-    a.stx(.DW, bh_bpfasm.r10(), s_tid, bh_bpfasm.r9())
-    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r7(), 8i64)
-    a.stx(.DW, bh_bpfasm.r10(), s_nr, bh_bpfasm.r1())
+    a.lookup(f.inflight, s_tid)
+    a.jmp_imm(.Jne, bh_bpfasm.r0(), 0i64, found)
+    a.zero_slot(s_zero, INFLIGHT_BYTES)
+    a.update(f.inflight, s_tid, s_zero, 0i64)
+    a.lookup(f.inflight, s_tid)
+    a.jmp_imm(.Jeq, bh_bpfasm.r0(), 0i64, done)
+    a.bind(found)
+    a.mov64_reg(bh_bpfasm.r8(), bh_bpfasm.r0())
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_key)
+    a.stx(.DW, bh_bpfasm.r8(), 64i64, bh_bpfasm.r1())
+
+    a.bind(have)
     a.call_helper("ktime_get_ns")
     a.stx(.DW, bh_bpfasm.r10(), s_start, bh_bpfasm.r0())
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r7(), 8i64)
+    a.stx(.DW, bh_bpfasm.r10(), s_nr, bh_bpfasm.r1())
     if stacks {
         a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r7())
         a.ld_map_fd(bh_bpfasm.r2(), f.stacks)
@@ -177,31 +202,23 @@ pub fn sys_enter_prog(f: Fds, o: TaskOffsets, stacks: bool, events: bool) -> Vec
         a.mov64_imm(bh_bpfasm.r2(), 64i64)
         a.call_helper("probe_read_kernel")
     }
-    a.lookup(f.inflight, s_tid)
-    a.jmp_imm(.Jne, bh_bpfasm.r0(), 0i64, have)
-    a.zero_slot(s_zero, INFLIGHT_BYTES)
-    a.update(f.inflight, s_tid, s_zero, 0i64)
-    a.lookup(f.inflight, s_tid)
-    a.jmp_imm(.Jeq, bh_bpfasm.r0(), 0i64, done)
-
-    a.bind(have)
-    a.st_imm(.DW, bh_bpfasm.r0(), 0i64, 1i64)
+    a.st_imm(.DW, bh_bpfasm.r8(), 0i64, 1i64)
     a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_nr)
-    a.stx(.DW, bh_bpfasm.r0(), 8i64, bh_bpfasm.r1())
+    a.stx(.DW, bh_bpfasm.r8(), 8i64, bh_bpfasm.r1())
     a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_start)
-    a.stx(.DW, bh_bpfasm.r0(), 16i64, bh_bpfasm.r1())
+    a.stx(.DW, bh_bpfasm.r8(), 16i64, bh_bpfasm.r1())
     a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_stack)
-    a.stx(.DW, bh_bpfasm.r0(), 24i64, bh_bpfasm.r1())
+    a.stx(.DW, bh_bpfasm.r8(), 24i64, bh_bpfasm.r1())
     if events {
         // pt_regs at +56 holds r10 (arg 3), r9 .. rdi (arg 0 at +112): the scratch is that 64-byte window.
         a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_args + 56i64)
-        a.stx(.DW, bh_bpfasm.r0(), 32i64, bh_bpfasm.r1())
+        a.stx(.DW, bh_bpfasm.r8(), 32i64, bh_bpfasm.r1())
         a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_args + 48i64)
-        a.stx(.DW, bh_bpfasm.r0(), 40i64, bh_bpfasm.r1())
+        a.stx(.DW, bh_bpfasm.r8(), 40i64, bh_bpfasm.r1())
         a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_args + 40i64)
-        a.stx(.DW, bh_bpfasm.r0(), 48i64, bh_bpfasm.r1())
+        a.stx(.DW, bh_bpfasm.r8(), 48i64, bh_bpfasm.r1())
         a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_args)
-        a.stx(.DW, bh_bpfasm.r0(), 56i64, bh_bpfasm.r1())
+        a.stx(.DW, bh_bpfasm.r8(), 56i64, bh_bpfasm.r1())
     }
 
     a.bind(done)

@@ -18,8 +18,8 @@ pub struct SyscallSpan {
     stack_id: i64
 }
 
-// Decodes the first n bytes of d, as bh_sys.bpf_ring_drain wrote them: a sequence of [u32 length]
-// [body, padded to 8]. Each body of SPAN_BYTES is appended to out; other lengths are skipped.
+// Decodes the first n bytes of d, as bh_sys.bpf_ring_drain wrote them: a sequence of records, each a
+// [u32 length] and the body, the whole padded to 8 (an 80-byte body takes 88 bytes). Each body of SPAN_BYTES is appended to out; other lengths are skipped.
 priv fn decode_into(d: [u8], n: u64, mut out: Vec<SyscallSpan>) {
     let pos: u64 = 0u64
     while pos + 4u64 <= n {
@@ -42,6 +42,6 @@ priv fn decode_into(d: [u8], n: u64, mut out: Vec<SyscallSpan>) {
                 stack_id: std.bytes.load_i64_le(d, body + 72u64),
             })
         }
-        pos = body + (len + 7u64) / 8u64 * 8u64
+        pos = pos + (4u64 + len + 7u64) / 8u64 * 8u64
     }
 }

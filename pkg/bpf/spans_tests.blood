@@ -20,6 +20,21 @@ test "the drain record reader decodes one span" {
     assert(out[0].ret == -2i64)
 }
 
+test "two records one after the other, 88 bytes apart" {
+    let b = std.bytes.Bytes.zeroed(176u64)
+    b.put_u32_le(0u64, 80u32)
+    b.put_u32_le(12u64, 7u32)
+    b.put_u32_le(88u64, 80u32)
+    b.put_u32_le(100u64, 9u32)
+    b.put_u64_le(116u64, 55u64)
+    let out = Vec.new<SyscallSpan>()
+    decode_into(b.view_of(), 176u64, mut out)
+    assert(out.len() == 2u64)
+    assert(out[0].nr == 7u32)
+    assert(out[1].nr == 9u32)
+    assert(out[1].dur_ns == 55u64)
+}
+
 test "a record of another length is skipped, not misread" {
     let b = std.bytes.Bytes.zeroed(48u64)
     b.put_u32_le(0u64, 40u32)
