@@ -64,3 +64,22 @@ test "only metrics both summaries have are compared" {
     let cur = summary_with([MetricRow { name: "b", value: 1.0 }])
     assert diff(base, cur).len() == 0u64
 }
+
+test "unsymbolized rows never pair, and are counted apart" {
+    let b = Vec.new<FnRecord>()
+    b.push(FnRecord { key: "", name: "[unknown]", self_on: 3u64, total_on: 3u64, self_off_ns: 0u64 })
+    b.push(FnRecord { key: "rfx!a", name: "a", self_on: 5u64, total_on: 5u64, self_off_ns: 0u64 })
+    let c = Vec.new<FnRecord>()
+    c.push(FnRecord { key: "rfx!a", name: "a", self_on: 5u64, total_on: 5u64, self_off_ns: 0u64 })
+    c.push(FnRecord { key: "!", name: "", self_on: 2u64, total_on: 2u64, self_off_ns: 0u64 })
+    let d = diff_functions(b.view_of(), c.view_of())
+    assert d.unsymbolized_base == 1u64
+    assert d.unsymbolized_current == 1u64
+    assert d.functions.len() == 1u64
+    assert d.functions[0u64].status == "paired"
+}
+
+test "drop warnings appear only when a side dropped records" {
+    assert drop_warnings(0.0, 0.0).len() == 0u64
+    assert drop_warnings(0.0, 4.0).len() == 1u64
+}

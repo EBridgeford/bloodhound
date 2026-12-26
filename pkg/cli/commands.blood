@@ -408,7 +408,7 @@ priv fn function_verdicts(b: SetView, c: SetView) -> bh_analyze.FnDiff {
             out.push(f)
         }
     }
-    bh_analyze.FnDiff { functions: out, collisions: cols, note: note }
+    bh_analyze.FnDiff { functions: out, collisions: cols, note: note, unsymbolized_base: fd.unsymbolized_base, unsymbolized_current: fd.unsymbolized_current }
 }
 
 // The diff of two sets (or runs): refused when a hard observation field differs (unless force), otherwise the verdicts.
@@ -440,6 +440,9 @@ pub fn diff_text(base_run: str, cur_run: str, want: str, force: bool) -> DiffRes
     if cmp.missing != "" {
         warnings.push("${cmp.missing}: no run metadata (sealed before the metadata block): settings not checked")
     }
+    let base_drops = bh_analyze.max_drops(b.metrics.view_of())
+    let cur_drops = bh_analyze.max_drops(c.metrics.view_of())
+    for w in bh_analyze.drop_warnings(base_drops, cur_drops) { warnings.push(w.clone()) }
     let vs = bh_analyze.judge_all(b.metrics.view_of(), c.metrics.view_of())
     let p = bh_analyze.pick_primary(vs.view_of(), want.clone())
     let forced = cmp.refused.len() > 0u64

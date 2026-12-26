@@ -18,6 +18,7 @@ pub fn primary_order() -> Vec<str> {
     out.push("majflt")
     out.push("counter.task_clock_ns")
     out.push("user_ns")
+    out.push("target_wall_ns")
     out.push("wall_ns")
     out
 }
@@ -103,7 +104,7 @@ pub fn is_deterministic(name: str) -> bool {
 // The metrics that count events (judged exactly when they have no spread and each side has at least two runs).
 pub fn is_count(name: str) -> bool {
     is_deterministic(name) || name.starts_with("counter.") || name == "minflt" || name == "majflt" || name == "nvcsw"
-        || name == "nivcsw" || name == "lost" || name == "empty_stacks"
+        || name == "nivcsw" || name == "lost" || name == "empty_stacks" || name == "drops"
 }
 
 fn reason_name(r: std.perf.stats.InconclusiveReason) -> str {

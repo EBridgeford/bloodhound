@@ -7,7 +7,7 @@ pub fn better_of(name: str) -> bh_model.Better {
         .Neither
     } else if name == "ipc" {
         .Higher
-    } else if name.starts_with("counter.") || name.ends_with("miss_rate") || name.ends_with("_ns") || name.ends_with("_kb") || name.ends_with(".calls") || name.ends_with(".errors") || name.ends_with(".per_sec") || name == "minflt" || name == "majflt" || name == "nvcsw" || name == "nivcsw" || name == "lost" || name == "empty_stacks" {
+    } else if name.starts_with("counter.") || name.ends_with("miss_rate") || name.ends_with("_ns") || name.ends_with("_kb") || name.ends_with(".calls") || name.ends_with(".errors") || name.ends_with(".per_sec") || name == "minflt" || name == "majflt" || name == "nvcsw" || name == "nivcsw" || name == "lost" || name == "drops" || name == "empty_stacks" {
         .Lower
     } else {
         .Neither
@@ -24,6 +24,7 @@ pub fn build_metrics(r: bh_model.Report) -> Vec<bh_model.Metric> {
     let out: Vec<bh_model.Metric> = []
     let wall = r.run.wall_ns.to_f64()
     out.push(metric("wall_ns", wall, "ns"))
+    out.push(metric("target_wall_ns", r.run.target_wall_ns.to_f64(), "ns"))
     out.push(metric("user_ns", r.usage.user_ns.to_f64(), "ns"))
     out.push(metric("sys_ns", r.usage.sys_ns.to_f64(), "ns"))
     let busy = (r.usage.user_ns + r.usage.sys_ns).to_f64()
@@ -98,11 +99,13 @@ fn sample_metrics(r: bh_model.Report, mut out: Vec<bh_model.Metric>) {
     if off_n > 0u64 { out.push(metric("off_cpu_ns", off_w.to_f64(), "ns")) }
     out.push(metric("threads", r.threads.len().to_f64(), "count"))
     out.push(metric("lost", r.lost.to_f64(), "count"))
+    out.push(metric("drops", (r.lost + r.bpf_drops + r.stack_losses).to_f64(), "count"))
     out.push(metric("empty_stacks", r.empty_stacks.to_f64(), "count"))
 }
 
 fn function_metrics(r: bh_model.Report, mut out: Vec<bh_model.Metric>) {
     for f in top_kind(r, "on_cpu", 20u64) {
+        if f.function.starts_with("[unknown]") { continue }
         out.push(metric("fn.${f.function}.self_pct", f.self_pct, "pct"))
     }
 }

@@ -426,10 +426,10 @@ priv fn write_code(run_dir: str, frames: Vec<bh_model.Frame>, trie: bh_model.Sta
     // The cross-build key of each function (bh_demangle.function_key), taken at the function's first frame.
     let keys = Vec.new<str>()
     for f in frames {
-        let fnid = fns.id(f.function.clone())
+        let fnid = fns.id(bh_model.frame_label(f.clone()))
         while keys.len() <= fnid { keys.push("") }
         if keys[fnid].is_empty() {
-            keys[fnid] = bh_demangle.function_key(f.module.clone(), f.symbol.clone(), f.function.clone())
+            keys[fnid] = if f.function == "" && f.symbol == "" { "" } else { bh_demangle.function_key(f.module.clone(), f.symbol.clone(), f.function.clone()) }
         }
         fid.push(f.id)
         fn_of.push(fnid)
@@ -635,7 +635,7 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
     // Functions: interned in frame order, so the ids here are the ids write_code gives the functions table.
     let fns = bh_model.Interner.new()
     let frame_fn = Map.new<u64, u64>()
-    for f in sym.frames { frame_fn.insert(f.id, fns.id(f.function.clone())) }
+    for f in sym.frames { frame_fn.insert(f.id, fns.id(bh_model.frame_label(f.clone()))) }
     let fst = function_stats(fns.len(), frame_fn, trie, recs, trie_of.clone())
     let tables = Vec.new<TableStat>()
     let failed: u64 = 0u64

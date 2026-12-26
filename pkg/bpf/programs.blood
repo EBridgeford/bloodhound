@@ -12,6 +12,8 @@ pub const STACK_USER: i64 = 256i64
 pub const STACK_TAG2: i64 = 1048576i64
 // get_stackid's refusal when another stack holds the bucket (BPF_F_REUSE_STACKID is not set).
 pub const STACK_EEXIST: i64 = -17i64
+// The kernel could not read the user stack of a task before it had user pages (a first switch, or a kernel thread).
+pub const STACK_EFAULT: i64 = -14i64
 pub const NR_LIMIT: i64 = 512i64
 pub const DROP_KEY_NONE: i64 = 0i64
 
