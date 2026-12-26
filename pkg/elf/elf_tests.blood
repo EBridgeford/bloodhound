@@ -1,0 +1,307 @@
+namespace bh_elf
+
+// A section for the test image builder. `link` and `info` are section indexes, as in the file.
+priv struct TSec {
+    name: str
+    kind: u32
+    flags: u64
+    link: u32
+    info: u32
+    entsize: u64
+    data: Vec<u8>
+}
+
+// An ELF64 little-endian image: header, each section's data, a .shstrtab, then the section headers.
+// Section 0 is the null section, so the caller's sections are 1..; .shstrtab is the last header.
+priv fn image(etype: u16, machine: u16, secs: Vec<TSec>) -> Vec<u8> {
+    let n = secs.len()
+    let names = std.bytes.Bytes.new()
+    names.push_byte(0u8)
+    let body = std.bytes.Bytes.new()
+    let name_at: Vec<u64> = Vec.new()
+    let offs: Vec<u64> = Vec.new()
+    for i in 0u64..n {
+        name_at.push(names.len())
+        names.push_str(secs[i].name)
+        names.push_byte(0u8)
+        offs.push(64u64 + body.len())
+        body.push_bytes(secs[i].data.view_of())
+    }
+    let shname = names.len()
+    names.push_str(".shstrtab")
+    names.push_byte(0u8)
+    let shstr_off = 64u64 + body.len()
+    body.push_bytes(names.view_of())
+    while body.len() % 8u64 != 0u64 { body.push_byte(0u8) }
+    let shoff = 64u64 + body.len()
+    let out = std.bytes.Bytes.new()
+    out.push_byte(127u8)
+    out.push_byte(69u8)
+    out.push_byte(76u8)
+    out.push_byte(70u8)
+    out.push_byte(2u8)
+    out.push_byte(1u8)
+    out.push_byte(1u8)
+    while out.len() < 16u64 { out.push_byte(0u8) }
+    out.push_u16_le(etype)
+    out.push_u16_le(machine)
+    out.push_u32_le(1u32)
+    out.push_u64_le(0u64)
+    out.push_u64_le(0u64)
+    out.push_u64_le(shoff)
+    out.push_u32_le(0u32)
+    out.push_u16_le(64u16)
+    out.push_u16_le(56u16)
+    out.push_u16_le(0u16)
+    out.push_u16_le(64u16)
+    out.push_u16_le((n + 2u64).to_u16())
+    out.push_u16_le((n + 1u64).to_u16())
+    out.push_bytes(body.view_of())
+    for k in 0u64..64u64 { out.push_byte(0u8) }
+    for i in 0u64..n {
+        out.push_u32_le(name_at[i].to_u32())
+        out.push_u32_le(secs[i].kind)
+        out.push_u64_le(secs[i].flags)
+        out.push_u64_le(0u64)
+        out.push_u64_le(offs[i])
+        out.push_u64_le(secs[i].data.len())
+        out.push_u32_le(secs[i].link)
+        out.push_u32_le(secs[i].info)
+        out.push_u64_le(1u64)
+        out.push_u64_le(secs[i].entsize)
+    }
+    out.push_u32_le(shname.to_u32())
+    out.push_u32_le(3u32)
+    out.push_u64_le(0u64)
+    out.push_u64_le(0u64)
+    out.push_u64_le(shstr_off)
+    out.push_u64_le(names.len())
+    out.push_u32_le(0u32)
+    out.push_u32_le(0u32)
+    out.push_u64_le(1u64)
+    out.push_u64_le(0u64)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn sec(move name: str, kind: u32, flags: u64, link: u32, info: u32, entsize: u64, move data: Vec<u8>) -> TSec {
+    TSec { name, kind, flags, link, info, entsize, data }
+}
+
+// Appends a NUL-terminated string to a string table and returns its offset.
+priv fn add_str(mut tab: std.bytes.Bytes, s: str) -> u64 {
+    let at = tab.len()
+    tab.push_str(s)
+    tab.push_byte(0u8)
+    at
+}
+
+// One Elf64_Sym (24 bytes).
+priv fn put_sym(mut b: std.bytes.Bytes, name_at: u64, kind: u8, bind: u8, shndx: u16, value: u64, size: u64) {
+    b.push_u32_le(name_at.to_u32())
+    b.push_byte(bind * 16u8 + kind)
+    b.push_byte(0u8)
+    b.push_u16_le(shndx)
+    b.push_u64_le(value)
+    b.push_u64_le(size)
+}
+
+// The error variant of a failed parse, by name.
+priv fn err_kind(e: ElfError) -> str {
+    match e {
+        .NotElf => "NotElf",
+        .Unsupported { .. } => "Unsupported",
+        .Truncated { .. } => "Truncated",
+        .Corrupt { .. } => "Corrupt",
+        .BadIndex { .. } => "BadIndex",
+        .Decompress { .. } => "Decompress",
+    }
+}
+
+priv fn parse_err(move bytes: Vec<u8>) -> str {
+    let r = try Elf.parse(move bytes)
+    match r {
+        .Ok(_) => "ok",
+        .Err(e) => err_kind(e),
+    }
+}
+
+// The name of the function containing `a`, or "none".
+priv fn name_at(t: SymbolTable, a: u64) -> str {
+    match t.lookup(a) {
+        .Some(f) => f.name.clone(),
+        .None => "none",
+    }
+}
+
+test "a header-only image reads its type, machine and entry" {
+    let img = image(2u16, 62u16, Vec.new())
+    let e = Elf.parse(move img)?
+    assert e.kind() == Kind.Exec
+    assert e.machine() == EM_X86_64
+    assert e.sections().len() == 2u64
+    assert e.segments().len() == 0u64
+}
+
+test "a BPF relocatable object is ET_REL on EM_BPF" {
+    let img = image(1u16, 247u16, Vec.new())
+    let e = Elf.parse(move img)?
+    assert e.kind() == Kind.Rel
+    assert e.machine() == EM_BPF
+}
+
+test "bad magic, wrong class and truncation fail as typed errors" {
+    let text = std.bytes.of_str("this is not an ELF file, but it is long enough to pass the size check")
+    assert parse_err(text) == "NotElf"
+    let img = image(2u16, 62u16, Vec.new())
+    assert parse_err(img.slice(0u64, 40u64)) == "Truncated"
+    let wrong = image(2u16, 62u16, Vec.new())
+    wrong[4u64] = 1u8
+    assert parse_err(move wrong) == "Unsupported"
+}
+
+test "a section table past the end of the file is Truncated, not a trap" {
+    let img = image(2u16, 62u16, Vec.new())
+    img[47u64] = 255u8
+    assert parse_err(move img) == "Truncated"
+}
+
+test "a section name outside .shstrtab and a data range past the end are rejected" {
+    let secs: Vec<TSec> = Vec.new()
+    secs.push(sec(".note", 1u32, 2u64, 0u32, 0u32, 0u64, std.bytes.Bytes.zeroed(8u64).into_vec()))
+    let img = image(2u16, 62u16, secs)
+    let n = img.len()
+    let bad_name = img.clone()
+    bad_name[n - 128u64] = 255u8
+    assert parse_err(move bad_name) == "Corrupt"
+    let bad_size = img.clone()
+    bad_size[n - 128u64 + 37u64] = 1u8
+    assert parse_err(move bad_size) == "Truncated"
+}
+
+test "function table: best symbol per address, size rules and lookups" {
+    let strs = std.bytes.Bytes.new()
+    strs.push_byte(0u8)
+    let n_alpha = add_str(mut strs, "alpha")
+    let n_alpha_g = add_str(mut strs, "alpha_g")
+    let n_beta = add_str(mut strs, "beta")
+    let n_obj = add_str(mut strs, "obj")
+    let n_undef = add_str(mut strs, "undef_f")
+    let n_gamma = add_str(mut strs, "gamma")
+    let syms = std.bytes.Bytes.new()
+    put_sym(mut syms, 0u64, 0u8, 0u8, 0u16, 0u64, 0u64)
+    put_sym(mut syms, n_beta, STT_FUNC, STB_GLOBAL, 1u16, 4112u64, 0u64)
+    put_sym(mut syms, n_alpha, STT_FUNC, STB_LOCAL, 1u16, 4096u64, 16u64)
+    put_sym(mut syms, n_alpha_g, STT_FUNC, STB_GLOBAL, 1u16, 4096u64, 16u64)
+    put_sym(mut syms, n_obj, STT_OBJECT, STB_GLOBAL, 1u16, 8192u64, 8u64)
+    put_sym(mut syms, n_undef, STT_FUNC, STB_GLOBAL, 0u16, 12288u64, 4u64)
+    put_sym(mut syms, n_gamma, STT_FUNC, STB_GLOBAL, 1u16, 4128u64, 8u64)
+    let secs: Vec<TSec> = Vec.new()
+    secs.push(sec(".text", 1u32, 6u64, 0u32, 0u32, 0u64, Vec.filled(64u64, 0u8)))
+    secs.push(sec(".symtab", 2u32, 0u64, 3u32, 1u32, 24u64, syms.into_vec()))
+    secs.push(sec(".strtab", 3u32, 0u64, 0u32, 0u32, 0u64, strs.into_vec()))
+    let e = Elf.parse(move image(2u16, 62u16, secs))?
+    assert e.symbols()?.len() == 7u64
+    let t = SymbolTable.functions(e)?
+    let fs = SymbolTable.funcs(t)
+    assert fs.len() == 3u64
+    assert fs[0u64].name == "alpha_g"
+    assert fs[0u64].size == 16u64
+    assert fs[1u64].name == "beta"
+    assert fs[1u64].size == 16u64
+    assert fs[2u64].name == "gamma"
+    assert fs[2u64].size == 8u64
+    assert name_at(t, 4095u64) == "none"
+    assert name_at(t, 4096u64) == "alpha_g"
+    assert name_at(t, 4101u64) == "alpha_g"
+    assert name_at(t, 4112u64) == "beta"
+    assert name_at(t, 4127u64) == "beta"
+    assert name_at(t, 4128u64) == "gamma"
+    assert name_at(t, 4135u64) == "gamma"
+    assert name_at(t, 4136u64) == "none"
+}
+
+test "a zlib-compressed section decompresses to the size in its header" {
+    let content = std.bytes.Bytes.new()
+    for k in 0u64..300u64 { content.push_byte((k % 7u64).to_u8()) }
+    let z = std.compress.deflate.deflate_zlib(content.view_of())
+    let chdr = std.bytes.Bytes.new()
+    chdr.push_u32_le(1u32)
+    chdr.push_u32_le(0u32)
+    chdr.push_u64_le(300u64)
+    chdr.push_u64_le(1u64)
+    chdr.push_bytes(z.view_of())
+    let secs: Vec<TSec> = Vec.new()
+    secs.push(sec(".debug_x", 1u32, SHF_COMPRESSED, 0u32, 0u32, 0u64, chdr.into_vec()))
+    let e = Elf.parse(move image(2u16, 62u16, secs))?
+    let .Some(sh) = e.section_by_name(".debug_x") else { assert false; return }
+    let idx = sh.index
+    let got = e.section_data(idx)?
+    assert got.len() == 300u64
+    assert got == content.into_vec()
+}
+
+test "RELA entries decode offset, type, symbol and addend" {
+    let rel = std.bytes.Bytes.new()
+    rel.push_u64_le(16u64)
+    rel.push_u64_le(3u64 * 4294967296u64 + 1u64)
+    rel.push_u64_le((0i64 - 4i64).to_u64())
+    rel.push_u64_le(32u64)
+    rel.push_u64_le(2u64)
+    rel.push_u64_le(0u64)
+    let secs: Vec<TSec> = Vec.new()
+    secs.push(sec(".text", 1u32, 6u64, 0u32, 0u32, 0u64, Vec.filled(64u64, 0u8)))
+    secs.push(sec(".rela.text", 4u32, 0u64, 0u32, 1u32, 24u64, rel.into_vec()))
+    let e = Elf.parse(move image(1u16, 247u16, secs))?
+    let rs = e.reloc_sections_for(1u64)
+    assert rs.len() == 1u64
+    assert rs[0u64] == 2u64
+    let rr = e.relocations(2u64)?
+    assert rr.len() == 2u64
+    assert rr[0u64].offset == 16u64
+    assert rr[0u64].kind == 1u32
+    assert rr[0u64].sym == 3u32
+    assert rr[0u64].addend == 0i64 - 4i64
+    assert rr[0u64].has_addend
+    assert rr[1u64].kind == 2u32
+}
+
+test "the build id and the debuglink are read from their notes" {
+    let note = std.bytes.Bytes.new()
+    note.push_u32_le(4u32)
+    note.push_u32_le(8u32)
+    note.push_u32_le(3u32)
+    note.push_str("GNU")
+    note.push_byte(0u8)
+    for k in 1u64..9u64 { note.push_byte(k.to_u8()) }
+    let dl = std.bytes.Bytes.new()
+    dl.push_str("dbg.debug")
+    dl.push_byte(0u8)
+    dl.push_byte(0u8)
+    dl.push_byte(0u8)
+    dl.push_u32_le(3735928559u32)
+    let secs: Vec<TSec> = Vec.new()
+    secs.push(sec(".note.gnu.build-id", 7u32, 2u64, 0u32, 0u32, 0u64, note.into_vec()))
+    secs.push(sec(".gnu_debuglink", 1u32, 0u64, 0u32, 0u32, 0u64, dl.into_vec()))
+    let e = Elf.parse(move image(2u16, 62u16, secs))?
+    let .Some(id) = e.build_id() else { assert false; return }
+    assert id.len() == 8u64
+    assert id[0u64] == 1u8
+    assert id[7u64] == 8u8
+    let .Some((nm, crc)) = e.debuglink() else { assert false; return }
+    assert nm == "dbg.debug"
+    assert crc == 3735928559u32
+}
+
+test "this test binary's own sections, symbols and address mapping" {
+    provide { std.sys.Host } {
+        let e = Elf.open("/proc/self/exe")?
+        assert e.kind() == Kind.Dyn || e.kind() == Kind.Exec
+        assert e.machine() == EM_X86_64
+        assert e.section_by_name(".text").is_some()
+        let t = SymbolTable.functions(e)?
+        assert t.len() > 0u64
+        let entry = e.entry()
+        let .Some(off) = e.vaddr_to_offset(entry) else { assert false; return }
+        assert e.offset_to_vaddr(off) == .Some(entry)
+    }
+}
