@@ -110,7 +110,7 @@ pub struct Summary {
     off_cpu: Vec<OffRow>
     findings: Vec<FindingRow>
     diff: Option<Vec<MetricDelta>>
-    db: str
+    dir: str
     next: Vec<str>
     metrics: Map<str, f64>
 }
@@ -126,7 +126,7 @@ pub fn summarize(r: bh_model.Report, db_path: str, baseline: Option<Summary>) ->
         off_cpu: off_rows(r),
         findings: finding_rows(r),
         diff: .None,
-        db: db_path.clone(),
+        dir: db_path.clone(),
         next: next_hints(db_path),
         metrics: metric_rows(r),
     }
@@ -269,8 +269,8 @@ fn off_rows(r: bh_model.Report) -> Vec<OffRow> {
 
 fn next_hints(db: str) -> Vec<str> {
     let v: Vec<str> = []
-    v.push("sqlite3 ${db} 'select * from functions order by self_pct desc limit 20'")
-    v.push("sqlite3 ${db} 'select * from findings'")
+    v.push("bloodhound top ${db} --kind function --by self")
+    v.push("bloodhound report ${db}")
     v
 }
 

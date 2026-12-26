@@ -104,7 +104,7 @@ pub fn summary_with(rows: Vec<MetricRow>) -> Summary {
         off_cpu: [],
         findings: [],
         diff: .None,
-        db: "",
+        dir: "",
         next: [],
         metrics: metric_map(rows),
         by_physical: [],

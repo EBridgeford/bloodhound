@@ -17,6 +17,8 @@ pub shareable extern service Raw {
     fn c_strlen(s: u64) -> u64 = "strlen"
     fn c_getenv(@ptr name: [u8]) -> u64 = "getenv"
     fn c_realpath(@ptr path: [u8], @ptr mut out: [u8]) -> u64 = "realpath"
+    fn c_unlink(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "unlink"
+    fn c_rmdir(@ptr path: [u8]) -> i32 fails { std.os.Errno } = "rmdir"
     fn c_stat(@ptr path: [u8], @ptr mut st: [u8]) -> i32 fails { std.os.Errno } = "stat"
     fn c_access(@ptr path: [u8], mode: i32) -> i32 fails { std.os.Errno } = "access"
     fn c_poll(@ptr mut fds: [u8], nfds: u64, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"

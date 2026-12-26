@@ -38,6 +38,7 @@ Typed API:
 - `resolve_exe(name) -> str` (fails `ExecNotFound`), `path_var()`, `realpath(p)`, `mono_ns()` (CLOCK_MONOTONIC).
 - `SignalForwarder.open()`, `SignalForwarder.fd(f) -> i32`, `SignalForwarder.close(move f)`,
   `forward_pending(fd, pid) -> Option<i32>`, `watched_bits()`.
+- `remove_file(path) -> bool` (unlink) and `remove_dir(path) -> bool` (rmdir), for the raw capture.
 - `perf_drain` and `bpf_drain` are the Blood drains (behind `Sys.perf_ring_drain` and `Sys.bpf_ring_drain`).
 
 ## Ring drains

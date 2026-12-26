@@ -133,4 +133,4 @@ database keeps it); their title already names the user location.
   function. It does not know which stack issued which syscall.
 - Error findings carry counts only: the errno is not in the report (use `strace -e trace=NAME`).
 - A missing collector means its metrics are absent, not zero; `diff` skips metrics one side lacks.
-- Summary `next` hints name the `functions` and `findings` tables; `bh_store` must create those names.
+- Summary `next` hints name bloodhound's own commands (`top`, `report`); the summary's `dir` is the run directory.

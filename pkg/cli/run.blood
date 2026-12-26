@@ -2,8 +2,10 @@ namespace bloodhound
 
 pub const VERSION: str = "0.1.0"
 pub const POLL_MS: i32 = 50i32
-pub const OUT_DIR: str = "out/bloodhound"
-pub const COUNTER_MS: u64 = 100u64
+// The default root of the run directories; the file runs/last names the newest run's directory (its id).
+pub const RUNS_ROOT: str = "runs"
+// clock_gettime(CLOCK_REALTIME): wall time, for the run id's UTC stamp only.
+pub const CLOCK_REALTIME: i32 = 0i32
 
 // bloodhound's own messages: stderr, prefixed, and silent with --quiet.
 pub fn note(quiet: bool, msg: str) needs { std.sys.Stdio } {
@@ -28,6 +30,13 @@ pub fn read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
     try { Option.Some(std.sys.Fs.read_text(path)?) } catch { _ => Option.None }
 }
 
+// Writes text to path (no fsync: run output is best effort). False on any failure.
+priv fn write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let v = std.bytes.Bytes.new()
+    v.push_str(text)
+    bh_capture.write_file(path, v.view_of())
+}
+
 // The running kernel's release string (uname -r), or "" when it is unknown.
 pub fn kernel_release() -> str needs { std.sys.Fs } {
     read_or_empty("/proc/sys/kernel/osrelease").trim()
@@ -38,26 +47,50 @@ pub fn status_of(code: u64) -> u8 {
     if code > 255u64 { 255u8 } else { code.to_u8() }
 }
 
-// Whether <label>-<n>.db in OUT_DIR is taken (an error counts as taken).
-priv fn db_taken(label: str, n: u64) -> bool needs { std.sys.Fs } {
-    std.sys.Fs.exists("${OUT_DIR}/${label}-${n}.db") ?? true
+// n, left-padded with zeros to w digits.
+pub fn pad(n: u64, w: u64) -> str {
+    let s = "${n}"
+    while s.len() < w { s = "0${s}" }
+    s
 }
 
-// The first unused <label>-<n>.db name in OUT_DIR. Found by doubling to a free n, then bisecting: about
-// 2 log2(n) existence checks, not n (names are created in order, so the boundary found is the first free one).
-pub fn default_db(label: str) -> str needs { std.sys.Fs } {
-    let lo: u64 = 0u64
-    let hi: u64 = 1u64
-    while db_taken(label, hi) {
-        lo = hi
-        hi = hi * 2u64
-        if hi >= 1000000u64 { return "${OUT_DIR}/${label}-overflow.db" }
+// The low 16 bits of n as four lowercase hex digits.
+pub fn hex4(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for k in 0u64..4u64 {
+        let nib = (n >> ((3u64 - k) * 4u64)) & 15u64
+        let c = digits[nib..nib + 1u64].clone()
+        out = "${out}${c}"
     }
-    while hi - lo > 1u64 {
-        let mid = lo + (hi - lo) / 2u64
-        if db_taken(label, mid) { lo = mid } else { hi = mid }
-    }
-    "${OUT_DIR}/${label}-${hi}.db"
+    out
+}
+
+// The UTC time of a Unix timestamp (seconds) as yyyymmddThhmmss (civil date from days, Howard Hinnant's algorithm).
+pub fn utc_stamp(secs: u64) -> str {
+    let days = secs / 86400u64
+    let rem = secs % 86400u64
+    let z = days + 719468u64
+    let era = z / 146097u64
+    let doe = z - era * 146097u64
+    let yoe = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let y = yoe + era * 400u64
+    let doy = doe - (365u64 * yoe + yoe / 4u64 - yoe / 100u64)
+    let mp = (5u64 * doy + 2u64) / 153u64
+    let d = doy - (153u64 * mp + 2u64) / 5u64 + 1u64
+    let m = if mp < 10u64 { mp + 3u64 } else { mp - 9u64 }
+    let yr = if m <= 2u64 { y + 1u64 } else { y }
+    let hh = rem / 3600u64
+    let mm = (rem % 3600u64) / 60u64
+    let ss = rem % 60u64
+    "${pad(yr, 4u64)}${pad(m, 2u64)}${pad(d, 2u64)}T${pad(hh, 2u64)}${pad(mm, 2u64)}${pad(ss, 2u64)}"
+}
+
+// The run id: <label>-<UTC yyyymmddThhmmss>-<4 hex>. The hex is derived from the wall clock and the pid, so two runs
+// in the same microsecond of one pid are the only ones that can share it.
+pub fn run_id(label: str, realtime_ns: u64, pid: i32) -> str {
+    let h = (realtime_ns / 1000u64 + pid.to_i64().to_u64() * 40503u64) % 65536u64
+    "${label}-${utc_stamp(realtime_ns / 1000000000u64)}-${hex4(h)}"
 }
 
 // The report's syscall rows, from the aggregates.
@@ -164,7 +197,8 @@ priv fn shared_objects() -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-// Runs the target under observation and writes the results. Returns the target's exit status.
+// Runs the target under observation and writes the run directory <out>/<run_id>/: manifest.json, summary.json,
+// tables/*.arrow, sketches/ and (until sealed) capture/. Returns the target's exit status.
 pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals } {
     let t0 = bh_sys.mono_ns()
     // Resolve the program once (PATH search here, not in the child), so the child issues one execve.
@@ -203,13 +237,13 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
     let state = std.sync.Atomic.new(0u64)
     let stop = std.sync.Atomic.new(false)
     let label = a.label.clone()
-    let db = if a.db.is_empty() {
-        let _ = std.sys.Fs.make_dir_all(OUT_DIR) ?? ()
-        default_db(label)
-    } else { a.db.clone() }
-    // The raw capture sits beside the database; replay reads it after exit.
-    let capdir = "${db}.capture"
+    // The run directory: <out>/<label>-<UTC>-<hex>/. Its capture/ holds the raw logs until they are sealed.
+    let id = run_id(label.clone(), bh_sys.Sys.clock_ns(CLOCK_REALTIME).to_u64(), pid)
+    let rd = "${a.out}/${id}"
+    let capdir = "${rd}/capture"
     let _ = std.sys.Fs.make_dir_all(capdir.clone()) ?? ()
+    let _ = std.sys.Fs.make_dir_all("${rd}/sketches") ?? ()
+    let cms = a.counter_ms
     let t_start = bh_sys.mono_ns()
     // The target's module (ELF and every DWARF unit) and the shared objects bloodhound itself maps (libc and
     // friends, which the target usually maps too) are loaded by a worker while the target runs, so symbolize
@@ -221,7 +255,7 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
         if p != real && !warm_paths.contains(p.clone()) { warm_paths.push(p.clone()) }
     }
     let joined = scope {
-        let t = fork { gather(pid, opts, state, stop, POLL_MS, sig_fd, capdir.clone(), COUNTER_MS) }
+        let t = fork { gather(pid, opts, state, stop, POLL_MS, sig_fd, capdir.clone(), cms) }
         let w = fork { bh_symbolize.warm_all(warm_paths) }
         while state.load(std.sync.Ordering.Acquire) == 0u64 {
             bh_perf.sleep_ms(1i32)
@@ -261,40 +295,33 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
     let g = Gathered { ok, error, agg, counters, collectors, capture }
 
     let kernel = kernel_release()
-    let id = "${label}-${t0}"
     let t_sym0 = bh_sys.mono_ns()
     let sym = bh_symbolize.symbolize_warm(g.agg, move warmed)
-    // Seal: the star-schema tables and manifest, next to the database (replay and symbolize are done).
-    let sealed = bh_capture.seal(g.capture, "${db}.run", g.agg, sym, phases)
-    if !sealed.ok { note(a.quiet, "sealing ${db}.run: ${sealed.failed} table(s) failed") }
+    // Seal: the tables and manifest into the run directory (replay and symbolize are done).
+    let sealed = bh_capture.seal(g.capture, rd.clone(), g.agg, sym, phases)
+    if !sealed.ok { note(a.quiet, "sealing ${rd}: ${sealed.failed} table(s) failed") }
+    // The raw logs are only needed to seal: remove them once the run is sealed, unless --keep-raw.
+    if sealed.ok && !a.keep_raw { let _ = bh_capture.remove_raw(g.capture) }
     let t_sym1 = bh_sys.mono_ns()
-    let report = build_report(move label, move id, a.cmd.clone(), exe, wall_ns, ce, a.hz, move kernel, move g, move sym)
+    let report = build_report(move label, id.clone(), a.cmd.clone(), exe, wall_ns, ce, a.hz, move kernel, move g, move sym)
     bh_analyze.derive(mut report)
     let baseline = load_baseline(a)
-    let summary = bh_analyze.summarize(report, db, baseline)
+    let summary = bh_analyze.summarize(report, rd.clone(), baseline)
     let text = bh_analyze.Summary.encode_pretty(summary) ?? bh_analyze.Summary.encode(summary)
     let t_an = bh_sys.mono_ns()
     let status = status_of(ce.exit_code)
-    match try bh_store.write_report(report, text, db) {
-        .Ok(_) => {},
-        .Err(e) => {
-            note(a.quiet, "cannot write ${db}: ${e}")
-            return 70u8
-        },
+    let side = "${rd}/summary.json"
+    if !write_text(side.clone(), text.clone()) {
+        note(a.quiet, "cannot write ${side}")
+        return 70u8
     }
-    let t_wr = bh_sys.mono_ns()
-    let side = "${db}.summary.json"
-    // A plain write: the summary is best-effort output, and atomic+durable writes cost ~50 ms per run (fsync x2).
-    let _ = std.sys.Fs.write(side, std.bytes.of_str(text)) ?? ()
-    if a.json == "-" {
-        if !a.quiet { emit(text) }
-    } else {
-        let _ = std.sys.Fs.write(a.json, std.bytes.of_str(text)) ?? ()
-    }
-    note(a.quiet, "wrote ${db} and ${side}")
+    // runs/last names the newest run, for `last` in the query commands.
+    let _ = write_text("${a.out}/last", id.clone())
+    if !a.quiet { emit(text) }
+    note(a.quiet, "wrote ${rd}")
     if (std.sys.Env.var("BLOODHOUND_TIMING") ?? "").len() > 0u64 {
         let ms = 1000000u64
-        std.sys.Stdio.eprintln("bloodhound: timing setup ${(t_rel - t_start) / 1000u64} us, target ${(t_exit - t_rel) / ms} ms, collector tail ${(t_wait_done - t_exit) / 1000u64} us, symbolize ${(t_sym1 - t_sym0) / ms} ms, analyze ${(t_an - t_sym1) / 1000u64} us, store and write ${(t_wr - t_an) / 1000u64} us")
+        std.sys.Stdio.eprintln("bloodhound: timing setup ${(t_rel - t_start) / 1000u64} us, target ${(t_exit - t_rel) / ms} ms, collector tail ${(t_wait_done - t_exit) / 1000u64} us, symbolize ${(t_sym1 - t_sym0) / ms} ms, analyze ${(t_an - t_sym1) / 1000u64} us")
     }
     status
 }

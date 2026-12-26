@@ -11,7 +11,7 @@ test "the summary JSON round-trips through decode, compact and pretty" {
     let back2 = Summary.decode(pretty)?
     assert back2 == s
     assert text.contains("\"schema\":\"bloodhound.summary.v1\"")
-    assert text.contains("sqlite3 run.db")
+    assert text.contains("bloodhound top run.db")
     assert s.diff.is_none()
 }
 

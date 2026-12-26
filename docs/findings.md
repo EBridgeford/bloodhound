@@ -37,7 +37,7 @@ long ones.
   `offcpu.blocking`).
 - `read`/`recvfrom` on sockets: remote latency. Pipeline requests instead of waiting for each.
 - `fsync`/`fdatasync`: disk latency; see `syscall.unexpected`.
-- Rust: find the caller in the `syscall` samples. Blood: the same, via `bh_store`'s stack view.
+- Rust: find the caller in the `syscall` samples. Blood: the same, through the `stacks` trie (`bloodhound top` reads the same counts).
 
 ### `syscall.unexpected`
 Syscalls that a steady program should not issue in volume:

@@ -4,17 +4,28 @@ namespace bloodhound
 @derive(Show, Eq)
 pub struct UsageError { msg: str }
 
-// The options of `bloodhound run`. `cmd` is the target's argv (after --).
+// The options of `bloodhound run`. `cmd` is the target's argv (after --). The run directory is
+// <out>/<run_id>/ (docs/design.md "Physical layout"); keep_raw keeps capture/ after sealing.
 pub struct RunArgs {
-    db: str = ""
-    json: str = "-"
+    out: str = "runs"
     baseline: str = ""
     label: str = ""
     hz: u64 = 999u64
     offcpu: bool = true
     faults: bool = false
     quiet: bool = false
+    keep_raw: bool = false
+    counter_ms: u64 = 100u64
     cmd: Vec<str> = []
+}
+
+// The options of `bloodhound top`: the run, what to rank (function or on_cpu, off_cpu, syscall), the measure to
+// rank by (self or total for functions and off-CPU, count or time for syscalls) and how many rows.
+pub struct TopArgs {
+    run: str = ""
+    kind: str = "function"
+    by: str = "self"
+    n: u64 = 10u64
 }
 
 // The value after the flag at args[i], or a usage error when there is none.
@@ -37,11 +48,8 @@ pub fn parse_run(args: [str]) -> RunArgs fails { UsageError } {
             i = i + 1u64
             break
         }
-        if x == "--db" {
-            a.db = value_after(args, i, x)?
-            i = i + 2u64
-        } else if x == "--json" {
-            a.json = value_after(args, i, x)?
+        if x == "--out" {
+            a.out = value_after(args, i, x)?
             i = i + 2u64
         } else if x == "--baseline" {
             a.baseline = value_after(args, i, x)?
@@ -55,11 +63,20 @@ pub fn parse_run(args: [str]) -> RunArgs fails { UsageError } {
             if hz == 0u64 || hz > 10000u64 { fail UsageError { msg: "--hz needs a rate from 1 to 10000, got $v" } }
             a.hz = hz
             i = i + 2u64
+        } else if x == "--counter-ms" {
+            let v = value_after(args, i, x)?
+            let ms = std.num.parse_u64(v) ?? 0u64
+            if ms == 0u64 || ms > 60000u64 { fail UsageError { msg: "--counter-ms needs a period from 1 to 60000, got $v" } }
+            a.counter_ms = ms
+            i = i + 2u64
         } else if x == "--no-offcpu" {
             a.offcpu = false
             i = i + 1u64
         } else if x == "--fault-stacks" {
             a.faults = true
+            i = i + 1u64
+        } else if x == "--keep-raw" {
+            a.keep_raw = true
             i = i + 1u64
         } else if x == "--quiet" {
             a.quiet = true
@@ -75,6 +92,46 @@ pub fn parse_run(args: [str]) -> RunArgs fails { UsageError } {
     }
     if a.cmd.len() == 0u64 { fail UsageError { msg: "run needs a command after --" } }
     if a.label.is_empty() { a.label = basename(a.cmd[0u64]) }
+    a
+}
+
+// Parses the arguments of `top`: one RUN, then the options.
+pub fn parse_top(args: [str]) -> TopArgs fails { UsageError } {
+    let a = TopArgs {}
+    let i: u64 = 0u64
+    let have_run = false
+    while i < args.len() {
+        let x = args[i]
+        if x == "--kind" {
+            let v = value_after(args, i, x)?
+            if v != "function" && v != "on_cpu" && v != "off_cpu" && v != "syscall" {
+                fail UsageError { msg: "--kind needs function, on_cpu, off_cpu or syscall, got $v" }
+            }
+            a.kind = v
+            i = i + 2u64
+        } else if x == "--by" {
+            let v = value_after(args, i, x)?
+            if v != "self" && v != "total" && v != "count" && v != "time" {
+                fail UsageError { msg: "--by needs self, total, count or time, got $v" }
+            }
+            a.by = v
+            i = i + 2u64
+        } else if x == "-n" {
+            let v = value_after(args, i, x)?
+            let n = std.num.parse_u64(v) ?? 0u64
+            if n == 0u64 { fail UsageError { msg: "-n needs a count of at least 1, got $v" } }
+            a.n = n
+            i = i + 2u64
+        } else if x.starts_with("-") {
+            fail UsageError { msg: "unknown option for top: $x" }
+        } else {
+            if have_run { fail UsageError { msg: "top takes one RUN" } }
+            a.run = x.clone()
+            have_run = true
+            i = i + 1u64
+        }
+    }
+    if !have_run { fail UsageError { msg: "top needs a RUN (a run directory, or last)" } }
     a
 }
 

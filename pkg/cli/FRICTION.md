@@ -4,7 +4,7 @@ Blood 0.0.23. Entries are written as they were hit; the symbolize entries apply 
 
 1. A dependency's capabilities must be granted on the dependency edge: `bh_perf` needs `.Scheduler, .Stdio`, so
    `Dep { name: "bh_perf", ..., caps: [.Scheduler, .Stdio] }` (`service_wiring` / "dependency requires
-   capabilities ... not granted in Dep"). Same for `bh_store` (`caps: [.Fs]`).
+   capabilities ... not granted in Dep"). (The same applied to `bh_store`, which is gone.)
 2. `std.sys.Ordering` does not exist: atomics take `std.sync.Ordering.Acquire` / `Release`.
 3. Linear sessions in a `Vec`: `Vec.new_linear<T>()`, `push_linear(move s)`, and `for s in sessions`
    (borrow) to poll `Session.fds(s)`, `for s in mut sessions` to drain, `Vec.drain_with(move v) { move x => ... }`

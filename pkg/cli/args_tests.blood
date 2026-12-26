@@ -1,15 +1,23 @@
 namespace bloodhound
 
 test "run takes flags, then the command after --" {
-    let a = parse_run(["--db", "x.db", "--hz", "499", "--quiet", "--", "out/fixtures/rfx", "hot"])?
-    assert a.db == "x.db"
+    let a = parse_run(["--out", "x", "--hz", "499", "--quiet", "--", "out/fixtures/rfx", "hot"])?
+    assert a.out == "x"
     assert a.hz == 499u64
     assert a.quiet
-    assert a.json == "-"
     assert a.offcpu
+    assert !a.keep_raw
+    assert a.counter_ms == 100u64
     assert a.label == "rfx"
     assert a.cmd.len() == 2u64
     assert a.cmd[1u64] == "hot"
+}
+
+test "run's output root defaults to runs/, and --keep-raw and --counter-ms are parsed" {
+    let a = parse_run(["--keep-raw", "--counter-ms", "250", "--", "true"])?
+    assert a.out == "runs"
+    assert a.keep_raw
+    assert a.counter_ms == 250u64
 }
 
 test "run without -- is a usage error" {
@@ -32,12 +40,40 @@ test "hz must be a positive rate" {
     assert r.is_err()
 }
 
+test "counter-ms must be a period from 1 to 60000" {
+    let lo = try parse_run(["--counter-ms", "0", "--", "true"])
+    let hi = try parse_run(["--counter-ms", "60001", "--", "true"])
+    assert lo.is_err()
+    assert hi.is_err()
+}
+
 test "a value flag at the end is a usage error" {
-    let r = try parse_run(["--db"])
+    let r = try parse_run(["--out"])
     assert r.is_err()
 }
 
 test "the label defaults to the command's basename" {
     let a = parse_run(["--", "/usr/bin/sleep", "1"])?
     assert a.label == "sleep"
+}
+
+test "top takes one RUN and its options" {
+    let t = parse_top(["last", "--kind", "syscall", "--by", "count", "-n", "3"])?
+    assert t.run == "last"
+    assert t.kind == "syscall"
+    assert t.by == "count"
+    assert t.n == 3u64
+}
+
+test "top rejects a bad kind, measure, count, or a second run" {
+    let a = try parse_top(["last", "--kind", "bogus"])
+    let b = try parse_top(["last", "--by", "bogus"])
+    let c = try parse_top(["last", "-n", "0"])
+    let d = try parse_top(["a", "b"])
+    let e = try parse_top([])
+    assert a.is_err()
+    assert b.is_err()
+    assert c.is_err()
+    assert d.is_err()
+    assert e.is_err()
 }

@@ -10,8 +10,10 @@ The capture and seal side of a run (docs/design.md "Physical layout"). Two phase
   and is written at the end (`counters.bin`, 24-byte `CounterRead` records).
 - **Replay / seal** (after the target exits): `replay_live` runs on a second worker and decodes each spool file with
   `bh_perf.decode` as it is published, so only the last file is left at exit. `seal` then turns the decoded
-  `Aggregates` and the symbolization into the star-schema tables: `tables.arrow` (IPC file, zstd, dictionary
-  strings, 64K-row batches) and `manifest.json`. Seal's tables are written by `tables.blood`.
+  `Aggregates` and the symbolization into the star-schema tables under `runs/<run_id>/tables/*.arrow` (IPC file,
+  zstd, dictionary strings, 64K-row batches) and `manifest.json`. Seal's tables are written by `tables.blood`.
+  `functions` carries per-function self and total counts (on-CPU samples, off-CPU ns), computed by seal's trie walk
+  (`function_stats`). After a successful seal, `remove_raw` deletes the capture (unless `--keep-raw`).
 
 ## API
 
@@ -25,9 +27,10 @@ The capture and seal side of a run (docs/design.md "Physical layout"). Two phase
 
 ## Limits
 
-- Sketches (KLL per syscall and function) are not written: no spans source until the eBPF tier lands.
-- No unlink in Blood's bindings: the raw capture directory is kept after sealing (`--keep-raw` is not a flag yet).
-- `--counter-ms` is a constant (COUNTER_MS = 100 in pkg/cli/run.blood), not a flag yet.
+- Sketches (KLL per syscall and function) are not written: `sketches/` is created empty; no spans source until the
+  eBPF tier lands.
+- `--counter-ms` sets the counter period (`RunArgs.counter_ms`, default 100 ms).
+- The events table is not written (the next piece).
 - Replay is single-threaded: decoding one run's spool keeps pace with the collector at 999 Hz for the fixtures; it
   is not measured on a 16-CPU host under `threads 8` yet beyond the lost count (0 on rfx threads 8 20000).
 - Spans are phases and thread lifetimes only; events (context switches) are not tabled yet.

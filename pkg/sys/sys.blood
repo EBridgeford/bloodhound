@@ -32,6 +32,8 @@ pub shareable service Sys default Sys.Live {
     fn is_exec_file(path: [u8]) -> i64
     fn env_get(name: [u8], mut out: [u8]) -> i64
     fn realpath(path: [u8], mut out: [u8]) -> i64
+    fn unlink(path: [u8]) -> i64
+    fn rmdir(path: [u8]) -> i64
     fn ignored(sig: i32) -> i64
     fn sigprocmask(how: i32, set: u64, mut old: [u8]) -> i64
     fn signalfd(mask: u64, flags: i32) -> i64
@@ -337,6 +339,18 @@ pub layer Sys.Live: Sys needs { Raw, Child } {
         }
         n.to_i64()
     }
+    fn unlink(path: [u8]) -> i64 {
+        match try Raw.c_unlink(path) {
+            .Ok(v) => v.to_i64(),
+            .Err(e) => neg_errno(e),
+        }
+    }
+    fn rmdir(path: [u8]) -> i64 {
+        match try Raw.c_rmdir(path) {
+            .Ok(v) => v.to_i64(),
+            .Err(e) => neg_errno(e),
+        }
+    }
     fn realpath(path: [u8], mut out: [u8]) -> i64 {
         let buf = std.bytes.Bytes.zeroed(4096u64)
         let p = { Raw.c_realpath(path, mut buf.slice_mut(0u64, 4096u64)) }
@@ -437,6 +451,16 @@ pub fn realpath(p: str) -> str needs { Sys } {
     if n < 0i64 { return p.clone() }
     out.truncate(n.to_u64())
     out.into_str_lossy()
+}
+
+// Removes a file: true when unlink succeeded. A missing file is false (callers may ignore that).
+pub fn remove_file(path: str) -> bool needs { Sys } {
+    Sys.unlink(cstr_of(path).view_of()) == 0i64
+}
+
+// Removes an empty directory: true when rmdir succeeded (false while it still has entries).
+pub fn remove_dir(path: str) -> bool needs { Sys } {
+    Sys.rmdir(cstr_of(path).view_of()) == 0i64
 }
 
 // CLOCK_MONOTONIC in ns: the clock every bloodhound timestamp uses (perf with use_clockid, BPF's

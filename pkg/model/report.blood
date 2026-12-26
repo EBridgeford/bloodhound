@@ -2,8 +2,8 @@ namespace bh_model
 
 // The finished, symbolized result of one run. bloodhound builds it from `Aggregates` after the target
 // exits (symbolization happens then, never while the target runs); bh_analyze fills `functions`,
-// `metrics` and `findings`; bh_store writes all of it to SQLite; the summary JSON is a view of it.
-// Field names here are the column names in SQLite and the keys in JSON: keep them stable, snake_case.
+// `metrics` and `findings`; the summary JSON is a view of it.
+// Field names here are the keys in the summary JSON: keep them stable, snake_case.
 
 pub const REPORT_SCHEMA: str = "bloodhound.report.v1"
 

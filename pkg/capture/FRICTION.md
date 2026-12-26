@@ -7,9 +7,9 @@ Blood 0.0.23, `arrow` 0.1.0 (f3fc22cb0bea), `sketch` 0.1.0 (not used yet).
    with `Fs.open(path, OpenHow.Truncate)` + `Fs.write_all(fd, bytes)` + `Fs.close`: 4 ms vs ~0.2 ms.
    Workaround: `capture.blood` `write_file` uses open/write_all/close. Note `Fs.write` takes `Vec<u8>`, so a
    `Bytes` view needed a `clone().into_vec()` copy on the first version.
-2. **No unlink or rmdir.** `bh_sys.Sys` and `std.sys.Fs` have no removal call (checked with
-   `blood map 'std.sys.*' --sig`). The raw capture cannot be deleted after sealing. Request: an `unlink` and
-   `rmdir` binding in bh_sys (or `std.sys.Fs.remove_file` / `remove_dir_all`).
+2. **No unlink or rmdir in std (resolved in bh_sys).** `std.sys.Fs` has no removal call (checked with
+   `blood map 'std.sys.*' --sig`). `bh_sys` now binds `unlink` and `rmdir` (`remove_file`, `remove_dir`), and
+   `remove_raw` uses them after sealing.
 3. **A `fork` job cannot take a non-Shareable local by move or borrow.** `gather` could not hand the fault-id `Vec`
    to the live replayer: "cannot move a non-copy or linear outer local into a fork job". Workaround: write
    `faults.txt` before the fork and let the replayer read it. Atomics and `str` clones are fine.

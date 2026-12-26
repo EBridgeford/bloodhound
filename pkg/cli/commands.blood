@@ -2,40 +2,255 @@ namespace bloodhound
 
 pub const USAGE: str = r#"usage: bloodhound <command> [options]
 
-  run [--db PATH] [--json PATH|-] [--baseline SUMMARY.json] [--label NAME] [--hz N]
-      [--no-offcpu] [--fault-stacks] [--quiet] -- CMD ARGS...
-      Observe CMD (its stdout and stderr pass through), write the DB and the summary,
-      and exit with CMD's exit status. Default DB: out/bloodhound/<label>-<n>.db.
-      e.g. bloodhound run --json - -- out/fixtures/rfx hot
-  report DB
-      Print the summary of a run (read from DB.summary.json, written by run).
-  diff BASE.json CUR.json
-      Compare two summaries: one JSON object of metric deltas, worst regression first.
-      e.g. bloodhound diff base.summary.json out/bloodhound/rfx-2.db.summary.json
+  run [--out DIR] [--label NAME] [--baseline SUMMARY.json] [--hz N] [--counter-ms N]
+      [--no-offcpu] [--fault-stacks] [--keep-raw] [--quiet] -- CMD ARGS...
+      Observe CMD (its stdout and stderr pass through). Writes the run directory DIR/<run_id>/ (DIR defaults to
+      runs/; run_id is <label>-<UTC>-<4 hex>) and prints its summary on stdout unless --quiet. Exits with CMD's status.
+      e.g. bloodhound run -- out/fixtures/rfx hot
+  top RUN [--kind function|syscall|off_cpu] [--by self|total|count|time] [-n N]
+      The hottest rows of a run, as compact JSON. RUN is a run directory, or last (the newest run under runs/).
+      e.g. bloodhound top last --by total -n 5
+  report RUN
+      The run's summary.json.
+  diff RUN_A RUN_B
+      Compare two runs: one JSON object of metric deltas, worst regression first.
   doctor
       Which observation tiers work here, and why, as JSON.
   --help
-      This text. Each command's exit status: the target's for run, 0 ok, 2 usage, 1 failure.
+      This text. Exit status: the target's for run; 0 ok; 2 usage; 1 failure.
 
-Results: out/bloodhound/<label>-<n>.db (SQLite, schema in docs/schema.md) and <db>.summary.json.
-Privilege tiers and what each gives: skill/bloodhound/SKILL.md."#
+A run directory: manifest.json, summary.json, tables/*.arrow, sketches/ (docs/tables.md). Privilege tiers and what
+each gives: skill/bloodhound/SKILL.md."#
 
-// The summary of a finished run: DB.summary.json next to the DB, printed.
-pub fn report_cmd(db: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let path = "${db}.summary.json"
-    match read_opt(path) {
+// A run argument as a run directory: "last" is the one named in runs/last, anything else is taken as a path.
+pub fn resolve_run(arg: str) -> Option<str> needs { std.sys.Fs } {
+    if arg != "last" { return .Some(arg.clone()) }
+    match read_opt("${RUNS_ROOT}/last") {
+        .Some(t) => {
+            let id = t.trim()
+            if id.is_empty() { .None } else { .Some("${RUNS_ROOT}/${id}") }
+        },
+        .None => .None,
+    }
+}
+
+// The summary of a run directory, decoded, or .None when it is missing or not a summary.
+pub fn load_summary(dir: str) -> Option<bh_analyze.Summary> needs { std.sys.Fs } {
+    match read_opt("${dir}/summary.json") {
+        .Some(t) => {
+            match try bh_analyze.Summary.decode(t) {
+                .Ok(s) => .Some(s),
+                .Err(_) => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+// The summary of a run, printed as stored.
+pub fn report_cmd(run: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let dir = match resolve_run(run.clone()) {
+        .Some(d) => d,
+        .None => {
+            std.sys.Stdio.eprintln("bloodhound: no run called last (run the program first with bloodhound run)")
+            return 1u8
+        },
+    }
+    match read_opt("${dir}/summary.json") {
         .Some(t) => {
             emit(t)
             0u8
         },
         .None => {
-            std.sys.Stdio.eprintln("bloodhound: no summary at ${path} (run the program first with bloodhound run)")
+            std.sys.Stdio.eprintln("bloodhound: no summary in ${dir}")
             1u8
         },
     }
 }
 
-// Two summaries diffed: one JSON object with the metric deltas.
+// One ranked row of `top`. value is in the unit named by metric (a percentage, a call count or milliseconds).
+@derive(std.Json)
+pub struct TopRow {
+    rank: u64
+    name: str
+    value: f64
+    metric: str
+    user_location: str
+}
+
+@derive(std.Json)
+pub struct TopOut {
+    run: str
+    kind: str
+    by: str
+    rows: Vec<TopRow>
+}
+
+// The rows sorted by value, largest first (a selection sort: at most a few dozen rows).
+priv fn sort_desc(move rows: Vec<TopRow>) -> Vec<TopRow> {
+    let v = rows
+    let n = v.len()
+    for i in 0u64..n {
+        let j0 = i + 1u64
+        for j in j0..n {
+            if v[j].value > v[i].value {
+                let t = v[i].clone()
+                v[i] = v[j].clone()
+                v[j] = t
+            }
+        }
+    }
+    v
+}
+
+// One function's counts, from a run's functions table (seal's per-function self and total counts).
+pub struct FnRow {
+    name: str
+    self_on: u64
+    total_on: u64
+    self_off_ns: u64
+    total_off_ns: u64
+}
+
+// The values of a u64 column of a record batch. A missing or other-typed column is an arrow error.
+priv fn u64s(b: arrow.RecordBatch, name: str) -> Vec<u64> fails { arrow.Error } {
+    let out = Vec.new<u64>()
+    match b.column_by_name(name) {
+        .Some(c) => match c {
+            .Primitive(p) => {
+                for i in 0u64..p.len() { out.push(p.u64_at(i)) }
+            },
+            _ => fail arrow.Error.UnsupportedType,
+        },
+        .None => fail arrow.Error.UnsupportedType,
+    }
+    out
+}
+
+// The strings of a dictionary column of a record batch.
+priv fn names(b: arrow.RecordBatch, name: str) -> Vec<str> fails { arrow.Error } {
+    let out = Vec.new<str>()
+    match b.column_by_name(name) {
+        .Some(c) => match c {
+            .Dictionary(d) => {
+                match d.values() {
+                    .Binary(vals) => {
+                        for i in 0u64..d.len() {
+                            let k = d.key_index(i)
+                            out.push((vals.get_str(k)?) ?? "")
+                        }
+                    },
+                    _ => fail arrow.Error.UnsupportedType,
+                }
+            },
+            _ => fail arrow.Error.UnsupportedType,
+        },
+        .None => fail arrow.Error.UnsupportedType,
+    }
+    out
+}
+
+priv fn read_functions_or_fail(dir: str) -> Vec<FnRow> needs { std.sys.Fs } fails { std.sys.IoError, arrow.Error } {
+    let bytes = std.sys.Fs.read_regular_bounded("${dir}/tables/functions.arrow", 1073741824u64)?
+    let (schema, batches) = arrow.read_file(bytes.view_of())?
+    let rows = Vec.new<FnRow>()
+    for b in batches {
+        let nm = names(b, "name")?
+        let so = u64s(b, "self_on_cpu")?
+        let to = u64s(b, "total_on_cpu")?
+        let sf = u64s(b, "self_off_cpu_ns")?
+        let tf = u64s(b, "total_off_cpu_ns")?
+        for i in 0u64..nm.len() {
+            rows.push(FnRow { name: nm[i].clone(), self_on: so[i], total_on: to[i], self_off_ns: sf[i], total_off_ns: tf[i] })
+        }
+    }
+    rows
+}
+
+// The functions of a run directory, or .None when the table cannot be read.
+pub fn read_functions(dir: str) -> Option<Vec<FnRow>> needs { std.sys.Fs } {
+    try { Option.Some(read_functions_or_fail(dir)?) } catch { _ => Option.None }
+}
+
+// The user's location of a function, from the summary's hot rows ("" when the summary has none for it).
+priv fn user_loc(s: bh_analyze.Summary, name: str) -> str {
+    for h in s.hot_functions {
+        if h.function == name { return h.user_location.clone() }
+    }
+    ""
+}
+
+// The hottest rows of a run, as compact JSON. Function and off-CPU rows come from the run's functions table (every
+// function the run saw, not only the summary's top rows). Syscall rows come from the summary: there are no syscall
+// spans until the eBPF tier lands.
+pub fn top_cmd(a: TopArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let dir = match resolve_run(a.run.clone()) {
+        .Some(d) => d,
+        .None => {
+            std.sys.Stdio.eprintln("bloodhound: no run called last (run the program first with bloodhound run)")
+            return 1u8
+        },
+    }
+    let s = match load_summary(dir.clone()) {
+        .Some(x) => x,
+        .None => {
+            std.sys.Stdio.eprintln("bloodhound: no summary in ${dir}")
+            return 1u8
+        },
+    }
+    let rows = Vec.new<TopRow>()
+    if a.kind == "syscall" {
+        for r in s.top_syscalls.clone() {
+            let v = if a.by == "count" { r.calls.to_f64() } else { r.total_ms }
+            let m = if a.by == "count" { "calls" } else { "total_ms" }
+            rows.push(TopRow { rank: 0u64, name: r.name.clone(), value: v, metric: m.clone(), user_location: "" })
+        }
+    } else {
+        let fns = match read_functions(dir.clone()) {
+            .Some(f) => f,
+            .None => {
+                std.sys.Stdio.eprintln("bloodhound: no functions table in ${dir}")
+                return 1u8
+            },
+        }
+        let on_total: u64 = 0u64
+        for i in 0u64..fns.len() { on_total = on_total + fns[i].self_on }
+        let base = if on_total == 0u64 { 1u64 } else { on_total }.to_f64()
+        for i in 0u64..fns.len() {
+            let name = fns[i].name.clone()
+            let (v, m) = if a.kind == "off_cpu" {
+                if a.by == "self" {
+                    (fns[i].self_off_ns.to_f64() / 1000000.0, "self_off_cpu_ms")
+                } else {
+                    (fns[i].total_off_ns.to_f64() / 1000000.0, "total_off_cpu_ms")
+                }
+            } else {
+                if a.by == "total" {
+                    (100.0 * fns[i].total_on.to_f64() / base, "total_pct")
+                } else {
+                    (100.0 * fns[i].self_on.to_f64() / base, "self_pct")
+                }
+            }
+            if v > 0.0 {
+                let loc = user_loc(s.clone(), name.clone())
+                rows.push(TopRow { rank: 0u64, name, value: v, metric: m.clone(), user_location: loc })
+            }
+        }
+    }
+    let sorted = sort_desc(rows)
+    let out = Vec.new<TopRow>()
+    let k: u64 = 0u64
+    for r in sorted {
+        if k < a.n {
+            k = k + 1u64
+            out.push(TopRow { rank: k, name: r.name.clone(), value: r.value, metric: r.metric.clone(), user_location: r.user_location.clone() })
+        }
+    }
+    emit(std.json.encode(TopOut { run: dir.clone(), kind: a.kind.clone(), by: a.by.clone(), rows: out }))
+    0u8
+}
+
+// Two runs diffed: one JSON object with the metric deltas. The runs join on metric names, never on per-run ids.
 @derive(std.Json)
 pub struct DiffOut {
     base: str
@@ -43,37 +258,37 @@ pub struct DiffOut {
     deltas: Vec<bh_analyze.MetricDelta>
 }
 
-pub fn diff_cmd(base_path: str, cur_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let base = match read_opt(base_path) {
-        .Some(t) => t,
+pub fn diff_cmd(base_run: str, cur_run: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let bd = match resolve_run(base_run.clone()) {
+        .Some(d) => d,
         .None => {
-            std.sys.Stdio.eprintln("bloodhound: cannot read ${base_path}")
+            std.sys.Stdio.eprintln("bloodhound: no run called ${base_run}")
             return 1u8
         },
     }
-    let cur = match read_opt(cur_path) {
-        .Some(t) => t,
+    let cd = match resolve_run(cur_run.clone()) {
+        .Some(d) => d,
         .None => {
-            std.sys.Stdio.eprintln("bloodhound: cannot read ${cur_path}")
+            std.sys.Stdio.eprintln("bloodhound: no run called ${cur_run}")
             return 1u8
         },
     }
-    let b = match try bh_analyze.Summary.decode(base) {
-        .Ok(s) => s,
-        .Err(_) => {
-            std.sys.Stdio.eprintln("bloodhound: ${base_path} is not a summary")
+    let b = match load_summary(bd.clone()) {
+        .Some(s) => s,
+        .None => {
+            std.sys.Stdio.eprintln("bloodhound: ${bd} has no summary")
             return 1u8
         },
     }
-    let c = match try bh_analyze.Summary.decode(cur) {
-        .Ok(s) => s,
-        .Err(_) => {
-            std.sys.Stdio.eprintln("bloodhound: ${cur_path} is not a summary")
+    let c = match load_summary(cd.clone()) {
+        .Some(s) => s,
+        .None => {
+            std.sys.Stdio.eprintln("bloodhound: ${cd} has no summary")
             return 1u8
         },
     }
     let deltas = bh_analyze.diff(b, c)
-    emit(std.json.encode(DiffOut { base: base_path.clone(), current: cur_path.clone(), deltas }))
+    emit(std.json.encode(DiffOut { base: bd.clone(), current: cd.clone(), deltas }))
     0u8
 }
 

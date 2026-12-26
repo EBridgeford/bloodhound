@@ -1,7 +1,7 @@
 namespace bloodhound
 
-// bloodhound: observes a compiled program (perf tier, unprivileged) and writes what it did to SQLite plus a
-// JSON summary. See USAGE (bloodhound --help) and docs/design.md.
+// bloodhound: observes a compiled program (perf tier, unprivileged) and writes a run directory (Arrow tables, a
+// manifest and a JSON summary). See USAGE (bloodhound --help) and docs/design.md.
 pub fn main() -> u8 {
     provide { bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child, std.tasks.PoolTasks, std.sys.Host } {
         let argv = std.os.args()
@@ -30,16 +30,26 @@ priv fn dispatch(argv: Vec<str>) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.
             },
         }
     }
+    if cmd == "top" {
+        match try parse_top(rest) {
+            .Ok(a) => return top_cmd(a),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bloodhound: ${e.msg}")
+                std.sys.Stdio.eprintln(USAGE)
+                return 2u8
+            },
+        }
+    }
     if cmd == "report" {
         if rest.len() != 1u64 {
-            std.sys.Stdio.eprintln("bloodhound: report takes one DB path")
+            std.sys.Stdio.eprintln("bloodhound: report takes one RUN (a run directory, or last)")
             return 2u8
         }
         return report_cmd(rest[0u64])
     }
     if cmd == "diff" {
         if rest.len() != 2u64 {
-            std.sys.Stdio.eprintln("bloodhound: diff takes BASE.json CUR.json")
+            std.sys.Stdio.eprintln("bloodhound: diff takes RUN_A RUN_B (run directories, or last)")
             return 2u8
         }
         return diff_cmd(rest[0u64], rest[1u64])

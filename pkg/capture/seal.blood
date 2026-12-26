@@ -289,8 +289,7 @@ priv fn zero_i64(n: u64) -> Vec<i64> {
 
 // Functions, frames and stacks: the symbolized code locations and the stack prefix trie built from them.
 // Frames keep their frame id (the trie's frame_id); functions are interned by demangled name.
-priv fn write_code(run_dir: str, frames: Vec<bh_model.Frame>, trie: bh_model.StackTrie) -> Vec<TableStat> needs { std.sys.Fs } fails { arrow.Error } {
-    let fns = bh_model.Interner.new()
+priv fn write_code(run_dir: str, frames: Vec<bh_model.Frame>, trie: bh_model.StackTrie, move fns: bh_model.Interner, fst: FnStats) -> Vec<TableStat> needs { std.sys.Fs } fails { arrow.Error } {
     let mods = bh_model.Interner.new()
     let files = bh_model.Interner.new()
     let fn_of = Vec.new<u64>()
@@ -319,10 +318,18 @@ priv fn write_code(run_dir: str, frames: Vec<bh_model.Frame>, trie: bh_model.Sta
     let fs = Vec.new<arrow.Field>()
     fs.push(field_u64("function_id"))
     fs.push(field_dict("name"))
+    fs.push(field_u64("self_on_cpu"))
+    fs.push(field_u64("total_on_cpu"))
+    fs.push(field_u64("self_off_cpu_ns"))
+    fs.push(field_u64("total_off_cpu_ns"))
     let schema = arrow.Schema.new(fs)
     let cols = Vec.new<arrow.Array>()
     cols.push(col_u64(ids.view_of(), 0u64, nf))
     cols.push(col_dict(ids.view_of(), 0u64, nf, fns.clone())?)
+    cols.push(col_u64(fst.self_on.view_of(), 0u64, nf))
+    cols.push(col_u64(fst.total_on.view_of(), 0u64, nf))
+    cols.push(col_u64(fst.self_off_ns.view_of(), 0u64, nf))
+    cols.push(col_u64(fst.total_off_ns.view_of(), 0u64, nf))
     let batches = Vec.new<arrow.RecordBatch>()
     if nf > 0u64 { batches.push(arrow.RecordBatch.new(schema.clone(), cols)?) }
     out.push(finish_table(run_dir, "functions", schema, batches, no_ts_batches(nf), nf))
@@ -379,6 +386,57 @@ priv fn write_code(run_dir: str, frames: Vec<bh_model.Frame>, trie: bh_model.Sta
     out
 }
 
+// Per-function counts, indexed by function id: on-CPU samples with the function as the leaf (self) or anywhere on the
+// stack (total, counted once per sample), and the same for off-CPU blocked time (the samples' weights, in ns).
+pub struct FnStats {
+    self_on: Vec<u64>
+    total_on: Vec<u64>
+    self_off_ns: Vec<u64>
+    total_off_ns: Vec<u64>
+}
+
+priv fn zeros(n: u64) -> Vec<u64> {
+    let v = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { v.push(0u64) }
+    v
+}
+
+// Walks every sample's stack through the trie. frame_fn maps a frame id to its function id (nf is the number of
+// functions). seen holds, per function, the sample that last counted it, so a recursive function counts once.
+priv fn function_stats(nf: u64, frame_fn: Map<u64, u64>, trie: bh_model.StackTrie, recs: Vec<bh_model.SampleRec>, trie_of: Map<u64, u64>) -> FnStats {
+    let self_on = zeros(nf)
+    let total_on = zeros(nf)
+    let self_off = zeros(nf)
+    let total_off = zeros(nf)
+    let seen = zeros(nf)
+    let n = recs.len()
+    for i in 0u64..n {
+        let mark = i + 1u64
+        let kind = bh_model.SampleKind.name(recs[i].kind)
+        let on = kind == "on_cpu"
+        if on || kind == "off_cpu" {
+            let w = if on { 1u64 } else { recs[i].weight }
+            let cur = trie_of.get(recs[i].stack) ?? 0u64
+            let leaf = true
+            while cur != 0u64 {
+                let f = frame_fn.get(trie.nodes[cur].frame_id) ?? nf
+                if f < nf {
+                    if seen[f] != mark {
+                        seen[f] = mark
+                        if on { total_on[f] = total_on[f] + w } else { total_off[f] = total_off[f] + w }
+                    }
+                    if leaf {
+                        if on { self_on[f] = self_on[f] + w } else { self_off[f] = self_off[f] + w }
+                    }
+                }
+                leaf = false
+                cur = trie.nodes[cur].parent_id
+            }
+        }
+    }
+    FnStats { self_on, total_on, self_off_ns: self_off, total_off_ns: total_off }
+}
+
 // What seal wrote: whether every table and the manifest went out, and the table and row counts.
 pub struct Sealed {
     ok: bool
@@ -403,6 +461,11 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
     }
     let recs = agg.recs.clone()
     std.Vec.sort_by_key(mut recs, |r| (r.tid.to_u64(), r.ts))
+    // Functions: interned in frame order, so the ids here are the ids write_code gives the functions table.
+    let fns = bh_model.Interner.new()
+    let frame_fn = Map.new<u64, u64>()
+    for f in sym.frames { frame_fn.insert(f.id, fns.id(f.function.clone())) }
+    let fst = function_stats(fns.len(), frame_fn, trie, recs, trie_of.clone())
     let tables = Vec.new<TableStat>()
     let failed: u64 = 0u64
     let rows: u64 = 0u64
@@ -431,7 +494,7 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
         .Ok(t) => { rows = rows + t.rows; tables.push(t) },
         .Err(_) => { failed = failed + 1u64 },
     }
-    match try write_code(run_dir.clone(), sym.frames.clone(), trie) {
+    match try write_code(run_dir.clone(), sym.frames.clone(), trie, move fns, fst) {
         .Ok(ts) => {
             for t in move ts { rows = rows + t.rows; tables.push(move t) }
         },
@@ -451,4 +514,17 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
     out.push_str(body)
     let wrote = write_file("${run_dir}/manifest.json", out.view_of())
     Sealed { ok: wrote && failed == 0u64, tables: ntables, rows, failed }
+}
+
+
+// Deletes the raw capture once it is sealed: the spool files, counters.bin, meta.txt and faults.txt, then the
+// directory. Missing files are fine (not every run writes each one). True when the directory is gone.
+pub fn remove_raw(c: Capture) -> bool needs { bh_sys.Sys } {
+    for n in 0u64..c.spool_files {
+        let _ = bh_sys.remove_file("${c.dir}/perf-${n}.bin")
+    }
+    for name in ["counters.bin", "meta.txt", "faults.txt"] {
+        let _ = bh_sys.remove_file("${c.dir}/${name}")
+    }
+    bh_sys.remove_dir(c.dir.clone())
 }

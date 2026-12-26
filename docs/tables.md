@@ -10,21 +10,26 @@ Schema version: `bloodhound.tables.v1` (in `manifest.json`).
 ## Where a run lives
 
 ```
-out/bloodhound/<label>-<n>.db            the legacy SQLite database (kept until the next piece)
-out/bloodhound/<label>-<n>.db.capture/   raw capture: perf-<n>.bin, counters.bin, meta.txt, faults.txt
-out/bloodhound/<label>-<n>.db.run/       the sealed run
-  manifest.json
-  tables/*.arrow
+runs/<run_id>/                 run_id = <label>-<UTC yyyymmddThhmmss>-<4 hex>; --out DIR replaces runs/
+  manifest.json                table row counts and per-batch min/max ts (time-range skips)
+  summary.json                 headline metrics, hot functions, findings (bloodhound.summary.v1)
+  tables/*.arrow               the sealed facts and dimensions (this file)
+  sketches/                    KLL latency sketches (empty until the eBPF tier adds spans)
+  capture/                     raw logs; deleted after a successful seal unless run --keep-raw
 ```
 
-The capture directory is written during the run and is **not yet deleted** after sealing: Blood's `bh_sys` has no
-unlink or rmdir binding yet, so `--keep-raw` and the deletion are a request (see `pkg/capture/FRICTION.md`).
+runs/last holds the id of the newest run (the query commands accept `last` for it). The capture is removed by
+`bh_sys.remove_file` / `remove_dir` (unlink and rmdir), after the tables are written and checked.
 
 ## Tables
 
 Fact tables are sorted by `(tid, ts)` (samples, spans) or `(counter_id, ts)` (counters). Dimension tables
 (`functions`, `frames`, `stacks`) have no time column. Ids are per run: join across runs on names
 (`functions.name`) or hashes, never on the numeric ids.
+
+### events
+
+Not written yet (the next piece: context switches, page faults with `--fault-stacks`, signals, forks and exits).
 
 ### samples
 
@@ -86,6 +91,14 @@ until the eBPF tier (syscall spans) lands.
 |---|---|---|
 | `function_id` | uint64 | dense, per run |
 | `name` | dictionary<utf8> | demangled name (`rfx::hot_spin`) |
+| `self_on_cpu` | uint64 | on-CPU samples with this function as the leaf (sum over all rows is the on-CPU sample count) |
+| `total_on_cpu` | uint64 | on-CPU samples with this function anywhere on the stack, counted once per sample |
+| `self_off_cpu_ns` | uint64 | blocked time (off-CPU sample weights, ns) with this function as the leaf |
+| `total_off_cpu_ns` | uint64 | blocked time with this function anywhere on the stack |
+
+`bloodhound top` reads these four columns: shares are `self_on_cpu / sum(self_on_cpu)` and so on. A perf-tier
+off-CPU sample has no stack of its own (it carries the last on-CPU stack, which is empty for a program that never
+ran on CPU), so off-CPU attribution is empty there; the eBPF tier adds true off-CPU stacks.
 
 ### frames
 
@@ -190,7 +203,7 @@ print(f"{func}: self {100 * self_n / len(on_cpu):.1f} %, total {100 * total_n / 
 ```
 
 ```sh
-uv run snip.py out/bloodhound/rfx-1.db.run rfx::hot_spin
+uv run snip.py runs/<run_id> rfx::hot_spin
 # rfx::hot_spin: self 70.1 %, total 70.1 %
 ```
 

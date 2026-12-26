@@ -121,17 +121,24 @@ counts = ", ".join(f"{k} {v['rows']}" for k, v in manifest["tables"].items())
 print(f"trace: ok {run}: {len(manifest['tables'])} tables read with pyarrow ({counts})")
 PY
 
-# One run: the target under bloodhound, then the table check on its sealed run directory.
+# One run: the target under bloodhound, then the table check on its run directory (runs/<run_id>/ under the
+# name's own root; `last` names it).
 run_one() { # name args...
     local name=$1; shift
-    "$BH" run --quiet --db "$T/$name.db" --json "$T/$name.json" -- "$@" || true
-    [ -s "$T/$name.json" ] || fail "$name: no summary"
-    [ -f "$T/$name.db.run/manifest.json" ] || fail "$name: no sealed run directory"
-    uv run --quiet "$T/check.py" "$T/$name.db.run" "$T/$name.json" || fail "$name: table check failed"
+    local root="$T/$name-runs"
+    "$BH" run --quiet --out "$root" -- "$@" || true
+    [ -f "$root/last" ] || fail "$name: no runs/last"
+    local d="$root/$(cat "$root/last")"
+    [ -s "$d/summary.json" ] || fail "$name: no summary"
+    [ -f "$d/manifest.json" ] || fail "$name: no sealed run directory"
+    [ -d "$d/sketches" ] || fail "$name: no sketches/ directory"
+    [ ! -e "$d/capture" ] || fail "$name: capture/ was not removed after sealing"
+    uv run --quiet "$T/check.py" "$d" "$d/summary.json" || fail "$name: table check failed"
 }
 run_one rfx-hot out/fixtures/rfx hot
 run_one rfx-threads out/fixtures/rfx threads 8 20000
 run_one bfx-mixed out/fixtures/bfx mixed
+RFX_HOT="$T/rfx-hot-runs/$(cat "$T/rfx-hot-runs/last")"
 
 # The snippets in docs/tables.md, run as written (pyarrow and polars read the hot run's tables).
 cat > "$T/snip_pa.py" <<'PY'
@@ -188,12 +195,12 @@ leaf = (samples.filter(pl.col("event") == "on_cpu")
 total = leaf.height
 print(leaf.group_by("name").len().sort("len", descending=True).with_columns((pl.col("len") * 100 / total).round(1).alias("self_pct")).head(3))
 PY
-uv run --quiet "$T/snip_pa.py" "$T/rfx-hot.db.run" rfx::hot_spin | grep -q "rfx::hot_spin: self 7[0-9]" || fail "docs/tables.md pyarrow snippet"
-uv run --quiet "$T/snip_pl.py" "$T/rfx-hot.db.run" | grep -q "rfx::hot_spin" || fail "docs/tables.md polars snippet"
+uv run --quiet "$T/snip_pa.py" "$RFX_HOT" rfx::hot_spin | grep -q "rfx::hot_spin: self 7[0-9]" || fail "docs/tables.md pyarrow snippet"
+uv run --quiet "$T/snip_pl.py" "$RFX_HOT" | grep -q "rfx::hot_spin" || fail "docs/tables.md polars snippet"
 echo "trace: docs/tables.md pyarrow and polars snippets run"
 
 # The sealed tables of the hot run are the same tables a second run writes: the run directory is not a cache.
-[ "$(jq -r '.hot_functions[0].function' "$T/rfx-hot.json")" = "rfx::hot_spin" ] || fail "rfx top function is not hot_spin"
+[ "$(jq -r '.hot_functions[0].function' "$RFX_HOT/summary.json")" = "rfx::hot_spin" ] || fail "rfx top function is not hot_spin"
 
 # The capture's own Blood tests (spool framing, counter and RSS parsing, the trie and the table builders).
 blood test -k capture 2>&1 | tail -1
