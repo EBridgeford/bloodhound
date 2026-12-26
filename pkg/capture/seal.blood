@@ -220,7 +220,13 @@ priv fn bpf_span_rows(bpf: BpfCapture, trie_of: Map<u64, u64>) -> Vec<SpanRow> n
             .Ok(a) => trie_of.get(a) ?? 0u64,
             .Err(_) => 0u64,
         }
-        out.push(SpanRow { tid: sp.tid, start: sp.start_ns, dur: sp.dur_ns, kind: "syscall", name: bh_model.syscall_name(sp.nr.to_u64()), a0: sp.a0, a1: sp.a1, a2: sp.a2, a3: sp.a3, ret: sp.ret, stack: node })
+        // nr at or above NR_LIMIT is a uprobe's call (the probe's index plus NR_LIMIT), named from the probe list.
+        let nr = sp.nr.to_u64()
+        let kind = if nr >= 512u64 { "function" } else { "syscall" }
+        let name = if nr >= 512u64 {
+            if nr - 512u64 < bpf.probes.len() { bpf.probes[nr - 512u64].function.clone() } else { "?" }
+        } else { bh_model.syscall_name(nr) }
+        out.push(SpanRow { tid: sp.tid, start: sp.start_ns, dur: sp.dur_ns, kind, name, a0: sp.a0, a1: sp.a1, a2: sp.a2, a3: sp.a3, ret: sp.ret, stack: node })
     }
     out
 }

@@ -237,8 +237,9 @@ INFO), so the walk is not useless there; CFI is what makes the deep stacks compl
 ## Limits
 
 - x86_64 only: the arguments come from the pt_regs layout of that ABI.
-- Uprobes fire in the target process only. Probes report totals (calls, total and max time, the histogram in
-  the manifest's `probes`); the per-call spans (kind `function`) are not built yet.
+- Uprobes fire in the target process only. Each probed call is a span (kind `function`, named after the probe, nested
+  like syscalls) when eBPF spans are on, and the probe's totals (calls, total and max time, the histogram) go to the
+  manifest's `probes`. With `--aggregate-only` there are totals only.
 - `--unwind cfi` unwinds the on-CPU samples only; off-CPU and fault stacks stay on the frame-pointer chain. The
   replay unwinds with bh_unwind's tables, so a module without `.eh_frame` falls back to frame pointers (counted in
   `tables_failed` and `frames_fp`).

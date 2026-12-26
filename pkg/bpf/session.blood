@@ -324,7 +324,7 @@ pub fn BpfSession.open(target_pid: i32, options: BpfOptions) -> BpfSession needs
     }
     if want_probes {
         loaded.push(load_one("bh_uprobe_entry", PROG_KPROBE, uprobe_entry_prog(f.clone())?)?)
-        loaded.push(load_one("bh_uprobe_ret", PROG_KPROBE, uprobe_ret_prog(f.clone())?)?)
+        loaded.push(load_one("bh_uprobe_ret", PROG_KPROBE, uprobe_ret_prog(f.clone(), events)?)?)
     }
     track_pid(maps.clone(), target_pid)?
     let collect = Vec.new<bh_model.Collector>()

@@ -21,7 +21,7 @@ test "every probe program assembles in each shape" {
     let e = task_newtask_prog(f.clone(), o.clone())?
     let g = sched_switch_prog(f.clone(), o.clone(), true)?
     let h = uprobe_entry_prog(f.clone())?
-    let i = uprobe_ret_prog(f.clone())?
+    let i = uprobe_ret_prog(f.clone(), true)?
     assert(a.len() % 8u64 == 0u64 && a.len() > 0u64)
     assert(b.len() < a.len())
     assert(c.len() > d.len())

@@ -142,6 +142,14 @@ run, man = load("hot")
 probes = {p["function"]: p for p in man.get("probes", [])}
 check("hot: --probe hot_spin counts 50 calls", probes.get("hot_spin", {}).get("calls") == 50,
       str(probes))
+fn_spans = [r for r in rows(run, "spans") if r["kind"] == "function"]
+check("hot: one function span per probed call, named hot_spin",
+      len(fn_spans) == 50 and all(r["name"] == "hot_spin" for r in fn_spans),
+      f"{len(fn_spans)} spans, names {sorted({r['name'] for r in fn_spans})}")
+tot = probes.get("hot_spin", {}).get("total_ns", 0)
+sd = sum(r["dur_ns"] for r in fn_spans)
+check("hot: function span durations sum to the probe's total_ns within 1%",
+      tot > 0 and abs(sd - tot) <= 0.01 * tot, f"spans {sd} ns, probe {tot} ns")
 
 # Aggregate-only: totals exact, no spans.
 run, man = load("aggonly")
