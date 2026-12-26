@@ -164,7 +164,7 @@ priv fn shared_objects() -> Vec<str> needs { std.sys.Fs } {
 }
 
 // Runs the target under observation and writes the results. Returns the target's exit status.
-pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals } {
     let t0 = bh_sys.mono_ns()
     // Resolve the program once (PATH search here, not in the child), so the child issues one execve.
     let exe = match try bh_sys.resolve_exe(a.cmd[0u64].clone()) {
@@ -175,19 +175,27 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
         },
     }
     let argv = Vec.new<str>()
-    argv.push(exe.clone())
+    argv.push(a.cmd[0u64].clone())
     for i in 1u64..a.cmd.len() { argv.push(a.cmd[i].clone()) }
-    let child = match try bh_sys.spawn_held(argv) {
+    // The signal watcher opens before the child exists, so a signal never reaches the default action meanwhile.
+    let fwd = match try bh_sys.Forwarding.open() {
+        .Ok(f) => f,
+        .Err(e) => {
+            note(a.quiet, "cannot watch signals: ${e}")
+            return 70u8
+        },
+    }
+    let child = match try bh_sys.spawn_held(exe.clone(), argv, bh_sys.inherited_env()) {
         .Ok(c) => c,
         .Err(e) => {
+            bh_sys.Forwarding.close(move fwd)
             note(a.quiet, "cannot start ${a.cmd[0u64]}: ${e}")
             return 127u8
         },
     }
     let pid = child.pid
-    // Ctrl-C reaches the target through the process group already; a signal sent to bloodhound by a process
-    // (kill -TERM, a script) is forwarded to the target. Disarmed as soon as the target is reaped.
-    let _ = bh_sys.forward_signals(pid) ?? ()
+    // Ctrl-C reaches the target through the process group already; a signal sent to bloodhound (kill -TERM, a
+    // script) is forwarded to the target while it runs (bh_sys.Forwarding; see its note on sender pids).
     let opts = bh_perf.Options { hz: a.hz, off_cpu: a.offcpu, fault_stacks: a.faults, ..bh_perf.Options.default() }
     let state = std.sync.Atomic.new(0u64)
     let stop = std.sync.Atomic.new(false)
@@ -209,8 +217,7 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
         }
         let _ = bh_sys.HeldChild.release(move child) ?? 0i32
         let t_rel = bh_sys.mono_ns()
-        let ce = bh_sys.wait_child(pid, false) ?? .None
-        let _ = bh_sys.forward_signals(0i32) ?? ()
+        let ce = bh_sys.Forwarding.wait(move fwd, pid)
         let t_exit = bh_sys.mono_ns()
         stop.store(true, std.sync.Ordering.Release)
         let g = std.tasks.Task.join_ok(move t)

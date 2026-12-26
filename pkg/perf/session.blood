@@ -400,7 +400,7 @@ pub fn Session.drain(mut s: Session, mut agg: bh_model.Aggregates) -> DrainStats
     while i < n {
         let base = s.rings[i].base
         loop {
-            let got = bh_sys.Sys.perf_ring_drain(base, mut s.buf.slice_mut(0u64, s.buf.len()))
+            let got = bh_sys.Sys.perf_ring_drain(base, mut s.buf)
             if got <= 0i64 { break }
             let len = got.to_u64()
             bytes = bytes + len

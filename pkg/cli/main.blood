@@ -3,13 +3,13 @@ namespace bloodhound
 // bloodhound: observes a compiled program (perf tier, unprivileged) and writes what it did to SQLite plus a
 // JSON summary. See USAGE (bloodhound --help) and docs/design.md.
 pub fn main() -> u8 {
-    provide { bh_sys.Sys, std.tasks.PoolTasks, std.sys.Host } {
+    provide { bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child, std.tasks.PoolTasks, std.sys.Host } {
         let argv = std.os.args()
         dispatch(argv)
     }
 }
 
-priv fn dispatch(argv: Vec<str>) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+priv fn dispatch(argv: Vec<str>) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals } {
     if argv.len() == 0u64 {
         std.sys.Stdio.eprintln(USAGE)
         return 2u8

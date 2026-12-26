@@ -1,0 +1,86 @@
+namespace bh_sys
+
+// Forwards SIGHUP, SIGINT, SIGQUIT and SIGTERM that reach bloodhound to the held child, through std's signal
+// watcher (std.sys.Signals, signalfd on Linux). The watcher blocks those signals while it is open, so open it
+// before the child exists: a signal then waits for the watcher instead of taking its default action, and
+// Forwarding.wait forwards it while the child runs. A signal that was ignored when this opened stays ignored
+// (it never arrives). The child unblocks them before execve (sys.blood, fork_held): a mask survives exec.
+//
+// Known gap: std's watcher does not expose the sender's pid, so every forwarded signal is sent on, including a
+// terminal ^C that the child already gets from the foreground group (the child can see it twice). The C shim
+// forwarded only signals sent by a process (si_pid != 0).
+pub linear struct Forwarding {
+    priv watcher: std.sys.SignalWatcher
+}
+
+// Opens the watcher on the four forwarded signals. Fails SysError if std cannot open a signal watcher.
+pub fn Forwarding.open() -> Forwarding needs { std.sys.Signals } fails { SysError } {
+    let sigs: Vec<std.sys.Signal> = Vec.new()
+    for n in [1i32, 2i32, 3i32, 15i32] {
+        match std.sys.Signal.from_number(n) {
+            .Some(s) => sigs.push(s),
+            .None => (),
+        }
+    }
+    let watcher = match try std.sys.Signals.open(sigs) {
+        .Ok(w) => w,
+        .Err(_) => fail SysError { call: .Signal, errno: EINVAL },
+    }
+    Forwarding { watcher }
+}
+
+// Closes a watcher that will not be waited on (the spawn failed). Errors are ignored: the process is leaving.
+pub fn Forwarding.close(move f: Forwarding) needs { std.sys.Signals } {
+    let Forwarding { watcher } = move f
+    match try std.sys.SignalWatcher.close(move watcher) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+}
+
+// Waits for the held child (released already) and forwards the signals that reach this process to it, until
+// it exits. Returns its exit, like wait_child(pid, false); .None if the wait itself failed. Closes the watcher,
+// which restores the signal mask, once the child is reaped.
+pub fn Forwarding.wait(move f: Forwarding, pid: i32) -> Option<ChildExit> needs { Sys, std.sys.Signals } {
+    let Forwarding { watcher } = move f
+    let result: Option<ChildExit> = .None
+    let more = true
+    while more {
+        match try wait_child(pid, true) {
+            .Ok(.Some(e)) => {
+                result = .Some(e)
+                more = false
+            },
+            .Ok(.None) => (),
+            .Err(_) => more = false,
+        }
+        if more {
+            // One poll per tick on the watcher's descriptor (std's wait slices its timeout, which costs a
+            // wakeup every few ms), then drain whatever arrived. A negative fd (no descriptor) just times out.
+            let fd: i32 = -1i32
+            match std.sys.Signals.poll_fd(watcher) {
+                std.Option.Some { value } => fd = value.raw_fd(),
+                std.Option.None {} => (),
+            }
+            let fds = std.bytes.Bytes.zeroed(4u64)
+            fds.put_u32_le(0u64, fd.to_u32())
+            let rev = std.bytes.Bytes.zeroed(2u64)
+            let _ = Sys.poll(fds.view_of(), 50i32, mut rev.slice_mut(0u64, 2u64))
+            let draining = true
+            while draining {
+                match try std.sys.Signals.try_recv(watcher) {
+                    .Ok(.Some(s)) => {
+                        let _ = Sys.kill(pid, s.number())
+                    },
+                    .Ok(.None) => draining = false,
+                    .Err(_) => draining = false,
+                }
+            }
+        }
+    }
+    match try std.sys.SignalWatcher.close(move watcher) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    result
+}

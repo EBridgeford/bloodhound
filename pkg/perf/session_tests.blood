@@ -25,7 +25,7 @@ priv fn count_kind(agg: bh_model.Aggregates, kind: bh_model.SampleKind) -> (u64,
 }
 
 test "a bad ring size is refused before any syscall" {
-    provide { bh_sys.Sys } {
+    provide { bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child, std.sys.SystemEnv } {
         let r = try Session.open(1i32, Options { ring_pages: 3u64, ..Options.default() })
         match r {
             .Ok(s) => {
@@ -38,7 +38,7 @@ test "a bad ring size is refused before any syscall" {
 }
 
 test "a pid that does not exist is a kernel failure, not a trap" {
-    provide { bh_sys.Sys } {
+    provide { bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child, std.sys.SystemEnv } {
         let r = try Session.open(2147483000i32, Options.default())
         match r {
             .Ok(s) => {
@@ -51,8 +51,8 @@ test "a pid that does not exist is a kernel failure, not a trap" {
 }
 
 test "a CPU-bound child gets on-cpu samples, a shell mapping, stacks and task-clock" {
-    provide { bh_sys.Sys, std.tasks.PoolTasks } {
-        let c = bh_sys.spawn_held(["sh", "-c", spin_cmd()])?
+    provide { bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child, std.tasks.PoolTasks, std.sys.SystemEnv } {
+        let c = bh_sys.spawn_inherit(["sh", "-c", spin_cmd()])?
         let out = observe_held(move c, Options.default())
         assert out.ok
         let agg = out.agg
@@ -79,8 +79,8 @@ test "a CPU-bound child gets on-cpu samples, a shell mapping, stacks and task-cl
 }
 
 test "a child that sleeps gets off-cpu spans, with the stack it blocked in" {
-    provide { bh_sys.Sys, std.tasks.PoolTasks } {
-        let c = bh_sys.spawn_held(["sh", "-c", sleep_cmd()])?
+    provide { bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child, std.tasks.PoolTasks, std.sys.SystemEnv } {
+        let c = bh_sys.spawn_inherit(["sh", "-c", sleep_cmd()])?
         let out = observe_held(move c, Options.default())
         assert out.ok
         let agg = out.agg
@@ -93,8 +93,8 @@ test "a child that sleeps gets off-cpu spans, with the stack it blocked in" {
 }
 
 test "page-fault stacks come from the fault event when fault_stacks is on" {
-    provide { bh_sys.Sys, std.tasks.PoolTasks } {
-        let c = bh_sys.spawn_held(["sh", "-c", spin_cmd()])?
+    provide { bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child, std.tasks.PoolTasks, std.sys.SystemEnv } {
+        let c = bh_sys.spawn_inherit(["sh", "-c", spin_cmd()])?
         let out = observe_held(move c, Options { fault_stacks: true, ..Options.default() })
         assert out.ok
         assert out.stats.decode.samples_fault > 0u64

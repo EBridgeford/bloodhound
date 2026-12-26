@@ -93,8 +93,8 @@ priv fn trimmed(path: str) -> str needs { std.sys.Fs } {
 }
 
 // Opens a sampling session on a child held before exec, then lets it go and reaps it.
-priv fn probe_perf() -> (bool, str) needs { bh_sys.Sys } {
-    let child = match try bh_sys.spawn_held(["sh", "-c", "exit 0"]) {
+priv fn probe_perf() -> (bool, str) needs { bh_sys.Sys, std.sys.Env } {
+    let child = match try bh_sys.spawn_inherit(["sh", "-c", "exit 0"]) {
         .Ok(c) => c,
         .Err(e) => return (false, "cannot start a probe child: ${e}"),
     }
@@ -111,7 +111,7 @@ priv fn probe_perf() -> (bool, str) needs { bh_sys.Sys } {
     r
 }
 
-pub fn doctor_cmd() -> u8 needs { bh_sys.Sys, std.sys.Fs, std.sys.Stdio } {
+pub fn doctor_cmd() -> u8 needs { std.sys.Env, bh_sys.Sys, std.sys.Fs, std.sys.Stdio } {
     let (ok, detail) = probe_perf()
     let d = Doctor {
         kernel: trimmed("/proc/sys/kernel/osrelease"),
