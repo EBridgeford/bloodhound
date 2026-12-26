@@ -16,3 +16,10 @@ Blood 0.0.23. Each entry is a compiler refusal that cost a rewrite (messages quo
 
 4. A read parameter cannot be moved into a struct field or an owned result (`moved_read_param`),
    so test helpers that build structs from arguments need `.clone()` or a `move` parameter.
+
+## Struct update from a read parameter needs a clone (blood 0.0.23)
+
+`pub fn Summary.encode(s: Summary) -> str { std.json.encode(Summary { metrics: Map.new<str, f64>(), ..s }) }`
+is refused by the access check: `cannot move out of read parameter s`, because `..s` moves the rest of `s`.
+Writing `..s.clone()` (or `move s` at the call sites) is the fix. Read parameters are not moved by a struct
+update, so the error is easy to miss in a short function. Found in summary.blood (`Summary.encode`).
