@@ -1,0 +1,330 @@
+namespace bh_demangle
+
+// The Itanium C++ ABI, as a subset: nested and unscoped names, source names, constructors and
+// destructors, operators, template args, builtin and class types, pointers, references, const,
+// arrays, and substitutions (S_, S0_, ..., and the std abbreviations). Function types, lambdas,
+// local names, special names (vtables, guards, thunks) and expressions are not decoded: those
+// symbols come back raw, in language Cpp.
+
+// The Itanium name of a builtin type tag, or "" when the tag is not builtin.
+pub fn itanium_builtin(tag: u32) -> str {
+    match tag {
+        118u32 => "void",
+        119u32 => "wchar_t",
+        98u32 => "bool",
+        99u32 => "char",
+        97u32 => "signed char",
+        104u32 => "unsigned char",
+        115u32 => "short",
+        116u32 => "unsigned short",
+        105u32 => "int",
+        106u32 => "unsigned int",
+        108u32 => "long",
+        109u32 => "unsigned long",
+        120u32 => "long long",
+        121u32 => "unsigned long long",
+        110u32 => "__int128",
+        111u32 => "unsigned __int128",
+        102u32 => "float",
+        100u32 => "double",
+        101u32 => "long double",
+        103u32 => "__float128",
+        122u32 => "...",
+        _ => "",
+    }
+}
+
+// The operator for a two-letter code, or "" when unknown.
+pub fn itanium_operator(code: str) -> str {
+    match code {
+        "nw" => "new", "na" => "new[]", "dl" => "delete", "da" => "delete[]",
+        "ps" => "+", "ng" => "-", "ad" => "&", "de" => "*", "co" => "~",
+        "pl" => "+", "mi" => "-", "ml" => "*", "dv" => "/", "rm" => "%",
+        "an" => "&", "or" => "|", "eo" => "^", "aS" => "=",
+        "pL" => "+=", "mI" => "-=", "mL" => "*=", "dV" => "/=", "rM" => "%=",
+        "aN" => "&=", "oR" => "|=", "eO" => "^=", "ls" => "<<", "rs" => ">>",
+        "lS" => "<<=", "rS" => ">>=", "eq" => "==", "ne" => "!=", "lt" => "<",
+        "gt" => ">", "le" => "<=", "ge" => ">=", "ss" => "<=>", "nt" => "!",
+        "aa" => "&&", "oo" => "||", "pp" => "++", "mm" => "--", "cm" => ",",
+        "pm" => "->*", "pt" => "->", "cl" => "()", "ix" => "[]", "qu" => "?",
+        _ => "",
+    }
+}
+
+// "A::B": the join of a prefix and a component.
+pub fn join_scope(prefix: str, comp: str) -> str {
+    if prefix.len() == 0u64 { return comp.clone() }
+    "${prefix}::${comp}"
+}
+
+// "<inner>", with a space before the closing '>' when inner ends in one.
+pub fn angle(inner: str) -> str {
+    if inner.ends_with(">") { "<${inner} >" } else { "<${inner}>" }
+}
+
+// A source name: a decimal length and the identifier. Anonymous namespaces print as such.
+pub fn Printer.source_name(mut p: Printer) -> str fails { Fault } {
+    let len: u64 = 0u64
+    if !is_digit(p.peek()) { fail .Invalid }
+    while is_digit(p.peek()) {
+        len = len * 10u64 + (p.peek() - 48u32).to_u64()
+        if len > MAX_NUM { fail .Invalid }
+        p.pos = p.pos + 1u64
+    }
+    let start = p.pos
+    if len > p.src.len() - start { fail .Invalid }
+    p.pos = start + len
+    let id = p.src[start..p.pos].clone()
+    if id.starts_with("_GLOBAL__N") { return "(anonymous namespace)" }
+    id
+}
+
+// An unqualified name (source name, operator, or an internal-linkage 'L' source name).
+pub fn Printer.unqualified(mut p: Printer) -> str fails { Fault } {
+    let _ = p.eat(76u32)
+    let c = p.peek()
+    if is_digit(c) {
+        let s = p.source_name()?
+        p.last_src = s.clone()
+        return s
+    }
+    if is_lower(c) {
+        let a = p.next()?
+        let b = p.next()?
+        let code = "${utf8_str(a)}${utf8_str(b)}"
+        let op = itanium_operator(code)
+        if op.len() == 0u64 { fail .Invalid }
+        if is_lower(byte_at(op, 0u64)) { return "operator ${op}" }
+        return "operator${op}"
+    }
+    fail .Invalid
+}
+
+// A substitution: an abbreviation of the std names, or the candidate S<seq>_ refers to.
+pub fn Printer.substitution(mut p: Printer) -> str fails { Fault } {
+    let _ = p.next()?
+    let c = p.peek()
+    if c == 97u32 { p.pos = p.pos + 1u64; return "std::allocator" }
+    if c == 98u32 { p.pos = p.pos + 1u64; return "std::basic_string" }
+    if c == 115u32 { p.pos = p.pos + 1u64; return "std::string" }
+    if c == 105u32 { p.pos = p.pos + 1u64; return "std::istream" }
+    if c == 111u32 { p.pos = p.pos + 1u64; return "std::ostream" }
+    if c == 100u32 { p.pos = p.pos + 1u64; return "std::iostream" }
+    let seq: u64 = 0u64
+    let idx: u64 = 0u64
+    if c != 95u32 {
+        while p.peek() != 95u32 {
+            let d = p.next()?
+            let v: u64 = 0u64
+            if is_digit(d) { v = (d - 48u32).to_u64() } else if is_upper(d) { v = (d - 55u32).to_u64() } else { fail .Invalid }
+            if seq > MAX_NUM { fail .Invalid }
+            seq = seq * 36u64 + v
+        }
+        idx = seq + 1u64
+    }
+    let _ = p.eat(95u32)
+    if !(idx < p.subs.len()) { fail .Invalid }
+    p.subs[idx].clone()
+}
+
+// Template arguments: 'I' args 'E'. Returns the text between the angle brackets.
+pub fn Printer.template_args(mut p: Printer) -> str fails { Fault } {
+    let _ = p.next()?
+    let text = ""
+    let count: u64 = 0u64
+    while !p.eat(69u32) {
+        if count > 0u64 { text.push(", ") }
+        if p.peek() == 76u32 {
+            text.push(p.literal()?)
+        } else {
+            text.push(p.itn_type()?)
+        }
+        count = count + 1u64
+    }
+    text
+}
+
+// A literal argument: L <builtin> [n] digits E. Booleans print as true and false.
+pub fn Printer.literal(mut p: Printer) -> str fails { Fault } {
+    let _ = p.next()?
+    let tag = p.next()?
+    let neg = p.eat(110u32)
+    let v = ""
+    while is_digit(p.peek()) {
+        v.push(utf8_str(p.next()?))
+    }
+    if !p.eat(69u32) { fail .Invalid }
+    if tag == 98u32 {
+        if v == "0" { return "false" }
+        if v == "1" { return "true" }
+        fail .Invalid
+    }
+    if neg { "-${v}" } else { v }
+}
+
+// A nested name: N [cv] component... E. Each component after the first is joined with "::".
+pub fn Printer.nested_name(mut p: Printer) -> str fails { Fault } {
+    let _ = p.next()?
+    let cv = ""
+    while p.peek() == 75u32 || p.peek() == 86u32 || p.peek() == 114u32 {
+        let q = p.next()?
+        if q == 75u32 { cv = " const" } else if q == 86u32 { cv = "${cv} volatile" } else { cv = "${cv} restrict" }
+    }
+    if p.peek() == 82u32 || p.peek() == 79u32 { fail .Invalid }
+    p.cv = cv
+    let text = ""
+    let templ = false
+    while !p.eat(69u32) {
+        templ = false
+        let c = p.peek()
+        let comp = ""
+        if c == 83u32 && byte_at(p.src, p.pos + 1u64) == 116u32 {
+            p.pos = p.pos + 2u64
+            text = "std"
+            continue
+        } else if c == 83u32 {
+            text = p.substitution()?
+            p.step()?
+        } else if c == 73u32 {
+            text = "${text}${angle(p.template_args()?)}"
+            templ = true
+        } else if (c == 67u32 || c == 68u32) && is_digit(byte_at(p.src, p.pos + 1u64)) {
+            let _ = p.next()?
+            let _ = p.next()?
+            if c == 67u32 {
+                text = join_scope(text, p.last_src.clone())
+            } else {
+                text = join_scope(text, "~${p.last_src}")
+            }
+        } else {
+            let u = p.unqualified()?
+            text = join_scope(text, u)
+        }
+        if p.peek() != 69u32 && p.pos < p.src.len() { p.subs.push(text.clone()) }
+    }
+    p.last_templ = templ
+    text
+}
+
+// A name in an encoding or a type: nested, St-prefixed, substitution, or an unscoped name with optional
+// template args. Records the template-name candidate for template args.
+pub fn Printer.itn_name(mut p: Printer) -> str fails { Fault } {
+    p.last_templ = false
+    p.cv = ""
+    p.push_depth()?
+    let c = p.peek()
+    let name = ""
+    if c == 78u32 {
+        name = p.nested_name()?
+        p.pop_depth()
+        return name
+    }
+    if c == 83u32 && byte_at(p.src, p.pos + 1u64) == 116u32 {
+        p.pos = p.pos + 2u64
+        name = join_scope("std", p.unqualified()?)
+    } else if c == 83u32 {
+        name = p.substitution()?
+    } else {
+        name = p.unqualified()?
+    }
+    if p.peek() == 73u32 {
+        p.subs.push(name.clone())
+        let args = p.template_args()?
+        name = "${name}${angle(args)}"
+        p.last_templ = true
+    }
+    p.pop_depth()
+    name
+}
+
+// A type. Non-builtin types are substitution candidates.
+pub fn Printer.itn_type(mut p: Printer) -> str fails { Fault } {
+    p.push_depth()?
+    let c = p.peek()
+    let t = ""
+    let builtin = itanium_builtin(c)
+    if builtin.len() > 0u64 {
+        let _ = p.next()?
+        t = builtin
+    } else if c == 80u32 || c == 82u32 || c == 79u32 || c == 75u32 || c == 86u32 {
+        let _ = p.next()?
+        let inner = p.itn_type()?
+        if c == 80u32 { t = "${inner}*" }
+        else if c == 82u32 { t = "${inner}&" }
+        else if c == 79u32 { t = "${inner}&&" }
+        else if c == 75u32 { t = "${inner} const" }
+        else { t = "${inner} volatile" }
+        p.subs.push(t.clone())
+    } else if c == 65u32 {
+        let _ = p.next()?
+        let n: u64 = 0u64
+        while is_digit(p.peek()) {
+            n = n * 10u64 + (p.peek() - 48u32).to_u64()
+            if n > MAX_NUM { fail .Invalid }
+            p.pos = p.pos + 1u64
+        }
+        if !p.eat(95u32) { fail .Invalid }
+        let inner = p.itn_type()?
+        t = "${inner} [${n}]"
+        p.subs.push(t.clone())
+    } else if c == 83u32 && byte_at(p.src, p.pos + 1u64) != 116u32 {
+        t = p.substitution()?
+        if p.peek() == 73u32 {
+            t = "${t}${angle(p.template_args()?)}"
+            p.subs.push(t.clone())
+        }
+    } else if c == 78u32 || c == 83u32 || c == 73u32 || is_digit(c) || is_lower(c) {
+        t = p.itn_name()?
+        p.subs.push(t.clone())
+    } else {
+        fail .Invalid
+    }
+    p.pop_depth()
+    t
+}
+
+// The encoding: a name, then (for functions) the parameter types. A template function's first type is
+// its return type. A name with no parameter types is a data symbol and is printed bare.
+pub fn Printer.encoding(mut p: Printer) -> str fails { Fault } {
+    let name = p.itn_name()?
+    let templ = p.last_templ
+    let cv = p.cv.clone()
+    if p.pos >= p.src.len() { return name }
+    let params: Vec<str> = Vec.new()
+    while p.pos < p.src.len() {
+        params.push(p.itn_type()?)
+    }
+    let first: u64 = 0u64
+    let ret = ""
+    if templ {
+        if params.len() == 0u64 { fail .Invalid }
+        ret = params[0u64].clone()
+        first = 1u64
+    }
+    let args = ""
+    let k = first
+    while k < params.len() {
+        if k > first { args.push(", ") }
+        args.push(params[k])
+        k = k + 1u64
+    }
+    if args == "void" { args = "" }
+    let body = "${name}(${args})${cv}"
+    if templ { return "${ret} ${body}" }
+    body
+}
+
+// A mangled C++ symbol (`_Z`, or `__Z` on macOS).
+pub fn itanium_demangle(sym: str) -> Demangled fails { Fault } {
+    let off: u64 = 2u64
+    if sym.starts_with("__Z") { off = 3u64 }
+    let i: u64 = 0u64
+    while i < sym.len() {
+        if byte_at(sym, i) >= 128u32 { fail .Invalid }
+        i = i + 1u64
+    }
+    let p = Printer.new(sym[off..sym.len()].clone())
+    let name = p.encoding()?
+    if p.pos != p.src.len() { fail .Invalid }
+    Demangled { name: name, lang: .Cpp, hash: "" }
+}

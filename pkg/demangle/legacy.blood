@@ -1,0 +1,172 @@
+namespace bh_demangle
+
+// Rust legacy symbols: "_ZN" (or "ZN", or "__ZN" on macOS), then <len><ident> for each path element,
+// then "E", then an optional suffix that starts with "." (LLVM adds ".llvm.HEX" to renamed symbols).
+// Escapes inside an element: $SP$ @, $BP$ *, $RF$ &, $LT$ <, $GT$ >, $LP$ (, $RP$ ), $C$ ",",
+// $u20$-style code points, and ".." for "::". The last element is the hash when it is "h" plus hex
+// digits. Rules follow rustc-demangle's legacy printer.
+
+pub struct LegacyShape {
+    body: str,
+    starts: Vec<u64>,
+    lens: Vec<u64>,
+    suffix: str,
+}
+
+// The length of the "_ZN" prefix (0 when there is none).
+pub fn legacy_start(sym: str) -> u64 {
+    if sym.starts_with("__ZN") { 4u64 } else if sym.starts_with("_ZN") { 3u64 } else if sym.starts_with("ZN") { 2u64 } else { 0u64 }
+}
+
+// The symbol with a trailing ".llvm.HEX" cut off, when what follows the marker is upper hex digits or
+// '@' (LLVM's ThinLTO suffixes).
+pub fn cut_llvm(sym: str) -> str {
+    let i = find_str(sym, ".llvm.")
+    if i >= sym.len() { return sym.clone() }
+    let k = i + 6u64
+    while k < sym.len() {
+        let c = byte_at(sym, k)
+        if !((c >= 65u32 && c <= 70u32) || is_digit(c) || c == 64u32) { return sym.clone() }
+        k = k + 1u64
+    }
+    sym[0u64..i].clone()
+}
+
+// Checks the legacy shape and records where each element lies.
+pub fn legacy_shape(sym: str) -> LegacyShape fails { Fault } {
+    let start = legacy_start(sym)
+    if start == 0u64 { fail .Invalid }
+    let i: u64 = 0u64
+    while i < sym.len() {
+        if byte_at(sym, i) >= 128u32 { fail .Invalid }
+        i = i + 1u64
+    }
+    let body = cut_llvm(sym)
+    let n = body.len()
+    let starts: Vec<u64> = Vec.new()
+    let lens: Vec<u64> = Vec.new()
+    let pos = start
+    while byte_at(body, pos) != 69u32 {
+        if !is_digit(byte_at(body, pos)) { fail .Invalid }
+        let len: u64 = 0u64
+        while is_digit(byte_at(body, pos)) {
+            len = len * 10u64 + (byte_at(body, pos) - 48u32).to_u64()
+            if len > MAX_NUM { fail .Invalid }
+            pos = pos + 1u64
+        }
+        if len > n - pos { fail .Invalid }
+        starts.push(pos)
+        lens.push(len)
+        pos = pos + len
+    }
+    if starts.len() == 0u64 { fail .Invalid }
+    let suffix = body[pos + 1u64..n].clone()
+    if suffix.len() > 0u64 {
+        if byte_at(suffix, 0u64) != 46u32 { fail .Invalid }
+        let j: u64 = 0u64
+        while j < suffix.len() {
+            let c = byte_at(suffix, j)
+            if c < 33u32 || c > 126u32 { fail .Invalid }
+            j = j + 1u64
+        }
+    }
+    LegacyShape { body: body, starts: starts, lens: lens, suffix: suffix }
+}
+
+// "h" followed by hex digits (any number, rustc-demangle does not check the length).
+pub fn is_rust_hash(elem: str) -> bool {
+    if byte_at(elem, 0u64) != 104u32 { return false }
+    let i: u64 = 1u64
+    while i < elem.len() {
+        if !is_hex(byte_at(elem, i)) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+// The text an escape stands for, or None for an unknown escape.
+pub fn legacy_escape(esc: str) -> Option<str> {
+    if esc == "SP" { return .Some("@") }
+    if esc == "BP" { return .Some("*") }
+    if esc == "RF" { return .Some("&") }
+    if esc == "LT" { return .Some("<") }
+    if esc == "GT" { return .Some(">") }
+    if esc == "LP" { return .Some("(") }
+    if esc == "RP" { return .Some(")") }
+    if esc == "C" { return .Some(",") }
+    if byte_at(esc, 0u64) == 117u32 {
+        let digits = esc[1u64..esc.len()].clone()
+        let m = digits.len()
+        if m == 0u64 || m > 8u64 { return .None }
+        let v: u64 = 0u64
+        let i: u64 = 0u64
+        while i < m {
+            let c = byte_at(digits, i)
+            if !is_lower_hex(c) { return .None }
+            v = v * 16u64 + hex_value(c)
+            i = i + 1u64
+        }
+        if !is_scalar(v) { return .None }
+        if v < 32u64 || (v >= 127u64 && v <= 159u64) { return .None }
+        return .Some(utf8_str(v.to_u32()))
+    }
+    .None
+}
+
+// Prints one element, handling "_$" (an identifier that starts with an escape), "..", and $-escapes.
+// An escape that does not parse ends the element, and the rest is printed as it is.
+pub fn legacy_element(mut p: Printer, s: str) fails { Fault } {
+    let n = s.len()
+    let j: u64 = 0u64
+    if byte_at(s, 0u64) == 95u32 && byte_at(s, 1u64) == 36u32 { j = 1u64 }
+    while j < n {
+        let c = byte_at(s, j)
+        if c == 46u32 {
+            if byte_at(s, j + 1u64) == 46u32 {
+                p.put("::")?
+                j = j + 2u64
+            } else {
+                p.put(".")?
+                j = j + 1u64
+            }
+        } else if c == 36u32 {
+            let close = find_char(s, j + 1u64, 36u32)
+            if close >= n { break }
+            match legacy_escape(s[j + 1u64..close]) {
+                .Some(text) => {
+                    p.put(text)?
+                    j = close + 1u64
+                },
+                .None => break,
+            }
+        } else {
+            let stop = find_either(s, j, 36u32, 46u32)
+            p.put(s[j..stop])?
+            j = stop
+        }
+    }
+    if j < n { p.put(s[j..n])? }
+}
+
+// Demangles a Rust legacy symbol, dropping the hash.
+pub fn legacy_demangle(sym: str) -> Demangled fails { Fault } {
+    let shape = legacy_shape(sym)?
+    let count = shape.starts.len()
+    let p = Printer.new(shape.body.clone())
+    let hash = ""
+    let i: u64 = 0u64
+    while i < count {
+        let start = shape.starts[i].clone()
+        let elem = shape.body[start..start + shape.lens[i]].clone()
+        if i + 1u64 == count && is_rust_hash(elem) {
+            hash = elem.clone()
+            break
+        }
+        if i > 0u64 { p.put("::")? }
+        legacy_element(mut p, elem)?
+        i = i + 1u64
+    }
+    p.put(shape.suffix)?
+    let name = p.finish()?
+    Demangled { name: name, lang: .Rust, hash: hash }
+}

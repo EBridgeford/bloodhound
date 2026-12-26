@@ -1,0 +1,10 @@
+Package {
+    name: "bh_demangle_tool"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "bh_demangle", source: .Path { path: "../demangle" } }
+        Dep { name: "bh_model", source: .Path { path: "../model" } }
+    ]
+    caps: [.Stdio]
+    test_caps: []
+}
