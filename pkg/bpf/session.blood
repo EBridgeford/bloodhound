@@ -624,7 +624,8 @@ pub fn BpfSession.user_stack(s: BpfSession, id: i64) -> Vec<u64> needs { bh_sys.
     stack_ips(s.maps.clone(), id)?
 }
 
-// The off-CPU keys whose stack the kernel did not record (a negative id): their time is counted, without its stack.
+// The stack id of every off-CPU key. A negative id means the kernel did not record the stack (-EEXIST, -EFAULT, ...); the
+// key's time is counted either way.
 // Read after the target has exited.
 pub fn BpfSession.offcpu_lost(s: BpfSession) -> Vec<i64> needs { bh_sys.Sys, Libc } fails { BpfError } {
     let out = Vec.new<i64>()
@@ -633,7 +634,7 @@ pub fn BpfSession.offcpu_lost(s: BpfSession) -> Vec<i64> needs { bh_sys.Sys, Lib
     let keys = map_keys(fd, 24u64)?
     for k in keys {
         let st = std.bytes.load_i64_le(k.view_of(), 16u64)
-        if st < 0i64 { out.push(st) }
+        out.push(st)
     }
     out
 }

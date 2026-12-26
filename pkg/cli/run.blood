@@ -153,16 +153,18 @@ pub fn absolute(p: str) -> str needs { std.sys.Env } {
 }
 
 // Everything the target did, as the report. bh_analyze.derive fills the derived parts afterwards.
-priv fn build_report(move label: str, move id: str, move argv: Vec<str>, move exe: str, wall_ns: u64, ce: bh_sys.ChildExit, hz: u64, move kernel: str, move g: Gathered, move sym: bh_symbolize.Symbolized) -> bh_model.Report needs { std.sys.Env } {
+priv fn build_report(move label: str, move id: str, move argv: Vec<str>, move exe: str, wall_ns: u64, target_ns: u64, ce: bh_sys.ChildExit, hz: u64, move kernel: str, move g: Gathered, move sym: bh_symbolize.Symbolized) -> bh_model.Report needs { std.sys.Env } {
     let cwd: str = std.sys.Env.var("PWD") ?? ""
     let syscalls = syscall_rows(g.agg)
     let probes = probe_rows(g.probes.clone())
     let threads = thread_rows(g.agg)
     let lost = g.agg.lost
+    let bpf_drops = g.bpf.drops
+    let stack_losses = g.bpf.stack_losses
     let empty_stacks = g.agg.empty_stacks
     bh_model.Report {
         run: bh_model.RunInfo {
-            schema: bh_model.REPORT_SCHEMA, id, label, argv, cwd, exe, wall_ns,
+            schema: bh_model.REPORT_SCHEMA, id, label, argv, cwd, exe, wall_ns, target_wall_ns: target_ns,
             exit_code: ce.exit_code, signalled: ce.signalled, sample_hz: hz,
             collectors: g.collectors, bloodhound_version: VERSION, kernel,
         },
@@ -180,6 +182,8 @@ priv fn build_report(move label: str, move id: str, move argv: Vec<str>, move ex
         probes,
         lost,
         empty_stacks,
+        bpf_drops,
+        stack_losses,
     }
 }
 
@@ -354,7 +358,7 @@ pub fn observe(a: RunArgs) -> Observed needs { bh_sys.Sys, bh_bpf.Libc, std.task
     // The raw logs are only needed to seal: remove them once the run is sealed, unless --keep-raw.
     if sealed.ok && !a.keep_raw { let _ = bh_capture.remove_raw(g.capture) }
     let t_sym1 = bh_sys.mono_ns()
-    let report = build_report(move label, id.clone(), a.cmd.clone(), exe, wall_ns, ce, a.hz, move kernel, move g, move sym)
+    let report = build_report(move label, id.clone(), a.cmd.clone(), exe, wall_ns, t_exit - t_rel, ce, a.hz, move kernel, move g, move sym)
     bh_analyze.derive(mut report)
     let baseline = load_baseline(a)
     let summary = bh_analyze.summarize(report, rd.clone(), baseline)

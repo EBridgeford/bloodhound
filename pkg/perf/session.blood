@@ -447,6 +447,12 @@ pub fn Session.fault_ids(s: Session) -> Vec<u64> {
 
 // Counter values, scaled by enabled/running when the kernel multiplexed them. Unreadable counters are
 // left out (collectors() says why they were not opened).
+// The software counters (their kind is TYPE_SOFTWARE in counter_specs); the rest are hardware events.
+pub fn is_software_counter(name: str) -> bool {
+    name == "task_clock_ns" || name == "context_switches" || name == "cpu_migrations" || name == "page_faults"
+        || name == "minor_faults" || name == "major_faults" || name == "alignment_faults"
+}
+
 pub fn Session.read_counters(s: Session) -> Vec<bh_model.Counter> needs { bh_sys.Sys } {
     let out = Vec.new<bh_model.Counter>()
     for c in s.counters {
@@ -456,14 +462,14 @@ pub fn Session.read_counters(s: Session) -> Vec<bh_model.Counter> needs { bh_sys
             let v = le64(buf.view_of(), 0u64)
             let en = le64(buf.view_of(), 8u64)
             let run = le64(buf.view_of(), 16u64)
-            let value: u64 = if run == 0u64 {
-                0u64
-            } else if run >= en {
-                v
-            } else {
-                (v.to_f64() * (en.to_f64() / run.to_f64())).to_u64()
+            // A counter that never ran (the PMU multiplexed it out for the whole target) has no value: it is absent from
+            // the report, never 0 (gather notes the absent counters in the perf.counters collector).
+            // A hardware counter that reads 0 while it ran did not count (the PMU is missing or does not expose the event): absent
+            // too. Software counters can be 0 legitimately (no migrations).
+            if run > 0u64 && (v > 0u64 || is_software_counter(c.name.clone())) {
+                let value: u64 = if run >= en { v } else { (v.to_f64() * (en.to_f64() / run.to_f64())).to_u64() }
+                out.push(bh_model.Counter { name: c.name.clone(), value, enabled_ns: en, running_ns: run })
             }
-            out.push(bh_model.Counter { name: c.name.clone(), value, enabled_ns: en, running_ns: run })
         }
     }
     out

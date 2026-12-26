@@ -35,7 +35,7 @@ test "inline frames are functions of their own; the outer frame counts in total 
     assert find_fn(fs, "outer", "on_cpu").total_count == 1u64
 }
 
-test "unknown frames fall back to symbol, then module+offset, then address" {
+test "unknown frames fall back to symbol, then module base name+offset, then [unknown]" {
     let raw = bh_model.Frame { id: 7u64, addr: 119u64, module: "", offset: 0u64, function: "", symbol: "raw_sym", file: "", line: 0u64, lang: .Unknown, inline_depth: 0u64 }
     let libc = bh_model.Frame { id: 8u64, addr: 4096u64, module: "libc.so.6", offset: 42u64, function: "", symbol: "", file: "", line: 0u64, lang: .Unknown, inline_depth: 0u64 }
     let anon = bh_model.Frame { id: 9u64, addr: 153u64, module: "", offset: 0u64, function: "", symbol: "", file: "", line: 0u64, lang: .Unknown, inline_depth: 0u64 }
@@ -43,7 +43,7 @@ test "unknown frames fall back to symbol, then module+offset, then address" {
     let fs = build_functions(r)
     assert find_fn(fs, "raw_sym", "on_cpu").self_count == 1u64
     assert find_fn(fs, "libc.so.6+0x2a", "on_cpu").self_count == 1u64
-    assert find_fn(fs, "[unknown]+0x99", "on_cpu").self_count == 1u64
+    assert find_fn(fs, "[unknown]", "on_cpu").self_count == 1u64
 }
 
 test "file:line comes from the hottest frame of the function" {

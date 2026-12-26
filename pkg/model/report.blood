@@ -40,6 +40,8 @@ pub struct RunInfo {
     // The traced executable as resolved at exec (first mapping of the main binary).
     exe: str = ""
     wall_ns: u64
+    // The target's own wall time, from its release to its exit. wall_ns also counts bloodhound's setup and tail.
+    target_wall_ns: u64 = 0u64
     exit_code: u64
     signalled: bool
     sample_hz: u64
@@ -240,4 +242,42 @@ pub struct Report {
     // Records the kernel dropped (ring full), and samples with no user stack.
     lost: u64 = 0
     empty_stacks: u64 = 0
+    // Records the eBPF ring dropped (bpf.drops), and stacks the eBPF tier could not read beyond the expected EFAULT
+    // walks (ebpf.stacks). With lost, these are the summary's headline drops.
+    bpf_drops: u64 = 0
+    stack_losses: u64 = 0
+}
+
+// A frame's name as the tables and summaries show it: its function, else its raw symbol, else module+0xoffset (the
+// module's base name), else "[unknown]" when no module is known. An unsymbolized frame has no cross-build key (seal
+// leaves its key empty), so diff never pairs it.
+pub fn frame_label(f: Frame) -> str {
+    if f.function != "" { return f.function.clone() }
+    if f.symbol != "" { return f.symbol.clone() }
+    if f.module == "" { return "[unknown]" }
+    "${base_name(f.module.clone())}+0x${frame_hex(f.offset)}"
+}
+
+fn base_name(p: str) -> str {
+    let n = p.len()
+    let i = n
+    while i > 0u64 {
+        if p.byte(i - 1u64) == 47u8 { return p[i..n].clone() }
+        i = i - 1u64
+    }
+    p.clone()
+}
+
+fn frame_hex(n: u64) -> str {
+    if n == 0u64 { return "0" }
+    let digits = "0123456789abcdef"
+    let v = n
+    let out = ""
+    while v > 0u64 {
+        let d = v & 15u64
+        let c = digits[d..d + 1u64].clone()
+        out = "${c}${out}"
+        v = v >> 4u64
+    }
+    out
 }

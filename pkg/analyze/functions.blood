@@ -13,10 +13,7 @@ pub fn kind_names() -> Vec<str> {
 // The name a frame is known by: its function, else its raw symbol, else module+0xoffset
 // (or the runtime address when no module is known).
 pub fn frame_name(f: bh_model.Frame) -> str {
-    if f.function != "" { return f.function.clone() }
-    if f.symbol != "" { return f.symbol.clone() }
-    if f.module == "" { return "[unknown]+0x${hex_u64(f.addr)}" }
-    "${f.module}+0x${hex_u64(f.offset)}"
+    bh_model.frame_label(f)
 }
 
 // Whether a source file is the user's own code. Not user code: the Rust toolchain's library sources

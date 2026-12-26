@@ -184,3 +184,11 @@ test "derive is deterministic and ranks severity first" {
         prev = rank
     }
 }
+
+test "data.dropped appears when the run dropped records" {
+    let r = rep(1000000000u64, [], [], [])
+    r.bpf_drops = 7u64
+    let found = false
+    for f in build_findings(r) { if f.code == "data.dropped" { found = true } }
+    assert found
+}

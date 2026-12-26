@@ -58,7 +58,9 @@ informational and always diff as `same`. A metric's direction is a function of i
 
 | name | unit | better | notes |
 |---|---|---|---|
-| `wall_ns` | ns | lower | |
+| `wall_ns` | ns | lower | the run's wall time, including bloodhound's setup and tail |
+| `target_wall_ns` | ns | lower | the target's own wall time: from its release to its exit. The diff verdict prefers it over `wall_ns` |
+| `drops` | count | lower | records the run did not keep: perf lost, eBPF ring drops and unreadable stacks |
 | `user_ns`, `sys_ns` | ns | lower | rusage of the process tree |
 | `cpu_util` | ratio | neither | (user + sys) / wall; above 1 when threads overlap |
 | `maxrss_kb` | kb | lower | peak resident set |
@@ -109,6 +111,7 @@ then code, then subject, and each code keeps at most 8 findings.
 | `cpu.branch_misses` | miss rate at least 2% with at least 1M branches | `branch_miss_rate` |
 | `threads.imbalance` | busiest thread at least 2x the mean of the threads that ran | `threads.on_cpu_max_over_mean` |
 | `data.lost` | any lost record (subject `lost`), or empty stacks at least 1% of on-CPU samples (subject `empty_stacks`); severity low | `lost`, `empty_stacks` |
+| `data.dropped` | the run dropped records (`drops` above zero): perf lost, eBPF ring drops, or stacks the eBPF tier could not read; severity medium | `drops` |
 | `data.collector_missing` | a collector did not run; detail says why; severity info | `collector.<name>.active` |
 
 What each code means and how to fix it is in `docs/findings.md`. Thresholds live in one place:
@@ -124,7 +127,7 @@ points; counts 10. Outside that band the verdict follows the metric's direction:
 relative change first), then `same`, then `better`.
 
 Wall-clock metrics are noisy. Compare runs of the same program on an idle machine, and treat small
-swings in `wall_ns`, `user_ns`, `sys_ns` and `off_cpu_ns` as noise.
+swings in `wall_ns`, `target_wall_ns`, `user_ns`, `sys_ns` and `off_cpu_ns` as noise.
 
 ## Size
 

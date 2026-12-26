@@ -17,7 +17,7 @@ pub struct MetricDelta {
 // The smallest change that counts, in the metric's unit: wall-clock time 10 ms, other time 1 ms,
 // memory 1 MiB, rates 10 per second, ratios and percentages 0.02 and 0.5, counts 10.
 pub fn floor_of(name: str) -> f64 {
-    if name == "wall_ns" || name == "user_ns" || name == "sys_ns" { return 10000000.0 }
+    if name == "wall_ns" || name == "target_wall_ns" || name == "user_ns" || name == "sys_ns" { return 10000000.0 }
     if name.ends_with("_ns") { return 1000000.0 }
     if name.ends_with("_kb") { return 1024.0 }
     if name.ends_with("self_pct") || name.ends_with("total_pct") { return 0.5 }
@@ -128,11 +128,40 @@ pub struct FnDiff {
     functions: Vec<FnDelta>
     collisions: Vec<KeyCollision>
     note: str
+    // Rows a run has that cannot pair across builds (no cross-build key, or the [unknown] function): left out of the
+    // pairing and the verdicts, and counted here.
+    unsymbolized_base: u64 = 0u64
+    unsymbolized_current: u64 = 0u64
 }
 
 // The functions of two runs, joined on key: paired when both runs have the key, added or removed otherwise. A key
 // that more than one function of a run carries is reported as a collision and not paired.
-pub fn diff_functions(base: [FnRecord], cur: [FnRecord]) -> FnDiff {
+// The rows a function diff can pair, and how many were left out (unsymbolized: see is_unsymbolized).
+pub struct SymbolizedRows {
+    kept: Vec<FnRecord>
+    unsymbolized: u64
+}
+
+// Whether a functions row has no identity that pairs across builds: no cross-build key (seal leaves an unsymbolized
+// frame's key empty; an older seal wrote "!"), no name, or the [unknown] function of a frame with no module.
+pub fn is_unsymbolized(r: FnRecord) -> bool {
+    r.key == "" || r.key == "!" || r.name == "" || r.name == "[unknown]"
+}
+
+fn symbolized_only(recs: [FnRecord]) -> SymbolizedRows {
+    let kept = Vec.new<FnRecord>()
+    let n: u64 = 0u64
+    for i in 0u64..recs.len() {
+        if is_unsymbolized(recs[i].clone()) { n = n + 1u64 } else { kept.push(recs[i].clone()) }
+    }
+    SymbolizedRows { kept, unsymbolized: n }
+}
+
+pub fn diff_functions(base_all: [FnRecord], cur_all: [FnRecord]) -> FnDiff {
+    let bk = symbolized_only(base_all)
+    let ck = symbolized_only(cur_all)
+    let base = bk.kept.view_of()
+    let cur = ck.kept.view_of()
     let (bcount, bfirst) = key_table(base)
     let (ccount, cfirst) = key_table(cur)
     let bsum = self_sum(base)
@@ -155,7 +184,7 @@ pub fn diff_functions(base: [FnRecord], cur: [FnRecord]) -> FnDiff {
         if !bfirst.contains_str(k.clone()) { functions.push(lone(cur[j].clone(), "added", csum)) }
     }
     functions.sort_by { (a: FnDelta, b: FnDelta) -> std.Ordering => cmp_fn(a, b) }
-    FnDiff { functions, collisions, note: "" }
+    FnDiff { functions, collisions, note: "", unsymbolized_base: bk.unsymbolized, unsymbolized_current: ck.unsymbolized }
 }
 
 // The count of each key in a run, and the first row that carries it.
@@ -281,4 +310,28 @@ fn cmp_fn(a: FnDelta, b: FnDelta) -> std.Ordering {
 // The function diff of two runs when one of them has no keyed functions table: nothing paired, and why.
 pub fn function_diff_note(move note: str) -> FnDiff {
     FnDiff { functions: Vec.new<FnDelta>(), collisions: Vec.new<KeyCollision>(), note: note }
+}
+
+// The largest "drops" value of one side's metric series (its runs, for a set); 0 when the side has none (a run sealed
+// before the metric).
+pub fn max_drops(series: [MetricSeries]) -> f64 {
+    let best = 0.0
+    for i in 0u64..series.len() {
+        if series[i].name == "drops" {
+            let vals = series[i].values.clone()
+            for j in 0u64..vals.len() {
+                if vals[j] > best { best = vals[j] }
+            }
+        }
+    }
+    best
+}
+
+// The warnings a diff owes to dropped records: each side's largest drop count (see max_drops), when either is above zero.
+pub fn drop_warnings(base_drops: f64, cur_drops: f64) -> Vec<str> {
+    let out = Vec.new<str>()
+    if base_drops > 0.0 || cur_drops > 0.0 {
+        out.push("drops: base ${round1(base_drops)}, current ${round1(cur_drops)} records dropped (perf ring, eBPF ring, unreadable stacks): syscall totals stay exact; spans and their histograms are incomplete on a side that dropped")
+    }
+    out
 }
