@@ -52,7 +52,12 @@ Syscalls that a steady program should not issue in volume:
 ## CPU
 
 ### `cpu.hot_function`
-A function is the leaf of at least 5% of on-CPU samples. The title names `file:line`; start there.
+A function is the leaf of at least 5% of on-CPU samples. The title names the function's **user-code** `file:line`:
+the frame's own line if that is user code, else the innermost user frame of its inline chain, else the nearest
+user-code caller in a sample's stack (rustc, core, std, alloc, the cargo registry and Blood's std are not user
+code). The database keeps it as `findings.user_file` and `user_line`. If the function is inlined into another,
+`inlined_into` (`functions` table) names the outer one; the physical function's self share is in `by_physical`
+of the summary.
 - Check whether the function does work that could be cached, skipped or moved out of a loop.
 - Rust: look for allocations and bounds checks in the loop; `#[inline]` only after measuring.
 - Blood: check for per-call `Vec` and `Map` allocation; keep the hot loop on `[T]` views.

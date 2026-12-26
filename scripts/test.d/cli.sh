@@ -19,8 +19,9 @@ mkdir -p "$T" out/bin
 scripts/build-fixtures >/dev/null
 blood build bloodhound.main --release --symbols -o out/bin/bloodhound
 BH=out/bin/bloodhound
-# The prefix for scripts/overhead-bench: observe quietly, pass the target's output through.
-printf '#!/usr/bin/env bash\nexec "$(dirname "$0")/bloodhound" run --quiet -- "$@"\n' > out/bin/bh-quiet
+# The prefix for scripts/overhead-bench: observe quietly, pass the target's output through. A POSIX sh script with
+# no subshell, so the wrapper adds one short exec to the observed time.
+printf '#!/bin/sh\nexec "${0%%/*}/bloodhound" run --quiet -- "$@"\n' > out/bin/bh-quiet
 chmod +x out/bin/bh-quiet
 
 # --- rfx hot and bfx hot: the three spin functions, by self and by total share -------------------------

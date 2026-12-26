@@ -77,6 +77,8 @@ bloodhound diff base.json cur.json                                # verdicts per
 ## Known limits
 
 - The leaf of a hot loop is attributed by DWARF line, so a function whose hot code is inlined from a library can
-  show the library's file:line. Check `hot_functions` by name, and open the source at the pc's line.
+  show the library's file:line. Use `user_file`/`user_line` (the user-code site) to open the source; `location`
+  is the pc's line. `inlined_into` names the function that contains the inlined one.
 - An inlined callee is the self function; its caller shows in `total_pct` (not in `self_pct`).
-- Ctrl-C reaches the program and also stops bloodhound before it writes results (signal handling is a request).
+- Ctrl-C or SIGTERM to bloodhound is forwarded to the program; bloodhound waits for it and still writes the DB and
+  the summary (`signalled` = 1). Its exit is 130 or 143.

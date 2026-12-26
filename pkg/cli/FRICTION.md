@@ -19,3 +19,10 @@ Blood 0.0.23. Entries are written as they were hit; the symbolize entries apply 
 7. Signal disposition cannot be set from Blood: std has `SIG_IGN` and `LinuxSigaction` types, but no call
    reaches `sigaction` (`std.os.Libc` is not a `sigaction`). Ctrl-C therefore kills bloodhound (see the request).
 8. `[1..]` on a `str` gives a view; to keep it past the call use `.clone()` (`basename`).
+9. `std.sys.write_text` is atomic and durable (temp file, `fsync`, rename, directory `fsync`): about 50 ms per call on this
+   host. For best-effort output use `std.sys.Fs.write(path, std.bytes.of_str(text))`. Blood has no `str.as_bytes()`;
+   the checker's hint names `std.bytes.of_str`. Repro: time `std.sys.write_text` against `std.sys.Fs.write` on a 4 KB string.
+10. `default_db` probed one name per run with `Fs.exists`, so a directory with N old `<label>-<n>.db` files cost N existence
+   checks per run. Std has no directory listing (`std.sys.Fs` lists nothing), so it now doubles and bisects. Repro: 160
+   files in `out/bloodhound`; a run with no `--db` took 60 ms, now 28 ms.
+11. 

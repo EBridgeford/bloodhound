@@ -37,15 +37,26 @@ pub fn status_of(code: u64) -> u8 {
     if code > 255u64 { 255u8 } else { code.to_u8() }
 }
 
-// The first <label>-<n>.db name in OUT_DIR that is not taken.
+// Whether <label>-<n>.db in OUT_DIR is taken (an error counts as taken).
+priv fn db_taken(label: str, n: u64) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists("${OUT_DIR}/${label}-${n}.db") ?? true
+}
+
+// The first unused <label>-<n>.db name in OUT_DIR. Found by doubling to a free n, then bisecting: about
+// 2 log2(n) existence checks, not n (names are created in order, so the boundary found is the first free one).
 pub fn default_db(label: str) -> str needs { std.sys.Fs } {
-    let n: u64 = 1u64
-    while n < 1000000u64 {
-        let p = "${OUT_DIR}/${label}-${n}.db"
-        if !(std.sys.Fs.exists(p) ?? true) { return p }
-        n = n + 1u64
+    let lo: u64 = 0u64
+    let hi: u64 = 1u64
+    while db_taken(label, hi) {
+        lo = hi
+        hi = hi * 2u64
+        if hi >= 1000000u64 { return "${OUT_DIR}/${label}-overflow.db" }
     }
-    "${OUT_DIR}/${label}-overflow.db"
+    while hi - lo > 1u64 {
+        let mid = lo + (hi - lo) / 2u64
+        if db_taken(label, mid) { lo = mid } else { hi = mid }
+    }
+    "${OUT_DIR}/${label}-${hi}.db"
 }
 
 // The report's syscall rows, from the aggregates.
@@ -241,11 +252,12 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
     }
     let t_wr = bh_sys.mono_ns()
     let side = "${db}.summary.json"
-    let _ = std.sys.write_text(side, text) ?? ()
+    // A plain write: the summary is best-effort output, and atomic+durable writes cost ~50 ms per run (fsync x2).
+    let _ = std.sys.Fs.write(side, std.bytes.of_str(text)) ?? ()
     if a.json == "-" {
         if !a.quiet { emit(text) }
     } else {
-        let _ = std.sys.write_text(a.json, text) ?? ()
+        let _ = std.sys.Fs.write(a.json, std.bytes.of_str(text)) ?? ()
     }
     note(a.quiet, "wrote ${db} and ${side}")
     if (std.sys.Env.var("BLOODHOUND_TIMING") ?? "").len() > 0u64 {
