@@ -138,7 +138,7 @@ pub fn report_image(r: bh_model.Report, summary_json: str) -> Vec<u8> fails { St
         put(mut w, ids[T_SAMPLES], "samples", [vi(sm.stack), vt(sm.kind), vi(sm.count), vi(sm.weight)])?
     }
     for fn_ in r.functions {
-        put(mut w, ids[T_FUNCTIONS], "functions", [vt(fn_.function), vt(fn_.module), vt(fn_.file), vi(fn_.line), vt(bh_model.Lang.name(fn_.lang)), vt(fn_.kind), vi(fn_.self_count), vi(fn_.total_count), vi(fn_.self_weight), vi(fn_.total_weight), vf(fn_.self_pct), vf(fn_.total_pct)])?
+        put(mut w, ids[T_FUNCTIONS], "functions", [vt(fn_.function), vt(fn_.module), vt(fn_.file), vi(fn_.line), vt(bh_model.Lang.name(fn_.lang)), vt(fn_.kind), vi(fn_.self_count), vi(fn_.total_count), vi(fn_.self_weight), vi(fn_.total_weight), vf(fn_.self_pct), vf(fn_.total_pct), vt(fn_.user_file), vi(fn_.user_line), vt(fn_.inlined_into)])?
     }
     for p in r.probes {
         put(mut w, ids[T_PROBES], "probes", [vt(p.function), vt(p.module), vi(p.calls), vi(p.total_ns), vi(p.max_ns), vt(json_u64s(p.hist.view_of()))])?
@@ -147,7 +147,7 @@ pub fn report_image(r: bh_model.Report, summary_json: str) -> Vec<u8> fails { St
         put(mut w, ids[T_METRICS], "metrics", [vt(m.name), vf(m.value), vt(m.unit), vt(better_name(m.better))])?
     }
     for fd in r.findings {
-        put(mut w, ids[T_FINDINGS], "findings", [vt(fd.code), vt(bh_model.Severity.name(fd.severity)), vt(fd.subject), vt(fd.title), vt(fd.detail), vt(fd.metric), vf(fd.value), vf(fd.threshold)])?
+        put(mut w, ids[T_FINDINGS], "findings", [vt(fd.code), vt(bh_model.Severity.name(fd.severity)), vt(fd.subject), vt(fd.title), vt(fd.detail), vt(fd.metric), vf(fd.value), vf(fd.threshold), vt(fd.user_file), vi(fd.user_line), vt(fd.inlined_into)])?
     }
     put(mut w, ids[T_META], "meta", [vt("schema"), vt(DB_SCHEMA)])?
     put(mut w, ids[T_META], "meta", [vt("report_schema"), vt(run.schema)])?

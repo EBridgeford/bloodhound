@@ -19,6 +19,7 @@ pub shareable extern service Sys {
     fn forward_signals(pid: i32) -> i64 = "bh_forward_signals"
     fn env_get(name: [u8], mut out: [u8]) -> i64 = "bh_env_get"
     fn is_exec_file(path: [u8]) -> i64 = "bh_is_exec_file"
+    fn realpath(path: [u8], mut out: [u8]) -> i64 = "bh_realpath"
     fn release(gate: i32) -> i64 = "bh_release"
     fn wait(pid: i32, options: i32, mut out: [u8]) -> i64 = "bh_wait"
     fn kill(pid: i32, sig: i32) -> i64 = "bh_kill"
@@ -150,6 +151,16 @@ pub fn resolve_exe(name: str) -> str needs { Sys } fails { ExecNotFound } {
         if Sys.is_exec_file(b.view_of()) == 1i64 { return cand }
     }
     fail ExecNotFound { name: name.clone() }
+}
+
+// The resolved absolute path of `p` (symlinks followed), or `p` itself when it cannot be resolved.
+pub fn realpath(p: str) -> str needs { Sys } {
+    let b = bytes_of(p)
+    let out = std.bytes.Bytes.zeroed(4096u64)
+    let n = Sys.realpath(b.view_of(), mut out.slice_mut(0u64, 4096u64))
+    if n < 0i64 { return p.clone() }
+    let v = out.view_of()
+    std.text.from_utf8_lossy(v[0u64..n.to_u64()])
 }
 
 // Forwards SIGINT, SIGQUIT, SIGTERM and SIGHUP that this process receives from another process to `pid`.

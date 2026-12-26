@@ -288,6 +288,20 @@ int64_t bh_is_exec_file(const uint8_t *path, size_t len) {
     return access(buf, X_OK) == 0 ? 1 : 0;
 }
 
+// realpath(path) copied into out: the resolved length, or -errno (ENOENT, ENAMETOOLONG, ...). Symlinks and
+// relative parts are resolved, so the result is the path /proc/PID/maps reports for the file.
+int64_t bh_realpath(const uint8_t *path, size_t len, uint8_t *out, size_t cap) {
+    char key[4096], buf[4096];
+    if (len == 0 || len >= sizeof key) return -EINVAL;
+    memcpy(key, path, len);
+    key[len] = 0;
+    if (!realpath(key, buf)) return neg_errno();
+    size_t n = strlen(buf);
+    if (n > cap) return -E2BIG;
+    memcpy(out, buf, n);
+    return (int64_t)n;
+}
+
 int64_t bh_getpid(void) { return (int64_t)getpid(); }
 int64_t bh_page_size(void) { return (int64_t)sysconf(_SC_PAGESIZE); }
 int64_t bh_ncpus(void) { return (int64_t)sysconf(_SC_NPROCESSORS_CONF); }

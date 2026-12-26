@@ -38,10 +38,10 @@ pub fn table_defs() -> Vec<(str, Vec<str>)> {
         ("frames", ["id INTEGER", "addr INTEGER", "module TEXT", "offset INTEGER", "function TEXT", "symbol TEXT", "file TEXT", "line INTEGER", "lang TEXT", "inline_depth INTEGER"]),
         ("stack_frames", ["stack INTEGER", "depth INTEGER", "frame INTEGER"]),
         ("samples", ["stack INTEGER", "kind TEXT", "count INTEGER", "weight INTEGER"]),
-        ("functions", ["function TEXT", "module TEXT", "file TEXT", "line INTEGER", "lang TEXT", "kind TEXT", "self_count INTEGER", "total_count INTEGER", "self_weight INTEGER", "total_weight INTEGER", "self_pct REAL", "total_pct REAL"]),
+        ("functions", ["function TEXT", "module TEXT", "file TEXT", "line INTEGER", "lang TEXT", "kind TEXT", "self_count INTEGER", "total_count INTEGER", "self_weight INTEGER", "total_weight INTEGER", "self_pct REAL", "total_pct REAL", "user_file TEXT", "user_line INTEGER", "inlined_into TEXT"]),
         ("probes", ["function TEXT", "module TEXT", "calls INTEGER", "total_ns INTEGER", "max_ns INTEGER", "hist TEXT"]),
         ("metrics", ["name TEXT", "value REAL", "unit TEXT", "better TEXT"]),
-        ("findings", ["code TEXT", "severity TEXT", "subject TEXT", "title TEXT", "detail TEXT", "metric TEXT", "value REAL", "threshold REAL"]),
+        ("findings", ["code TEXT", "severity TEXT", "subject TEXT", "title TEXT", "detail TEXT", "metric TEXT", "value REAL", "threshold REAL", "user_file TEXT", "user_line INTEGER", "inlined_into TEXT"]),
         ("meta", ["key TEXT", "value TEXT"]),
     ]
 }

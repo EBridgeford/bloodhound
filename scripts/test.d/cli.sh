@@ -47,8 +47,22 @@ ok "rfx self shares: $top $self%, then $second, $third"
 loc=$(jq -r '[.findings[] | select(.code == "cpu.hot_function" and (.subject | contains("hot_spin")))][0].title' "$T/rfx-hot.json")
 case "$loc" in *.rs:[0-9]*) ok "rfx cpu.hot_function location: $loc" ;; *) fail "rfx cpu.hot_function for hot_spin has no file:line: '$loc'" ;; esac
 
+# The user's own line: the cpu.hot_function finding for hot_spin names main.rs (its call site in hot), not core's
+# line; by_physical puts hot_spin first; run.exe is the absolute path of the program.
+uloc=$(sqlite3 "$T/rfx-hot.db" "SELECT user_file || ':' || user_line FROM findings WHERE code = 'cpu.hot_function' AND subject LIKE '%hot_spin%'")
+case "$uloc" in *main.rs:[0-9]*) ok "rfx hot_spin user location: $uloc" ;; *) fail "rfx hot_spin user location is '$uloc', not main.rs:N" ;; esac
+phys=$(jq -r '.by_physical[0].function' "$T/rfx-hot.json")
+case "$phys" in *hot_spin*) ok "rfx by_physical top: $phys" ;; *) fail "rfx by_physical top is '$phys', not hot_spin" ;; esac
+exe=$(sqlite3 "$T/rfx-hot.db" 'SELECT exe FROM run')
+case "$exe" in /*/out/fixtures/rfx) ok "run.exe is $exe" ;; *) fail "run.exe is '$exe'" ;; esac
+
 # bfx: the spin kernel is inlined into hot_spin, so self goes to the innermost inlined frame (bfx.spin). The
 # caller-side (total) shares still split 7 : 2 : 1 by function, which is what this checks.
+bfx_inl=$(jq -r '[.hot_functions[] | select(.function == "bfx.spin")][0].inlined_into' "$T/bfx-hot.json")
+[ "$bfx_inl" = "bfx.hot_spin" ] || fail "bfx.spin inlined_into is '$bfx_inl', not bfx.hot_spin"
+bfx_phys=$(jq -r '.by_physical[0].function' "$T/bfx-hot.json")
+[ "$bfx_phys" = "bfx.hot_spin" ] || fail "bfx by_physical top is '$bfx_phys', not bfx.hot_spin"
+ok "bfx: bfx.spin is inlined into bfx.hot_spin, which tops by_physical"
 sql_total() { sqlite3 "$1" "SELECT function || ' ' || ROUND(total_pct, 1) FROM functions WHERE kind = 'on_cpu' AND function GLOB '*_spin' ORDER BY total_pct DESC"; }
 bfx_totals=$(sql_total "$T/bfx-hot.db")
 echo "$bfx_totals" | head -3
@@ -172,11 +186,11 @@ set -e
 [ "$rc" -eq 127 ] || fail "missing program: exit $rc, expected 127"
 ok "missing program: exit 127"
 
-# --- overhead: bare target against the same target observed (median of 5) ----------------------------------
+# --- overhead: bare target against the same target observed (median of 5), under 3 % ----------------------------
 scripts/overhead-bench -n 5 -- out/fixtures/rfx hot > "$T/overhead-plain.json"
 scripts/overhead-bench -n 5 --under out/bin/bh-quiet -- out/fixtures/rfx hot > "$T/overhead.json"
 pct=$(jq -r '.overhead_pct' "$T/overhead.json")
 echo "cli: overhead of observation (rfx hot, median of 5): $pct %"
-awk -v p="$pct" 'BEGIN { exit !(p < 15) }' || fail "overhead $pct % is not under 15 %"
+awk -v p="$pct" 'BEGIN { exit !(p < 3) }' || fail "overhead $pct % is not under 3 %"
 
 echo "cli: all checks passed"

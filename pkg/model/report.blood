@@ -156,6 +156,12 @@ pub struct FunctionStat {
     total_weight: u64
     self_pct: f64
     total_pct: f64
+    // The code of the innermost frame in the user's own sources (not the Rust/Blood library), when the chain has
+    // one (see bh_analyze: a function inlined from library code takes its nearest user caller). "" when none.
+    user_file: str = ""
+    user_line: u64 = 0u64
+    // The physical function this one is inlined into (the outermost frame of its inline chain); "" when it is one.
+    inlined_into: str = ""
 }
 
 // A function traced with a uprobe/uretprobe pair (eBPF), when asked for with --probe.
@@ -194,6 +200,10 @@ pub struct Finding {
     metric: str
     value: f64
     threshold: f64
+    // As FunctionStat: set on cpu.* findings from the function they are about.
+    user_file: str = ""
+    user_line: u64 = 0u64
+    inlined_into: str = ""
 }
 
 @derive(Copy, Eq, Show, std.Json)
