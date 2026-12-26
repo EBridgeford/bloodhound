@@ -1,0 +1,81 @@
+namespace bh_perf
+
+// The overhead and decode benchmarks. Run: blood build bh_perf.main --release -o out/perf-bench
+// then out/perf-bench (scripts/test.d/perf.sh does both). Output goes to stderr.
+
+priv fn work_cmd() -> str {
+    "i=0; while [ $$i -lt 400000 ]; do i=$$((i+1)); done"
+}
+
+// Wall ns for one run of the workload. With `with_session`, the child is observed at Options.default()
+// (999 Hz, stacks, switch-outs, counters) by a collector on a pool worker, from open to exit.
+priv fn timed(with_session: bool) -> u64 needs { bh_sys.Sys, std.tasks.Tasks, std.sys.Stdio } fails { bh_sys.SysError } {
+    let t0 = bh_sys.mono_ns()
+    let c = bh_sys.spawn_held(["sh", "-c", work_cmd()])?
+    if with_session {
+        let out = observe_held(move c, Options.default())
+        if !out.ok { std.sys.Stdio.eprintln("session refused: ${out.error}") }
+    } else {
+        let pid = c.pid
+        let _ = bh_sys.HeldChild.release(move c) ?? 0i32
+        let _ = bh_sys.wait_child(pid, false) ?? .None
+    }
+    bh_sys.mono_ns() - t0
+}
+
+priv fn median(mut v: Vec<u64>) -> u64 {
+    v.sort()
+    v[v.len() / 2u64]
+}
+
+priv fn overhead(runs: u64) -> () needs { bh_sys.Sys, std.tasks.Tasks, std.sys.Stdio } fails { bh_sys.SysError } {
+    let off = Vec.new<u64>()
+    let on = Vec.new<u64>()
+    let _ = timed(false)?
+    let i: u64 = 0u64
+    while i < runs {
+        off.push(timed(false)?)
+        on.push(timed(true)?)
+        i = i + 1u64
+    }
+    let m_off = median(mut off)
+    let m_on = median(mut on)
+    let pct = (m_on.to_f64() - m_off.to_f64()) * 100.0 / m_off.to_f64()
+    std.sys.Stdio.eprintln("overhead: child wall median without session ${m_off / 1000000u64} ms, with session ${m_on / 1000000u64} ms over ${runs} runs at 999 Hz: ${pct} %")
+}
+
+// Builds one drain-sized chunk of sample records (20-frame stacks) and decodes it repeatedly.
+priv fn decode_rate(chunks: u64) -> () needs { bh_sys.Sys, std.sys.Stdio } {
+    let chain = Vec.new<u64>()
+    for k in 0u64..20u64 {
+        chain.push(4198400u64 + k * 16u64)
+    }
+    let chunk = std.bytes.Bytes.with_capacity(1048576u64)
+    let n: u64 = 0u64
+    while chunk.len() + 320u64 < 1048576u64 {
+        chunk.push_bytes(synth_sample(7u64, 4198400u64, 42u64, 42u64, n + 1u64, 1000000u64, chain.view_of()).view_of())
+        n = n + 1u64
+    }
+    let layout = SampleLayout { fault_ids: [] }
+    let agg = bh_model.Aggregates.new()
+    let st = DecodeState.new()
+    let t0 = bh_sys.mono_ns()
+    let r: u64 = 0u64
+    while r < chunks {
+        let _ = decode(chunk.view_of(), layout, mut agg, mut st)
+        r = r + 1u64
+    }
+    let dt = bh_sys.mono_ns() - t0
+    let recs = n * chunks
+    let rate = recs.to_f64() * 1000000000.0 / dt.to_f64()
+    std.sys.Stdio.eprintln("decode: ${recs} sample records of 20 frames in ${dt / 1000000u64} ms, ${rate} records/s (release)")
+}
+
+pub fn main() needs { std.sys.Stdio } {
+    provide { bh_sys.Sys, std.tasks.PoolTasks } {
+        decode_rate(200u64)
+        try { overhead(5u64)? } catch {
+            e => std.sys.Stdio.eprintln("overhead bench failed: ${e}")
+        }
+    }
+}
