@@ -1,0 +1,198 @@
+namespace bh_unwind
+
+// Every way CFI data can be unusable. Parsing reports these; lookups turn them into "no row".
+@derive(Show, Eq)
+pub enum UnwindError {
+    Truncated { at: u64 }
+    Malformed { what: str }
+    Unsupported { what: str }
+}
+
+// A read position in one section. Invariant: at <= end <= section length.
+@derive(Copy, Show, Eq)
+pub struct Cur {
+    at: u64
+    end: u64
+}
+
+pub fn cur(d: [u8], at: u64, end: u64) -> Cur fails { UnwindError } {
+    if end > d.len() || at > end {
+        fail .Malformed { what: "range outside section" }
+    }
+    Cur { at: at, end: end }
+}
+
+pub fn need(c: Cur, n: u64) fails { UnwindError } {
+    if n > c.end - c.at {
+        fail .Truncated { at: c.at }
+    }
+}
+
+pub fn u8_of(d: [u8], mut c: Cur) -> u64 fails { UnwindError } {
+    need(c, 1u64)?
+    let v = d[c.at].to_u64()
+    c.at = c.at + 1u64
+    v
+}
+
+// Little-endian unsigned integer of n bytes (n <= 8).
+@overflow(wrap)
+pub fn le_of(d: [u8], mut c: Cur, n: u64) -> u64 fails { UnwindError } {
+    if n > 8u64 {
+        fail .Unsupported { what: "integer wider than 8 bytes" }
+    }
+    need(c, n)?
+    let v: u64 = 0u64
+    for i in 0u64..n {
+        v = v | (d[c.at + i].to_u64() << (i * 8u64))
+    }
+    c.at = c.at + n
+    v
+}
+
+// The n-byte little-endian value at `at` of d.
+pub fn le_at(d: [u8], at: u64, n: u64) -> u64 fails { UnwindError } {
+    let c = cur(d, at, at + n)?
+    le_of(d, mut c, n)?
+}
+
+// Sign-extends the low `bits` bits of v (bits < 64).
+pub fn sext(v: u64, bits: u64) -> u64 {
+    let sign = 1u64 << (bits - 1u64)
+    if (v & sign) != 0u64 {
+        v | (0xffffffffffffffffu64 << bits)
+    } else {
+        v
+    }
+}
+
+// Unsigned LEB128. Bits past 64 are dropped; the cursor always advances past the value.
+@overflow(wrap)
+pub fn uleb_of(d: [u8], mut c: Cur) -> u64 fails { UnwindError } {
+    let v: u64 = 0u64
+    let shift: u64 = 0u64
+    while c.at < c.end {
+        let b = d[c.at].to_u64()
+        c.at = c.at + 1u64
+        if shift < 64u64 {
+            v = v | ((b & 0x7fu64) << shift)
+        }
+        shift = shift + 7u64
+        if (b & 0x80u64) == 0u64 {
+            return v
+        }
+    }
+    fail .Truncated { at: c.at }
+}
+
+// Signed LEB128.
+@overflow(wrap)
+pub fn sleb_of(d: [u8], mut c: Cur) -> i64 fails { UnwindError } {
+    let v: u64 = 0u64
+    let shift: u64 = 0u64
+    while c.at < c.end {
+        let b = d[c.at].to_u64()
+        c.at = c.at + 1u64
+        if shift < 64u64 {
+            v = v | ((b & 0x7fu64) << shift)
+        }
+        shift = shift + 7u64
+        if (b & 0x80u64) == 0u64 {
+            if shift < 64u64 && (b & 0x40u64) != 0u64 {
+                v = v | (0xffffffffffffffffu64 << shift)
+            }
+            return v.to_i64()
+        }
+    }
+    fail .Truncated { at: c.at }
+}
+
+// Skips a NUL-terminated string; returns its start and its length without the NUL.
+pub fn skip_cstr(d: [u8], mut c: Cur) -> (u64, u64) fails { UnwindError } {
+    let start = c.at
+    while c.at < c.end {
+        if d[c.at] == 0u8 {
+            let len = c.at - start
+            c.at = c.at + 1u64
+            return (start, len)
+        }
+        c.at = c.at + 1u64
+    }
+    fail .Truncated { at: c.at }
+}
+
+// Bytes a DW_EH_PE_* pointer of this format occupies, for a fixed-size format (not LEB128, not omitted).
+pub fn enc_fixed_size(enc: u64) -> u64 fails { UnwindError } {
+    let fmt = enc & 0x0fu64
+    if fmt == 0x00u64 || fmt == 0x04u64 || fmt == 0x0cu64 {
+        return 8u64
+    }
+    if fmt == 0x02u64 || fmt == 0x0au64 {
+        return 2u64
+    }
+    if fmt == 0x03u64 || fmt == 0x0bu64 {
+        return 4u64
+    }
+    fail .Unsupported { what: "variable-size pointer encoding" }
+}
+
+// Reads one DW_EH_PE_* encoded pointer. pcrel is relative to the field's address (sec_addr + offset), textrel
+// to text_addr, datarel to data_addr (the .eh_frame_hdr address). Indirect and omitted pointers are refused:
+// they need memory the file does not have.
+@overflow(wrap)
+pub fn enc_read(d: [u8], mut c: Cur, enc: u64, sec_addr: u64, text_addr: u64, data_addr: u64) -> u64 fails { UnwindError } {
+    if enc == 0xffu64 {
+        fail .Unsupported { what: "omitted pointer" }
+    }
+    if (enc & 0x80u64) != 0u64 {
+        fail .Unsupported { what: "indirect pointer" }
+    }
+    let field = sec_addr + c.at
+    let fmt = enc & 0x0fu64
+    let raw: u64 = 0u64
+    if fmt == 0x01u64 {
+        raw = uleb_of(d, mut c)?
+    } else if fmt == 0x09u64 {
+        raw = sleb_of(d, mut c)?.to_u64()
+    } else if fmt == 0x0au64 {
+        raw = sext(le_of(d, mut c, 2u64)?, 16u64)
+    } else if fmt == 0x0bu64 {
+        raw = sext(le_of(d, mut c, 4u64)?, 32u64)
+    } else {
+        let n = enc_fixed_size(enc)?
+        raw = le_of(d, mut c, n)?
+    }
+    let app = enc & 0x70u64
+    if app == 0x00u64 {
+        return raw
+    }
+    if app == 0x10u64 {
+        return field + raw
+    }
+    if app == 0x20u64 {
+        return text_addr + raw
+    }
+    if app == 0x30u64 {
+        return data_addr + raw
+    }
+    fail .Unsupported { what: "pointer application" }
+}
+
+// Skips one encoded pointer without evaluating it (used for personality pointers, which may be indirect).
+pub fn enc_skip(d: [u8], mut c: Cur, enc: u64) fails { UnwindError } {
+    if enc == 0xffu64 {
+        return
+    }
+    let fmt = enc & 0x0fu64
+    if fmt == 0x01u64 {
+        let _v = uleb_of(d, mut c)?
+        return
+    }
+    if fmt == 0x09u64 {
+        let _s = sleb_of(d, mut c)?
+        return
+    }
+    let n = enc_fixed_size(enc & 0x0fu64)?
+    need(c, n)?
+    c.at = c.at + n
+}

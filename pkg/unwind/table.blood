@@ -1,0 +1,292 @@
+namespace bh_unwind
+
+// One module's unwind data, parsed once: its CIEs, its FDE rows sorted by pc, and (when valid) the
+// .eh_frame_hdr binary search table, which is used first for lookups. `eh` is the section the rows and
+// rules point into (.eh_frame, or .debug_frame when `debug`). Entries that do not parse are counted in
+// `bad` and skipped: a bad FDE means no row for its range, never a trap.
+pub struct UnwindTable {
+    eh: Vec<u8>
+    eh_addr: u64
+    debug: bool
+    text_addr: u64
+    hdr: Vec<u8>
+    hdr_addr: u64
+    hdr_ok: bool
+    hdr_count: u64
+    hdr_tab: u64
+    hdr_enc: u64
+    cies: Vec<Cie>
+    rows: Vec<Fde>
+    bad: u64
+    // Rows computed on demand, by link pc: rowmap gives an index into rowstore (NO_ROW for no row).
+    rowstore: Vec<Row>
+    rowmap: Map<u64, u64>
+}
+
+// The rowmap value for a pc that no FDE covers.
+pub const NO_ROW: u64 = 0xffffffffffffffffu64
+
+// The parts of a parsed walk.
+pub struct Walk {
+    cies: Vec<Cie>
+    rows: Vec<Fde>
+    bad: u64
+}
+
+// The header of .eh_frame_hdr: the table's entry count, its position and its encoding.
+pub struct HdrInfo {
+    ok: bool
+    count: u64
+    tab: u64
+    enc: u64
+}
+
+fn owned(d: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(d)
+    b.into_vec()
+}
+
+// Parses one entry (CIE or FDE) at rec and adds it to w.
+fn step_entry(d: [u8], rec: u64, body: u64, end: u64, debug: bool, sec_addr: u64, text_addr: u64, data_addr: u64, mut w: Walk) fails { UnwindError } {
+    let c = cur(d, body, end)?
+    let id = le_of(d, mut c, 4u64)?
+    let is_cie = if debug { id == 0xffffffffu64 } else { id == 0u64 }
+    if is_cie {
+        let cie = parse_cie(d, rec, body, end, debug, sec_addr, text_addr, data_addr)?
+        w.cies.push(cie)
+    } else {
+        let fde = parse_fde(d, rec, w.cies, debug, sec_addr, text_addr, data_addr)?
+        w.rows.push(fde)
+    }
+}
+
+// Walks every entry of one section, in order. Malformed entries are counted and skipped; a length that runs
+// past the section ends the walk.
+fn walk(d: [u8], sec_addr: u64, debug: bool, text_addr: u64, data_addr: u64) -> Walk {
+    let w = Walk { cies: Vec.new(), rows: Vec.new(), bad: 0u64 }
+    let off: u64 = 0u64
+    while off + 4u64 <= d.len() {
+        let span = try entry_span(d, off)
+        match span {
+            .Ok(s) => {
+                if s.1 == s.0 {
+                    break
+                }
+                match try step_entry(d, off, s.0, s.1, debug, sec_addr, text_addr, data_addr, mut w) {
+                    .Ok(_) => {},
+                    .Err(_) => {
+                        w.bad = w.bad + 1u64
+                    },
+                }
+                off = s.1
+            },
+            .Err(_) => {
+                w.bad = w.bad + 1u64
+                break
+            },
+        }
+    }
+    w
+}
+
+// Parses the .eh_frame_hdr header. Anything unusual leaves ok false; the index is then used alone.
+pub fn hdr_info(h: [u8], hdr_addr: u64) -> HdrInfo {
+    if h.len() < 4u64 {
+        return HdrInfo { ok: false, count: 0u64, tab: 0u64, enc: 0u64 }
+    }
+    match try hdr_parse(h, hdr_addr) {
+        .Ok(info) => info,
+        .Err(_) => HdrInfo { ok: false, count: 0u64, tab: 0u64, enc: 0u64 },
+    }
+}
+
+fn hdr_parse(h: [u8], hdr_addr: u64) -> HdrInfo fails { UnwindError } {
+    let c = cur(h, 0u64, h.len())?
+    let ver = u8_of(h, mut c)?
+    if ver != 1u64 {
+        fail .Unsupported { what: "eh_frame_hdr version" }
+    }
+    let eptr = u8_of(h, mut c)?
+    let ecnt = u8_of(h, mut c)?
+    let etab = u8_of(h, mut c)?
+    enc_skip(h, mut c, eptr)?
+    let count = enc_read(h, mut c, ecnt, hdr_addr, 0u64, hdr_addr)?
+    let tab = c.at
+    let esz = enc_fixed_size(etab)?
+    if count > (h.len() - tab) / (2u64 * esz) {
+        fail .Truncated { at: tab }
+    }
+    HdrInfo { ok: true, count: count, tab: tab, enc: etab }
+}
+
+// Builds a table from .eh_frame and its optional .eh_frame_hdr (an empty slice means absent).
+pub fn UnwindTable.from_sections(eh_frame: [u8], eh_frame_addr: u64, eh_frame_hdr: [u8], hdr_addr: u64, text_addr: u64) -> UnwindTable {
+    let w = walk(eh_frame, eh_frame_addr, false, text_addr, hdr_addr)
+    let info = hdr_info(eh_frame_hdr, hdr_addr)
+    let Walk { cies, rows, bad } = w
+    rows.sort_unstable_by({ (a: Fde, b: Fde) -> std.Ordering => a.lo.cmp(b.lo) })
+    UnwindTable {
+        eh: owned(eh_frame),
+        eh_addr: eh_frame_addr,
+        debug: false,
+        text_addr: text_addr,
+        hdr: owned(eh_frame_hdr),
+        hdr_addr: hdr_addr,
+        hdr_ok: info.ok,
+        hdr_count: info.count,
+        hdr_tab: info.tab,
+        hdr_enc: info.enc,
+        cies: cies,
+        rows: rows,
+        bad: bad,
+        rowstore: Vec.new(),
+        rowmap: Map.new(),
+    }
+}
+
+// Builds a table from .debug_frame (absolute CIE offsets and addresses; no header).
+pub fn UnwindTable.from_debug_frame(debug_frame: [u8], text_addr: u64) -> UnwindTable {
+    let w = walk(debug_frame, 0u64, true, text_addr, 0u64)
+    let Walk { cies, rows, bad } = w
+    rows.sort_unstable_by({ (a: Fde, b: Fde) -> std.Ordering => a.lo.cmp(b.lo) })
+    UnwindTable {
+        eh: owned(debug_frame),
+        eh_addr: 0u64,
+        debug: true,
+        text_addr: text_addr,
+        hdr: Vec.new(),
+        hdr_addr: 0u64,
+        hdr_ok: false,
+        hdr_count: 0u64,
+        hdr_tab: 0u64,
+        hdr_enc: 0u64,
+        cies: cies,
+        rows: rows,
+        bad: bad,
+        rowstore: Vec.new(),
+        rowmap: Map.new(),
+    }
+}
+
+// The number of FDE rows the table indexed, and the entries it could not parse.
+pub fn UnwindTable.fde_count(t: UnwindTable) -> u64 {
+    t.rows.len()
+}
+
+pub fn UnwindTable.bad_count(t: UnwindTable) -> u64 {
+    t.bad
+}
+
+// The FDE covering link address pc: from the cached index of rows (a binary search), else from the
+// .eh_frame_hdr table when it is valid.
+pub fn UnwindTable.find_fde(t: UnwindTable, pc: u64) -> Option<Fde> {
+    match index_find(t.rows, pc) {
+        .Some(f) => return .Some(f),
+        .None => {},
+    }
+    if t.hdr_ok && t.hdr_count > 0u64 {
+        match try hdr_find(t, pc) {
+            .Ok(f) => {
+                if f.lo <= pc && pc < f.hi {
+                    return .Some(f)
+                }
+            },
+            .Err(_) => {},
+        }
+    }
+    .None
+}
+
+// The last FDE row whose start is <= pc, if pc is inside it.
+fn index_find(rows: [Fde], pc: u64) -> Option<Fde> {
+    let lo: u64 = 0u64
+    let hi: u64 = rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if rows[mid].lo <= pc {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0u64 {
+        return .None
+    }
+    let r = rows[lo - 1u64]
+    if pc < r.hi {
+        return .Some(r)
+    }
+    .None
+}
+
+// Binary search over the header table for the entry with the largest start <= pc; decodes its FDE.
+fn hdr_find(t: UnwindTable, pc: u64) -> Fde fails { UnwindError } {
+    let esz = enc_fixed_size(t.hdr_enc)?
+    let lo: u64 = 0u64
+    let hi: u64 = t.hdr_count
+    let best: u64 = 0u64
+    let found = false
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = cur(t.hdr, t.hdr_tab + mid * 2u64 * esz, t.hdr_tab + (mid + 1u64) * 2u64 * esz)?
+        let loc = enc_read(t.hdr, mut c, t.hdr_enc, t.hdr_addr, t.text_addr, t.hdr_addr)?
+        let fde_addr = enc_read(t.hdr, mut c, t.hdr_enc, t.hdr_addr, t.text_addr, t.hdr_addr)?
+        if loc <= pc {
+            best = fde_addr
+            found = true
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if !found {
+        fail .Malformed { what: "no header entry covers pc" }
+    }
+    if best < t.eh_addr || best - t.eh_addr >= t.eh.len() {
+        fail .Malformed { what: "header entry outside .eh_frame" }
+    }
+    let f = parse_fde(t.eh, best - t.eh_addr, t.cies, false, t.eh_addr, t.text_addr, t.hdr_addr)?
+    f
+}
+
+// The CFI rules in force at link address pc, or None when no FDE covers pc or its rules do not parse.
+pub fn UnwindTable.row_at(t: UnwindTable, pc: u64) -> Option<Row> {
+    let f = UnwindTable.find_fde(t, pc)
+    match f {
+        .Some(fde) => {
+            let cie = t.cies[fde.cie]
+            match try row_for(t.eh, fde, cie, pc, t.eh_addr, t.text_addr, t.hdr_addr) {
+                .Ok(r) => .Some(r),
+                .Err(_) => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+// The index of the CFI row in force at link address pc in the table's row store, computing it on the first use
+// of pc (later uses are a map lookup). None when no FDE covers pc or its rules do not parse.
+pub fn UnwindTable.row_index(mut t: UnwindTable, pc: u64) -> Option<u64> {
+    match t.rowmap.lookup(pc) {
+        .Some(idx) => {
+            if idx == NO_ROW {
+                return .None
+            }
+            return .Some(idx)
+        },
+        .None => {},
+    }
+    match UnwindTable.row_at(t, pc) {
+        .Some(r) => {
+            let idx = t.rowstore.len()
+            t.rowstore.push(r)
+            t.rowmap.insert(pc, idx)
+            .Some(idx)
+        },
+        .None => {
+            t.rowmap.insert(pc, NO_ROW)
+            .None
+        },
+    }
+}
