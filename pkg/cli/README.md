@@ -75,11 +75,15 @@ A run that fails the gate should be re-measured before it is read as a regressio
 
 ## Signals
 
-`run` installs a forwarder (`bh_sys.forward_signals`) for SIGINT, SIGQUIT, SIGTERM and SIGHUP. A signal from
-outside (one with a sender pid) is passed to the held child. bloodhound then keeps collecting until the child
-exits, writes the DB and the summary (`run.signalled = 1`), and exits with 128 + signal: 130 for INT, 143 for
-TERM. Checked by `cli.sh`: `sleep 5` with INT or TERM after 0.5 s exits in about 540 ms with a valid DB and
-about 515 ms of off-CPU time. A signal already ignored when bloodhound starts (a background job) stays ignored.
+`run` blocks SIGINT, SIGQUIT, SIGTERM and SIGHUP in its main thread and reads them from a signalfd
+(`bh_sys.SignalForwarder`). The collector polls that descriptor with its perf fds, so forwarding adds no wakeups: the
+main thread just blocks in `wait4`. A signal a process sent to bloodhound (kill, a script, a job control signal with
+a sender pid) is passed to the held child. A terminal ^C is not forwarded: the foreground group already delivered it to
+the target. bloodhound then keeps collecting until the child exits, writes the DB and the summary (`run.signalled = 1`),
+and exits with 128 + signal: 130 for INT, 143 for TERM. Checked by `cli.sh`: `sleep 5` with INT or TERM after 0.5 s
+exits in about 540 ms with a valid DB and about 515 ms of off-CPU time. A signal already ignored when bloodhound
+starts (a background job) is not blocked and stays ignored. Blocking is per thread: the forwarder opens before the
+collector thread exists, so the collector inherits the block.
 
 ## Tests
 
@@ -113,7 +117,7 @@ about 515 ms of off-CPU time. A signal already ignored when bloodhound starts (a
 
 ## Requests (changes to shared files, not made here)
 
-1. **`bh_sys` (done):** `forward_signals` is a signal shim, not a no-op catch. It forwards to the child and waits.
+1. **`bh_sys` (done):** signals are blocked and read from a signalfd (`SignalForwarder`); the collector polls it. No polling loop.
 2. **`bh_dwarf` (partly done):** rangeless units are indexed from their line sequences, and the warm pass runs during
    the target. A span index from `.debug_aranges` or a DIE-only scan would remove the warm pass's parse entirely.
 3. **`bh_analyze`:** the `file/line` of a function should come from where it is declared (its entry, or

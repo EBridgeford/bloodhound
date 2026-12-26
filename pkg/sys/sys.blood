@@ -217,7 +217,7 @@ pub layer Sys.Live: Sys needs { Raw, Child } {
     }
     fn fork_held(rfd: i32, wfd: i32, path: u64, argv: u64, envp: u64) -> i64 {
         // The child's read buffer and the unblock set exist before fork. In the child only sigprocmask, read,
-        // close, execve and _exit run. The child unblocks the signals Forwarding blocks: a mask survives exec, and
+        // close, execve and _exit run. The child unblocks the signals SignalForwarder blocks: a mask survives exec, and
         // a blocked forwarded signal would never reach the target.
         let one = std.bytes.Bytes.zeroed(1u64)
         let unblock = std.bytes.Bytes.zeroed(128u64)

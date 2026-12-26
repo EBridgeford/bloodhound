@@ -29,16 +29,29 @@ pub const SI_USER: u32 = 0u32
 pub const SI_QUEUE: u32 = 4294967295u32
 pub const SI_TKILL: u32 = 4294967290u32
 
-// Blocks the forwarded signals in this thread and opens their signalfd. Fails SysError (and leaves the mask as
+// The forwarded signals (as sigset bits) that are not ignored now: a signal left at SIG_IGN, such as a background
+// job's SIGINT, stays ignored, so it is not blocked and never reaches the signalfd.
+pub fn watched_bits() -> u64 needs { Sys } {
+    let want: u64 = 0u64
+    for n in [1i32, 2i32, 3i32, 15i32] {
+        if Sys.ignored(n) == 0i64 {
+            want = want | (1u64 << (n.to_u64() - 1u64))
+        }
+    }
+    want
+}
+
+// Blocks the watched signals in this thread and opens their signalfd. Fails SysError (and leaves the mask as
 // it was) if either step fails.
 pub fn SignalForwarder.open() -> SignalForwarder needs { Sys } fails { SysError } {
+    let bits = watched_bits()
     let prev = std.bytes.Bytes.zeroed(8u64)
-    let r = Sys.sigprocmask(SIG_BLOCK, FORWARDED_SIGNAL_BITS, mut prev.slice_mut(0u64, 8u64))
+    let r = Sys.sigprocmask(SIG_BLOCK, bits, mut prev.slice_mut(0u64, 8u64))
     if r < 0i64 { fail SysError { call: .Signal, errno: 0i64 - r } }
     let rd = std.bytes.Reader.new(prev.view_of())
     let before = rd.u64_le() ?? 0u64
-    let undo = FORWARDED_SIGNAL_BITS & ~before
-    let fd = Sys.signalfd(FORWARDED_SIGNAL_BITS, SFD_FLAGS)
+    let undo = bits & ~before
+    let fd = Sys.signalfd(bits, SFD_FLAGS)
     if fd < 0i64 {
         if undo != 0u64 {
             let _ = Sys.sigprocmask(SIG_UNBLOCK, undo, mut prev.slice_mut(0u64, 8u64))
