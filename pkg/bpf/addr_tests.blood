@@ -1,0 +1,12 @@
+namespace bh_bpf
+
+test "addr_of returns the buffer's own address" {
+    provide { Libc } {
+        let b = std.bytes.Bytes.zeroed(16u64)
+        b.put_u64_le(0u64, 1234u64)
+        let a = addr_of(mut b)
+        let c = addr_of(mut b)
+        assert(a != 0u64)
+        assert(a == c)
+    }
+}

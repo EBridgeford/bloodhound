@@ -1,0 +1,178 @@
+namespace bh_bpf
+
+// The bpf(2) and perf_event ABI from linux/bpf.h and linux/perf_event.h (headers 7.3). Attribute
+// buffers are zeroed Bytes. Every address the kernel reads (keys, values, instructions, the licence,
+// the log, names, uprobe paths) is an addr_of of a buffer that the caller keeps alive (`defer keep`).
+
+pub const CMD_MAP_CREATE: i32 = 0i32
+pub const CMD_MAP_LOOKUP: i32 = 1i32
+pub const CMD_MAP_UPDATE: i32 = 2i32
+pub const CMD_MAP_DELETE: i32 = 3i32
+pub const CMD_MAP_NEXT_KEY: i32 = 4i32
+pub const CMD_PROG_LOAD: i32 = 5i32
+pub const CMD_RAW_TP_OPEN: i32 = 17i32
+pub const CMD_LINK_CREATE: i32 = 28i32
+
+pub const MAP_HASH: u32 = 1u32
+pub const MAP_ARRAY: u32 = 2u32
+pub const MAP_PERCPU_ARRAY: u32 = 6u32
+pub const MAP_STACK_TRACE: u32 = 7u32
+
+pub const PROG_SOCKET_FILTER: u32 = 1u32
+pub const PROG_KPROBE: u32 = 2u32
+pub const PROG_RAW_TRACEPOINT: u32 = 17u32
+pub const ATTACH_PERF_EVENT: u32 = 41u32
+pub const PSEUDO_MAP_FD: u8 = 1u8
+pub const R_BPF_64_64: u32 = 1u32
+
+pub const LOG_BYTES: u64 = 262144u64
+pub const ENOENT: i64 = 2i64
+pub const PERF_FLAG_FD_CLOEXEC: u64 = 8u64
+pub const PERF_EVENT_IOC_ENABLE: u64 = 9216u64
+
+// A zeroed attribute buffer of n bytes.
+pub fn attr(n: u64) -> std.bytes.Bytes {
+    std.bytes.Bytes.zeroed(n)
+}
+
+// A NUL-terminated copy of s (names and paths the kernel reads as C strings).
+pub fn cstring(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.zeroed(s.len() + 1u64)
+    b.copy_from_str(0u64, s, 0u64, s.len())
+    b
+}
+
+// Keeps a buffer alive to the end of the block: its address is in the kernel's view until then.
+priv fn keep<T>(_v: T) {}
+
+// One bpf(2) call. Returns the raw result: >= 0 on success, -errno on failure.
+pub fn bpf_raw(cmd: i32, mut a: std.bytes.Bytes) -> i64 needs { bh_sys.Sys, Libc } {
+    let n = a.len()
+    bh_sys.Sys.bpf(cmd, mut a.slice_mut(0u64, n))
+}
+
+// bpf(2) where failure is an error: the non-negative result, or the errno.
+pub fn bpf_call(cmd: i32, mut a: std.bytes.Bytes) -> u64 needs { bh_sys.Sys, Libc } fails { BpfError } {
+    let r = bpf_raw(cmd, mut a)
+    if r < 0i64 { fail BpfError.Sys { err: bh_sys.SysError { call: bh_sys.SysCall.Bpf, errno: 0i64 - r } } }
+    r.to_u64()
+}
+
+// Creates a map of the given definition; the name is truncated to what the kernel keeps (15 bytes).
+pub fn map_create(name: str, map_type: u32, key_size: u32, value_size: u32, max_entries: u32, flags: u32) -> u64 needs { bh_sys.Sys, Libc } fails { BpfError } {
+    let a = attr(128u64)
+    a.put_u32_le(0u64, map_type)
+    a.put_u32_le(4u64, key_size)
+    a.put_u32_le(8u64, value_size)
+    a.put_u32_le(12u64, max_entries)
+    a.put_u32_le(16u64, flags)
+    let n = std.num.min(name.len(), 15u64)
+    a.copy_from_str(28u64, name, 0u64, n)
+    bpf_call(CMD_MAP_CREATE, mut a)?
+}
+
+// Looks up key; fills value and returns true, or returns false when the key is absent.
+pub fn map_lookup(fd: u64, mut key: std.bytes.Bytes, mut value: std.bytes.Bytes) -> bool needs { bh_sys.Sys, Libc } fails { BpfError } {
+    let a = attr(32u64)
+    a.put_u32_le(0u64, fd.to_u32())
+    a.put_u64_le(8u64, addr_of(mut key))
+    a.put_u64_le(16u64, addr_of(mut value))
+    let r = bpf_raw(CMD_MAP_LOOKUP, mut a)
+    defer keep(key)
+    defer keep(value)
+    if r == 0i64 - ENOENT { return false }
+    if r < 0i64 { fail BpfError.Sys { err: bh_sys.SysError { call: bh_sys.SysCall.Bpf, errno: 0i64 - r } } }
+    true
+}
+
+// Stores value under key (flags 0: any, 1: no-exist, 2: exist).
+pub fn map_update(fd: u64, mut key: std.bytes.Bytes, mut value: std.bytes.Bytes) needs { bh_sys.Sys, Libc } fails { BpfError } {
+    let a = attr(32u64)
+    a.put_u32_le(0u64, fd.to_u32())
+    a.put_u64_le(8u64, addr_of(mut key))
+    a.put_u64_le(16u64, addr_of(mut value))
+    let _ = bpf_call(CMD_MAP_UPDATE, mut a)?
+    defer keep(key)
+    defer keep(value)
+}
+
+// The key after `key` (or the first key when has_key is false) into next. False at the end.
+pub fn map_next_key(fd: u64, has_key: bool, mut key: std.bytes.Bytes, mut next: std.bytes.Bytes) -> bool needs { bh_sys.Sys, Libc } fails { BpfError } {
+    let a = attr(32u64)
+    a.put_u32_le(0u64, fd.to_u32())
+    if has_key { a.put_u64_le(8u64, addr_of(mut key)) }
+    a.put_u64_le(16u64, addr_of(mut next))
+    let r = bpf_raw(CMD_MAP_NEXT_KEY, mut a)
+    defer keep(key)
+    defer keep(next)
+    if r == 0i64 - ENOENT { return false }
+    if r < 0i64 { fail BpfError.Sys { err: bh_sys.SysError { call: bh_sys.SysCall.Bpf, errno: 0i64 - r } } }
+    true
+}
+
+// Deletes key; an absent key is not an error.
+pub fn map_delete(fd: u64, mut key: std.bytes.Bytes) needs { bh_sys.Sys, Libc } {
+    let a = attr(16u64)
+    a.put_u32_le(0u64, fd.to_u32())
+    a.put_u64_le(8u64, addr_of(mut key))
+    let _ = bpf_raw(CMD_MAP_DELETE, mut a)
+    defer keep(key)
+}
+
+// Loads a program. The verifier log (from log_level 1) comes back in BpfError.Verifier when the
+// kernel refuses the program with one; other refusals stay Sys.
+pub fn prog_load(name: str, prog_type: u32, mut insns: std.bytes.Bytes, mut license: std.bytes.Bytes) -> u64 needs { bh_sys.Sys, Libc } fails { BpfError } {
+    let log = std.bytes.Bytes.zeroed(LOG_BYTES)
+    let a = attr(256u64)
+    a.put_u32_le(0u64, prog_type)
+    a.put_u32_le(4u64, (insns.len() / 8u64).to_u32())
+    a.put_u64_le(8u64, addr_of(mut insns))
+    a.put_u64_le(16u64, addr_of(mut license))
+    a.put_u32_le(24u64, 1u32)
+    a.put_u32_le(28u64, LOG_BYTES.to_u32())
+    a.put_u64_le(32u64, addr_of(mut log))
+    let n = std.num.min(name.len(), 15u64)
+    a.copy_from_str(48u64, name, 0u64, n)
+    let r = bpf_raw(CMD_PROG_LOAD, mut a)
+    let text = log_text(log.clone())
+    defer keep(insns)
+    defer keep(license)
+    defer keep(log)
+    if r < 0i64 {
+        if text != "" { fail BpfError.Verifier { program: name.clone(), log: text } }
+        fail BpfError.Sys { err: bh_sys.SysError { call: bh_sys.SysCall.Bpf, errno: 0i64 - r } }
+    }
+    r.to_u64()
+}
+
+// The log bytes up to the first NUL, as text.
+pub fn log_text(log: std.bytes.Bytes) -> str {
+    let n = log.len()
+    let k: u64 = 0u64
+    while k < n && log.byte(k) != 0u8 { k = k + 1u64 }
+    let out = std.bytes.Bytes.zeroed(k)
+    out.copy_from_slice(0u64, log.view_of(), 0u64, k)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// Attaches a program to a raw tracepoint by name (BPF_RAW_TRACEPOINT_OPEN). Returns its link fd.
+pub fn raw_tp_open(prog_fd: u64, tracepoint: str) -> u64 needs { bh_sys.Sys, Libc } fails { BpfError } {
+    let name = cstring(tracepoint)
+    let a = attr(16u64)
+    a.put_u64_le(0u64, addr_of(mut name))
+    a.put_u32_le(8u64, prog_fd.to_u32())
+    let r = bpf_call(CMD_RAW_TP_OPEN, mut a)?
+    defer keep(name)
+    r
+}
+
+// Attaches a program to a perf event fd (BPF_LINK_CREATE, BPF_PERF_EVENT) with a cookie that
+// bpf_get_attach_cookie returns in the program.
+pub fn perf_link(prog_fd: u64, perf_fd: u64, cookie: u64) -> u64 needs { bh_sys.Sys, Libc } fails { BpfError } {
+    let a = attr(32u64)
+    a.put_u32_le(0u64, prog_fd.to_u32())
+    a.put_u32_le(4u64, perf_fd.to_u32())
+    a.put_u32_le(8u64, ATTACH_PERF_EVENT)
+    a.put_u64_le(16u64, cookie)
+    bpf_call(CMD_LINK_CREATE, mut a)?
+}

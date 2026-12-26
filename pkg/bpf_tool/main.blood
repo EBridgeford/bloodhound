@@ -1,0 +1,262 @@
+namespace bh_bpf_tool
+
+// bh_bpf_tool [--offcpu] [--probe BIN:SYMBOL]... -- CMD ARGS
+// Spawns CMD held before exec, opens the eBPF session on it (bh_bpf), releases it, waits for it, reads
+// the maps back and prints one JSON report: syscall totals by name, off-CPU stacks as raw addresses,
+// probe stats and the collectors. Without eBPF rights the open is refused: the collector says why, and
+// the command still runs. For testing in the VM; the bloodhound CLI integrates the session later.
+
+// The parts joined in order.
+fn cat(parts: [str]) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < parts.len() {
+        std.text.push(mut out, parts[i])
+        i = i + 1u64
+    }
+    out
+}
+
+// The text of s from byte `from` on, `count` bytes long.
+fn substr(s: str, from: u64, count: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str_range(s, from, count)
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+// BIN:SYMBOL split at the last colon, or None.
+fn split_probe(s: str) -> Option<bh_bpf.ProbeSpec> {
+    let n = std.text.len(s)
+    let k = n
+    let found = false
+    while k > 0u64 && !found {
+        k = k - 1u64
+        if std.text.byte(s, k) == 58u8 { found = true }
+    }
+    if !found || k == 0u64 || k + 1u64 >= n { return .None }
+    .Some(bh_bpf.ProbeSpec { binary: substr(s, 0u64, k), symbol: substr(s, k + 1u64, n - k - 1u64) })
+}
+
+// A JSON string: quotes and backslashes in names become harmless characters.
+fn jstr(s: str) -> str {
+    let t = std.text.replace(s, "\\", "/")
+    let u = std.text.replace(t, "\"", "'")
+    cat(["\"", u, "\""])
+}
+
+// Joins parts with commas.
+fn join(parts: Vec<str>) -> str {
+    let out = ""
+    let i: u64 = 0u64
+    while i < parts.len() {
+        if i > 0u64 { std.text.push(mut out, ",") }
+        std.text.push(mut out, parts[i].clone())
+        i = i + 1u64
+    }
+    out
+}
+
+// The JSON for one collector.
+fn jcollector(c: bh_model.Collector) -> str {
+    let act = if c.active { "true" } else { "false" }
+    cat(["{\"name\":", jstr(c.name), ",\"active\":", act, ",\"detail\":", jstr(c.detail), "}"])
+}
+
+// The JSON of one syscall's totals.
+fn jsyscall(s: bh_model.SyscallAgg) -> str {
+    let name = jstr(bh_model.syscall_name(s.nr))
+    cat(["{\"nr\":${s.nr},\"name\":", name, ",\"calls\":${s.calls},\"errors\":${s.errors},\"total_ns\":${s.total_ns},\"min_ns\":${s.min_ns},\"max_ns\":${s.max_ns},\"bytes\":${s.bytes}}"])
+}
+
+// The JSON of one probe's stats.
+fn jprobe(p: bh_bpf.ProbeRow) -> str {
+    let h = Vec.new<str>()
+    let i: u64 = 0u64
+    while i < p.hist.len() {
+        h.push("${p.hist[i]}")
+        i = i + 1u64
+    }
+    let f = jstr(p.function)
+    let b = jstr(p.binary)
+    let hs = join(h)
+    cat(["{\"function\":", f, ",\"binary\":", b, ",\"calls\":${p.calls},\"total_ns\":${p.total_ns},\"max_ns\":${p.max_ns},\"hist\":[", hs, "]}"])
+}
+
+// The JSON of the off-CPU stacks: each with its total ns and its raw addresses, leaf first.
+fn joffcpu(agg: bh_model.Aggregates) -> Vec<str> {
+    let out = Vec.new<str>()
+    let cells = agg.cells.values()
+    let i: u64 = 0u64
+    while i < cells.len() {
+        let c = cells[i].clone()
+        if c.kind == bh_model.SampleKind.OffCpu {
+            let ips = Vec.new<str>()
+            let st = agg.stacks[c.stack].clone()
+            let k: u64 = 0u64
+            while k < st.len() {
+                ips.push("${st[k]}")
+                k = k + 1u64
+            }
+            let list = join(ips)
+            out.push(cat(["{\"ns\":${c.weight},\"samples\":${c.count},\"stack\":[", list, "]}"]))
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+// The whole report.
+fn report(exit_code: u64, collectors: Vec<str>, syscalls: Vec<str>, offcpu: Vec<str>, probes: Vec<str>) -> str {
+    let c = join(collectors)
+    let s = join(syscalls)
+    let o = join(offcpu)
+    let p = join(probes)
+    cat(["{\"exit_code\":${exit_code},\"collectors\":[", c, "],\"syscalls\":[", s, "],\"offcpu\":[", o, "],\"probes\":[", p, "]}"])
+}
+
+// An executable regular file (or a symlink, which execve follows) at path: the candidates execvp tries.
+fn executable(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => st.kind == std.sys.FileKind.Symlink || (st.kind == std.sys.FileKind.File && (st.mode & 73u16) != 0u16),
+        .Err(_) => false,
+    }
+}
+
+// argv[0] as execvp finds it: a name with a slash is used as given; otherwise the first executable on
+// PATH, in PATH order. Resolving it here means the held child execs once, not once per PATH entry
+// (execvp's failed execve attempts would be counted as the target's syscalls). Not found: the name as given.
+fn resolve_exe(name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.text.contains(name, "/") { return name.clone() }
+    let path = match std.os.env_bytes("PATH") {
+        .Some(b) => std.bytes.Bytes.into_str_lossy(b),
+        .None => "/usr/bin:/bin",
+    }
+    let n = std.text.len(path)
+    let start: u64 = 0u64
+    let k: u64 = 0u64
+    while k <= n {
+        if k == n || std.text.byte(path, k) == 58u8 {
+            let dir = if k == start { "." } else { substr(path, start, k - start) }
+            let cand = cat([dir, "/", name.clone()])
+            if executable(cand.clone()) { return cand }
+            start = k + 1u64
+        }
+        k = k + 1u64
+    }
+    name.clone()
+}
+
+// Runs argv under the eBPF tier and returns the report. Errors are the process's (spawn), not the tier's.
+fn run(argv: Vec<str>, offcpu: bool, probes: Vec<bh_bpf.ProbeSpec>) -> str needs { bh_sys.Sys, bh_bpf.Libc, std.sys.Fs, std.sys.Env } fails { bh_sys.SysError } {
+    let spawn_argv = Vec.new<str>()
+    spawn_argv.push(resolve_exe(argv[0].clone()))
+    let a: u64 = 1u64
+    while a < argv.len() {
+        spawn_argv.push(argv[a].clone())
+        a = a + 1u64
+    }
+    let held = bh_sys.spawn_held(spawn_argv)?
+    let pid = held.pid
+    let opts = bh_bpf.BpfOptions { syscalls: true, off_cpu: offcpu, events: false, probes: probes.clone() }
+    let open = try bh_bpf.BpfSession.open(pid, opts)
+    let released = bh_sys.HeldChild.release(move held)?
+    let exit = bh_sys.wait_child(released, false)?
+    let code: u64 = match exit {
+        .Some(c) => c.exit_code,
+        .None => 0u64,
+    }
+    let cols = Vec.new<str>()
+    match open {
+        .Ok(s) => {
+            let cs = bh_bpf.BpfSession.collectors(s.clone())
+            let i: u64 = 0u64
+            while i < cs.len() {
+                cols.push(jcollector(cs[i].clone()))
+                i = i + 1u64
+            }
+            let agg = bh_model.Aggregates.new()
+            match try bh_bpf.BpfSession.finish(s.clone(), mut agg) {
+                .Ok(rows) => {
+                    let sy = Vec.new<str>()
+                    let vals = agg.syscalls.values()
+                    let j: u64 = 0u64
+                    while j < vals.len() {
+                        sy.push(jsyscall(vals[j].clone()))
+                        j = j + 1u64
+                    }
+                    let pr = Vec.new<str>()
+                    let r: u64 = 0u64
+                    while r < rows.len() {
+                        pr.push(jprobe(rows[r].clone()))
+                        r = r + 1u64
+                    }
+                    bh_bpf.BpfSession.close(s)
+                    report(code, cols, sy, joffcpu(agg), pr)
+                }
+                .Err(e) => {
+                    bh_bpf.BpfSession.close(s)
+                    let detail = jstr(bh_bpf.BpfError.message(e))
+                    cols.push(cat(["{\"name\":\"ebpf.finish\",\"active\":false,\"detail\":", detail, "}"]))
+                    report(code, cols, Vec.new<str>(), Vec.new<str>(), Vec.new<str>())
+                }
+            }
+        }
+        .Err(e) => {
+            let c = if e.is_permission() {
+                bh_bpf.probe_privileges()
+            } else {
+                bh_model.Collector { name: "ebpf", active: false, detail: bh_bpf.BpfError.message(e) }
+            }
+            cols.push(jcollector(c))
+            report(code, cols, Vec.new<str>(), Vec.new<str>(), Vec.new<str>())
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, bh_sys.Sys, bh_bpf.Libc } {
+        let args = std.os.args()
+        let offcpu = false
+        let probes = Vec.new<bh_bpf.ProbeSpec>()
+        let argv = Vec.new<str>()
+        let rest = false
+        let bad = ""
+        let i: u64 = 0u64
+        while i < args.len() {
+            let a = args[i].clone()
+            if rest {
+                argv.push(a)
+            } else if a == "--" {
+                rest = true
+            } else if a == "--offcpu" {
+                offcpu = true
+            } else if a == "--probe" && i + 1u64 < args.len() {
+                i = i + 1u64
+                match split_probe(args[i].clone()) {
+                    .Some(p) => probes.push(p),
+                    .None => bad = "--probe wants BIN:SYMBOL",
+                }
+            } else {
+                bad = "unknown argument"
+            }
+            i = i + 1u64
+        }
+        if bad != "" || argv.len() == 0u64 {
+            std.sys.Stdio.eprintln("usage: bh_bpf_tool [--offcpu] [--probe BIN:SYMBOL]... -- CMD ARGS")
+            return 2u8
+        }
+        match try run(argv, offcpu, probes) {
+            .Ok(text) => {
+                let line = cat([text, "\n"])
+                match try std.sys.Stdio.write_out(line) {
+                    .Ok(_) => 0u8,
+                    .Err(_) => 1u8,
+                }
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bh_bpf_tool: cannot start the command")
+                1u8
+            }
+        }
+    }
+}

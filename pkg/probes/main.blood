@@ -6,6 +6,7 @@ pub fn main() {
     provide { Bpf } {
         let _ = bh_raw_tp__sys_enter(0u64)
         let _ = bh_raw_tp__sys_exit(0u64)
+        let _ = bh_raw_tp__task_newtask(0u64)
         let _ = bh_raw_tp__sched_switch(0u64)
         let _ = bh_uprobe__entry(0u64)
         let _ = bh_uretprobe__ret(0u64)

@@ -49,13 +49,40 @@ fn emit_event(tid: u64, nr: u64, start: u64, dur: u64, ret: i64, stack: i64) nee
     }
 }
 
+// Is the tgid traced? A target is one lookup. Any other tgid is followed lazily: if its real parent is a
+// target, the tgid becomes a target now, on its first syscall (before its exec), whatever the timing of
+// the clone (a vfork child runs before the parent's clone returns). The parent is read from
+// current->real_parent (not ->parent, which ptrace changes). A tgid whose parent is not a target goes in
+// negcache with its task pointer, so the next syscall of that tgid is one lookup, and a reused pid (a new
+// task) is checked again.
+@overflow(wrap)
+fn is_target_here(tgid: u64) -> bool needs { Bpf } {
+    if Bpf.lookup8(Bpf.map_targets(), K8 { k: tgid }) != 0u64 { return true }
+    let task = Bpf.current_task()
+    let neg = Bpf.lookup8(Bpf.map_negcache(), K8 { k: tgid })
+    if neg != 0u64 && Bpf.ld_u64(neg, 0u64) == task { return false }
+    let c = Bpf.lookup4(Bpf.map_config(), K4 { k: 0u32 })
+    if c == 0u64 { return false }
+    let parent_off = Bpf.ld_u64(c, 24u64)
+    let tgid_off = Bpf.ld_u64(c, 16u64)
+    let parent = K8 { k: 0u64 }
+    let _ = Bpf.read_kernel8(mut parent, 8u64, task + parent_off)
+    let ptgid = K4 { k: 0u32 }
+    let _ = Bpf.read_kernel4(mut ptgid, 4u64, parent.k + tgid_off)
+    if ptgid.k != 0u32 && Bpf.lookup8(Bpf.map_targets(), K8 { k: ptgid.k.to_u64() }) != 0u64 {
+        let _ = Bpf.update8(Bpf.map_targets(), K8 { k: tgid }, Word { v: 1u64 }, 0u64)
+        return true
+    }
+    let _ = Bpf.update8(Bpf.map_negcache(), K8 { k: tgid }, Word { v: task }, 0u64)
+    false
+}
+
 // raw_tracepoint/sys_enter: args[1] is the syscall number. Only targets are traced.
 @overflow(wrap)
 @export("bh_raw_tp__sys_enter")
 pub fn bh_raw_tp__sys_enter(ctx: u64) -> u64 needs { Bpf } {
     let tg = Bpf.pid_tgid()
-    let t = Bpf.lookup8(Bpf.map_targets(), K8 { k: tg >> 32u64 })
-    if t == 0u64 { return 0u64 }
+    if !is_target_here(tg >> 32u64) { return 0u64 }
     let tid = tg & TID_MASK
     let nr = Bpf.ld_u64(ctx, 8u64)
     let start = Bpf.ktime_ns()
@@ -67,8 +94,8 @@ pub fn bh_raw_tp__sys_enter(ctx: u64) -> u64 needs { Bpf } {
     0u64
 }
 
-// raw_tracepoint/sys_exit: args[1] is the return value. Follows the process tree: a successful
-// clone/clone3/fork/vfork of a traced process makes the child a target.
+// raw_tracepoint/sys_exit: args[1] is the return value and the counters are folded here. (Children are
+// followed by task_newtask and by the lazy lineage check in sys_enter, not here.)
 @overflow(wrap)
 @export("bh_raw_tp__sys_exit")
 pub fn bh_raw_tp__sys_exit(ctx: u64) -> u64 needs { Bpf } {
@@ -83,9 +110,6 @@ pub fn bh_raw_tp__sys_exit(ctx: u64) -> u64 needs { Bpf } {
     let start = Bpf.ld_u64(inf, 8u64)
     let stack = Bpf.ld_i64(inf, 16u64)
     let _ = Bpf.delete8(Bpf.map_inflight(), K8 { k: tid })
-    if ret > 0i64 && (nr == 56u64 || nr == 57u64 || nr == 58u64 || nr == 435u64) {
-        let _ = Bpf.update8(Bpf.map_targets(), K8 { k: ret.to_u64() }, Word { v: 1u64 }, 0u64)
-    }
     if nr >= 512u64 { return 0u64 }
     let s = Bpf.lookup4(Bpf.map_stats(), K4 { k: nr.to_u32() })
     if s == 0u64 { return 0u64 }
@@ -94,5 +118,23 @@ pub fn bh_raw_tp__sys_exit(ctx: u64) -> u64 needs { Bpf } {
     if (config_flags() & CFG_PER_EVENT) != 0u64 {
         emit_event(tid, nr, start, dur, ret, stack)
     }
+    0u64
+}
+
+// raw_tracepoint/task_newtask: args[0] is the new child task, and the current task is its parent. It fires in
+// copy_process, before the child can run, so a child of a traced process is a target before its first
+// syscall (and its exec). A hook at the parent's clone return would be too late for a vfork child, which runs first.
+@overflow(wrap)
+@export("bh_raw_tp__task_newtask")
+pub fn bh_raw_tp__task_newtask(ctx: u64) -> u64 needs { Bpf } {
+    let tg = Bpf.pid_tgid()
+    if Bpf.lookup8(Bpf.map_targets(), K8 { k: tg >> 32u64 }) == 0u64 { return 0u64 }
+    let c = Bpf.lookup4(Bpf.map_config(), K4 { k: 0u32 })
+    if c == 0u64 { return 0u64 }
+    let tgid_off = Bpf.ld_u64(c, 16u64)
+    let child = Bpf.ld_u64(ctx, 0u64)
+    let ntgid = K4 { k: 0u32 }
+    let _ = Bpf.read_kernel4(mut ntgid, 4u64, child + tgid_off)
+    let _ = Bpf.update8(Bpf.map_targets(), K8 { k: ntgid.k.to_u64() }, Word { v: 1u64 }, 0u64)
     0u64
 }

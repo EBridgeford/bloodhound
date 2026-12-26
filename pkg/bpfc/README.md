@@ -49,7 +49,7 @@ Helpers. The probe calls the kernel helpers through the Blood service `Bpf` (pkg
 The ids (linux/bpf.h `enum bpf_func_id`) that bpfc accepts are:
 
 `bpf_map_lookup_elem` 1, `bpf_map_update_elem` 2, `bpf_map_delete_elem` 3, `bpf_ktime_get_ns` 5,
-`bpf_get_current_pid_tgid` 14, `bpf_get_current_comm` 16, `bpf_perf_event_output` 25,
+`bpf_get_current_pid_tgid` 14, `bpf_get_current_task` 35, `bpf_get_current_comm` 16, `bpf_perf_event_output` 25,
 `bpf_get_stackid` 27, `bpf_probe_read_user` 112, `bpf_probe_read_kernel` 113,
 `bpf_ringbuf_output` 130, `bpf_ringbuf_reserve` 131, `bpf_ringbuf_submit` 132,
 `bpf_ringbuf_discard` 133, `bpf_get_attach_cookie` 174.
@@ -69,7 +69,8 @@ Map layouts (the key and value bytes the probes read and write):
 | `stats` | percpu array | 4 (nr) | 560 | 512 | per syscall: calls @0, errors @8, total @16, max @24, min @32, bytes @40, histogram @48 |
 | `stacks` | stack trace | 4 | 1016 | 4096 | kernel stack ids |
 | `events` | ringbuf | - | - | 256 KiB | 40-byte records: tid @0 (u32), nr @4 (u32), start @8, dur @16, ret @24, stack @32 |
-| `config` | array | 4 | 32 | 1 | bit 0 of flags @0: per-event mode; pid_off @8; tgid_off @16 |
+| `config` | array | 4 | 32 | 1 | bit 0 of flags @0: per-event mode; pid_off @8; tgid_off @16; real_parent_off @24 |
+| `negcache` | lru hash | 8 (tgid) | 8 | 16384 | tgid to the task pointer of a tgid known not to be a target (sys_enter lineage) |
 | `offcpu_start` | hash | 8 (tid) | 16 | 16384 | {start @0, stack @8} at sched-out |
 | `offcpu` | hash | 24 | 8 | 16384 | key {tgid, tid, stack}, value: total off-CPU ns |
 | `uentry` | hash | 8 (tid) | 8 | 16384 | entry timestamp of an instrumented function |

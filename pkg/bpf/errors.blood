@@ -1,0 +1,37 @@
+namespace bh_bpf
+
+// Every failure the loader reports. A refused kernel call carries its errno (`Sys`, see
+// `is_permission`); a program the verifier refused carries the verifier's log (`Verifier`).
+@derive(Eq, Show)
+pub enum BpfError {
+    Sys { err: bh_sys.SysError }
+    Elf { what: str }
+    Verifier { program: str, log: str }
+    Map { name: str, why: str }
+    Object { what: str }
+    Btf { what: str }
+    Probe { binary: str, symbol: str, why: str }
+    Io { what: str }
+}
+
+pub fn BpfError.message(e: BpfError) -> str {
+    match e {
+        .Sys { err } => "bpf: errno ${err.errno}",
+        .Elf { what } => "bpf object: $what",
+        .Verifier { program, log } => "verifier refused $program:\n$log",
+        .Map { name, why } => "map $name: $why",
+        .Object { what } => "bpf object: $what",
+        .Btf { what } => "btf: $what",
+        .Probe { binary, symbol, why } => "probe $binary:$symbol: $why",
+        .Io { what } => "cannot read $what",
+    }
+}
+
+// True when the kernel refused the call for lack of privilege (EPERM or EACCES): the eBPF tier then
+// reports itself inactive and the run goes on without it.
+pub fn BpfError.is_permission(e: BpfError) -> bool {
+    match e {
+        .Sys { err } => err.errno == bh_sys.EPERM || err.errno == bh_sys.EACCES,
+        _ => false,
+    }
+}

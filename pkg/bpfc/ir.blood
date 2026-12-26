@@ -13,6 +13,7 @@ pub fn helper_id(name: str) -> u64 {
         "bpf_map_delete_elem" => 3u64,
         "bpf_ktime_get_ns" => 5u64,
         "bpf_get_current_pid_tgid" => 14u64,
+        "bpf_get_current_task" => 35u64,
         "bpf_get_current_comm" => 16u64,
         "bpf_perf_event_output" => 25u64,
         "bpf_get_stackid" => 27u64,
@@ -34,6 +35,7 @@ pub fn helper_names() -> Vec<str> {
     v.push("bpf_map_delete_elem")
     v.push("bpf_ktime_get_ns")
     v.push("bpf_get_current_pid_tgid")
+    v.push("bpf_get_current_task")
     v.push("bpf_get_current_comm")
     v.push("bpf_perf_event_output")
     v.push("bpf_get_stackid")
@@ -274,7 +276,7 @@ pub fn rewrite_module(lines: [str], exports: [str], sections: [str], maps: [MapD
 // The map global for one map: five u32 fields (type, key size, value size, max entries, flags) in
 // section .maps, named bhmap_NAME (README.md).
 pub fn map_def(m: MapDef) -> str {
-    "@bhmap_${m.name} = global { i32, i32, i32, i32, i32 } { i32 ${m.map_type}, i32 ${m.key_size}, i32 ${m.value_size}, i32 ${m.max_entries}, i32 ${m.flags} }, section \".maps\", align 4"
+    "@bhmap_${m.name} = constant { i32, i32, i32, i32, i32 } { i32 ${m.map_type}, i32 ${m.key_size}, i32 ${m.value_size}, i32 ${m.max_entries}, i32 ${m.flags} }, section \".maps\", align 4"
 }
 
 // The ELF section of a probe export: bh_raw_tp__X is raw_tracepoint/X, bh_uprobe__X is uprobe/X,

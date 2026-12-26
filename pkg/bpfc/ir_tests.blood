@@ -70,7 +70,7 @@ test "the module gets the map globals and the license" {
     let ex = Vec.new<str>()
     let sec = Vec.new<str>()
     let out = join_lines(rewrite_module(std.text.lines(""), ex, sec, maps)?)
-    assert contains(out, "@bhmap_targets = global { i32, i32, i32, i32, i32 } { i32 1, i32 8, i32 8, i32 4096, i32 0 }, section \".maps\", align 4")
+    assert contains(out, "@bhmap_targets = constant { i32, i32, i32, i32, i32 } { i32 1, i32 8, i32 8, i32 4096, i32 0 }, section \".maps\", align 4")
     assert contains(out, "@bh_license = global [4 x i8] c\"GPL\\00\", section \"license\", align 1")
 }
 

@@ -132,6 +132,8 @@ pub fn build_probes(dir: str, out_dir: str, embed: str) -> str needs { std.sys.P
         let lst = cats([out_dir.clone(), "/", p.name.clone(), ".lst"])
         let ext_args = Vec.new<str>()
         ext_args.push("--recursive")
+        // The map definitions are constants: keep their initializers so the object carries the .maps entries.
+        ext_args.push("--keep-const-init")
         for e in p.exports {
             ext_args.push(cats(["--func=", e.clone()]))
         }
@@ -148,6 +150,14 @@ pub fn build_probes(dir: str, out_dir: str, embed: str) -> str needs { std.sys.P
         let public = Vec.new<str>()
         for e in p.exports {
             public.push(e.clone())
+        }
+        // A map the program uses stays global: its definition and at least one use are in the extracted
+        // module (two mentions), and its symbol is what the relocations name.
+        for m in man.maps {
+            let mention = cats(["@bhmap_", m.name.clone(), " "])
+            if std.text.count(read_text(ext.clone())?, mention) >= 2u64 {
+                public.push(cats(["bhmap_", m.name.clone()]))
+            }
         }
         let csv = join_csv(public)
         let _ = run(llvm_tool("opt"), ["-passes=internalize", cats(["-internalize-public-api-list=", csv, ",bh_license"]), "-S", ext.clone(), "-o", intl.clone()], "")?
