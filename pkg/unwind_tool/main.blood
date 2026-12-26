@@ -1,0 +1,485 @@
+namespace bh_unwind_tool
+
+// Captures perf samples of a program with user registers, a stack snapshot and the kernel's callchain, unwinds
+// each sample from its registers and stack with bh_unwind, and compares the result with the callchain.
+// Usage: bh_unwind_tool -- PROGRAM [ARGS...]. Prints one `report {json}` line, one `replay {json}` line (the
+// timing of unwinding the kept samples again and again), and `sample N DEPTH MODULE LINK-ADDRESS HOW` lines for
+// the first samples (written to stderr: the report is diagnostic output): LINK-ADDRESS is module-relative, the address llvm-symbolizer takes.
+// Perf sampling needs perf_event_paranoid <= 2 (the child is our own process).
+
+const SAMPLE_IP: u64 = 1u64
+const SAMPLE_TID: u64 = 2u64
+const SAMPLE_TIME: u64 = 4u64
+const SAMPLE_CALLCHAIN: u64 = 32u64
+const SAMPLE_REGS_USER: u64 = 4096u64
+const SAMPLE_STACK_USER: u64 = 8192u64
+// perf's x86-64 register indices, in the order the record stores them: BX 1, BP 6, SP 7, IP 8, R12..R15 20..23.
+const REGS_MASK: u64 = 0xf001c2u64
+const CTX_MIN: u64 = 0xfffffffffffff000u64
+const PROT_EXEC: u64 = 4u64
+const REC_SAMPLE: u64 = 9u64
+const REC_MMAP2: u64 = 10u64
+const REC_LOST: u64 = 2u64
+const RING_PAGES: i64 = 32i64
+const DRAIN_CAP: u64 = 2097152u64
+const SAMPLE_HZ: u64 = 997u64
+const KEEP: u64 = 2000u64
+const SHOW_SAMPLES: u64 = 400u64
+// The number of unwinds the replay runs, over the kept samples.
+const REPLAY_TOTAL: u64 = 100000u64
+// The DWARF registers the record carries (rbx 3, rbp 6, rsp 7, r12..r15 12..15), as bh_unwind.UserRegs.known.
+const KNOWN_REGS: u64 = 0xf0c8u64
+
+// One kept sample, for the timing replay.
+pub struct Kept {
+    regs: bh_unwind.UserRegs
+    stack: Vec<u8>
+}
+
+pub struct Tally {
+    samples: u64
+    no_regs: u64
+    callchain_frames: u64
+    exact_frames: u64
+    full_samples: u64
+    fp_exact_frames: u64
+    fp_full_samples: u64
+    unwound_frames: u64
+    by_cfi: u64
+    by_fp: u64
+    deeper: u64
+    stack_bytes: u64
+    stack_truncated: u64
+    mmaps: u64
+    exec_modules: u64
+    tables_failed: u64
+    lost: u64
+    unwind_ns: u64
+}
+
+pub struct State {
+    unw: bh_unwind.Unwinder
+    fp: bh_unwind.Unwinder
+    paths: Vec<str>
+    tally: Tally
+    kept: Vec<Kept>
+}
+
+pub fn main() -> u8 {
+    provide { bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child, std.sys.Host } {
+        let argv = std.os.args()
+        run(argv)
+    }
+}
+
+priv fn empty_tally() -> Tally {
+    Tally { samples: 0u64, no_regs: 0u64, callchain_frames: 0u64, exact_frames: 0u64, full_samples: 0u64, fp_exact_frames: 0u64, fp_full_samples: 0u64, unwound_frames: 0u64, by_cfi: 0u64, by_fp: 0u64, deeper: 0u64, stack_bytes: 0u64, stack_truncated: 0u64, mmaps: 0u64, exec_modules: 0u64, tables_failed: 0u64, lost: 0u64, unwind_ns: 0u64 }
+}
+
+// The perf attr for user-space samples of one process: frequency sampling with the callchain, the user
+// registers and a stack snapshot of STACK_BYTES, and mmap records for the modules.
+priv fn sample_attr(hz: u64) -> bh_perf.Attr {
+    bh_perf.Attr {
+        kind: bh_perf.TYPE_SOFTWARE,
+        config: bh_perf.SW_CPU_CLOCK,
+        sample: hz,
+        freq: true,
+        sample_type: SAMPLE_IP + SAMPLE_TID + SAMPLE_TIME + SAMPLE_CALLCHAIN + SAMPLE_REGS_USER + SAMPLE_STACK_USER,
+        disabled: true,
+        inherit: true,
+        enable_on_exec: true,
+        exclude_kernel: true,
+        exclude_hv: true,
+        exclude_callchain_kernel: true,
+        mmap: true,
+        mmap2: true,
+        sample_regs_user: REGS_MASK,
+        sample_stack_user: 16384u32,
+        sample_max_stack: 127u16,
+    }
+}
+
+// (index, address) of a named section.
+priv fn section_pos(e: bh_elf.Elf, name: str) -> Option<(u64, u64)> {
+    match e.section_by_name(name) {
+        .Some(s) => .Some((s.index, s.addr)),
+        .None => .None,
+    }
+}
+
+// The unwind table of one ELF module: .eh_frame, and .eh_frame_hdr when there is one.
+priv fn table_of(e: bh_elf.Elf) -> Option<bh_unwind.UnwindTable> {
+    let eh = match section_pos(e, ".eh_frame") {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let eh_data = match try e.section_data(eh.0) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+    let hdr = section_pos(e, ".eh_frame_hdr")
+    let hdr_data: Vec<u8> = match hdr {
+        .Some(p) => match try e.section_data(p.0) {
+            .Ok(d) => d,
+            .Err(_) => Vec.new(),
+        },
+        .None => Vec.new(),
+    }
+    let hdr_addr = match hdr {
+        .Some(p) => p.1,
+        .None => 0u64,
+    }
+    let text_addr = match section_pos(e, ".text") {
+        .Some(p) => p.1,
+        .None => 0u64,
+    }
+    .Some(bh_unwind.UnwindTable.from_sections(eh_data, eh.1, hdr_data, hdr_addr, text_addr))
+}
+
+// The unwind table of one ELF module, and the skew (p_vaddr - p_offset) of the PT_LOAD the mapping at pgoff comes
+// from. A mapping's load bias is then mmap start - pgoff - skew: link address = pc - bias.
+pub struct Loaded {
+    table: bh_unwind.UnwindTable
+    skew: u64
+}
+
+// p_vaddr - p_offset of the PT_LOAD segment whose page is at file offset pgoff (0 when none is).
+@overflow(wrap)
+priv fn skew_of(segs: Vec<bh_elf.Segment>, pgoff: u64) -> u64 {
+    for i in 0u64..segs.len() {
+        if segs[i].kind == bh_elf.PT_LOAD && (segs[i].offset - (segs[i].offset % 4096u64)) == pgoff {
+            return segs[i].vaddr - segs[i].offset
+        }
+    }
+    0u64
+}
+
+// The load bias of a file mapping (see Loaded).
+@overflow(wrap)
+priv fn bias_of(addr: u64, pgoff: u64, skew: u64) -> u64 {
+    addr - pgoff - skew
+}
+
+priv fn load_module(path: str, pgoff: u64) -> Option<Loaded> needs { std.sys.Fs } {
+    let opened: Option<bh_elf.Elf> = try bh_elf.Elf.open(path)
+    match opened {
+        .Some(e) => {
+            let skew = skew_of(bh_elf.Elf.segments(e), pgoff)
+            match table_of(e) {
+                .Some(t) => .Some(Loaded { table: t, skew: skew }),
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+// PERF_RECORD_MMAP2: pid, tid, addr, len, pgoff, maj, min, ino, ino_gen, prot, flags, then the file name.
+// Each executable file mapping becomes a module: its bias is addr - pgoff (link address = pc - bias).
+priv fn on_mmap(body: [u8], mut st: State) needs { std.sys.Fs, std.sys.Stdio } {
+    let rd = std.bytes.Reader.new(body)
+    let _pid = rd.u32_le() ?? 0u32
+    let _tid = rd.u32_le() ?? 0u32
+    let addr = rd.u64_le() ?? 0u64
+    let len = rd.u64_le() ?? 0u64
+    let pgoff = rd.u64_le() ?? 0u64
+    let _skip = rd.skip(24u64)
+    let prot = rd.u32_le() ?? 0u32
+    let _flags = rd.u32_le() ?? 0u32
+    let rest = rd.remaining()
+    let names = rd.take(rest) ?? body[body.len()..body.len()]
+    let stop = names.find_byte(0u64, names.len(), 0u8)
+    let name = std.text.from_utf8_lossy(names[0u64..stop])
+    st.tally.mmaps = st.tally.mmaps + 1u64
+    if (prot.to_u64() & PROT_EXEC) == 0u64 || name.len() == 0u64 || names[0u64] != 0x2fu8 {
+        return
+    }
+    st.tally.exec_modules = st.tally.exec_modules + 1u64
+    match load_module(name, pgoff) {
+        .Some(m) => {
+            let bias = bias_of(addr, pgoff, m.skew)
+            bh_unwind.Unwinder.add_map(mut st.unw, bh_unwind.Mapping { start: addr, end: addr + len, bias: bias, table: m.table })
+            st.paths.push(name)
+        },
+        .None => {
+            st.tally.tables_failed = st.tally.tables_failed + 1u64
+        },
+    }
+}
+
+// The module a pc is in, and its link-time address. A pc in no module is reported as "?".
+priv fn locate(maps: [bh_unwind.Mapping], paths: [str], pc: u64) -> (str, u64) {
+    for i in 0u64..maps.len() {
+        let m = maps[i]
+        if pc >= m.start && pc < m.end && pc >= m.bias {
+            return (paths[i].clone(), pc - m.bias)
+        }
+    }
+    ("?", pc)
+}
+
+// PERF_RECORD_SAMPLE with IP, TID, TIME, CALLCHAIN, REGS_USER and STACK_USER: unwinds from the registers and
+// the stack, and compares the CFI unwind and a frame-pointer-only walk with the callchain.
+priv fn on_sample(body: [u8], mut st: State) needs { std.sys.Stdio, bh_sys.Sys } {
+    let rd = std.bytes.Reader.new(body)
+    let ip = rd.u64_le() ?? 0u64
+    let _pid = rd.u32_le() ?? 0u32
+    let _tid = rd.u32_le() ?? 0u32
+    let _t = rd.u64_le() ?? 0u64
+    let nr = rd.u64_le() ?? 0u64
+    let cc: Vec<u64> = Vec.new()
+    for i in 0u64..nr {
+        let v = rd.u64_le() ?? 0u64
+        if v < CTX_MIN {
+            cc.push(v)
+        }
+    }
+    let abi = rd.u64_le() ?? 0u64
+    let vals: Vec<u64> = Vec.new()
+    if abi != 0u64 {
+        for i in 0u64..8u64 {
+            vals.push(rd.u64_le() ?? 0u64)
+        }
+    }
+    let size = rd.u64_le() ?? 0u64
+    st.tally.samples = st.tally.samples + 1u64
+    if abi == 0u64 || vals.len() < 8u64 {
+        st.tally.no_regs = st.tally.no_regs + 1u64
+        return
+    }
+    let rawb = std.bytes.Bytes.new()
+    match rd.take(size) {
+        .Some(v) => rawb.push_bytes(v),
+        .None => {},
+    }
+    let dyn_len = if size != 0u64 { rd.u64_le() ?? 0u64 } else { 0u64 }
+    let have = if dyn_len < rawb.len() { dyn_len } else { rawb.len() }
+    if dyn_len < size {
+        st.tally.stack_truncated = st.tally.stack_truncated + 1u64
+    }
+    let stack = rawb.view_of()[0u64..have]
+    let regs = bh_unwind.UserRegs {
+        rip: ip,
+        rsp: vals[2u64],
+        rbp: vals[1u64],
+        rbx: vals[0u64],
+        r12: vals[4u64],
+        r13: vals[5u64],
+        r14: vals[6u64],
+        r15: vals[7u64],
+        known: KNOWN_REGS,
+    }
+    let t0 = bh_sys.mono_ns()
+    let frames = bh_unwind.Unwinder.frames(mut st.unw, regs, stack, regs.rsp)
+    st.tally.unwind_ns = st.tally.unwind_ns + (bh_sys.mono_ns() - t0)
+    let fp = bh_unwind.Unwinder.frames(mut st.fp, regs, stack, regs.rsp)
+    st.tally.stack_bytes = st.tally.stack_bytes + have
+    st.tally.callchain_frames = st.tally.callchain_frames + cc.len()
+    st.tally.unwound_frames = st.tally.unwound_frames + frames.len()
+    let all = true
+    let fp_all = true
+    for i in 0u64..cc.len() {
+        if i < frames.len() && frames[i].pc == cc[i] {
+            st.tally.exact_frames = st.tally.exact_frames + 1u64
+        } else {
+            all = false
+        }
+        if i < fp.len() && fp[i].pc == cc[i] {
+            st.tally.fp_exact_frames = st.tally.fp_exact_frames + 1u64
+        } else {
+            fp_all = false
+        }
+    }
+    if all {
+        st.tally.full_samples = st.tally.full_samples + 1u64
+    }
+    if fp_all {
+        st.tally.fp_full_samples = st.tally.fp_full_samples + 1u64
+    }
+    if frames.len() > cc.len() {
+        st.tally.deeper = st.tally.deeper + 1u64
+    }
+    for i in 0u64..frames.len() {
+        let f = frames[i]
+        if f.how == .Cfi {
+            st.tally.by_cfi = st.tally.by_cfi + 1u64
+        } else if f.how == .Fp {
+            st.tally.by_fp = st.tally.by_fp + 1u64
+        }
+    }
+    if st.kept.len() < KEEP {
+        let b = std.bytes.Bytes.new()
+        b.push_bytes(stack)
+        st.kept.push(Kept { regs: regs, stack: b.into_vec() })
+    }
+    if st.tally.samples <= SHOW_SAMPLES {
+        let n = st.tally.samples - 1u64
+        for i in 0u64..frames.len() {
+            let f = frames[i]
+            let (path, link) = locate(st.unw.maps, st.paths, f.pc)
+            std.sys.Stdio.eprintln("sample ${n} ${frames.len()} ${i} ${path} ${link} ${f.how}")
+        }
+    }
+}
+
+// One record kept for applying after the run: the module records first, then the samples, so every sample is
+// unwound with the complete module list (the rings of different CPUs drain in no fixed order).
+pub struct Pending {
+    rtype: u64
+    body: Vec<u8>
+}
+
+// The records in buf[0..n): each is a perf header (type u32, misc u16, size u16) and a body. Module and sample
+// records are copied into pending; lost records are counted.
+priv fn collect(buf: [u8], n: u64, mut pending: Vec<Pending>, mut st: State) {
+    let at: u64 = 0u64
+    while at + 8u64 <= n {
+        let h = std.bytes.Reader.new(buf[at..at + 8u64])
+        let rtype = (h.u32_le() ?? 0u32).to_u64()
+        let _misc = h.u16_le() ?? 0u16
+        let size = (h.u16_le() ?? 0u16).to_u64()
+        if size < 8u64 || at + size > n {
+            return
+        }
+        if rtype == REC_SAMPLE || rtype == REC_MMAP2 {
+            let b = std.bytes.Bytes.new()
+            b.push_bytes(buf[at + 8u64..at + size])
+            pending.push(Pending { rtype: rtype, body: b.into_vec() })
+        } else if rtype == REC_LOST {
+            st.tally.lost = st.tally.lost + 1u64
+        }
+        at = at + size
+    }
+}
+
+// Applies the kept records: every module first, then every sample, then the report.
+priv fn apply(mut st: State, move pending: Vec<Pending>) needs { std.sys.Fs, std.sys.Stdio, bh_sys.Sys } {
+    for p in pending {
+        if p.rtype == REC_MMAP2 {
+            on_mmap(p.body.view_of(), mut st)
+        }
+    }
+    for p in pending {
+        if p.rtype == REC_SAMPLE {
+            on_sample(p.body.view_of(), mut st)
+        }
+    }
+    report(mut st)
+}
+
+
+// Copies the ring's complete records into buf; returns the byte count.
+priv fn drain(base: i64, mut buf: std.bytes.Bytes) -> u64 needs { bh_sys.Sys } {
+    let cap = buf.len()
+    let r = bh_sys.Sys.perf_ring_drain(base.to_u64(), mut buf)
+    if r < 0i64 {
+        0u64
+    } else {
+        r.to_u64()
+    }
+}
+
+// True once the child has exited (or waiting for it failed: then there is nothing left to wait for).
+priv fn child_done(pid: i32) -> bool needs { bh_sys.Sys } {
+    match try bh_sys.wait_child(pid, true) {
+        .Ok(o) => match o {
+            .Some(_) => true,
+            .None => false,
+        },
+        .Err(_) => true,
+    }
+}
+
+// One sampling ring per CPU, each an event on the child (perf refuses to map a per-task ring with cpu -1 and
+// inherit set). CPUs that refuse the event are skipped. Returns the mapped ring bases.
+priv fn open_rings(pid: i32, bytes: std.bytes.Bytes) -> Vec<i64> needs { bh_sys.Sys, std.sys.Stdio } {
+    let rings: Vec<i64> = Vec.new()
+    let ncpu = bh_sys.Sys.ncpus().to_u64()
+    let page = bh_sys.Sys.page_size()
+    let map_len = (1i64 + RING_PAGES) * page
+    for cpu in 0u64..ncpu {
+        let fd = bh_sys.Sys.perf_event_open(bytes.view_of(), pid, cpu.to_i32(), -1i32, bh_perf.PERF_FLAG_FD_CLOEXEC)
+        if fd >= 0i64 {
+            let base = bh_sys.Sys.mmap(fd.to_i32(), map_len.to_u64(), bh_sys.PROT_READ + bh_sys.PROT_WRITE, bh_sys.MAP_SHARED, 0u64)
+            if base >= 0i64 {
+                rings.push(base)
+            } else {
+                std.sys.Stdio.eprintln("cpu ${cpu}: ring mmap refused, errno ${0i64 - base}")
+            }
+        }
+    }
+    rings
+}
+
+priv fn run(argv: Vec<str>) -> u8 needs { bh_sys.Sys, std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    if argv.len() < 2u64 || argv[0u64] != "--" {
+        std.sys.Stdio.eprintln("usage: bh_unwind_tool -- PROGRAM [ARGS...]")
+        return 2u8
+    }
+    let prog = argv.slice(1u64, argv.len())
+    let c = match try bh_sys.spawn_held(prog[0u64].clone(), prog.clone(), bh_sys.inherited_env()) {
+        .Ok(c) => c,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("spawn failed: ${e}")
+            return 1u8
+        },
+    }
+    let pid = c.pid
+    let bytes = bh_perf.Attr.encode(sample_attr(SAMPLE_HZ))
+    let rings = open_rings(pid, bytes)
+    if rings.len() == 0u64 {
+        bh_sys.HeldChild.abandon(move c)
+        std.sys.Stdio.eprintln("no CPU accepted a sampling ring (perf_event_paranoid, or no CPU is online)")
+        return 1u8
+    }
+    let _gate = bh_sys.HeldChild.release(move c) ?? 0i32
+    let st = State {
+        unw: bh_unwind.Unwinder.new(Vec.new()),
+        fp: bh_unwind.Unwinder.new(Vec.new()),
+        paths: Vec.new(),
+        tally: empty_tally(),
+        kept: Vec.new(),
+    }
+    let pending: Vec<Pending> = Vec.new()
+    let buf = std.bytes.Bytes.zeroed(DRAIN_CAP)
+    let done = false
+    while !done {
+        for base in rings {
+            let n = drain(base, mut buf)
+            collect(buf.view_of(), n, mut pending, mut st)
+        }
+        if child_done(pid) {
+            for base in rings {
+                let n = drain(base, mut buf)
+                collect(buf.view_of(), n, mut pending, mut st)
+            }
+            done = true
+        } else {
+            bh_perf.sleep_ms(2i32)
+        }
+    }
+    apply(mut st, move pending)
+    0u8
+}
+priv fn report(mut st: State) needs { bh_sys.Sys, std.sys.Stdio } {
+    let t = st.tally
+    let pct = if t.callchain_frames == 0u64 { 0.0f64 } else { t.exact_frames.to_f64() * 100.0f64 / t.callchain_frames.to_f64() }
+    let fp_pct = if t.callchain_frames == 0u64 { 0.0f64 } else { t.fp_exact_frames.to_f64() * 100.0f64 / t.callchain_frames.to_f64() }
+    std.sys.Stdio.eprintln("report {\"samples\":${t.samples},\"no_regs\":${t.no_regs},\"callchain_frames\":${t.callchain_frames},\"exact_frames\":${t.exact_frames},\"exact_pct\":${pct},\"full_samples\":${t.full_samples},\"fp_only_exact_frames\":${t.fp_exact_frames},\"fp_only_exact_pct\":${fp_pct},\"fp_only_full_samples\":${t.fp_full_samples},\"unwound_frames\":${t.unwound_frames},\"frames_by_cfi\":${t.by_cfi},\"frames_by_fp\":${t.by_fp},\"deeper_than_callchain\":${t.deeper},\"stack_bytes_total\":${t.stack_bytes},\"stack_truncated\":${t.stack_truncated},\"mmap_records\":${t.mmaps},\"exec_modules\":${t.exec_modules},\"tables_failed\":${t.tables_failed},\"lost_records\":${t.lost},\"cfi_unwind_us_cold\":${t.unwind_ns / 1000u64},\"kept\":${st.kept.len()}}")
+    let kept = st.kept.len()
+    if kept == 0u64 {
+        return
+    }
+    let rounds = REPLAY_TOTAL / kept
+    let t0 = bh_sys.mono_ns()
+    let total: u64 = 0u64
+    for r in 0u64..rounds {
+        for k in st.kept {
+            let fs = bh_unwind.Unwinder.unwind(mut st.unw, k.regs, k.stack.view_of(), k.regs.rsp)
+            total = total + fs.len()
+        }
+    }
+    let ns = bh_sys.mono_ns() - t0
+    let unwinds = rounds * kept
+    let per = (ns.to_f64() / 1000.0f64) / unwinds.to_f64()
+    std.sys.Stdio.eprintln("replay {\"unwinds\":${unwinds},\"frames\":${total},\"ms\":${ns / 1000000u64},\"us_per_unwind\":${per}}")
+}

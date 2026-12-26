@@ -4,6 +4,6 @@ Package {
     caps: []
     test_caps: [.Scheduler, .Process, .Env, .Stdio]
     ffi: Ffi {
-        symbols: ["syscall", "ioctl", "close", "read", "write", "mmap", "munmap", "memcpy", "strlen", "getenv", "realpath", "stat", "access", "poll", "clock_gettime", "kill", "getpid", "sysconf", "pipe2", "fork", "wait4", "sigaction", "sigprocmask", "execve", "_exit"]
+        symbols: ["syscall", "ioctl", "close", "read", "write", "mmap", "munmap", "memcpy", "strlen", "getenv", "realpath", "stat", "access", "poll", "clock_gettime", "kill", "getpid", "sysconf", "pipe2", "fork", "wait4", "sigaction", "sigprocmask", "signalfd", "execve", "_exit"]
     }
 }

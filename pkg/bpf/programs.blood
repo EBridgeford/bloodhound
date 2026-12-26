@@ -1,0 +1,573 @@
+namespace bh_bpf
+
+// The probe programs, assembled in memory at open (bh_bpfasm): no ELF objects, no relocations. Map fds
+// are immediates, and so are the BTF offsets and the event flags, so the hot path reads no config map.
+// Every program's layout of its maps is in README.md. Written for x86_64 (pt_regs offsets below).
+
+pub const SPAN_BYTES: u64 = 80u64
+pub const INFLIGHT_BYTES: u64 = 72u64
+pub const RING_BYTES: u64 = 1048576u64
+pub const STACK_USER: i64 = 256i64
+pub const NR_LIMIT: i64 = 512i64
+pub const DROP_KEY_NONE: i64 = 0i64
+
+// The map fds a program names. A map the session did not create is 0 and is not referenced.
+pub struct Fds {
+    targets: u64
+    inflight: u64
+    stats: u64
+    stacks: u64
+    events: u64
+    drops: u64
+    offcpu_start: u64
+    offcpu: u64
+    uentry: u64
+    ustats: u64
+    negcache: u64
+}
+
+// The syscall numbers whose return value is a byte count (bh_model.syscall_counts_bytes), as a bit set
+// for numbers below 64; the rest are listed in counts_high.
+priv fn bit_mask(bits: [u64; 11]) -> u64 {
+    let m: u64 = 0u64
+    let k: u64 = 0u64
+    while k < 11u64 {
+        m = m | (1u64 << bits[k])
+        k = k + 1u64
+    }
+    m
+}
+
+// The assembled program's bytes, or the assembler's refusal as an object error.
+priv fn finish(a: bh_bpfasm.Asm) -> Vec<u8> fails { BpfError } {
+    match try bh_bpfasm.Asm.encode(a) {
+        .Ok(v) => v,
+        .Err(e) => fail BpfError.Object { what: bh_bpfasm.AsmError.message(e) },
+    }
+}
+
+// One floor(log2) step of the histogram bucket: if v >= 2^k, v >>= k and b += k. t is scratch.
+priv fn hist_step(mut a: bh_bpfasm.Asm, v: bh_bpfasm.Reg, b: bh_bpfasm.Reg, t: bh_bpfasm.Reg, k: i64) {
+    let skip = a.label()
+    a.mov64_reg(t, v)
+    a.rsh64_imm(t, k)
+    a.jmp_imm(.Jeq, t, 0i64, skip)
+    a.mov64_reg(v, t)
+    a.add64_imm(b, k)
+    a.bind(skip)
+}
+
+// Adds one to the histogram bucket of v (floor(log2 v), 0 for 0 and 1, as bh_model.hist_bucket) in the
+// map value at base: the counter at base + off + 8 * bucket. v is clobbered. The bucket is masked to
+// 0..63 so the verifier bounds the access; the value holds at least off + 512 bytes.
+priv fn hist_add(mut a: bh_bpfasm.Asm, base: bh_bpfasm.Reg, v: bh_bpfasm.Reg, b: bh_bpfasm.Reg, t: bh_bpfasm.Reg, off: i64) {
+    a.mov64_imm(b, 0i64)
+    hist_step(mut a, v, b, t, 32i64)
+    hist_step(mut a, v, b, t, 16i64)
+    hist_step(mut a, v, b, t, 8i64)
+    hist_step(mut a, v, b, t, 4i64)
+    hist_step(mut a, v, b, t, 2i64)
+    hist_step(mut a, v, b, t, 1i64)
+    a.and64_imm(b, 63i64)
+    a.lsh64_imm(b, 3i64)
+    a.add64_reg(b, base)
+    a.ldx(.DW, t, b, off)
+    a.add64_imm(t, 1i64)
+    a.stx(.DW, b, off, t)
+}
+
+// Scratch slots shared by the programs, reserved on the frame by the caller.
+priv fn pid_tgid_into(mut a: bh_bpfasm.Asm, dst: bh_bpfasm.Reg) {
+    a.call_helper("get_current_pid_tgid")
+    a.mov64_reg(dst, bh_bpfasm.r0())
+}
+
+// raw_tracepoint/sys_enter (args[0] = pt_regs, args[1] = syscall number). A target's syscall gets an
+// in-flight record: the number, the start time, the stack id (when asked) and, in events mode, the first
+// four arguments, read from pt_regs in one 64-byte read. The record is found first by tid: a record that
+// carries this tgid is the target's, so the targets lookup is skipped. A record is updated in place when the
+// thread already has one, so the hot path does lookups only (no hash insert or delete).
+pub fn sys_enter_prog(f: Fds, o: TaskOffsets, stacks: bool, events: bool) -> Vec<u8> fails { BpfError } {
+    let a = bh_bpfasm.Asm.new()
+    let s_key = a.slot(8u64)
+    let s_tid = a.slot(8u64)
+    let s_nr = a.slot(8u64)
+    let s_start = a.slot(8u64)
+    let s_stack = a.slot(8u64)
+    let s_one = a.slot(8u64)
+    let s_par = a.slot(8u64)
+    let s_ptgid = a.slot(8u64)
+    let s_zero = a.slot(INFLIGHT_BYTES)
+    let s_args = a.slot(64u64)
+    let done = a.label()
+    let slow = a.label()
+    let tracked = a.label()
+    let found = a.label()
+    let have = a.label()
+    let lazy = a.label()
+    let nocache = a.label()
+    let addneg = a.label()
+
+    a.mov64_reg(bh_bpfasm.r7(), bh_bpfasm.r1())
+    pid_tgid_into(mut a, bh_bpfasm.r9())
+    a.mov64_reg(bh_bpfasm.r8(), bh_bpfasm.r9())
+    a.rsh64_imm(bh_bpfasm.r8(), 32i64)
+    a.stx(.DW, bh_bpfasm.r10(), s_key, bh_bpfasm.r8())
+    a.lsh64_imm(bh_bpfasm.r9(), 32i64)
+    a.rsh64_imm(bh_bpfasm.r9(), 32i64)
+    a.stx(.DW, bh_bpfasm.r10(), s_tid, bh_bpfasm.r9())
+    a.lookup(f.inflight, s_tid)
+    a.jmp_imm(.Jeq, bh_bpfasm.r0(), 0i64, slow)
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r0(), 64i64)
+    a.ldx(.DW, bh_bpfasm.r2(), bh_bpfasm.r10(), s_key)
+    a.jmp_reg(.Jne, bh_bpfasm.r1(), bh_bpfasm.r2(), slow)
+    a.mov64_reg(bh_bpfasm.r8(), bh_bpfasm.r0())
+    a.ja(have)
+
+    // Not known by its record: a target by its tgid, or a child that follows its real parent (current->real_parent->tgid,
+    // read at the task offsets). A tgid whose parent is not a target goes in negcache with its task pointer.
+    a.bind(slow)
+    a.lookup_or_jump(f.targets, s_key, lazy)
+    a.ja(tracked)
+
+    a.bind(lazy)
+    a.call_helper("get_current_task")
+    a.mov64_reg(bh_bpfasm.r9(), bh_bpfasm.r0())
+    a.lookup(f.negcache, s_key)
+    a.jmp_imm(.Jeq, bh_bpfasm.r0(), 0i64, nocache)
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r0(), 0i64)
+    a.jmp_reg(.Jne, bh_bpfasm.r1(), bh_bpfasm.r9(), nocache)
+    a.ja(done)
+
+    a.bind(nocache)
+    a.st_imm(.DW, bh_bpfasm.r10(), s_par, 0i64)
+    a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r10())
+    a.add64_imm(bh_bpfasm.r1(), s_par)
+    a.mov64_imm(bh_bpfasm.r2(), 8i64)
+    a.mov64_reg(bh_bpfasm.r3(), bh_bpfasm.r9())
+    a.add64_imm(bh_bpfasm.r3(), o.real_parent.to_i64())
+    a.call_helper("probe_read_kernel")
+    a.st_imm(.DW, bh_bpfasm.r10(), s_ptgid, 0i64)
+    a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r10())
+    a.add64_imm(bh_bpfasm.r1(), s_ptgid)
+    a.mov64_imm(bh_bpfasm.r2(), 4i64)
+    a.ldx(.DW, bh_bpfasm.r3(), bh_bpfasm.r10(), s_par)
+    a.add64_imm(bh_bpfasm.r3(), o.tgid.to_i64())
+    a.call_helper("probe_read_kernel")
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_ptgid)
+    a.jmp_imm(.Jeq, bh_bpfasm.r1(), 0i64, addneg)
+    a.lookup(f.targets, s_ptgid)
+    a.jmp_imm(.Jeq, bh_bpfasm.r0(), 0i64, addneg)
+    a.st_imm(.DW, bh_bpfasm.r10(), s_one, 1i64)
+    a.update(f.targets, s_key, s_one, 0i64)
+    a.ja(tracked)
+
+    a.bind(addneg)
+    a.stx(.DW, bh_bpfasm.r10(), s_one, bh_bpfasm.r9())
+    a.update(f.negcache, s_key, s_one, 0i64)
+    a.ja(done)
+
+    // A target with no record yet: insert a zeroed one (the first syscall of this thread), then find it.
+    a.bind(tracked)
+    a.lookup(f.inflight, s_tid)
+    a.jmp_imm(.Jne, bh_bpfasm.r0(), 0i64, found)
+    a.zero_slot(s_zero, INFLIGHT_BYTES)
+    a.update(f.inflight, s_tid, s_zero, 0i64)
+    a.lookup(f.inflight, s_tid)
+    a.jmp_imm(.Jeq, bh_bpfasm.r0(), 0i64, done)
+    a.bind(found)
+    a.mov64_reg(bh_bpfasm.r8(), bh_bpfasm.r0())
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_key)
+    a.stx(.DW, bh_bpfasm.r8(), 64i64, bh_bpfasm.r1())
+
+    a.bind(have)
+    a.call_helper("ktime_get_ns")
+    a.stx(.DW, bh_bpfasm.r10(), s_start, bh_bpfasm.r0())
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r7(), 8i64)
+    a.stx(.DW, bh_bpfasm.r10(), s_nr, bh_bpfasm.r1())
+    if stacks {
+        a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r7())
+        a.ld_map_fd(bh_bpfasm.r2(), f.stacks)
+        a.mov64_imm(bh_bpfasm.r3(), STACK_USER)
+        a.call_helper("get_stackid")
+        a.stx(.DW, bh_bpfasm.r10(), s_stack, bh_bpfasm.r0())
+    } else {
+        a.st_imm(.DW, bh_bpfasm.r10(), s_stack, 0i64)
+    }
+    if events {
+        a.ldx(.DW, bh_bpfasm.r3(), bh_bpfasm.r7(), 0i64)
+        a.add64_imm(bh_bpfasm.r3(), 56i64)
+        a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r10())
+        a.add64_imm(bh_bpfasm.r1(), s_args)
+        a.mov64_imm(bh_bpfasm.r2(), 64i64)
+        a.call_helper("probe_read_kernel")
+    }
+    a.st_imm(.DW, bh_bpfasm.r8(), 0i64, 1i64)
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_nr)
+    a.stx(.DW, bh_bpfasm.r8(), 8i64, bh_bpfasm.r1())
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_start)
+    a.stx(.DW, bh_bpfasm.r8(), 16i64, bh_bpfasm.r1())
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_stack)
+    a.stx(.DW, bh_bpfasm.r8(), 24i64, bh_bpfasm.r1())
+    if events {
+        // pt_regs at +56 holds r10 (arg 3), r9 .. rdi (arg 0 at +112): the scratch is that 64-byte window.
+        a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_args + 56i64)
+        a.stx(.DW, bh_bpfasm.r8(), 32i64, bh_bpfasm.r1())
+        a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_args + 48i64)
+        a.stx(.DW, bh_bpfasm.r8(), 40i64, bh_bpfasm.r1())
+        a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_args + 40i64)
+        a.stx(.DW, bh_bpfasm.r8(), 48i64, bh_bpfasm.r1())
+        a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_args)
+        a.stx(.DW, bh_bpfasm.r8(), 56i64, bh_bpfasm.r1())
+    }
+
+    a.bind(done)
+    a.mov64_imm(bh_bpfasm.r0(), 0i64)
+    a.exit()
+    finish(a)?
+}
+// raw_tracepoint/sys_exit (args[1] = return value). A record that is in flight for this thread (state 1)
+// is finished: the record is set to done in place, the per-CPU statistics are updated for its number, and
+// in events mode one ringbuf record is reserved and filled (its layout is in README.md). A reserve that
+// fails counts in the per-CPU drops array. Only targets have records, so no targets lookup is needed here.
+pub fn sys_exit_prog(f: Fds, events: bool) -> Vec<u8> fails { BpfError } {
+    let a = bh_bpfasm.Asm.new()
+    let s_key = a.slot(8u64)
+    let s_tg = a.slot(8u64)
+    let s_k4 = a.slot(8u64)
+    let s_k0 = a.slot(8u64)
+    let s_dur = a.slot(8u64)
+    let s_ret = a.slot(8u64)
+    let done = a.label()
+    let noerr = a.label()
+    let nomax = a.label()
+    let setmin = a.label()
+    let nomin = a.label()
+    let nobytes = a.label()
+    let big = a.label()
+    let addb = a.label()
+    let dropped = a.label()
+
+    a.mov64_reg(bh_bpfasm.r7(), bh_bpfasm.r1())
+    pid_tgid_into(mut a, bh_bpfasm.r9())
+    a.stx(.DW, bh_bpfasm.r10(), s_tg, bh_bpfasm.r9())
+    a.lsh64_imm(bh_bpfasm.r9(), 32i64)
+    a.rsh64_imm(bh_bpfasm.r9(), 32i64)
+    a.stx(.DW, bh_bpfasm.r10(), s_key, bh_bpfasm.r9())
+    a.lookup(f.inflight, s_key)
+    a.jmp_imm(.Jeq, bh_bpfasm.r0(), 0i64, done)
+    a.mov64_reg(bh_bpfasm.r8(), bh_bpfasm.r0())
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r8(), 0i64)
+    a.jmp_imm(.Jeq, bh_bpfasm.r1(), 0i64, done)
+    a.st_imm(.DW, bh_bpfasm.r8(), 0i64, 0i64)
+    a.ldx(.DW, bh_bpfasm.r9(), bh_bpfasm.r8(), 8i64)
+    a.jmp_imm(.Jge, bh_bpfasm.r9(), NR_LIMIT, done)
+    a.st_imm(.DW, bh_bpfasm.r10(), s_k4, 0i64)
+    a.stx(.W, bh_bpfasm.r10(), s_k4, bh_bpfasm.r9())
+    a.lookup(f.stats, s_k4)
+    a.jmp_imm(.Jeq, bh_bpfasm.r0(), 0i64, done)
+    a.mov64_reg(bh_bpfasm.r6(), bh_bpfasm.r0())
+
+    a.call_helper("ktime_get_ns")
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r8(), 16i64)
+    a.sub64_reg(bh_bpfasm.r0(), bh_bpfasm.r1())
+    a.stx(.DW, bh_bpfasm.r10(), s_dur, bh_bpfasm.r0())
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r7(), 8i64)
+    a.stx(.DW, bh_bpfasm.r10(), s_ret, bh_bpfasm.r1())
+
+    // Stats: calls, errors (a negative return above -4096 is an errno), total, max, min, bytes, histogram.
+    a.ldx(.DW, bh_bpfasm.r2(), bh_bpfasm.r6(), 0i64)
+    a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r2())
+    a.add64_imm(bh_bpfasm.r1(), 1i64)
+    a.stx(.DW, bh_bpfasm.r6(), 0i64, bh_bpfasm.r1())
+    a.ldx(.DW, bh_bpfasm.r3(), bh_bpfasm.r10(), s_ret)
+    a.jmp_imm(.Jsge, bh_bpfasm.r3(), 0i64, noerr)
+    a.jmp_imm(.Jsle, bh_bpfasm.r3(), -4096i64, noerr)
+    a.ldx(.DW, bh_bpfasm.r4(), bh_bpfasm.r6(), 8i64)
+    a.add64_imm(bh_bpfasm.r4(), 1i64)
+    a.stx(.DW, bh_bpfasm.r6(), 8i64, bh_bpfasm.r4())
+    a.bind(noerr)
+    a.ldx(.DW, bh_bpfasm.r3(), bh_bpfasm.r10(), s_dur)
+    a.ldx(.DW, bh_bpfasm.r4(), bh_bpfasm.r6(), 16i64)
+    a.add64_reg(bh_bpfasm.r4(), bh_bpfasm.r3())
+    a.stx(.DW, bh_bpfasm.r6(), 16i64, bh_bpfasm.r4())
+    a.ldx(.DW, bh_bpfasm.r4(), bh_bpfasm.r6(), 24i64)
+    a.jmp_reg(.Jle, bh_bpfasm.r3(), bh_bpfasm.r4(), nomax)
+    a.stx(.DW, bh_bpfasm.r6(), 24i64, bh_bpfasm.r3())
+    a.bind(nomax)
+    a.jmp_imm(.Jeq, bh_bpfasm.r2(), 0i64, setmin)
+    a.ldx(.DW, bh_bpfasm.r4(), bh_bpfasm.r6(), 32i64)
+    a.jmp_reg(.Jge, bh_bpfasm.r3(), bh_bpfasm.r4(), nomin)
+    a.bind(setmin)
+    a.stx(.DW, bh_bpfasm.r6(), 32i64, bh_bpfasm.r3())
+    a.bind(nomin)
+
+    a.ldx(.DW, bh_bpfasm.r4(), bh_bpfasm.r10(), s_ret)
+    a.jmp_imm(.Jsle, bh_bpfasm.r4(), 0i64, nobytes)
+    a.jmp_imm(.Jge, bh_bpfasm.r9(), 64i64, big)
+    a.ld_imm64(bh_bpfasm.r5(), bit_mask([0u64, 1u64, 17u64, 18u64, 19u64, 20u64, 40u64, 44u64, 45u64, 46u64, 47u64]))
+    a.alu64_reg(.Rsh, bh_bpfasm.r5(), bh_bpfasm.r9())
+    a.and64_imm(bh_bpfasm.r5(), 1i64)
+    a.jmp_imm(.Jeq, bh_bpfasm.r5(), 0i64, nobytes)
+    a.ja(addb)
+    a.bind(big)
+    a.jmp_imm(.Jeq, bh_bpfasm.r9(), 217i64, addb)
+    a.jmp_imm(.Jeq, bh_bpfasm.r9(), 275i64, addb)
+    a.jmp_imm(.Jeq, bh_bpfasm.r9(), 295i64, addb)
+    a.jmp_imm(.Jeq, bh_bpfasm.r9(), 296i64, addb)
+    a.jmp_imm(.Jeq, bh_bpfasm.r9(), 326i64, addb)
+    a.jmp_imm(.Jeq, bh_bpfasm.r9(), 327i64, addb)
+    a.jmp_imm(.Jeq, bh_bpfasm.r9(), 328i64, addb)
+    a.ja(nobytes)
+    a.bind(addb)
+    a.ldx(.DW, bh_bpfasm.r4(), bh_bpfasm.r10(), s_ret)
+    a.ldx(.DW, bh_bpfasm.r5(), bh_bpfasm.r6(), 40i64)
+    a.add64_reg(bh_bpfasm.r5(), bh_bpfasm.r4())
+    a.stx(.DW, bh_bpfasm.r6(), 40i64, bh_bpfasm.r5())
+    a.bind(nobytes)
+    a.ldx(.DW, bh_bpfasm.r2(), bh_bpfasm.r10(), s_dur)
+    hist_add(mut a, bh_bpfasm.r6(), bh_bpfasm.r2(), bh_bpfasm.r3(), bh_bpfasm.r4(), 48i64)
+
+    if events {
+        a.ld_map_fd(bh_bpfasm.r1(), f.events)
+        a.mov64_imm(bh_bpfasm.r2(), SPAN_BYTES.to_i64())
+        a.mov64_imm(bh_bpfasm.r3(), 0i64)
+        a.call_helper("ringbuf_reserve")
+        a.jmp_imm(.Jeq, bh_bpfasm.r0(), 0i64, dropped)
+        a.mov64_reg(bh_bpfasm.r6(), bh_bpfasm.r0())
+        a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_key)
+        a.stx(.W, bh_bpfasm.r6(), 0i64, bh_bpfasm.r1())
+        a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_tg)
+        a.rsh64_imm(bh_bpfasm.r1(), 32i64)
+        a.stx(.W, bh_bpfasm.r6(), 4i64, bh_bpfasm.r1())
+        a.stx(.W, bh_bpfasm.r6(), 8i64, bh_bpfasm.r9())
+        a.call_helper("get_smp_processor_id")
+        a.stx(.W, bh_bpfasm.r6(), 12i64, bh_bpfasm.r0())
+        a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r8(), 16i64)
+        a.stx(.DW, bh_bpfasm.r6(), 16i64, bh_bpfasm.r1())
+        a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_dur)
+        a.stx(.DW, bh_bpfasm.r6(), 24i64, bh_bpfasm.r1())
+        a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_ret)
+        a.stx(.DW, bh_bpfasm.r6(), 32i64, bh_bpfasm.r1())
+        a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r8(), 32i64)
+        a.stx(.DW, bh_bpfasm.r6(), 40i64, bh_bpfasm.r1())
+        a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r8(), 40i64)
+        a.stx(.DW, bh_bpfasm.r6(), 48i64, bh_bpfasm.r1())
+        a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r8(), 48i64)
+        a.stx(.DW, bh_bpfasm.r6(), 56i64, bh_bpfasm.r1())
+        a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r8(), 56i64)
+        a.stx(.DW, bh_bpfasm.r6(), 64i64, bh_bpfasm.r1())
+        a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r8(), 24i64)
+        a.stx(.DW, bh_bpfasm.r6(), 72i64, bh_bpfasm.r1())
+        a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r6())
+        a.mov64_imm(bh_bpfasm.r2(), 1i64)
+        a.call_helper("ringbuf_submit")
+        a.ja(done)
+        a.bind(dropped)
+        a.st_imm(.DW, bh_bpfasm.r10(), s_k0, DROP_KEY_NONE)
+        a.lookup(f.drops, s_k0)
+        a.jmp_imm(.Jeq, bh_bpfasm.r0(), 0i64, done)
+        a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r0(), 0i64)
+        a.add64_imm(bh_bpfasm.r1(), 1i64)
+        a.stx(.DW, bh_bpfasm.r0(), 0i64, bh_bpfasm.r1())
+    }
+
+    a.bind(done)
+    a.mov64_imm(bh_bpfasm.r0(), 0i64)
+    a.exit()
+    finish(a)?
+}
+
+// raw_tracepoint/task_newtask (args[0] = the new task; current is its parent). A child of a target becomes a
+// target at creation, before it can run (a vfork child included).
+pub fn task_newtask_prog(f: Fds, o: TaskOffsets) -> Vec<u8> fails { BpfError } {
+    let a = bh_bpfasm.Asm.new()
+    let s_key = a.slot(8u64)
+    let s_ntgid = a.slot(8u64)
+    let s_one = a.slot(8u64)
+    let done = a.label()
+
+    a.mov64_reg(bh_bpfasm.r7(), bh_bpfasm.r1())
+    pid_tgid_into(mut a, bh_bpfasm.r9())
+    a.rsh64_imm(bh_bpfasm.r9(), 32i64)
+    a.stx(.DW, bh_bpfasm.r10(), s_key, bh_bpfasm.r9())
+    a.lookup_or_jump(f.targets, s_key, done)
+    a.ldx(.DW, bh_bpfasm.r3(), bh_bpfasm.r7(), 0i64)
+    a.add64_imm(bh_bpfasm.r3(), o.tgid.to_i64())
+    a.st_imm(.DW, bh_bpfasm.r10(), s_ntgid, 0i64)
+    a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r10())
+    a.add64_imm(bh_bpfasm.r1(), s_ntgid)
+    a.mov64_imm(bh_bpfasm.r2(), 4i64)
+    a.call_helper("probe_read_kernel")
+    a.st_imm(.DW, bh_bpfasm.r10(), s_one, 1i64)
+    a.update(f.targets, s_ntgid, s_one, 0i64)
+
+    a.bind(done)
+    a.mov64_imm(bh_bpfasm.r0(), 0i64)
+    a.exit()
+    finish(a)?
+}
+
+// raw_tracepoint/sched_switch (args[1] = prev, args[2] = next). Switching a target out records the time and
+// the stack; switching a target in adds the blocked time to (tgid, tid, stack). The next task's ids are read
+// at the BTF offsets, which are immediates here. The stack is captured in prev's context.
+pub fn sched_switch_prog(f: Fds, o: TaskOffsets, stacks: bool) -> Vec<u8> fails { BpfError } {
+    let a = bh_bpfasm.Asm.new()
+    let s_now = a.slot(8u64)
+    let s_key = a.slot(8u64)
+    let s_tid = a.slot(8u64)
+    let s_stack = a.slot(8u64)
+    let s_val2 = a.slot(16u64)
+    let s_ntid = a.slot(8u64)
+    let s_ntgid = a.slot(8u64)
+    let s_start3 = a.slot(8u64)
+    let s_stk3 = a.slot(8u64)
+    let s_okey = a.slot(24u64)
+    let s_dv = a.slot(8u64)
+    let s_dur = a.slot(8u64)
+    let switch_in = a.label()
+    let done = a.label()
+    let insert = a.label()
+
+    a.mov64_reg(bh_bpfasm.r7(), bh_bpfasm.r1())
+    a.call_helper("ktime_get_ns")
+    a.stx(.DW, bh_bpfasm.r10(), s_now, bh_bpfasm.r0())
+    pid_tgid_into(mut a, bh_bpfasm.r8())
+    a.mov64_reg(bh_bpfasm.r9(), bh_bpfasm.r8())
+    a.rsh64_imm(bh_bpfasm.r9(), 32i64)
+    a.stx(.DW, bh_bpfasm.r10(), s_key, bh_bpfasm.r9())
+    a.lsh64_imm(bh_bpfasm.r8(), 32i64)
+    a.rsh64_imm(bh_bpfasm.r8(), 32i64)
+    a.stx(.DW, bh_bpfasm.r10(), s_tid, bh_bpfasm.r8())
+    a.lookup(f.targets, s_key)
+    a.jmp_imm(.Jeq, bh_bpfasm.r0(), 0i64, switch_in)
+    if stacks {
+        a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r7())
+        a.ld_map_fd(bh_bpfasm.r2(), f.stacks)
+        a.mov64_imm(bh_bpfasm.r3(), STACK_USER)
+        a.call_helper("get_stackid")
+        a.stx(.DW, bh_bpfasm.r10(), s_stack, bh_bpfasm.r0())
+    } else {
+        a.st_imm(.DW, bh_bpfasm.r10(), s_stack, 0i64)
+    }
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_now)
+    a.stx(.DW, bh_bpfasm.r10(), s_val2, bh_bpfasm.r1())
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_stack)
+    a.stx(.DW, bh_bpfasm.r10(), s_val2 + 8i64, bh_bpfasm.r1())
+    a.update(f.offcpu_start, s_tid, s_val2, 0i64)
+
+    a.bind(switch_in)
+    a.ldx(.DW, bh_bpfasm.r9(), bh_bpfasm.r7(), 16i64)
+    a.st_imm(.DW, bh_bpfasm.r10(), s_ntid, 0i64)
+    a.st_imm(.DW, bh_bpfasm.r10(), s_ntgid, 0i64)
+    a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r10())
+    a.add64_imm(bh_bpfasm.r1(), s_ntid)
+    a.mov64_imm(bh_bpfasm.r2(), 4i64)
+    a.mov64_reg(bh_bpfasm.r3(), bh_bpfasm.r9())
+    a.add64_imm(bh_bpfasm.r3(), o.pid.to_i64())
+    a.call_helper("probe_read_kernel")
+    a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r10())
+    a.add64_imm(bh_bpfasm.r1(), s_ntgid)
+    a.mov64_imm(bh_bpfasm.r2(), 4i64)
+    a.mov64_reg(bh_bpfasm.r3(), bh_bpfasm.r9())
+    a.add64_imm(bh_bpfasm.r3(), o.tgid.to_i64())
+    a.call_helper("probe_read_kernel")
+    a.lookup_or_jump(f.targets, s_ntgid, done)
+    a.lookup_or_jump(f.offcpu_start, s_ntid, done)
+    a.mov64_reg(bh_bpfasm.r8(), bh_bpfasm.r0())
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r8(), 0i64)
+    a.stx(.DW, bh_bpfasm.r10(), s_start3, bh_bpfasm.r1())
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r8(), 8i64)
+    a.stx(.DW, bh_bpfasm.r10(), s_stk3, bh_bpfasm.r1())
+    a.delete(f.offcpu_start, s_ntid)
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_now)
+    a.ldx(.DW, bh_bpfasm.r2(), bh_bpfasm.r10(), s_start3)
+    a.sub64_reg(bh_bpfasm.r1(), bh_bpfasm.r2())
+    a.stx(.DW, bh_bpfasm.r10(), s_dur, bh_bpfasm.r1())
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_ntgid)
+    a.stx(.DW, bh_bpfasm.r10(), s_okey, bh_bpfasm.r1())
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_ntid)
+    a.stx(.DW, bh_bpfasm.r10(), s_okey + 8i64, bh_bpfasm.r1())
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_stk3)
+    a.stx(.DW, bh_bpfasm.r10(), s_okey + 16i64, bh_bpfasm.r1())
+    a.lookup(f.offcpu, s_okey)
+    a.jmp_imm(.Jeq, bh_bpfasm.r0(), 0i64, insert)
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r0(), 0i64)
+    a.ldx(.DW, bh_bpfasm.r2(), bh_bpfasm.r10(), s_dur)
+    a.add64_reg(bh_bpfasm.r1(), bh_bpfasm.r2())
+    a.stx(.DW, bh_bpfasm.r0(), 0i64, bh_bpfasm.r1())
+    a.ja(done)
+    a.bind(insert)
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_dur)
+    a.stx(.DW, bh_bpfasm.r10(), s_dv, bh_bpfasm.r1())
+    a.update(f.offcpu, s_okey, s_dv, 0i64)
+
+    a.bind(done)
+    a.mov64_imm(bh_bpfasm.r0(), 0i64)
+    a.exit()
+    finish(a)?
+}
+
+// uprobe entry: the time at entry, per thread.
+pub fn uprobe_entry_prog(f: Fds) -> Vec<u8> fails { BpfError } {
+    let a = bh_bpfasm.Asm.new()
+    let s_key = a.slot(8u64)
+    let s_now = a.slot(8u64)
+    pid_tgid_into(mut a, bh_bpfasm.r9())
+    a.lsh64_imm(bh_bpfasm.r9(), 32i64)
+    a.rsh64_imm(bh_bpfasm.r9(), 32i64)
+    a.stx(.DW, bh_bpfasm.r10(), s_key, bh_bpfasm.r9())
+    a.call_helper("ktime_get_ns")
+    a.stx(.DW, bh_bpfasm.r10(), s_now, bh_bpfasm.r0())
+    a.update(f.uentry, s_key, s_now, 0i64)
+    a.mov64_imm(bh_bpfasm.r0(), 0i64)
+    a.exit()
+    finish(a)?
+}
+
+// uretprobe: the duration since entry, added to the probe's row (the cookie is the probe's index).
+pub fn uprobe_ret_prog(f: Fds) -> Vec<u8> fails { BpfError } {
+    let a = bh_bpfasm.Asm.new()
+    let s_key = a.slot(8u64)
+    let s_dur = a.slot(8u64)
+    let s_k4 = a.slot(8u64)
+    let done = a.label()
+    let nomax = a.label()
+
+    a.mov64_reg(bh_bpfasm.r7(), bh_bpfasm.r1())
+    pid_tgid_into(mut a, bh_bpfasm.r9())
+    a.lsh64_imm(bh_bpfasm.r9(), 32i64)
+    a.rsh64_imm(bh_bpfasm.r9(), 32i64)
+    a.stx(.DW, bh_bpfasm.r10(), s_key, bh_bpfasm.r9())
+    a.lookup_or_jump(f.uentry, s_key, done)
+    a.mov64_reg(bh_bpfasm.r8(), bh_bpfasm.r0())
+    a.ldx(.DW, bh_bpfasm.r9(), bh_bpfasm.r8(), 0i64)
+    a.delete(f.uentry, s_key)
+    a.call_helper("ktime_get_ns")
+    a.sub64_reg(bh_bpfasm.r0(), bh_bpfasm.r9())
+    a.stx(.DW, bh_bpfasm.r10(), s_dur, bh_bpfasm.r0())
+    a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r7())
+    a.call_helper("get_attach_cookie")
+    a.st_imm(.DW, bh_bpfasm.r10(), s_k4, 0i64)
+    a.stx(.W, bh_bpfasm.r10(), s_k4, bh_bpfasm.r0())
+    a.lookup_or_jump(f.ustats, s_k4, done)
+    a.mov64_reg(bh_bpfasm.r6(), bh_bpfasm.r0())
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r6(), 0i64)
+    a.add64_imm(bh_bpfasm.r1(), 1i64)
+    a.stx(.DW, bh_bpfasm.r6(), 0i64, bh_bpfasm.r1())
+    a.ldx(.DW, bh_bpfasm.r2(), bh_bpfasm.r10(), s_dur)
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r6(), 8i64)
+    a.add64_reg(bh_bpfasm.r1(), bh_bpfasm.r2())
+    a.stx(.DW, bh_bpfasm.r6(), 8i64, bh_bpfasm.r1())
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r6(), 16i64)
+    a.jmp_reg(.Jle, bh_bpfasm.r2(), bh_bpfasm.r1(), nomax)
+    a.stx(.DW, bh_bpfasm.r6(), 16i64, bh_bpfasm.r2())
+    a.bind(nomax)
+    a.ldx(.DW, bh_bpfasm.r2(), bh_bpfasm.r10(), s_dur)
+    hist_add(mut a, bh_bpfasm.r6(), bh_bpfasm.r2(), bh_bpfasm.r3(), bh_bpfasm.r4(), 24i64)
+
+    a.bind(done)
+    a.mov64_imm(bh_bpfasm.r0(), 0i64)
+    a.exit()
+    finish(a)?
+}

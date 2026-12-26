@@ -113,13 +113,13 @@ catalog) is optional and later.
 |---|---|---|---|
 | sys | bh_sys | std-style libc extern declarations (syscall, mmap, fork/execve, wait4, ...), ring drains, held spawn (exec path separate from argv), resolve_exe, signal forwarding via std.sys.Signals | C shim being removed |
 | model | bh_model | Capture records, star-schema row types, stack trie, interning, summary types | being reworked to the star schema |
-| elf | bh_elf | ELF symbols (address lookup), build-id, debuglink, compressed sections; header, section and phdr layer from `binfmt` | to rebase on binfmt |
+| elf | bh_elf | ELF symbols (address lookup), build-id, debuglink, compressed sections; header, section and phdr layer from `binfmt` | done (pkg/elf/README.md lists what binfmt lacks) |
 | dwarf | bh_dwarf | DWARF 4/5 `.debug_info` (subprograms, inline chains) and DWARF 5 line tables (binfmt only reads lines up to v4) | kept |
-| unwind | bh_unwind | `.eh_frame`/`.eh_frame_hdr` CFI unwinding of user register and stack snapshots | new |
+| unwind | bh_unwind | `.eh_frame`/`.eh_frame_hdr`/`.debug_frame` CFI unwinding of user register and stack snapshots | done as a library; capture integration next |
 | demangle | bh_demangle | Rust legacy and v0, Blood, Itanium subset | kept |
 | perf | bh_perf | perf_event attrs and sessions, ring record decoding | kept |
-| bpfasm | bh_bpfasm | BPF instruction builder/assembler (typed insns, labels, map refs, helpers) | new; replaces bpfc + llc |
-| bpf | bh_bpf | Probes written with bh_bpfasm, maps, BTF offsets, attach, ringbuf and map readers | moving to bpfasm |
+| bpfasm | bh_bpfasm | BPF instruction builder/assembler (typed insns, labels, map refs, helpers), disassembler | done; bpfc + llc deleted |
+| bpf | bh_bpf | Probes assembled in memory with bh_bpfasm (no ELF, no llc), maps, BTF offsets, attach, ringbuf syscall spans + exact per-CPU totals | done |
 | capture | bh_capture | Raw append logs per source, and the seal pipeline to the Arrow tables, manifest and sketches | new; replaces sqlite + store |
 | symbolize | bh_symbolize | Address → frames with elf + dwarf + demangle, per-module caches | kept |
 | analyze | bh_analyze | Metrics, findings (stable codes), summary, diff | adapting to the star schema |

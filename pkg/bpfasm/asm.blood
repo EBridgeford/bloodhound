@@ -1,0 +1,252 @@
+namespace bh_bpfasm
+
+// The assembler: an instruction list with labels. Emitters append slots; a jump names a Label and its
+// offset is fixed up by encode, forward or backward. encode checks every offset and immediate fits its
+// field, that every label is bound, and that every helper name is known, and returns the bytes.
+
+// A position in the program, bound once with Asm.bind.
+@derive(Copy, Eq, Show)
+pub struct Label {
+    id: u64
+}
+
+// A slot whose jump offset (or call immediate) is set from a label when the program is encoded.
+pub struct Fixup {
+    at: u64
+    label: u64
+    call: bool
+}
+
+pub struct Asm {
+    insns: Vec<Insn>
+    labels: Vec<i64>
+    fixups: Vec<Fixup>
+    unknown: Vec<str>
+    frame: u64
+}
+
+// Why a program cannot be encoded.
+@derive(Eq, Show)
+pub enum AsmError {
+    UnboundLabel { label: u64 }
+    OffRange { at: u64, off: i64 }
+    ImmRange { at: u64, imm: i64 }
+    UnknownHelper { name: str }
+    StackTooBig { bytes: u64 }
+}
+
+pub fn AsmError.message(e: AsmError) -> str {
+    match e {
+        .UnboundLabel { label } => "label $label is never bound",
+        .OffRange { at, off } => "slot $at: jump offset $off does not fit 16 bits",
+        .ImmRange { at, imm } => "slot $at: immediate $imm does not fit 32 bits",
+        .UnknownHelper { name } => "unknown helper $name",
+        .StackTooBig { bytes } => "stack frame of $bytes bytes exceeds 512",
+    }
+}
+
+pub fn Asm.new() -> Asm {
+    Asm { insns: Vec.new<Insn>(), labels: Vec.new<i64>(), fixups: Vec.new<Fixup>(), unknown: Vec.new<str>(), frame: 0u64 }
+}
+
+// The number of slots emitted so far: the index the next instruction gets.
+pub fn Asm.pc(a: Asm) -> u64 {
+    a.insns.len()
+}
+
+// A new, unbound label.
+pub fn Asm.label(mut a: Asm) -> Label {
+    let id = a.labels.len()
+    a.labels.push(-1i64)
+    Label { id: id }
+}
+
+// Binds l to the next slot. Binding twice is a program bug and the later bind wins.
+pub fn Asm.bind(mut a: Asm, l: Label) {
+    a.labels[l.id] = a.insns.len().to_i64()
+}
+
+// Reserves size bytes on the stack (rounded to 8) and returns the slot's offset from r10 (negative).
+pub fn Asm.slot(mut a: Asm, size: u64) -> i64 {
+    let n = (size + 7u64) / 8u64 * 8u64
+    a.frame = a.frame + n
+    0i64 - a.frame.to_i64()
+}
+
+// Appends one raw slot.
+pub fn Asm.emit(mut a: Asm, code: u8, dst: Reg, src: u8, off: i64, imm: i64) {
+    a.insns.push(Insn { code: code, dst: dst.n, src: src, off: off, imm: imm })
+}
+
+// dst = dst op imm, 64-bit.
+pub fn Asm.alu64_imm(mut a: Asm, op: AluOp, dst: Reg, imm: i64) {
+    a.emit(CLS_ALU64 | op.code() | SRC_K, dst, 0u8, 0i64, imm)
+}
+
+// dst = dst op src, 64-bit.
+pub fn Asm.alu64_reg(mut a: Asm, op: AluOp, dst: Reg, src: Reg) {
+    a.emit(CLS_ALU64 | op.code() | SRC_X, dst, src.n, 0i64, 0i64)
+}
+
+// dst = dst op imm, 32-bit (the upper half of dst is zeroed).
+pub fn Asm.alu32_imm(mut a: Asm, op: AluOp, dst: Reg, imm: i64) {
+    a.emit(CLS_ALU | op.code() | SRC_K, dst, 0u8, 0i64, imm)
+}
+
+// dst = dst op src, 32-bit.
+pub fn Asm.alu32_reg(mut a: Asm, op: AluOp, dst: Reg, src: Reg) {
+    a.emit(CLS_ALU | op.code() | SRC_X, dst, src.n, 0i64, 0i64)
+}
+
+// dst = -dst, 64-bit.
+pub fn Asm.neg64(mut a: Asm, dst: Reg) {
+    a.emit(CLS_ALU64 | 0x80u8, dst, 0u8, 0i64, 0i64)
+}
+
+pub fn Asm.mov64_imm(mut a: Asm, dst: Reg, imm: i64) { a.alu64_imm(.Mov, dst, imm) }
+pub fn Asm.mov64_reg(mut a: Asm, dst: Reg, src: Reg) { a.alu64_reg(.Mov, dst, src) }
+pub fn Asm.mov32_imm(mut a: Asm, dst: Reg, imm: i64) { a.alu32_imm(.Mov, dst, imm) }
+pub fn Asm.add64_imm(mut a: Asm, dst: Reg, imm: i64) { a.alu64_imm(.Add, dst, imm) }
+pub fn Asm.add64_reg(mut a: Asm, dst: Reg, src: Reg) { a.alu64_reg(.Add, dst, src) }
+pub fn Asm.sub64_reg(mut a: Asm, dst: Reg, src: Reg) { a.alu64_reg(.Sub, dst, src) }
+pub fn Asm.and64_imm(mut a: Asm, dst: Reg, imm: i64) { a.alu64_imm(.And, dst, imm) }
+pub fn Asm.lsh64_imm(mut a: Asm, dst: Reg, imm: i64) { a.alu64_imm(.Lsh, dst, imm) }
+pub fn Asm.rsh64_imm(mut a: Asm, dst: Reg, imm: i64) { a.alu64_imm(.Rsh, dst, imm) }
+
+// dst = a 64-bit constant. Two slots.
+pub fn Asm.ld_imm64(mut a: Asm, dst: Reg, v: u64) {
+    a.emit(OP_LD_IMM64, dst, 0u8, 0i64, (v & 4294967295u64).to_i64())
+    a.emit(0u8, r0(), 0u8, 0i64, (v >> 32u64).to_i64())
+}
+
+// dst = the address of the map with this fd (BPF_PSEUDO_MAP_FD). Two slots.
+pub fn Asm.ld_map_fd(mut a: Asm, dst: Reg, fd: u64) {
+    a.emit(OP_LD_IMM64, dst, PSEUDO_MAP_FD, 0i64, fd.to_i64())
+    a.emit(0u8, r0(), 0u8, 0i64, 0i64)
+}
+
+// dst = the address of byte off of the map's single value (BPF_PSEUDO_MAP_VALUE). Two slots.
+pub fn Asm.ld_map_value(mut a: Asm, dst: Reg, fd: u64, off: u64) {
+    a.emit(OP_LD_IMM64, dst, PSEUDO_MAP_VALUE, 0i64, fd.to_i64())
+    a.emit(0u8, r0(), 0u8, 0i64, off.to_i64())
+}
+
+// dst = *(size *)(src + off)
+pub fn Asm.ldx(mut a: Asm, size: Size, dst: Reg, src: Reg, off: i64) {
+    a.emit(CLS_LDX | size.bits() | MODE_MEM, dst, src.n, off, 0i64)
+}
+
+// *(size *)(dst + off) = src
+pub fn Asm.stx(mut a: Asm, size: Size, dst: Reg, off: i64, src: Reg) {
+    a.emit(CLS_STX | size.bits() | MODE_MEM, dst, src.n, off, 0i64)
+}
+
+// *(size *)(dst + off) = imm
+pub fn Asm.st_imm(mut a: Asm, size: Size, dst: Reg, off: i64, imm: i64) {
+    a.emit(CLS_ST | size.bits() | MODE_MEM, dst, 0u8, off, imm)
+}
+
+// An atomic read-modify-write of *(size *)(dst + off) with src (size W or DW). With fetch, src gets the old value.
+pub fn Asm.atomic(mut a: Asm, size: Size, op: AtomicOp, fetch: bool, dst: Reg, off: i64, src: Reg) {
+    let f: u8 = if fetch { ATOMIC_FETCH } else { 0u8 }
+    a.emit(CLS_STX | size.bits() | MODE_ATOMIC, dst, src.n, off, (op.code() | f).to_i64())
+}
+
+// Unconditional jump to l.
+pub fn Asm.ja(mut a: Asm, l: Label) {
+    a.fixups.push(Fixup { at: a.insns.len(), label: l.id, call: false })
+    a.emit(OP_JA, r0(), 0u8, 0i64, 0i64)
+}
+
+// if dst op imm goto l (64-bit compare).
+pub fn Asm.jmp_imm(mut a: Asm, op: JmpOp, dst: Reg, imm: i64, l: Label) {
+    a.fixups.push(Fixup { at: a.insns.len(), label: l.id, call: false })
+    a.emit(CLS_JMP | op.code() | SRC_K, dst, 0u8, 0i64, imm)
+}
+
+// if dst op src goto l (64-bit compare).
+pub fn Asm.jmp_reg(mut a: Asm, op: JmpOp, dst: Reg, src: Reg, l: Label) {
+    a.fixups.push(Fixup { at: a.insns.len(), label: l.id, call: false })
+    a.emit(CLS_JMP | op.code() | SRC_X, dst, src.n, 0i64, 0i64)
+}
+
+// if dst op imm goto l (32-bit compare).
+pub fn Asm.jmp32_imm(mut a: Asm, op: JmpOp, dst: Reg, imm: i64, l: Label) {
+    a.fixups.push(Fixup { at: a.insns.len(), label: l.id, call: false })
+    a.emit(CLS_JMP32 | op.code() | SRC_K, dst, 0u8, 0i64, imm)
+}
+
+// if dst op src goto l (32-bit compare).
+pub fn Asm.jmp32_reg(mut a: Asm, op: JmpOp, dst: Reg, src: Reg, l: Label) {
+    a.fixups.push(Fixup { at: a.insns.len(), label: l.id, call: false })
+    a.emit(CLS_JMP32 | op.code() | SRC_X, dst, src.n, 0i64, 0i64)
+}
+
+// Calls the helper with this id (linux/bpf.h's BPF_FUNC number).
+pub fn Asm.call_id(mut a: Asm, id: u64) {
+    a.emit(OP_CALL, r0(), 0u8, 0i64, id.to_i64())
+}
+
+// Calls a helper by name (see helper_id). An unknown name is reported by encode.
+pub fn Asm.call_helper(mut a: Asm, name: str) {
+    match helper_id(name) {
+        .Some(id) => a.call_id(id),
+        .None => a.unknown.push(name.clone()),
+    }
+}
+
+// Calls the subprogram that starts at label l (a BPF-to-BPF call).
+pub fn Asm.call_local(mut a: Asm, l: Label) {
+    a.fixups.push(Fixup { at: a.insns.len(), label: l.id, call: true })
+    a.emit(OP_CALL, r0(), PSEUDO_CALL, 0i64, 0i64)
+}
+
+// Returns r0.
+pub fn Asm.exit(mut a: Asm) {
+    a.emit(OP_EXIT, r0(), 0u8, 0i64, 0i64)
+}
+
+// The program as bytes. Fixes the jump offsets and call immediates from their labels, and checks ranges.
+pub fn Asm.encode(a: Asm) -> Vec<u8> fails { AsmError } {
+    if a.unknown.len() > 0u64 { fail AsmError.UnknownHelper { name: a.unknown[0].clone() } }
+    if a.frame > 512u64 { fail AsmError.StackTooBig { bytes: a.frame } }
+    let slots = a.insns.clone()
+    let k: u64 = 0u64
+    while k < a.fixups.len() {
+        let f = a.fixups[k].clone()
+        let target = a.labels[f.label]
+        if target < 0i64 { fail AsmError.UnboundLabel { label: f.label } }
+        let rel = target - f.at.to_i64() - 1i64
+        let s = slots[f.at]
+        if f.call {
+            slots[f.at] = Insn { code: s.code, dst: s.dst, src: s.src, off: s.off, imm: rel }
+        } else {
+            if rel < -32768i64 || rel > 32767i64 { fail AsmError.OffRange { at: f.at, off: rel } }
+            slots[f.at] = Insn { code: s.code, dst: s.dst, src: s.src, off: rel, imm: s.imm }
+        }
+        k = k + 1u64
+    }
+    let out = Vec.new<u8>()
+    let i: u64 = 0u64
+    while i < slots.len() {
+        let s = slots[i]
+        let wide = s.code == OP_LD_IMM64 || s.code == 0u8
+        if s.off < -32768i64 || s.off > 32767i64 { fail AsmError.OffRange { at: i, off: s.off } }
+        if !wide && (s.imm < -2147483648i64 || s.imm > 2147483647i64) { fail AsmError.ImmRange { at: i, imm: s.imm } }
+        out.push(s.code)
+        out.push(s.src * 16u8 + s.dst)
+        put_le_into(mut out, s.off.to_u64(), 2u64)
+        put_le_into(mut out, s.imm.to_u64(), 4u64)
+        i = i + 1u64
+    }
+    out
+}
+
+// Appends the low n bytes of x to out, little-endian.
+priv fn put_le_into(mut out: Vec<u8>, x: u64, n: u64) {
+    let k: u64 = 0u64
+    while k < n {
+        out.push((x >> (k * 8u64)).to_u8())
+        k = k + 1u64
+    }
+}

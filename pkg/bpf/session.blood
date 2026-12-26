@@ -1,22 +1,20 @@
 namespace bh_bpf
 
-// The eBPF tier: one session per observed process tree. BpfSession.open loads and attaches the
-// bh_probes objects (syscall counters, off-CPU profile, uprobe timers) through the kernel's verifier;
-// finish reads the maps back. Its shape follows bh_perf's (open, fds, drain, finish, collectors, close)
+// The eBPF tier: one session per observed process tree. BpfSession.open builds the probe programs in
+// memory (bh_bpfasm, programs.blood), loads them through the kernel's verifier, attaches them and
+// creates the maps; finish reads the maps back, drain reads the per-event spans of the ring, and
+// collectors() says what ran. Its shape follows bh_perf's (open, fds, drain, finish, collectors, close)
 // and it runs on the collector thread the caller owns.
 //
-// Maps are shared by name between the objects: the syscalls and sched objects both use `targets` and
-// `stacks`, so the loader creates each map once. Map references in the instructions are patched with
-// the fds (src_reg = BPF_PSEUDO_MAP_FD). Program outcomes are reported in collectors().
+// Map fds are immediates in the programs, so a program names only the maps its session created.
 
-pub const CFG_PER_EVENT: u64 = 1u64
-pub const CFG_STRIDE: u64 = 32u64
 pub const STATS_STRIDE: u64 = 560u64
 pub const USTATS_STRIDE: u64 = 536u64
 pub const NR_MAX: u64 = 512u64
 pub const STACK_DEPTH: u64 = 127u64
 pub const STACK_VALUE: u64 = 1016u64
 pub const HIST_LEN: u64 = 64u64
+pub const DRAIN_BYTES: u64 = 262144u64
 pub const BTF_PATH: str = "/sys/kernel/btf/vmlinux"
 pub const CPU_POSSIBLE: str = "/sys/devices/system/cpu/possible"
 
@@ -26,15 +24,25 @@ pub struct ProbeSpec {
     symbol: str
 }
 
+// What to observe. events (default on) captures each syscall as a ringbuf span, and keeps the in-kernel
+// totals as well; aggregate_only turns the spans off (the lowest overhead). syscall_stacks captures the
+// user stack of each syscall (off by default: a stack walk per call).
 pub struct BpfOptions {
     syscalls: bool
     off_cpu: bool
     events: bool
+    aggregate_only: bool
+    syscall_stacks: bool
     probes: Vec<ProbeSpec>
 }
 
 pub fn BpfOptions.default() -> BpfOptions {
-    BpfOptions { syscalls: true, off_cpu: true, events: false, probes: Vec.new<ProbeSpec>() }
+    BpfOptions { syscalls: true, off_cpu: true, events: true, aggregate_only: false, syscall_stacks: false, probes: Vec.new<ProbeSpec>() }
+}
+
+// Whether per-event spans are captured: events, unless aggregate_only.
+pub fn BpfOptions.events_on(o: BpfOptions) -> bool {
+    o.events && !o.aggregate_only
 }
 
 // One probe's totals from the ustats map: calls, total and max duration (ns), and the log2 histogram.
@@ -50,10 +58,9 @@ pub struct ProbeRow {
 pub struct MapSlot {
     name: str
     fd: u64
-    def: MapDef
 }
 
-// The session's maps, by the name the objects give them (bhmap_NAME).
+// The session's maps, by name (the names are the bh_ names in README.md).
 pub struct Maps {
     slots: Vec<MapSlot>
 }
@@ -62,34 +69,31 @@ pub fn Maps.new() -> Maps {
     Maps { slots: Vec.new<MapSlot>() }
 }
 
-// The fd of a map of the session, or a Map error when no loaded object defines it.
+// The fd of a map of the session, or a Map error when none was created under this name.
 pub fn Maps.fd(m: Maps, name: str) -> u64 fails { BpfError } {
     let i: u64 = 0u64
     while i < m.slots.len() {
         if m.slots[i].name == name { return m.slots[i].fd }
         i = i + 1u64
     }
-    fail BpfError.Map { name: name.clone(), why: "no loaded object defines this map" }
+    fail BpfError.Map { name: name.clone(), why: "not created by this session" }
 }
 
-// Creates a map from its definition, or keeps the one an earlier object created (which must match).
-pub fn Maps.ensure(mut m: Maps, d: MapDef) needs { bh_sys.Sys, Libc } fails { BpfError } {
-    let found = false
+// The fd of a map of the session, or 0 when it was not created (programs never name such a map).
+pub fn Maps.fd_or_zero(m: Maps, name: str) -> u64 {
     let i: u64 = 0u64
     while i < m.slots.len() {
-        if m.slots[i].name == d.name {
-            found = true
-            let e = m.slots[i].def.clone()
-            if e.map_type != d.map_type || e.key_size != d.key_size || e.value_size != d.value_size || e.max_entries != d.max_entries {
-                fail BpfError.Map { name: d.name.clone(), why: "two objects define it differently" }
-            }
-        }
+        if m.slots[i].name == name { return m.slots[i].fd }
         i = i + 1u64
     }
-    if !found {
-        let fd = map_create(d.name.clone(), d.map_type, d.key_size, d.value_size, d.max_entries, d.flags)?
-        m.slots.push(MapSlot { name: d.name.clone(), fd: fd, def: d.clone() })
-    }
+    0u64
+}
+
+// Creates the named map unless this session already has it.
+pub fn Maps.ensure(mut m: Maps, name: str, map_type: u32, key_size: u32, value_size: u32, max_entries: u32, flags: u32) needs { bh_sys.Sys, Libc } fails { BpfError } {
+    if m.fd_or_zero(name.clone()) != 0u64 { return }
+    let fd = map_create(name.clone(), map_type, key_size, value_size, max_entries, flags)?
+    m.slots.push(MapSlot { name: name.clone(), fd: fd })
 }
 
 // A loaded program: its export name and fd.
@@ -98,49 +102,14 @@ pub struct Loaded {
     fd: u64
 }
 
-// The fd of a loaded program by export name.
+// The fd of a loaded program by name.
 pub fn find_loaded(l: Vec<Loaded>, name: str) -> u64 fails { BpfError } {
     let i: u64 = 0u64
     while i < l.len() {
         if l[i].name == name { return l[i].fd }
         i = i + 1u64
     }
-    fail BpfError.Object { what: "no program ${name} in the objects" }
-}
-
-// Writes each map reference's fd into the instruction at its offset (src_reg = 1, imm = fd).
-priv fn patch_refs(m: Maps, move insns: std.bytes.Bytes, refs: Vec<MapRef>) -> std.bytes.Bytes fails { BpfError } {
-    let b = insns
-    let k: u64 = 0u64
-    while k < refs.len() {
-        let at = refs[k].at
-        let fd = Maps.fd(m, refs[k].map.clone())?
-        let regs = b.byte(at + 1u64)
-        b.set(at + 1u64, (regs & 15u8) | 16u8)
-        b.put_u32_le(at + 4u64, fd.to_u32())
-        k = k + 1u64
-    }
-    b
-}
-
-// Loads every program of an object, appending to acc (the maps it names must already exist).
-priv fn load_object(m: Maps, move obj: BpfObject, move acc: Vec<Loaded>) -> Vec<Loaded> needs { bh_sys.Sys, Libc } fails { BpfError } {
-    let out = acc
-    let progs = obj.programs
-    let k: u64 = 0u64
-    while k < progs.len() {
-        let Program { name, section: _, prog_type, insns, refs } = progs[k].clone()
-        let patched = patch_refs(m, move insns, refs)?
-        let fd = prog_load(name.clone(), prog_type, mut patched, mut cstring("GPL"))?
-        out.push(Loaded { name: name.clone(), fd: fd })
-        k = k + 1u64
-    }
-    out
-}
-
-// The reason an attachment failed, as the collector's detail.
-priv fn why(e: BpfError) -> str {
-    BpfError.message(e)
+    fail BpfError.Object { what: "no program ${name} was loaded" }
 }
 
 // One attachment: its collector line, and the fds it holds.
@@ -162,13 +131,13 @@ priv fn extend_fds(mut acc: Vec<u64>, xs: Vec<u64>) {
     }
 }
 
-// The raw tracepoint attach of one program export.
+// The raw tracepoint attach of one program by name.
 priv fn attach_raw_one(loaded: Vec<Loaded>, export: str, tracepoint: str) -> u64 needs { bh_sys.Sys, Libc } fails { BpfError } {
     let fd = find_loaded(loaded, export.clone())?
     raw_tp_open(fd, tracepoint.clone())?
 }
 
-// Attaches a list of (export, tracepoint) pairs as one collector: all of them or none.
+// Attaches a list of (program, tracepoint) pairs as one collector: all of them or none.
 priv fn attach_raw(loaded: Vec<Loaded>, name: str, pairs: [(str, str)]) -> Attachment needs { bh_sys.Sys, Libc } {
     let fds = Vec.new<u64>()
     let k: u64 = 0u64
@@ -176,7 +145,7 @@ priv fn attach_raw(loaded: Vec<Loaded>, name: str, pairs: [(str, str)]) -> Attac
         let (export, tp) = pairs[k].clone()
         match try attach_raw_one(loaded.clone(), export, tp) {
             .Ok(fd) => fds.push(fd),
-            .Err(e) => return Attachment { report: collector(name.clone(), false, why(e)), fds: fds },
+            .Err(e) => return Attachment { report: collector(name.clone(), false, BpfError.message(e)), fds: fds },
         }
         k = k + 1u64
     }
@@ -245,30 +214,18 @@ priv fn attach_probe_one(entry: u64, ret: u64, utype: u64, ret_bit: u64, spec: P
 // Attaches the probe with the given id (its index in the options); a failure is its collector's detail.
 priv fn attach_probe(loaded: Vec<Loaded>, utype: u64, ret_bit: u64, spec: ProbeSpec, id: u64, pid: i32) -> Attachment needs { bh_sys.Sys, Libc, std.sys.Fs } {
     let name = "ebpf.uprobe:${spec.symbol}"
-    let entry = match try find_loaded(loaded.clone(), "bh_uprobe__entry") {
+    let entry = match try find_loaded(loaded.clone(), "bh_uprobe_entry") {
         .Ok(f) => f,
-        .Err(e) => return Attachment { report: collector(name.clone(), false, why(e)), fds: Vec.new<u64>() },
+        .Err(e) => return Attachment { report: collector(name.clone(), false, BpfError.message(e)), fds: Vec.new<u64>() },
     }
-    let ret = match try find_loaded(loaded.clone(), "bh_uretprobe__ret") {
+    let ret = match try find_loaded(loaded.clone(), "bh_uprobe_ret") {
         .Ok(f) => f,
-        .Err(e) => return Attachment { report: collector(name.clone(), false, why(e)), fds: Vec.new<u64>() },
+        .Err(e) => return Attachment { report: collector(name.clone(), false, BpfError.message(e)), fds: Vec.new<u64>() },
     }
     match try attach_probe_one(entry, ret, utype, ret_bit, spec.clone(), id, pid, Vec.new<u64>()) {
         .Ok(fds) => Attachment { report: collector(name.clone(), true, ""), fds: fds },
-        .Err(e) => Attachment { report: collector(name.clone(), false, why(e)), fds: Vec.new<u64>() },
+        .Err(e) => Attachment { report: collector(name.clone(), false, BpfError.message(e)), fds: Vec.new<u64>() },
     }
-}
-
-// Writes the bh_probes config map: the per-event flag, and the task_struct offsets the probes read
-// (pid @8, tgid @16, real_parent @24).
-priv fn write_config(m: Maps, flags: u64, offs: TaskOffsets) needs { bh_sys.Sys, Libc } fails { BpfError } {
-    let key = std.bytes.Bytes.zeroed(4u64)
-    let v = attr(CFG_STRIDE)
-    v.put_u64_le(0u64, flags)
-    v.put_u64_le(8u64, offs.pid)
-    v.put_u64_le(16u64, offs.tgid)
-    v.put_u64_le(24u64, offs.real_parent)
-    map_update(Maps.fd(m, "bhmap_config")?, mut key, mut v)?
 }
 
 // Inserts a pid into `targets`: the probes count only processes listed there.
@@ -277,66 +234,121 @@ priv fn track_pid(m: Maps, pid: i32) needs { bh_sys.Sys, Libc } fails { BpfError
     key.put_u64_le(0u64, pid.to_u64())
     let one = std.bytes.Bytes.zeroed(8u64)
     one.put_u64_le(0u64, 1u64)
-    map_update(Maps.fd(m, "bhmap_targets")?, mut key, mut one)?
+    map_update(Maps.fd(m, "bh_targets")?, mut key, mut one)?
 }
 
-// A session on a process held before exec (bh_sys.spawn_held): creates and loads the maps and
+// mmap of a ringbuf page or range: the address, or the errno as a BpfError.Sys.
+priv fn mmap_ok(r: i64) -> u64 fails { BpfError } {
+    match try bh_sys.ok(bh_sys.SysCall.Mmap, r) {
+        .Ok(v) => v,
+        .Err(e) => fail BpfError.Sys { err: e },
+    }
+}
+
+// A session on a process held before exec (bh_sys.spawn_held): creates the maps, builds and loads the
 // programs, tracks target_pid and attaches what the options ask for. Load failures (the verifier's log
 // included) fail the open; attachments the kernel refuses are reported in collectors().
 pub struct BpfSession {
     pid: i32
     syscalls: bool
     off_cpu: bool
+    events: bool
     maps: Maps
     fds: Vec<u64>
     probes: Vec<ProbeSpec>
     collect: Vec<bh_model.Collector>
     ncpu: u64
+    ring_cons: u64
+    ring_prod: u64
+    ring_fd: u64
+    scratch: std.bytes.Bytes
 }
 
 pub fn BpfSession.open(target_pid: i32, options: BpfOptions) -> BpfSession needs { bh_sys.Sys, Libc, std.sys.Fs } fails { BpfError } {
     let want_sys = options.syscalls
     let want_sched = options.off_cpu
     let want_probes = options.probes.len() > 0u64
+    let events = BpfOptions.events_on(options.clone()) && want_sys
+    let stacks_on = options.syscall_stacks && want_sys
     let ncpu = last_number(read_text_file(CPU_POSSIBLE)?) + 1u64
-    let objs = Vec.new<BpfObject>()
-    if want_sys || options.events { objs.push(parse_object(bh_probe_objects.syscalls_object())?) }
-    if want_sched { objs.push(parse_object(bh_probe_objects.sched_object())?) }
-    if want_probes { objs.push(parse_object(bh_probe_objects.uprobe_object())?) }
     let maps = Maps.new()
-    for o in objs.clone() {
-        for d in o.maps {
-            Maps.ensure(mut maps, d)?
-        }
+    if want_sys || want_sched {
+        Maps.ensure(mut maps, "bh_targets", MAP_HASH, 8u32, 8u32, 4096u32, 0u32)?
     }
-    let loaded = Vec.new<Loaded>()
-    let oi: u64 = 0u64
-    while oi < objs.len() {
-        loaded = load_object(maps, objs[oi].clone(), move loaded)?
-        oi = oi + 1u64
+    if want_sys {
+        Maps.ensure(mut maps, "bh_inflight", MAP_HASH, 8u32, INFLIGHT_BYTES.to_u32(), 16384u32, 0u32)?
+        Maps.ensure(mut maps, "bh_stats", MAP_PERCPU_ARRAY, 4u32, STATS_STRIDE.to_u32(), 512u32, 0u32)?
+        Maps.ensure(mut maps, "bh_negcache", MAP_LRU_HASH, 8u32, 8u32, 16384u32, 0u32)?
     }
-    let tg = if want_sched || want_sys || options.events {
+    if events {
+        Maps.ensure(mut maps, "bh_events", MAP_RINGBUF, 0u32, 0u32, RING_BYTES.to_u32(), 0u32)?
+        Maps.ensure(mut maps, "bh_drops", MAP_PERCPU_ARRAY, 4u32, 8u32, 1u32, 0u32)?
+    }
+    if want_sched || stacks_on {
+        Maps.ensure(mut maps, "bh_stacks", MAP_STACK_TRACE, 4u32, STACK_VALUE.to_u32(), 4096u32, 0u32)?
+    }
+    if want_sched {
+        Maps.ensure(mut maps, "bh_offcpu_start", MAP_HASH, 8u32, 16u32, 16384u32, 0u32)?
+        Maps.ensure(mut maps, "bh_offcpu", MAP_HASH, 24u32, 8u32, 16384u32, 0u32)?
+    }
+    if want_probes {
+        Maps.ensure(mut maps, "bh_uentry", MAP_HASH, 8u32, 8u32, 16384u32, 0u32)?
+        Maps.ensure(mut maps, "bh_ustats", MAP_PERCPU_ARRAY, 4u32, USTATS_STRIDE.to_u32(), 1024u32, 0u32)?
+    }
+    let f = Fds {
+        targets: maps.fd_or_zero("bh_targets"),
+        inflight: maps.fd_or_zero("bh_inflight"),
+        stats: maps.fd_or_zero("bh_stats"),
+        stacks: maps.fd_or_zero("bh_stacks"),
+        events: maps.fd_or_zero("bh_events"),
+        drops: maps.fd_or_zero("bh_drops"),
+        offcpu_start: maps.fd_or_zero("bh_offcpu_start"),
+        offcpu: maps.fd_or_zero("bh_offcpu"),
+        uentry: maps.fd_or_zero("bh_uentry"),
+        ustats: maps.fd_or_zero("bh_ustats"),
+        negcache: maps.fd_or_zero("bh_negcache"),
+    }
+    let tg = if want_sys || want_sched {
         task_offsets(read_file(BTF_PATH, 67108864u64)?)?
     } else {
         TaskOffsets { pid: 0u64, tgid: 0u64, real_parent: 0u64 }
     }
-    let flags = if options.events { CFG_PER_EVENT } else { 0u64 }
-    write_config(maps, flags, tg)?
-    track_pid(maps, target_pid)?
+    let loaded = Vec.new<Loaded>()
+    if want_sys {
+        loaded.push(load_one("bh_sys_enter", PROG_RAW_TRACEPOINT, sys_enter_prog(f.clone(), tg.clone(), stacks_on, events)?)?)
+        loaded.push(load_one("bh_sys_exit", PROG_RAW_TRACEPOINT, sys_exit_prog(f.clone(), events)?)?)
+        loaded.push(load_one("bh_task_newtask", PROG_RAW_TRACEPOINT, task_newtask_prog(f.clone(), tg.clone())?)?)
+    }
+    if want_sched {
+        loaded.push(load_one("bh_sched_switch", PROG_RAW_TRACEPOINT, sched_switch_prog(f.clone(), tg.clone(), true)?)?)
+    }
+    if want_probes {
+        loaded.push(load_one("bh_uprobe_entry", PROG_KPROBE, uprobe_entry_prog(f.clone())?)?)
+        loaded.push(load_one("bh_uprobe_ret", PROG_KPROBE, uprobe_ret_prog(f.clone())?)?)
+    }
+    track_pid(maps.clone(), target_pid)?
     let collect = Vec.new<bh_model.Collector>()
     let fds = Vec.new<u64>()
+    let ring_cons: u64 = 0u64
+    let ring_prod: u64 = 0u64
+    let ring_fd: u64 = 0u64
     if want_sys {
-        let a = attach_raw(loaded.clone(), "ebpf.syscalls", [("bh_raw_tp__sys_enter", "sys_enter"), ("bh_raw_tp__sys_exit", "sys_exit"), ("bh_raw_tp__task_newtask", "task_newtask")])
+        let a = attach_raw(loaded.clone(), "ebpf.syscalls", [("bh_sys_enter", "sys_enter"), ("bh_sys_exit", "sys_exit"), ("bh_task_newtask", "task_newtask")])
         collect.push(a.report)
         extend_fds(mut fds, a.fds)
     }
     if want_sched {
-        let a = attach_raw(loaded.clone(), "ebpf.off_cpu", [("bh_raw_tp__sched_switch", "sched_switch")])
+        let a = attach_raw(loaded.clone(), "ebpf.off_cpu", [("bh_sched_switch", "sched_switch")])
         collect.push(a.report)
         extend_fds(mut fds, a.fds)
     }
-    if options.events {
-        collect.push(collector("ebpf.events", false, "the per-event ring buffer is not in this build"))
+    if events {
+        ring_fd = maps.fd("bh_events")?
+        ring_cons = mmap_ok(bh_sys.Sys.mmap(ring_fd.to_i32(), 4096u64, bh_sys.PROT_READ | bh_sys.PROT_WRITE, bh_sys.MAP_SHARED, 0u64))?
+        ring_prod = mmap_ok(bh_sys.Sys.mmap(ring_fd.to_i32(), 4096u64 + 2u64 * RING_BYTES, bh_sys.PROT_READ, bh_sys.MAP_SHARED, 4096u64))?
+        collect.push(collector("ebpf.spans", true, ""))
+    } else if want_sys {
+        collect.push(collector("ebpf.spans", false, "aggregate-only: no per-event spans"))
     }
     if want_probes {
         let utype = first_number(read_text_file("/sys/bus/event_source/devices/uprobe/type")?)
@@ -350,7 +362,14 @@ pub fn BpfSession.open(target_pid: i32, options: BpfOptions) -> BpfSession needs
             k = k + 1u64
         }
     }
-    BpfSession { pid: target_pid, syscalls: want_sys, off_cpu: want_sched, maps: maps, fds: fds, probes: options.probes.clone(), collect: collect, ncpu: ncpu }
+    BpfSession { pid: target_pid, syscalls: want_sys, off_cpu: want_sched, events: events, maps: maps, fds: fds, probes: options.probes.clone(), collect: collect, ncpu: ncpu, ring_cons: ring_cons, ring_prod: ring_prod, ring_fd: ring_fd, scratch: std.bytes.Bytes.zeroed(DRAIN_BYTES) }
+}
+
+// Loads one program from its bytes (license GPL), as name.
+priv fn load_one(name: str, prog_type: u32, move insns: Vec<u8>) -> Loaded needs { bh_sys.Sys, Libc } fails { BpfError } {
+    let bytes = std.bytes.Bytes.from_vec(move insns)
+    let fd = prog_load(name.clone(), prog_type, mut bytes, mut cstring("GPL"))?
+    Loaded { name: name.clone(), fd: fd }
 }
 
 // What each eBPF attachment did, for the report's collectors.
@@ -358,19 +377,49 @@ pub fn BpfSession.collectors(s: BpfSession) -> Vec<bh_model.Collector> {
     s.collect.clone()
 }
 
-// The ring fds to poll: none in this build (the per-event ring is not loaded).
+// The fds to poll: none. The ring is read with drain (the program submits without a wakeup).
 pub fn BpfSession.fds(s: BpfSession) -> Vec<i32> {
     Vec.new<i32>()
 }
 
-// Per-event records to drain: none in this build (the default mode keeps everything in maps).
-pub fn BpfSession.drain(s: BpfSession, mut agg: bh_model.Aggregates) {
-    let _ = s.pid
+// The per-event spans drained from the ring since the last call, oldest first. Call it while the target
+// runs (the ring holds about a megabyte of records) and once after it exits. Spans the ring could not take
+// are in drops(), so the span count plus drops equals the in-kernel count.
+pub fn BpfSession.drain(mut s: BpfSession) -> Vec<SyscallSpan> needs { bh_sys.Sys } fails { BpfError } {
+    let out = Vec.new<SyscallSpan>()
+    if s.ring_cons == 0u64 { return out }
+    let more = true
+    while more {
+        let n = bh_sys.Sys.bpf_ring_drain(s.ring_cons, s.ring_prod, RING_BYTES, mut s.scratch)
+        if n <= 0i64 {
+            more = false
+        } else {
+            decode_into(s.scratch.view_of(), n.to_u64(), mut out)
+        }
+    }
+    out
+}
+
+// Spans the ring could not take (a reserve that failed), summed over the CPUs.
+pub fn BpfSession.drops(s: BpfSession) -> u64 needs { bh_sys.Sys, Libc } fails { BpfError } {
+    if !s.events { return 0u64 }
+    let fd = Maps.fd(s.maps.clone(), "bh_drops")?
+    let key = std.bytes.Bytes.zeroed(4u64)
+    let v = std.bytes.Bytes.zeroed(s.ncpu * 8u64)
+    if !map_lookup(fd, mut key, mut v)? { return 0u64 }
+    let view = v.view_of()
+    let total: u64 = 0u64
+    let c: u64 = 0u64
+    while c < s.ncpu {
+        total = total + std.bytes.load_u64_le(view, c * 8u64)
+        c = c + 1u64
+    }
+    total
 }
 
 // The kernel's per-CPU syscall statistics, summed across CPUs, for each syscall number seen.
 priv fn read_syscalls(m: Maps, ncpu: u64) -> Vec<bh_model.SyscallAgg> needs { bh_sys.Sys, Libc } fails { BpfError } {
-    let fd = Maps.fd(m, "bhmap_stats")?
+    let fd = Maps.fd(m, "bh_stats")?
     let out = Vec.new<bh_model.SyscallAgg>()
     let nr: u64 = 0u64
     while nr < NR_MAX {
@@ -438,7 +487,7 @@ priv fn stack_ips(m: Maps, id: i64) -> Vec<u64> needs { bh_sys.Sys, Libc } fails
     let key = std.bytes.Bytes.zeroed(4u64)
     key.put_u32_le(0u64, id.to_u32())
     let v = std.bytes.Bytes.zeroed(STACK_VALUE)
-    let fd = Maps.fd(m, "bhmap_stacks")?
+    let fd = Maps.fd(m, "bh_stacks")?
     if map_lookup(fd, mut key, mut v)? {
         let view = v.view_of()
         let k: u64 = 0u64
@@ -454,7 +503,7 @@ priv fn stack_ips(m: Maps, id: i64) -> Vec<u64> needs { bh_sys.Sys, Libc } fails
 
 // Off-CPU totals by (tgid, tid, stack) become stack samples of kind OffCpu, weight = ns.
 priv fn read_offcpu(m: Maps, mut agg: bh_model.Aggregates) needs { bh_sys.Sys, Libc } fails { BpfError } {
-    let fd = Maps.fd(m, "bhmap_offcpu")?
+    let fd = Maps.fd(m.clone(), "bh_offcpu")?
     let keys = map_keys(fd, 24u64)?
     let k: u64 = 0u64
     while k < keys.len() {
@@ -466,7 +515,7 @@ priv fn read_offcpu(m: Maps, mut agg: bh_model.Aggregates) needs { bh_sys.Sys, L
         let value = std.bytes.Bytes.zeroed(8u64)
         if map_lookup(fd, mut key, mut value)? {
             let total = std.bytes.load_u64_le(value.view_of(), 0u64)
-            let ips = stack_ips(m, stack)?
+            let ips = stack_ips(m.clone(), stack)?
             agg.add_sample(tgid.to_u32(), tid.to_u32(), 0u64, bh_model.SampleKind.OffCpu, total, ips.view_of())
         }
         k = k + 1u64
@@ -475,7 +524,7 @@ priv fn read_offcpu(m: Maps, mut agg: bh_model.Aggregates) needs { bh_sys.Sys, L
 
 // The uprobe timers of each probe, summed over CPUs: id k is probe k of the options.
 priv fn read_probes(m: Maps, probes: Vec<ProbeSpec>, ncpu: u64) -> Vec<ProbeRow> needs { bh_sys.Sys, Libc } fails { BpfError } {
-    let fd = Maps.fd(m, "bhmap_ustats")?
+    let fd = Maps.fd(m, "bh_ustats")?
     let out = Vec.new<ProbeRow>()
     let i: u64 = 0u64
     while i < probes.len() {
@@ -528,8 +577,12 @@ pub fn BpfSession.finish(s: BpfSession, mut agg: bh_model.Aggregates) -> Vec<Pro
     }
 }
 
-// Closes every fd the session holds.
+// Unmaps the ring and closes every attachment fd the session holds (map and program fds stay open).
 pub fn BpfSession.close(move s: BpfSession) needs { bh_sys.Sys } {
+    if s.ring_cons != 0u64 {
+        let _ = bh_sys.Sys.munmap(s.ring_cons, 4096u64)
+        let _ = bh_sys.Sys.munmap(s.ring_prod, 4096u64 + 2u64 * RING_BYTES)
+    }
     let k: u64 = 0u64
     while k < s.fds.len() {
         let _ = bh_sys.Sys.close(s.fds[k].to_i32())
@@ -552,7 +605,7 @@ pub fn probe_privileges() -> bh_model.Collector needs { bh_sys.Sys, Libc } {
             if e.is_permission() {
                 collector("ebpf", false, "bpf: EPERM (needs CAP_BPF and CAP_PERFMON)")
             } else {
-                collector("ebpf", false, why(e))
+                collector("ebpf", false, BpfError.message(e))
             }
         }
     }

@@ -1,0 +1,343 @@
+namespace bh_unwind
+
+// The DWARF registers the sampler captured, and which of them are valid. `known` has bit n set for DWARF
+// register n (3 rbx, 6 rbp, 7 rsp, 12-15 r12-r15). rip is the sampled pc.
+@derive(Copy, Show, Eq)
+pub struct UserRegs {
+    rip: u64
+    rsp: u64
+    rbp: u64
+    rbx: u64
+    r12: u64
+    r13: u64
+    r14: u64
+    r15: u64
+    known: u64
+}
+
+// The DWARF-numbered register vector (NREGS entries) for a sample.
+pub fn UserRegs.dwarf(r: UserRegs) -> Vec<u64> {
+    let v: Vec<u64> = Vec.new()
+    for i in 0u64..NREGS {
+        v.push(0u64)
+    }
+    v[REG_RBX] = r.rbx
+    v[REG_RBP] = r.rbp
+    v[REG_RSP] = r.rsp
+    v[12u64] = r.r12
+    v[13u64] = r.r13
+    v[14u64] = r.r14
+    v[15u64] = r.r15
+    v
+}
+
+// One module of the process: its runtime range [start, end), the load bias (link address = pc - bias) and its
+// unwind table.
+pub struct Mapping {
+    start: u64
+    end: u64
+    bias: u64
+    table: UnwindTable
+}
+
+// How a frame was found: the sampled pc, a CFI rule row, or the frame-pointer chain.
+@derive(Copy, Show, Eq)
+pub enum How {
+    Top
+    Cfi
+    Fp
+}
+
+@derive(Copy, Show, Eq)
+pub struct Frame {
+    pc: u64
+    how: How
+}
+
+pub struct Unwinder {
+    maps: Vec<Mapping>
+    max_frames: u64
+}
+
+pub fn Unwinder.new(move maps: Vec<Mapping>) -> Unwinder {
+    Unwinder { maps: maps, max_frames: 256u64 }
+}
+
+// Adds a module. Later modules are searched after earlier ones.
+pub fn Unwinder.add_map(mut u: Unwinder, move m: Mapping) {
+    u.maps.push(m)
+}
+
+// One caller: its return address, its stack pointer (the CFA), and its registers.
+pub struct Step {
+    ret: u64
+    rsp: u64
+    regs: Vec<u64>
+    known: u64
+    how: How
+}
+
+// Whether DWARF register r is known in `known`.
+fn has(known: u64, r: u64) -> bool {
+    r < 64u64 && ((known >> r) & 1u64) == 1u64
+}
+
+fn with_known(known: u64, r: u64, on: bool) -> u64 {
+    if r >= 64u64 {
+        return known
+    }
+    if on { known | (1u64 << r) } else { known & (0xffffffffffffffffu64 ^ (1u64 << r)) }
+}
+
+// base + off for a signed off, None on wrap.
+@overflow(wrap)
+pub fn add_signed(a: u64, off: i64) -> Option<u64> {
+    if off >= 0i64 {
+        let u = off.to_u64()
+        if a > 0xffffffffffffffffu64 - u {
+            return .None
+        }
+        return .Some(a + u)
+    }
+    let m = 0u64 - off.to_u64()
+    if a < m {
+        return .None
+    }
+    .Some(a - m)
+}
+
+// The 8-byte value saved at cfa + n, or None when that slot is not in the snapshot (for example a callee-saved
+// register that a leaf function keeps in the red zone, below rsp).
+fn slot_value(stack: [u8], base: u64, cfa: u64, n: i64) -> Option<u64> {
+    match add_signed(cfa, n) {
+        .Some(a) => read_u64(stack, base, a),
+        .None => .None,
+    }
+}
+
+// The 8-byte little-endian value at address addr of the stack snapshot (which starts at base).
+fn read_u64(mem: [u8], base: u64, addr: u64) -> Option<u64> {
+    match try mem_read(mem, base, addr, 8u64) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+// The index of the module that contains runtime pc, and whose load bias applies to it.
+fn find_map(maps: [Mapping], pc: u64) -> Option<u64> {
+    for i in 0u64..maps.len() {
+        if pc >= maps[i].start && pc < maps[i].end && pc >= maps[i].bias {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// CFI step: the CFA from the row, then the caller's registers from the rules.
+fn cfi_step(d: [u8], row: Row, regs: [u64], known: u64, stack: [u8], base: u64, text_addr: u64, data_addr: u64, eh_addr: u64) -> Option<Step> {
+    let cfa_opt: Option<u64> = match row.cfa {
+        .RegOff { reg, off } => {
+            if reg < regs.len() && has(known, reg) {
+                add_signed(regs[reg], off)
+            } else {
+                .None
+            }
+        },
+        .CfaExpr { at, end } => match try eval_expr(d, at, end, regs, known, stack, base, 0u64) {
+            .Ok(v) => .Some(v),
+            .Err(_) => .None,
+        },
+        .NoCfa => .None,
+    }
+    let cfa = match cfa_opt {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if row.rules.len() <= RA_COLUMN {
+        return .None
+    }
+    let ret = match row.rules[RA_COLUMN] {
+        .Offset { n } => match add_signed(cfa, n) {
+            .Some(a) => match read_u64(stack, base, a) {
+                .Some(v) => v,
+                .None => return .None,
+            },
+            .None => return .None,
+        },
+        _ => return .None,
+    }
+    let nv: Vec<u64> = Vec.new()
+    let nk = known
+    for r in 0u64..NREGS {
+        nv.push(regs[r])
+    }
+    for r in 0u64..NREGS {
+        let rule = row.rules[r]
+        match rule {
+            .Unset => {},
+            .Same => {},
+            .Undefined => {
+                nk = with_known(nk, r, false)
+            },
+            .Offset { n } => {
+                match slot_value(stack, base, cfa, n) {
+                    .Some(v) => {
+                        nv[r] = v
+                        nk = with_known(nk, r, true)
+                    },
+                    .None => {
+                        nk = with_known(nk, r, false)
+                    },
+                }
+            },
+            .ValOffset { n } => {
+                match add_signed(cfa, n) {
+                    .Some(v) => {
+                        nv[r] = v
+                        nk = with_known(nk, r, true)
+                    },
+                    .None => {
+                        nk = with_known(nk, r, false)
+                    },
+                }
+            },
+            .Register { r: src } => {
+                if src < regs.len() && has(known, src) {
+                    nv[r] = regs[src]
+                    nk = with_known(nk, r, true)
+                } else {
+                    nk = with_known(nk, r, false)
+                }
+            },
+            .Expr { at, end } => {
+                let got: Option<u64> = match try eval_expr(d, at, end, regs, known, stack, base, cfa) {
+                    .Ok(a) => read_u64(stack, base, a),
+                    .Err(_) => .None,
+                }
+                match got {
+                    .Some(v) => {
+                        nv[r] = v
+                        nk = with_known(nk, r, true)
+                    },
+                    .None => {
+                        nk = with_known(nk, r, false)
+                    },
+                }
+            },
+            .ValExpr { at, end } => {
+                let got: Option<u64> = match try eval_expr(d, at, end, regs, known, stack, base, cfa) {
+                    .Ok(v) => .Some(v),
+                    .Err(_) => .None,
+                }
+                match got {
+                    .Some(v) => {
+                        nv[r] = v
+                        nk = with_known(nk, r, true)
+                    },
+                    .None => {
+                        nk = with_known(nk, r, false)
+                    },
+                }
+            },
+        }
+    }
+    nv[REG_RSP] = cfa
+    nk = with_known(nk, REG_RSP, true)
+    .Some(Step { ret: ret, rsp: cfa, regs: nv, known: nk, how: .Cfi })
+}
+
+// Frame-pointer step: [rbp+8] is the return address and [rbp] the caller's rbp.
+fn fp_step(regs: [u64], known: u64, stack: [u8], base: u64) -> Option<Step> {
+    if !has(known, REG_RBP) || regs.len() <= REG_RBP {
+        return .None
+    }
+    let bp = regs[REG_RBP]
+    if bp == 0u64 || (bp % 8u64) != 0u64 || bp < base {
+        return .None
+    }
+    let ra = match read_u64(stack, base, bp + 8u64) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let next_bp = match read_u64(stack, base, bp) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let nv: Vec<u64> = Vec.new()
+    for r in 0u64..NREGS {
+        nv.push(regs[r])
+    }
+    nv[REG_RBP] = next_bp
+    nv[REG_RSP] = bp + 16u64
+    let nk = with_known(with_known(known, REG_RBP, true), REG_RSP, true)
+    .Some(Step { ret: ra, rsp: bp + 16u64, regs: nv, known: nk, how: .Fp })
+}
+
+// One unwinding step from runtime pc. The caller's pc is looked up at pc - 1 (inside the call), the sampled pc
+// itself is not.
+fn step(mut u: Unwinder, pc: u64, top: bool, regs: [u64], known: u64, stack: [u8], base: u64) -> Option<Step> {
+    if pc == 0u64 {
+        return .None
+    }
+    let lookup = if top { pc } else { pc - 1u64 }
+    match find_map(u.maps, lookup) {
+        .Some(i) => {
+            let bias = u.maps[i].bias
+            match UnwindTable.row_index(mut u.maps[i].table, lookup - bias) {
+                .Some(idx) => {
+                    let st = cfi_step(u.maps[i].table.eh, u.maps[i].table.rowstore[idx], regs, known, stack, base, u.maps[i].table.text_addr, u.maps[i].table.hdr_addr, u.maps[i].table.eh_addr)
+                    if st.is_some() {
+                        st
+                    } else {
+                        fp_step(regs, known, stack, base)
+                    }
+                },
+                .None => fp_step(regs, known, stack, base),
+            }
+        },
+        .None => fp_step(regs, known, stack, base),
+    }
+}
+
+// The frames of one sample, innermost first. `stack` holds the user stack snapshot starting at `stack_base`
+// (the sampled rsp). Unwinding stops at a zero return address, at a frame that does not move the stack up, at
+// unreadable memory, or at max_frames.
+pub fn Unwinder.frames(mut u: Unwinder, regs: UserRegs, stack: [u8], stack_base: u64) -> Vec<Frame> {
+    let out: Vec<Frame> = Vec.new()
+    if regs.rip == 0u64 {
+        return out
+    }
+    out.push(Frame { pc: regs.rip, how: .Top })
+    let vals = UserRegs.dwarf(regs)
+    let known = regs.known
+    let pc = regs.rip
+    let rsp = regs.rsp
+    let top = true
+    while (out.len()) < u.max_frames {
+        match step(mut u, pc, top, vals, known, stack, stack_base) {
+            .Some(s) => {
+                if s.ret == 0u64 || s.rsp <= rsp {
+                    return out
+                }
+                pc = s.ret
+                rsp = s.rsp
+                vals = s.regs
+                known = s.known
+                top = false
+                out.push(Frame { pc: pc, how: s.how })
+            },
+            .None => return out,
+        }
+    }
+    out
+}
+
+// The return addresses of one sample, innermost first (the sampled pc, then each caller).
+pub fn Unwinder.unwind(mut u: Unwinder, regs: UserRegs, stack: [u8], stack_base: u64) -> Vec<u64> {
+    let fs = Unwinder.frames(mut u, regs, stack, stack_base)
+    let out: Vec<u64> = Vec.new()
+    for f in fs {
+        out.push(f.pc)
+    }
+    out
+}

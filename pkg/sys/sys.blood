@@ -33,6 +33,10 @@ pub shareable service Sys default Sys.Live {
     fn env_get(name: [u8], mut out: [u8]) -> i64
     fn realpath(path: [u8], mut out: [u8]) -> i64
     fn ignored(sig: i32) -> i64
+    fn sigprocmask(how: i32, set: u64, mut old: [u8]) -> i64
+    fn signalfd(mask: u64, flags: i32) -> i64
+    fn tgkill(tgid: i32, tid: i32, sig: i32) -> i64
+    fn gettid() -> i64
 }
 
 // A failed syscall: which call, and the positive errno.
@@ -341,6 +345,35 @@ pub layer Sys.Live: Sys needs { Raw, Child } {
         if n > out.len() { return 0i64 - E2BIG }
         copy_to_slice(buf, mut out, n)
         n.to_i64()
+    }
+    fn sigprocmask(how: i32, set: u64, mut old: [u8]) -> i64 {
+        let s = std.bytes.Bytes.zeroed(128u64)
+        s.put_u64_le(0u64, set)
+        let o = std.bytes.Bytes.zeroed(128u64)
+        let r = {
+            match try Raw.c_sigprocmask(how, s.view_of(), mut o.slice_mut(0u64, 128u64)) {
+                .Ok(_) => 0i64,
+                .Err(e) => neg_errno(e),
+            }
+        }
+        if r == 0i64 && old.len() >= 8u64 { copy_to_slice(o, mut old, 8u64) }
+        r
+    }
+    fn signalfd(mask: u64, flags: i32) -> i64 {
+        let m = std.bytes.Bytes.zeroed(128u64)
+        m.put_u64_le(0u64, mask)
+        {
+            match try Raw.c_signalfd(-1i32, m.view_of(), flags) {
+                .Ok(fd) => fd.to_i64(),
+                .Err(e) => neg_errno(e),
+            }
+        }
+    }
+    fn tgkill(tgid: i32, tid: i32, sig: i32) -> i64 {
+        { outcome(try Raw.c_syscall6(SYS_TGKILL, tgid.to_i64(), tid.to_i64(), sig.to_i64(), 0i64, 0i64)) }
+    }
+    fn gettid() -> i64 {
+        { outcome(try Raw.c_syscall6(SYS_GETTID, 0i64, 0i64, 0i64, 0i64, 0i64)) }
     }
     fn ignored(sig: i32) -> i64 {
         let old = std.bytes.Bytes.zeroed(152u64)

@@ -1,0 +1,152 @@
+namespace bh_bpfasm
+
+// The BPF instruction set as linux/bpf.h (uapi) defines it. An instruction is 8 bytes: code, then
+// (src << 4) | dst, then off (i16) and imm (i32), little-endian. ld_imm64 takes two such slots.
+
+pub const CLS_LD: u8 = 0x00u8
+pub const CLS_LDX: u8 = 0x01u8
+pub const CLS_ST: u8 = 0x02u8
+pub const CLS_STX: u8 = 0x03u8
+pub const CLS_ALU: u8 = 0x04u8
+pub const CLS_JMP: u8 = 0x05u8
+pub const CLS_JMP32: u8 = 0x06u8
+pub const CLS_ALU64: u8 = 0x07u8
+
+pub const MODE_IMM: u8 = 0x00u8
+pub const MODE_MEM: u8 = 0x60u8
+pub const MODE_ATOMIC: u8 = 0xc0u8
+
+pub const SRC_K: u8 = 0x00u8
+pub const SRC_X: u8 = 0x08u8
+
+pub const OP_LD_IMM64: u8 = 0x18u8
+pub const OP_CALL: u8 = 0x85u8
+pub const OP_EXIT: u8 = 0x95u8
+pub const OP_JA: u8 = 0x05u8
+
+// src of a ld_imm64: a map's fd, or a map's value at an offset.
+pub const PSEUDO_MAP_FD: u8 = 1u8
+pub const PSEUDO_MAP_VALUE: u8 = 2u8
+// src of a call: a BPF-to-BPF call with imm = the target's slot offset from the next slot.
+pub const PSEUDO_CALL: u8 = 1u8
+
+// The atomic operations (the imm of an atomic STX), with BPF_FETCH as the low bit.
+pub const ATOMIC_FETCH: u8 = 0x01u8
+
+// A register r0..r10. r10 is the read-only frame pointer.
+@derive(Copy, Eq, Show)
+pub struct Reg {
+    n: u8
+}
+
+pub fn Reg.new(n: u64) -> Option<Reg> {
+    if n > 10u64 { return .None }
+    .Some(Reg { n: n.to_u8() })
+}
+
+pub fn Reg.num(r: Reg) -> u8 {
+    r.n
+}
+
+pub fn r0() -> Reg { Reg { n: 0u8 } }
+pub fn r1() -> Reg { Reg { n: 1u8 } }
+pub fn r2() -> Reg { Reg { n: 2u8 } }
+pub fn r3() -> Reg { Reg { n: 3u8 } }
+pub fn r4() -> Reg { Reg { n: 4u8 } }
+pub fn r5() -> Reg { Reg { n: 5u8 } }
+pub fn r6() -> Reg { Reg { n: 6u8 } }
+pub fn r7() -> Reg { Reg { n: 7u8 } }
+pub fn r8() -> Reg { Reg { n: 8u8 } }
+pub fn r9() -> Reg { Reg { n: 9u8 } }
+pub fn r10() -> Reg { Reg { n: 10u8 } }
+
+// Access size of a load, store or atomic.
+@derive(Copy, Eq, Show)
+pub enum Size { B, H, W, DW }
+
+// The size field of an opcode (bits 3 and 4).
+pub fn Size.bits(s: Size) -> u8 {
+    match s {
+        .B => 0x10u8,
+        .H => 0x08u8,
+        .W => 0x00u8,
+        .DW => 0x18u8,
+    }
+}
+
+// Bytes moved by an access of this size.
+pub fn Size.bytes(s: Size) -> u64 {
+    match s {
+        .B => 1u64,
+        .H => 2u64,
+        .W => 4u64,
+        .DW => 8u64,
+    }
+}
+
+// The ALU operations. Mov copies; Neg is separate (it takes no source).
+@derive(Copy, Eq, Show)
+pub enum AluOp { Add, Sub, Mul, Div, Or, And, Lsh, Rsh, Mod, Xor, Mov, Arsh }
+
+pub fn AluOp.code(o: AluOp) -> u8 {
+    match o {
+        .Add => 0x00u8,
+        .Sub => 0x10u8,
+        .Mul => 0x20u8,
+        .Div => 0x30u8,
+        .Or => 0x40u8,
+        .And => 0x50u8,
+        .Lsh => 0x60u8,
+        .Rsh => 0x70u8,
+        .Mod => 0x90u8,
+        .Xor => 0xa0u8,
+        .Mov => 0xb0u8,
+        .Arsh => 0xc0u8,
+    }
+}
+
+// The jump conditions. Jgt, Jge, Jlt, Jle compare unsigned; the Js forms compare signed.
+@derive(Copy, Eq, Show)
+pub enum JmpOp { Jeq, Jgt, Jge, Jset, Jne, Jsgt, Jsge, Jlt, Jle, Jslt, Jsle }
+
+pub fn JmpOp.code(o: JmpOp) -> u8 {
+    match o {
+        .Jeq => 0x10u8,
+        .Jgt => 0x20u8,
+        .Jge => 0x30u8,
+        .Jset => 0x40u8,
+        .Jne => 0x50u8,
+        .Jsgt => 0x60u8,
+        .Jsge => 0x70u8,
+        .Jlt => 0xa0u8,
+        .Jle => 0xb0u8,
+        .Jslt => 0xc0u8,
+        .Jsle => 0xd0u8,
+    }
+}
+
+// The atomic read-modify-write operations (the imm of an atomic STX, before ATOMIC_FETCH).
+@derive(Copy, Eq, Show)
+pub enum AtomicOp { Add, Or, And, Xor, Xchg, Cmpxchg }
+
+pub fn AtomicOp.code(o: AtomicOp) -> u8 {
+    match o {
+        .Add => 0x00u8,
+        .Or => 0x40u8,
+        .And => 0x50u8,
+        .Xor => 0xa0u8,
+        .Xchg => 0xe0u8,
+        .Cmpxchg => 0xf0u8,
+    }
+}
+
+// One 8-byte slot as it is encoded. off and imm are signed; Asm.encode checks their ranges.
+// A ld_imm64 is two slots: the first holds the low 32 bits of its value, the second (code 0) the high.
+@derive(Copy, Eq, Show)
+pub struct Insn {
+    code: u8
+    dst: u8
+    src: u8
+    off: i64
+    imm: i64
+}

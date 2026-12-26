@@ -3,6 +3,5 @@
 target/
 out/
 *.o
-!pkg/probes/objects/*.o
 *.db
 *.db-journal

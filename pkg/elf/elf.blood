@@ -135,19 +135,61 @@ pub fn cstr_at(d: [u8], at: u64) -> Option<str> {
     .Some(std.text.from_utf8_lossy(d[at..end]))
 }
 
-priv struct Layout {
-    etype: u16
-    machine: u16
-    entry: u64
-    secs: Vec<Section>
-    segs: Vec<Segment>
+// The ELF identity and version, checked here so the typed refusals keep their names: binfmt answers
+// only Some or None. ELFCLASS64, little-endian, EI_VERSION 1 and e_version 1 are all required.
+priv fn check_ident(d: [u8]) fails { ElfError } {
+    let len = d.len()
+    if len < 64u64 { fail .Truncated { what: "ELF header", offset: 0u64, size: 64u64, len } }
+    if d[0u64] != 127u8 || d[1u64] != 69u8 || d[2u64] != 76u8 || d[3u64] != 70u8 { fail .NotElf }
+    if d[4u64] != 2u8 { fail .Unsupported { what: "EI_CLASS (need ELFCLASS64)", value: d[4u64].to_u64() } }
+    if d[5u64] != 1u8 { fail .Unsupported { what: "EI_DATA (need little-endian)", value: d[5u64].to_u64() } }
+    if d[6u64] != 1u8 { fail .Unsupported { what: "EI_VERSION", value: d[6u64].to_u64() } }
+    if rd(d, 20u64, 4u64) != 1u64 { fail .Unsupported { what: "e_version", value: rd(d, 20u64, 4u64) } }
+}
+
+// binfmt refused the header tables (its parse answers only None). Names the table that does not fit,
+// so a truncated file is still Truncated and not a generic failure.
+priv fn table_error(d: [u8]) -> ElfError {
+    let len = d.len()
+    let shoff = rd(d, 40u64, 8u64)
+    let shnum = rd(d, 60u64, 2u64)
+    let shentsize = rd(d, 58u64, 2u64)
+    let phoff = rd(d, 32u64, 8u64)
+    let phnum = rd(d, 56u64, 2u64)
+    let phentsize = rd(d, 54u64, 2u64)
+    if shoff != 0u64 && shentsize < 64u64 { return .Unsupported { what: "e_shentsize", value: shentsize } }
+    if phoff != 0u64 && phnum != 0u64 && phentsize < 56u64 { return .Unsupported { what: "e_phentsize", value: phentsize } }
+    if shoff != 0u64 && (shoff > len || len - shoff < 64u64) {
+        return .Truncated { what: "section header table", offset: shoff, size: 64u64, len }
+    }
+    if phoff != 0u64 && (phoff > len || len - phoff < 56u64) {
+        return .Truncated { what: "program header table", offset: phoff, size: 56u64, len }
+    }
+    .Truncated { what: "section header table", offset: shoff, size: shnum * 64u64, len }
+}
+
+// The table sizes this reader accepts: 64-byte section headers and 56-byte program headers.
+priv fn check_sizes(f: binfmt.Elf64File) fails { ElfError } {
+    if f.shdrs.len() != 0u64 && f.ehdr.e_shentsize != 64u16 {
+        fail .Unsupported { what: "e_shentsize", value: f.ehdr.e_shentsize.to_u64() }
+    }
+    if f.phdrs.len() != 0u64 && f.ehdr.e_phentsize != 56u16 {
+        fail .Unsupported { what: "e_phentsize", value: f.ehdr.e_phentsize.to_u64() }
+    }
 }
 
 // Reads and validates an ELF64 little-endian image. The bytes are kept; nothing is copied out of them
 // except names and the section and segment tables.
 pub fn Elf.parse(move bytes: Vec<u8>) -> Elf fails { ElfError } {
-    let l = read_layout(bytes.view_of())?
-    Elf { bytes, etype: l.etype, machine: l.machine, entry: l.entry, secs: l.secs, segs: l.segs }
+    check_ident(bytes.view_of())?
+    let f = match binfmt.parse_elf64(bytes.view_of()) {
+        .Some(f) => f,
+        .None => fail table_error(bytes.view_of()),
+    }
+    check_sizes(f)?
+    let secs = read_sections(bytes.view_of(), f)?
+    let segs = read_segments(f)
+    Elf { bytes, etype: f.ehdr.e_type, machine: f.ehdr.e_machine, entry: f.ehdr.e_entry, secs, segs }
 }
 
 // Reads a file and parses it.
@@ -156,94 +198,62 @@ pub fn Elf.open(path: str) -> Elf needs { std.sys.Fs } fails { ElfError, std.sys
     Elf.parse(std.bytes.Bytes.into_vec(move b))?
 }
 
-priv fn read_layout(d: [u8]) -> Layout fails { ElfError } {
-    let len = d.len()
-    if len < 64u64 { fail .Truncated { what: "ELF header", offset: 0u64, size: 64u64, len } }
-    if d[0u64] != 127u8 || d[1u64] != 69u8 || d[2u64] != 76u8 || d[3u64] != 70u8 { fail .NotElf }
-    if d[4u64] != 2u8 { fail .Unsupported { what: "EI_CLASS (need ELFCLASS64)", value: d[4u64].to_u64() } }
-    if d[5u64] != 1u8 { fail .Unsupported { what: "EI_DATA (need little-endian)", value: d[5u64].to_u64() } }
-    if rd(d, 20u64, 4u64) != 1u64 { fail .Unsupported { what: "e_version", value: rd(d, 20u64, 4u64) } }
-    let etype = rd(d, 16u64, 2u64).to_u16()
-    let machine = rd(d, 18u64, 2u64).to_u16()
-    let entry = rd(d, 24u64, 8u64)
-    let phoff = rd(d, 32u64, 8u64)
-    let shoff = rd(d, 40u64, 8u64)
-    let phentsize = rd(d, 54u64, 2u64)
-    let phnum = rd(d, 56u64, 2u64)
-    let shentsize = rd(d, 58u64, 2u64)
-    let shnum = rd(d, 60u64, 2u64)
-    let shstrndx = rd(d, 62u64, 2u64)
-    let segs = read_segments(d, phoff, phentsize, phnum)?
-    let secs = read_sections(d, shoff, shentsize, shnum, shstrndx)?
-    Layout { etype, machine, entry, secs, segs }
-}
-
-priv fn read_segments(d: [u8], phoff: u64, phentsize: u64, phnum: u64) -> Vec<Segment> fails { ElfError } {
+// The program headers, as this reader's Segment (binfmt's Phdr also carries p_paddr, which is dropped).
+priv fn read_segments(f: binfmt.Elf64File) -> Vec<Segment> {
     let out: Vec<Segment> = Vec.new()
-    if phnum == 0u64 { return out }
-    if phentsize != 56u64 { fail .Unsupported { what: "e_phentsize", value: phentsize } }
-    let need = phnum * 56u64
-    if !in_range(phoff, need, d.len()) {
-        fail .Truncated { what: "program header table", offset: phoff, size: need, len: d.len() }
-    }
-    for i in 0u64..phnum {
-        let at = phoff + i * 56u64
+    for i in 0u64..f.phdrs.len() {
+        let p = f.phdrs[i]
         out.push(Segment {
-            kind: rd(d, at, 4u64).to_u32(),
-            flags: rd(d, at + 4u64, 4u64).to_u32(),
-            offset: rd(d, at + 8u64, 8u64),
-            vaddr: rd(d, at + 16u64, 8u64),
-            filesz: rd(d, at + 32u64, 8u64),
-            memsz: rd(d, at + 40u64, 8u64),
-            align: rd(d, at + 48u64, 8u64),
+            kind: p.p_type,
+            flags: p.p_flags,
+            offset: p.p_offset,
+            vaddr: p.p_vaddr,
+            filesz: p.p_filesz,
+            memsz: p.p_memsz,
+            align: p.p_align,
         })
     }
     out
 }
 
-priv fn read_sections(d: [u8], shoff: u64, shentsize: u64, shnum: u64, shstrndx: u64) -> Vec<Section> fails { ElfError } {
+// The section headers, with names. Names are resolved here, not with binfmt.section_name: that accepts a
+// name that runs to the end of .shstrtab with no NUL (see FRICTION.md), so the NUL is required here.
+priv fn read_sections(d: [u8], f: binfmt.Elf64File) -> Vec<Section> fails { ElfError } {
     let out: Vec<Section> = Vec.new()
-    if shoff == 0u64 { return out }
-    let len = d.len()
-    if shentsize != 64u64 { fail .Unsupported { what: "e_shentsize", value: shentsize } }
-    if !in_range(shoff, 64u64, len) {
-        fail .Truncated { what: "section header table", offset: shoff, size: 64u64, len }
-    }
-    // Extended numbering: with e_shnum 0 or e_shstrndx SHN_XINDEX the real values are in section 0.
-    let count = if shnum == 0u64 { rd(d, shoff + 32u64, 8u64) } else { shnum }
-    let strndx = if shstrndx == 65535u64 { rd(d, shoff + 40u64, 4u64) } else { shstrndx }
+    let count = f.shdrs.len()
     if count == 0u64 { return out }
-    if count > len / 64u64 || !in_range(shoff, count * 64u64, len) {
-        fail .Truncated { what: "section header table", offset: shoff, size: count * 64u64, len }
+    let len = d.len()
+    // Corrupt names come first, so that a bad string table is reported as such, not as a range error.
+    let si = f.ehdr.e_shstrndx
+    if si == 0u64 || si >= count { fail .Corrupt { what: "e_shstrndx" } }
+    let strtab = f.shdrs[si]
+    if !in_range(strtab.sh_offset, strtab.sh_size, len) {
+        fail .Truncated { what: "section name table", offset: strtab.sh_offset, size: strtab.sh_size, len }
     }
-    if strndx >= count { fail .Corrupt { what: "e_shstrndx" } }
-    let stroff = rd(d, shoff + strndx * 64u64 + 24u64, 8u64)
-    let strsize = rd(d, shoff + strndx * 64u64 + 32u64, 8u64)
-    if !in_range(stroff, strsize, len) {
-        fail .Truncated { what: "section name table", offset: stroff, size: strsize, len }
-    }
-    let names = d[stroff..stroff + strsize]
+    let names = d[strtab.sh_offset..strtab.sh_offset + strtab.sh_size]
     for i in 0u64..count {
-        let at = shoff + i * 64u64
-        let name_off = rd(d, at, 4u64)
-        let kind = rd(d, at + 4u64, 4u64).to_u32()
-        let flags = rd(d, at + 8u64, 8u64)
-        let addr = rd(d, at + 16u64, 8u64)
-        let offset = rd(d, at + 24u64, 8u64)
-        let size = rd(d, at + 32u64, 8u64)
-        let link = rd(d, at + 40u64, 4u64).to_u32()
-        let info = rd(d, at + 44u64, 4u64).to_u32()
-        let align = rd(d, at + 48u64, 8u64)
-        let entsize = rd(d, at + 56u64, 8u64)
-        let name = match cstr_at(names, name_off) {
+        let sh = f.shdrs[i]
+        let name = match cstr_at(names, sh.sh_name.to_u64()) {
             .Some(s) => s,
             .None => fail .Corrupt { what: "section name" },
         }
-        let has_data = kind != SHT_NOBITS && kind != SHT_NULL
-        if has_data && !in_range(offset, size, len) {
-            fail .Truncated { what: "section $name", offset, size, len }
+        let has_data = sh.sh_type != SHT_NOBITS && sh.sh_type != SHT_NULL
+        if has_data && !in_range(sh.sh_offset, sh.sh_size, len) {
+            fail .Truncated { what: "section $name", offset: sh.sh_offset, size: sh.sh_size, len }
         }
-        out.push(Section { index: i, name, kind, flags, addr, offset, size, link, info, align, entsize })
+        out.push(Section {
+            index: i,
+            name,
+            kind: sh.sh_type,
+            flags: sh.sh_flags,
+            addr: sh.sh_addr,
+            offset: sh.sh_offset,
+            size: sh.sh_size,
+            link: sh.sh_link,
+            info: sh.sh_info,
+            align: sh.sh_addralign,
+            entsize: sh.sh_entsize,
+        })
     }
     out
 }

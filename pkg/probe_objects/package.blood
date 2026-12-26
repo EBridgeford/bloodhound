@@ -1,5 +1,0 @@
-Package {
-    name: "bh_probe_objects"
-    version: "0.1.0"
-    caps: []
-}

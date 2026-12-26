@@ -28,6 +28,9 @@ pub shareable extern service Raw {
     fn c_fork() -> i32 fails { std.os.Errno } = "fork"
     fn c_wait4(pid: i32, @ptr mut status: [u8], options: i32, @ptr mut ru: [u8]) -> i32 fails { std.os.Errno } = "wait4"
     fn c_sigaction(sig: i32, act: u64, @ptr mut old: [u8]) -> i32 fails { std.os.Errno } = "sigaction"
+    fn c_sigprocmask(how: i32, @ptr set: [u8], @ptr mut old: [u8]) -> i32 fails { std.os.Errno } = "sigprocmask"
+    fn c_signalfd(fd: i32, @ptr mask: [u8], flags: i32) -> i32 fails { std.os.Errno } = "signalfd"
+    fn c_syscall6(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 fails { std.os.Errno } = "syscall"
 }
 
 // The child side of a held spawn. Only calls that are async-signal-safe, and no fails: the child runs
@@ -42,13 +45,15 @@ pub shareable extern service Child {
 
 pub const SYS_PERF_EVENT_OPEN: i64 = 298i64
 pub const SYS_BPF: i64 = 321i64
+pub const SYS_GETTID: i64 = 186i64
+pub const SYS_TGKILL: i64 = 234i64
 // sizeof(struct perf_event_attr) in linux/perf_event.h: the size the attr is stamped with.
 pub const PERF_ATTR_SIZE: u64 = 144u64
 pub const PROT_RW: i32 = 3i32
 pub const MAP_PRIVATE_ANON: i32 = 34i32
 pub const O_CLOEXEC: i32 = 524288i32
 pub const SIG_UNBLOCK: i32 = 1i32
-// The signals Forwarding watches (SIGHUP 1, SIGINT 2, SIGQUIT 3, SIGTERM 15) as bits of a sigset_t's first word.
+// The signals SignalForwarder watches (SIGHUP 1, SIGINT 2, SIGQUIT 3, SIGTERM 15) as bits of a sigset_t's first word.
 pub const FORWARDED_SIGNAL_BITS: u64 = 16391u64
 
 // The -errno of a failed libc call.

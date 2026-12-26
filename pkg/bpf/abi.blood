@@ -17,6 +17,8 @@ pub const MAP_HASH: u32 = 1u32
 pub const MAP_ARRAY: u32 = 2u32
 pub const MAP_PERCPU_ARRAY: u32 = 6u32
 pub const MAP_STACK_TRACE: u32 = 7u32
+pub const MAP_LRU_HASH: u32 = 9u32
+pub const MAP_RINGBUF: u32 = 27u32
 
 pub const PROG_SOCKET_FILTER: u32 = 1u32
 pub const PROG_KPROBE: u32 = 2u32

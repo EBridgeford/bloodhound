@@ -1,105 +1,130 @@
 # bh_bpf
 
-The eBPF tier's loader and session, in Blood (no Blood packages, no C beyond the syscall shim in
-pkg/sys). It loads the probe objects that pkg/probe_objects embeds (built by bpfc from pkg/probes),
-creates their maps, patches the config map from BTF, attaches the programs, and reads the maps back
-into bh_model. `bh_bpf_tool` (pkg/bpf_tool) is the test driver; the CLI will call the same API.
+The eBPF tier's loader and session, in Blood. The probes are assembled in memory with bh_bpfasm
+(programs.blood): there are no ELF objects, no relocations, no llc and no C beyond the syscall shim in
+pkg/sys. `bh_bpf_tool` (pkg/bpf_tool) is the test driver; the CLI will call the same API.
 
 ## API
 
 ```
 BpfSession.open(target_pid: i32, options: BpfOptions) -> BpfSession
     needs { bh_sys.Sys, Libc, std.sys.Fs } fails { BpfError }
-BpfOptions { syscalls, off_cpu, events, probes: Vec<ProbeSpec> }   BpfOptions.default()
-ProbeSpec { binary: str, symbol: str }       binary: the ELF file (absolute path is safest)
+BpfOptions { syscalls, off_cpu, events, aggregate_only, syscall_stacks, probes: Vec<ProbeSpec> }
+BpfOptions.default()      syscalls, off_cpu and events on; aggregate_only and syscall_stacks off
+BpfOptions.events_on(o)   events && !aggregate_only: whether the per-event spans are captured
+ProbeSpec { binary: str, symbol: str }        binary: the ELF file (absolute path is safest)
 BpfSession.collectors(s) -> Vec<bh_model.Collector>    one per program or probe: active, or why not
-BpfSession.fds(s) -> Vec<i32>                          ring fds to poll: none (see limits)
-BpfSession.drain(s, mut agg)                           no-op (see limits)
-BpfSession.finish(s, mut agg) -> Vec<ProbeRow>         the final map reads (see below)
-BpfSession.close(move s)                               closes the attachment fds
+BpfSession.fds(s) -> Vec<i32>                          none (the ring is drained, not polled; see below)
+BpfSession.drain(mut s) -> Vec<SyscallSpan>            the spans in the ring since the last call
+    needs { bh_sys.Sys } (a failing read is an empty result)
+BpfSession.drops(s) -> u64                             spans the ring could not take, summed over CPUs
+BpfSession.finish(s, mut agg) -> Vec<ProbeRow>         the final map reads into agg (see below)
+BpfSession.close(move s)                               unmaps the ring, closes the attachment fds
 probe_privileges() -> bh_model.Collector               a socket-filter load: EPERM -> "needs CAP_BPF and CAP_PERFMON"
-BpfError                                               Sys (errno), Verifier (the log), Map, Btf, Probe, Elf, Object, Io
+SyscallSpan { tid, pid, nr, cpu: u32; start_ns, dur_ns: u64; ret: i64; a0..a3: u64; stack_id: i64 }
+BpfError                                               Sys (errno), Verifier (the log), Map, Object, Btf, Probe, Io, Elf
 BpfError.is_permission(e)                              EPERM/EACCES: the tier is inactive, the run goes on
 ```
 
-`open` does everything before the target runs: parses the objects, creates the maps, loads the
-programs (`BPF_PROG_LOAD`, license GPL, a 256 KiB verifier log per program, returned in
-`BpfError.Verifier` on refusal), writes the config map, inserts `target_pid` into `targets`, and
-attaches. The target is held before exec (`bh_sys.spawn_held`), so the first syscall after the
-release is counted, and the execve itself too.
+`open` builds the programs, creates the maps, loads and verifies them (a refusal carries the verifier's
+log in `BpfError.Verifier`), tracks `target_pid`, and attaches. The target is held before exec
+(`bh_sys.spawn_held`), so the first syscall after the release is counted, and the execve itself too.
 
-`finish` sums each per-CPU map across the possible CPUs (`/sys/devices/system/cpu/possible`), and
-writes into `agg`: `add_syscall_totals` (per syscall: calls, errors, total/min/max ns, bytes),
-`add_sample(.OffCpu, weight = ns, ips)` for each off-CPU (tgid, tid, stack) entry, and the uprobe rows.
+## What the programs do
 
-## Maps and rodata
+Each program is built by a Blood function that calls bh_bpfasm, with the map fds, the BTF offsets and the
+flags as immediates. The verifier checks the result at load.
 
-Maps come from bpfc's `map` section of each object (pkg/bpfc/README.md has the layouts). The probes
-use: `targets` (tgid to 1), `inflight`, `stats` (percpu, 560 bytes per syscall), `stacks`,
-`config`, `offcpu_start`, `offcpu`, `uentry`, `ustats` (percpu), and `negcache` (an LRU hash
-of tgids known not to be targets, value = task pointer).
+- **sys_enter / sys_exit** (raw tracepoints): per syscall, the in-flight record is found by tid (a record
+  carries its tgid, so a target's syscall needs no targets lookup). The record is updated in place, so the
+  hot path does lookups and no hash inserts or deletes; sys_exit marks it done. Totals are per-CPU
+  (`stats`): calls, errors, total, min and max ns, bytes for the byte-counting calls, and a log2 histogram.
+- **Events** (the default): sys_exit also reserves one ringbuf record of 80 bytes (layout below). A failed
+  reserve adds one to the per-CPU `drops` counter. The totals are kept in either mode, so counts stay exact
+  when the ring drops.
+- **Stacks** (`syscall_stacks`, default off): sys_enter stores a user stack id in the record.
+- **task_newtask**: a child of a target is a target at creation (before it runs, so a vfork child too).
+- **Lazy lineage** (sys_enter, when the tid's record is missing or belongs to another tgid): a tgid
+  not in `targets` reads `current->real_parent->tgid`; if that is a target, the tgid becomes one. A
+  tgid whose parent is not a target goes in `negcache` with its task pointer.
+- **sched_switch** (off-CPU): the switch-out time and user stack per target thread, and at switch-in the
+  blocked time is added to (tgid, tid, stack) in `offcpu`. The next task's pid and tgid are read at the
+  BTF offsets.
+- **Uprobes**: entry stores the time per thread; return adds the duration to the probe's row in `ustats`
+  (per CPU, the cookie is the probe's index).
 
-The config map (array, key 0) carries the flags and the BTF offsets the probes read at run time:
-`flags` @0 (bit 0: per-event mode, which is not built here), `pid` @8, `tgid` @16 (task_struct),
-`real_parent` @24 (task_struct). The offsets come from BTF, below.
+## Maps
 
-The loader does not freeze a `.rodata` map: bpfc's probes keep their constants in code, and the
-only values that depend on the running kernel are these config fields.
+| Name | Type | Key | Value | Holds |
+|---|---|---|---|---|
+| bh_targets | hash | u64 tgid | u64 | 1 for a traced process |
+| bh_inflight | hash | u64 tid | 72 bytes | the syscall in flight (layout below) |
+| bh_stats | percpu array | u32 nr | 560 bytes | totals per syscall: calls, errors, total, min, max, bytes, 64 buckets |
+| bh_negcache | LRU hash | u64 tgid | u64 task | tgids known not to be targets |
+| bh_events | ringbuf (1 MiB) | | | span records |
+| bh_drops | percpu array | u32 0 | u64 | reserve failures |
+| bh_stacks | stack trace | u32 id | 127 frames | user stacks (off-CPU, and syscalls with `syscall_stacks`) |
+| bh_offcpu_start | hash | u64 tid | 16 bytes | switch-out time and stack |
+| bh_offcpu | hash | (tgid, tid, stack) 24 bytes | u64 ns | blocked time |
+| bh_uentry | hash | u64 tid | u64 ns | uprobe entry time |
+| bh_ustats | percpu array | u32 probe | 536 bytes | calls, total, max, 64 buckets |
+
+The programs use only the maps their session created (a map that was not created has fd 0 and is not
+referenced). A session creates `bh_events` and `bh_drops` only in events mode.
+
+## The span record (ringbuf, 80 bytes)
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u32 | tid |
+| 4 | u32 | pid (tgid) |
+| 8 | u32 | nr (syscall number) |
+| 12 | u32 | cpu (where sys_exit ran) |
+| 16 | u64 | start_ns (CLOCK_MONOTONIC, at sys_enter) |
+| 24 | u64 | dur_ns (sys_exit minus sys_enter) |
+| 32 | i64 | ret |
+| 40 | u64 | a0 (rdi) |
+| 48 | u64 | a1 (rsi) |
+| 56 | u64 | a2 (rdx) |
+| 64 | u64 | a3 (r10) |
+| 72 | i64 | stack_id (0 unless `syscall_stacks`; negative when the walk failed) |
+
+The arguments are read from pt_regs (x86_64) at sys_enter in one 64-byte read. `drain` returns the records
+decoded (`decode_into` in spans.blood); the ring submits without a wakeup, so the reader drains on its own
+schedule. bh_bpf_tool drains every millisecond while the target runs, and once after it exits.
+
+The in-flight record (bh_inflight, 72 bytes): state u64 at 0 (1 in flight, 0 done), nr at 8, start at 16,
+stack id at 24, a0..a3 at 32..56 (events only), tgid at 64.
 
 ## Attach mechanics
 
 - Raw tracepoints (`sys_enter`, `sys_exit`, `task_newtask`, `sched_switch`): `BPF_RAW_TRACEPOINT_OPEN`
   by name. No tracefs.
 - Uprobes: `perf_event_open` on the uprobe PMU (type from `/sys/bus/event_source/devices/uprobe/type`),
-  with config1 = a NUL-terminated path (kept alive across the syscall with `keep`) and config2 = the
-  file offset. The offset is the symbol's address mapped through the ELF's PT_LOAD segments.
-  `uprobe` and `uretprobe` share the same offset; the retprobe bit comes from
-  `/sys/bus/event_source/devices/uprobe/format/retprobe`. Each event is linked to its program with
-  `BPF_LINK_CREATE` (a perf_event link), whose cookie is the probe's index in the options, then enabled
-  with `PERF_EVENT_IOC_ENABLE`. The cookie tells the shared entry and return programs which function fired.
-  The events are filtered to the target's pid (`perf_event_open` with pid), so they fire in the target only.
-- The symbol is matched by its exact name, or by its Rust legacy or v0 mangling (`_ZN...` ending
-  in `<len>name17h<hash>E`, or `_R...` ending in `<len>name`).
+  with config1 = a NUL-terminated path (kept alive across the syscall) and config2 = the file offset (the
+  symbol's address mapped through the ELF's PT_LOAD segments). `uprobe` and `uretprobe` share the offset;
+  the retprobe bit comes from `format/retprobe`. Each event is linked to its program with
+  `BPF_LINK_CREATE` (a perf_event link, whose cookie is the probe's index) and enabled with
+  `PERF_EVENT_IOC_ENABLE`. Events are filtered to the target's pid.
+- The symbol is matched by its exact name, or by its Rust legacy or v0 mangling.
+- The ring is mapped twice: the consumer page read-write at offset 0, and the producer page and data
+  read-only at offset 4096. `bh_sys.bpf_ring_drain` copies whole records and advances the consumer.
 
 ## BTF
 
-`/sys/kernel/btf/vmlinux` is parsed in Blood (`btf.blood`): the header, the type section, and the
-string section. It finds the `task_struct` members `pid`, `tgid` and `real_parent` and their byte
-offsets (bit offset / 8). The config map gets them, and the probes read the fields with
-`bpf_probe_read_kernel`.
-
-## Following the process tree
-
-A child of a target is a target before its first syscall, by two paths:
-
-1. `raw_tracepoint/task_newtask` fires in `copy_process` (current is the parent), so the child is
-   inserted at creation. This is the early path, and a child whose parent has already exited is still
-   caught here.
-2. Lazy lineage in `sys_enter`: a tgid not in `targets` reads `current->real_parent->tgid`
-   (`real_parent`, not `parent`, because ptrace changes `parent`). If that tgid is a target, the
-   current tgid is inserted and the syscall is counted. A tgid whose parent is not a target goes in
-   `negcache` with the task pointer, so later syscalls of that tgid cost one lookup; a reused pid is a
-   new task pointer and is checked again.
-
-A vfork child runs and execs before its parent's clone returns, so a check at the parent's clone return
-is too late. Both paths run before the child's first syscall, so `strace -f` and the probes count the
-same syscalls in children (checked by proof 3 in scripts/test.d/bpf.sh).
+`/sys/kernel/btf/vmlinux` is parsed in Blood (`btf.blood`): the `task_struct` members `pid`, `tgid` and
+`real_parent` and their byte offsets. They become immediates in the programs.
 
 ## Limits
 
-- No per-event mode: `events` is accepted, and its collector reports "not in this build". So there is
-  no ring buffer, no `fds()`, and `drain` does nothing. Everything is read in `finish`.
-- `close` closes the attachment fds only. Map and program fds stay open until the process exits.
-- Targets are never removed from `targets`: a target's pid, reused after it exits, would be followed.
-  The CLI runs one session per target, so this matters only for long runs that spawn many processes.
-- Uprobes fire in the target process only: the perf events are filtered to its pid, and children that
-  run the same binary are not counted. The syscall and off-CPU probes do follow children.
-- The uprobe path must be the binary's path as the kernel sees it (relative paths resolve against the
-  process's cwd, which is the same for the loader).
-- `bh_bpf_tool` resolves `argv[0]` to its absolute path before the spawn (the held child execs once,
-  not once per PATH entry). The target's own `argv[0]` is then the absolute path, which a shell or
-  any program that reads `argv[0]` can notice. A `spawn_held` that takes the exec path separately
-  would avoid that (see docs/ebpf.md).
-- The eBPF tier needs CAP_BPF and CAP_PERFMON (or root) on this kernel; unprivileged, every open fails
-  with EPERM and the run continues without the tier.
-- Tests run in the KVM VM (docs/vm.md): `scripts/test.d/bpf.sh`.
+- The programs are for x86_64: the syscall arguments come from pt_regs offsets for that ABI.
+- Uprobes fire in the target process only (perf events are filtered to its pid); the syscall and
+  off-CPU programs follow children.
+- Targets are never removed from `targets`, so a pid reused after its process exits is followed. The
+  in-flight record is not deleted at exit, so a reused tid is matched by its tgid (a tgid reuse is not).
+- `fds()` is empty: nothing is polled. The ring is drained by the caller.
+- `finish` reads the totals; the spans must be drained while the target runs, or the ring drops them
+  (counted in `drops`).
+- `close` closes the attachment fds and unmaps the ring; map and program fds stay open until the process exits.
+- The probe programs are only checked at load (the verifier runs in the VM: scripts/test.d/bpf.sh).
+- Tests run in the KVM VM (docs/vm.md): scripts/test.d/bpf.sh.

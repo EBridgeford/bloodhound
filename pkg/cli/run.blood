@@ -177,8 +177,9 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
     let argv = Vec.new<str>()
     argv.push(a.cmd[0u64].clone())
     for i in 1u64..a.cmd.len() { argv.push(a.cmd[i].clone()) }
-    // The signal watcher opens before the child exists, so a signal never reaches the default action meanwhile.
-    let fwd = match try bh_sys.Forwarding.open() {
+    // The signals are blocked and open on a signalfd before the child exists, so none reaches its default action
+    // meanwhile. The collector forwards them; the main thread just waits.
+    let fwd = match try bh_sys.SignalForwarder.open() {
         .Ok(f) => f,
         .Err(e) => {
             note(a.quiet, "cannot watch signals: ${e}")
@@ -188,14 +189,15 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
     let child = match try bh_sys.spawn_held(exe.clone(), argv, bh_sys.inherited_env()) {
         .Ok(c) => c,
         .Err(e) => {
-            bh_sys.Forwarding.close(move fwd)
+            bh_sys.SignalForwarder.close(move fwd)
             note(a.quiet, "cannot start ${a.cmd[0u64]}: ${e}")
             return 127u8
         },
     }
     let pid = child.pid
     // Ctrl-C reaches the target through the process group already; a signal sent to bloodhound (kill -TERM, a
-    // script) is forwarded to the target while it runs (bh_sys.Forwarding; see its note on sender pids).
+    // script) is forwarded to the target while it runs (bh_sys.SignalForwarder: only signals a process sent).
+    let sig_fd = bh_sys.SignalForwarder.fd(fwd)
     let opts = bh_perf.Options { hz: a.hz, off_cpu: a.offcpu, fault_stacks: a.faults, ..bh_perf.Options.default() }
     let state = std.sync.Atomic.new(0u64)
     let stop = std.sync.Atomic.new(false)
@@ -210,20 +212,24 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
         if p != real && !warm_paths.contains(p.clone()) { warm_paths.push(p.clone()) }
     }
     let joined = scope {
-        let t = fork { gather(pid, opts, state, stop, POLL_MS) }
+        let t = fork { gather(pid, opts, state, stop, POLL_MS, sig_fd) }
         let w = fork { bh_symbolize.warm_all(warm_paths) }
         while state.load(std.sync.Ordering.Acquire) == 0u64 {
             bh_perf.sleep_ms(1i32)
         }
         let _ = bh_sys.HeldChild.release(move child) ?? 0i32
         let t_rel = bh_sys.mono_ns()
-        let ce = bh_sys.Forwarding.wait(move fwd, pid)
+        let ce: Option<bh_sys.ChildExit> = match try bh_sys.wait_child(pid, false) {
+            .Ok(c) => c,
+            .Err(_) => .None,
+        }
         let t_exit = bh_sys.mono_ns()
         stop.store(true, std.sync.Ordering.Release)
         let g = std.tasks.Task.join_ok(move t)
         let warmed = std.tasks.Task.join_ok(move w)
         (g, ce, t_rel, t_exit, warmed)
     }
+    bh_sys.SignalForwarder.close(move fwd)
     let (g, ce_opt, t_rel, t_exit, warmed) = joined
     let t_wait_done = bh_sys.mono_ns()
     let wall_ns = bh_sys.mono_ns() - t0

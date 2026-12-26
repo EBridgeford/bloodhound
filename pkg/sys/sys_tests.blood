@@ -70,30 +70,52 @@ test "spawn_held takes the exec path apart from argv[0], and passes env through"
     }
 }
 
-test "Forwarding.wait returns the child's exit like wait_child" {
-    provide { Sys.Live, Raw, Child, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Signals.Live } {
-        let fwd = match try Forwarding.open() {
+test "SignalForwarder forwards a signal this process sent to the held child" {
+    provide { Sys.Live, Raw, Child, std.sys.SystemEnv } {
+        let fwd = match try SignalForwarder.open() {
             .Ok(f) => f,
             .Err(_) => {
                 assert false
                 return
             },
         }
-        let c = match try spawn_inherit(["sh", "-c", "exit 5"]) {
+        let fd = SignalForwarder.fd(fwd)
+        let c = match try spawn_inherit(["sleep", "30"]) {
             .Ok(c) => c,
             .Err(_) => {
-                Forwarding.close(move fwd)
+                SignalForwarder.close(move fwd)
                 assert false
                 return
             },
         }
         let pid = c.pid
+        match forward_pending(fd, pid) {
+            .Some(_) => assert false,
+            .None => (),
+        }
         match try HeldChild.release(move c) {
             .Ok(_) => (),
             .Err(_) => assert false,
         }
-        let .Some(e) = Forwarding.wait(move fwd, pid) else { assert false; return }
-        assert e.exit_code == 5u64
+        // A signal sent by this thread (tgkill: si_code SI_TKILL, si_pid = us) is queued while blocked; the
+        // signalfd reads it, and it is forwarded to the child.
+        let me = Sys.getpid().to_i32()
+        let tid = Sys.gettid().to_i32()
+        assert Sys.tgkill(me, tid, SIGTERM) == 0i64
+        match forward_pending(fd, pid) {
+            .Some(s) => assert s == SIGTERM,
+            .None => assert false,
+        }
+        let e = match try wait_child(pid, false) {
+            .Ok(.Some(e)) => e,
+            _ => {
+                assert false
+                return
+            },
+        }
+        assert e.signalled
+        assert e.exit_code == 143u64
+        SignalForwarder.close(move fwd)
     }
 }
 
@@ -263,30 +285,27 @@ test "spawn_inherit with a missing program fails as ENOENT without a child" {
     }
 }
 
-test "std's signal watcher delivers a signal sent to this process" {
-    provide { Sys.Live, Raw, Child, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Signals.Live } {
-        let sigs: Vec<std.sys.Signal> = Vec.new()
-        match std.sys.Signal.from_number(15i32) {
-            .Some(sg) => sigs.push(sg),
-            .None => (),
-        }
-        let w = match try std.sys.Signals.open(sigs) {
-            .Ok(x) => x,
+test "SignalForwarder restores the mask on close and forwards nothing when nothing was sent" {
+    provide { Sys.Live, Raw, Child } {
+        let before = std.bytes.Bytes.zeroed(8u64)
+        assert Sys.sigprocmask(SIG_BLOCK, 0u64, mut before.slice_mut(0u64, 8u64)) == 0i64
+        let fwd = match try SignalForwarder.open() {
+            .Ok(f) => f,
             .Err(_) => {
                 assert false
                 return
             },
         }
-        let _ = Sys.kill(Sys.getpid().to_i32(), 15i32)
-        let got = match try std.sys.Signals.wait(w, .Some(2000000000u64)) {
-            .Ok(.Some(sg)) => sg.number(),
-            .Ok(.None) => -1i32,
-            .Err(_) => -2i32,
+        let fd = SignalForwarder.fd(fwd)
+        match forward_pending(fd, Sys.getpid().to_i32()) {
+            .Some(_) => assert false,
+            .None => (),
         }
-        match try std.sys.SignalWatcher.close(move w) {
-            .Ok(_) => (),
-            .Err(_) => (),
-        }
-        assert got == 15i32
+        SignalForwarder.close(move fwd)
+        let after = std.bytes.Bytes.zeroed(8u64)
+        assert Sys.sigprocmask(SIG_BLOCK, 0u64, mut after.slice_mut(0u64, 8u64)) == 0i64
+        let br = std.bytes.Reader.new(before.view_of())
+        let ar = std.bytes.Reader.new(after.view_of())
+        assert (br.u64_le() ?? 1u64) == (ar.u64_le() ?? 2u64)
     }
 }
