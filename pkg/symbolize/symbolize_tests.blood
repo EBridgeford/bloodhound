@@ -68,3 +68,57 @@ test "rfx hot_spin resolves to main.rs when the fixture is built" {
         assert leaf.lang == bh_model.Lang.Rust
     }
 }
+
+test "two processes mapping different images at one address name their own code" {
+    provide { std.sys.Host } {
+        // ASLR off: both PIE images load at 0x400000. Each process's sample must name its own image.
+        let agg = bh_model.Aggregates.new()
+        agg.add_mapping(bh_model.Mapping { pid: 10u32, start: 0x400000u64, end: 0x500000u64, pgoff: 0x1000u64, path: "/nonexistent/bloodhound-test/alpha" })
+        agg.add_mapping(bh_model.Mapping { pid: 20u32, start: 0x400000u64, end: 0x500000u64, pgoff: 0x2000u64, path: "/nonexistent/bloodhound-test/beta" })
+        bh_model.Aggregates.add_sample(mut agg, 10u32, 10u32, 1u64, bh_model.SampleKind.OnCpu, 1u64, [0x400010u64])
+        bh_model.Aggregates.add_sample(mut agg, 20u32, 20u32, 2u64, bh_model.SampleKind.OnCpu, 1u64, [0x400010u64])
+        let s = symbolize(agg)
+        assert s.stacks.len() == 2u64
+        let a = s.frames[s.stacks[0u64].frames[0u64]]
+        let b = s.frames[s.stacks[1u64].frames[0u64]]
+        assert a.module == "/nonexistent/bloodhound-test/alpha"
+        assert a.offset == 0x1010u64
+        assert b.module == "/nonexistent/bloodhound-test/beta"
+        assert b.offset == 0x2010u64
+        assert a.addr == 0x400010u64
+        assert b.addr == 0x400010u64
+    }
+}
+
+test "the same image at the same addresses in two processes gives one set of frames" {
+    provide { std.sys.Host } {
+        let agg = bh_model.Aggregates.new()
+        agg.add_mapping(bh_model.Mapping { pid: 10u32, start: 0x400000u64, end: 0x500000u64, pgoff: 0u64, path: "/nonexistent/bloodhound-test/alpha" })
+        agg.add_mapping(bh_model.Mapping { pid: 20u32, start: 0x400000u64, end: 0x500000u64, pgoff: 0u64, path: "/nonexistent/bloodhound-test/alpha" })
+        bh_model.Aggregates.add_sample(mut agg, 10u32, 10u32, 1u64, bh_model.SampleKind.OnCpu, 1u64, [0x400010u64, 0x400020u64])
+        bh_model.Aggregates.add_sample(mut agg, 20u32, 20u32, 2u64, bh_model.SampleKind.OnCpu, 1u64, [0x400010u64, 0x400020u64])
+        let s = symbolize(agg)
+        assert s.stacks.len() == 2u64
+        assert s.frames.len() == 2u64
+        assert s.stacks[0u64].frames[0u64] == s.stacks[1u64].frames[0u64]
+        assert s.stacks[0u64].frames[1u64] == s.stacks[1u64].frames[1u64]
+    }
+}
+
+test "an exec replaces its own process's mapping, and a sibling's mapping is never used" {
+    provide { std.sys.Host } {
+        let agg = bh_model.Aggregates.new()
+        agg.add_mapping(bh_model.Mapping { pid: 10u32, start: 0x400000u64, end: 0x500000u64, pgoff: 0u64, path: "/nonexistent/bloodhound-test/alpha" })
+        agg.add_mapping(bh_model.Mapping { pid: 20u32, start: 0x400000u64, end: 0x500000u64, pgoff: 0u64, path: "/nonexistent/bloodhound-test/beta" })
+        agg.add_mapping(bh_model.Mapping { pid: 10u32, start: 0x400000u64, end: 0x500000u64, pgoff: 0u64, path: "/nonexistent/bloodhound-test/gamma" })
+        bh_model.Aggregates.add_sample(mut agg, 10u32, 10u32, 1u64, bh_model.SampleKind.OnCpu, 1u64, [0x400010u64])
+        bh_model.Aggregates.add_sample(mut agg, 20u32, 20u32, 2u64, bh_model.SampleKind.OnCpu, 1u64, [0x400010u64])
+        bh_model.Aggregates.add_sample(mut agg, 30u32, 30u32, 3u64, bh_model.SampleKind.OnCpu, 1u64, [0x400010u64])
+        let s = symbolize(agg)
+        assert s.frames[s.stacks[0u64].frames[0u64]].module == "/nonexistent/bloodhound-test/gamma"
+        assert s.frames[s.stacks[1u64].frames[0u64]].module == "/nonexistent/bloodhound-test/beta"
+        // pid 30 maps nothing: its address is unknown, not alpha's or beta's.
+        assert s.frames[s.stacks[2u64].frames[0u64]].module == ""
+        assert s.frames[s.stacks[2u64].frames[0u64]].addr == 0x400010u64
+    }
+}

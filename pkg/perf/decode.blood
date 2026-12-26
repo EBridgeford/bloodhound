@@ -214,7 +214,7 @@ priv fn on_sample(rec: [u8], layout: SampleLayout, mut agg: bh_model.Aggregates,
             return
         }
         state.stats.samples_on_cpu = state.stats.samples_on_cpu + 1u64
-        let sid = agg.intern_stack(state.scratch.view_of())
+        let sid = agg.intern_stack(pid, state.scratch.view_of())
         state.last.insert(tid, sid)
         agg.add_sample(pid, tid, time, bh_model.SampleKind.OnCpu, period, state.scratch.view_of())
     }

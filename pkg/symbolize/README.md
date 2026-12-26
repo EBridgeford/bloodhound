@@ -20,9 +20,10 @@ symbol_name(funcs, vaddr) -> str    // symbol-table name containing vaddr, "" if
 1. **Pcs.** Each stack position gives a pc: the leaf keeps its address; every other position (a return
    address) uses `addr - 1`, so a call site gets the line of the call (llvm-symbolizer semantics). Each
    distinct pc is resolved once.
-2. **Mapping.** The pc's mapping is the latest mapping that contains it. Stacks carry no pid, so when two
-   processes map the same address the latest one wins (ambiguity documented; a pid-aware caller would
-   prefer its own pid's mappings). A pc in no mapping gives one empty frame.
+2. **Mapping.** The pc's mapping is the latest mapping of the stack's own process (pid) that contains it. A stack
+   carries its pid (`Aggregates.intern_stack(pid, ips)`), so two processes that map different images at one address
+   each name their own code. pid 0 (eBPF user stacks, which the kernel does not attribute) falls back to any process's
+   mappings. A process with no mapping of the address gets a bare frame, never a sibling's name.
 3. **Module.** File offset `pc - start + pgoff`, then the vaddr through the ELF's PT_LOAD segments
    (`offset_to_vaddr`). Each module file is opened once per call; its DWARF is looked up in one
    `lookup_many` batch.
