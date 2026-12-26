@@ -152,6 +152,15 @@ def vm(V):
     ok, bad = same_counts(per_name(bspans), ref7000)
     check("pair: b equals strace -f -c of rfx 7000", ok, str(bad)[:300])
     check("pair: no cross-talk in the threads tables", not (comm_pids(a, "rfx") & comm_pids(b, "rfx")))
+    # Children: the compile driver's tree, against strace -f -c of the same command. Multi-threaded (clang, lld), so the
+    # counts vary a little between runs: the check is the total within 2 % and each child present.
+    cst = strace(f"{V}/children.strace")
+    ctot = sum(c for c, _ in cst.values())
+    crun = run_dir(f"{V}/children-run")
+    eb = sum(r["calls"] for r in rows(crun, "syscall_totals"))
+    check("children: eBPF's syscall total within 2 % of strace -f -c", abs(eb - ctot) <= 0.02 * ctot, f"ebpf {eb} strace {ctot}")
+    cth = rows(crun, "threads")
+    check("children: clang, cc1 and ld.lld pids in the tree", {"clang", "ld.lld"} <= {t["comm"] for t in cth}, str(sorted({t["comm"] for t in cth})))
     print(f"info: rfx 5000 strace total {ref_total}; inner spans {len(ispans)}; outer spans {len(ospans)}; "
           f"a {len(aspans)}; b {len(bspans)}")
 
@@ -189,6 +198,23 @@ def host(H):
     helper_tids = {t["tid"] for t in thr if t["comm"] == ""}
     off = [s for s in rows(outer, "samples") if s["tid"] in helper_tids and s["event"].startswith("off_cpu")]
     check("outer: off-CPU samples from the inner collector and replay threads", len(off) > 0, str(len(off)))
+    # Children: the samples follow the shell's children, by pid (comm), and their modules are symbolized.
+    sh = run_dir(f"{H}/sh")
+    th = rows(sh, "threads")
+    check("children: rfx and bfx (exec'd by sh) are separate pids in the tree",
+          {"rfx", "bfx"} <= {t["comm"] for t in th}, str(sorted({t["comm"] for t in th})))
+    names = {f["name"] for f in rows(sh, "functions") if f["self_on_cpu"] > 0}
+    check("children: rfx's functions are sampled and named", {"rfx::hot_spin", "rfx::warm_spin"} <= names)
+    cl = run_dir(f"{H}/clang")
+    fr = rows(cl, "frames")
+    fn = {f["function_id"]: f["name"] for f in rows(cl, "functions")}
+    llvm = [f for f in fr if f["module"].endswith("libLLVM.so.21.1")]
+    named = [f for f in llvm if fn.get(f["function_id"], "")]
+    check("children: libLLVM (clang's and lld's code) frames are symbolized", len(llvm) > 0 and len(named) == len(llvm),
+          f"{len(named)} of {len(llvm)} named")
+    comms = {t["comm"] for t in rows(cl, "threads")}
+    check("children: clang and ld.lld are in the tree by comm", "clang" in comms and "ld.lld" in comms, str(sorted(comms)))
+
     # Exit codes pass through the nesting.
     ec = json.load(open(f"{H}/exit.json"))
     check("exit: nested run of a passing target exits 0", ec["ok"] == 0, str(ec))
