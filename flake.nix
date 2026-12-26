@@ -1,6 +1,6 @@
 # bloodhound: a low-overhead observer for compiled Rust and Blood programs (perf_event + eBPF),
-# written in Blood. Pins the Blood release and the LLVM that matches its IR (21), which also
-# provides the BPF backend (llc -march=bpf) that bpfc drives.
+# written in Blood. Pins the Blood release and LLVM 21 (Blood's clang/lld for linking; llvm-symbolizer,
+# llvm-cxxfilt, llvm-readelf and friends as test oracles only: nothing at runtime uses LLVM).
 {
   description = "bloodhound: passive tracing and profiling for compiled programs, in Blood";
 
@@ -28,7 +28,7 @@
           blood
           llvm.clang
           llvm.lld
-          llvm.llvm # llc, opt, llvm-extract, llvm-link, llvm-objdump, llvm-readelf
+          llvm.llvm # test oracles: llvm-symbolizer, llvm-cxxfilt, llvm-readelf, llvm-nm, llvm-objdump, llvm-dwarfdump
           pkgs.just
           pkgs.cargo
           pkgs.rustc
@@ -37,7 +37,7 @@
           pkgs.jq
           pkgs.qemu_kvm
         ];
-        # bpfc finds the BPF backend here (llc/opt/llvm-extract from the same LLVM as Blood's clang).
+        # LLVM tools for test scripts (oracles).
         BLOODHOUND_LLVM_BIN = "${llvm.llvm}/bin";
       };
     };
