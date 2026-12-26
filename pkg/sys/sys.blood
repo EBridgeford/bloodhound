@@ -37,6 +37,7 @@ pub shareable service Sys default Sys.Live {
     fn signalfd(mask: u64, flags: i32) -> i64
     fn tgkill(tgid: i32, tid: i32, sig: i32) -> i64
     fn gettid() -> i64
+    fn wait_exited(pid: i32) -> i64
 }
 
 // A failed syscall: which call, and the positive errno.
@@ -371,6 +372,20 @@ pub layer Sys.Live: Sys needs { Raw, Child } {
     }
     fn tgkill(tgid: i32, tid: i32, sig: i32) -> i64 {
         { outcome(try Raw.c_syscall6(SYS_TGKILL, tgid.to_i64(), tid.to_i64(), sig.to_i64(), 0i64, 0i64)) }
+    }
+    // waitid with WNOWAIT: blocks until pid has exited, without reaping it (it stays a zombie, so its pid cannot be reused).
+    fn wait_exited(pid: i32) -> i64 {
+        let info = std.bytes.Bytes.zeroed(128u64)
+        let again = true
+        let r: i64 = 0i64
+        while again {
+            again = false
+            r = match try Raw.c_waitid(1i32, pid, mut info.slice_mut(0u64, 128u64), 4i32 + 16777216i32) {
+                .Ok(_) => 0i64,
+                .Err(e) => if e.code == std.os.EINTR { again = true; 0i64 } else { neg_errno(e) },
+            }
+        }
+        r
     }
     fn gettid() -> i64 {
         { outcome(try Raw.c_syscall6(SYS_GETTID, 0i64, 0i64, 0i64, 0i64, 0i64)) }

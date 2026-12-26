@@ -16,8 +16,9 @@ Blood 0.0.23. Entries are written as they were hit; the symbolize entries apply 
    limit in the README.
 6. `std.os.args()` needs `std.sys.Env`, and `std.sys.Env.var` needs it too: `build_report` had to declare
    `needs { std.sys.Env }`. Easy to miss when a helper reads the environment.
-7. Signal disposition cannot be set from Blood: std has `SIG_IGN` and `LinuxSigaction` types, but no call
-   reaches `sigaction` (`std.os.Libc` is not a `sigaction`). Ctrl-C therefore kills bloodhound (see the request).
+7. Signal disposition (`sigaction`) cannot be set from Blood: std has `SIG_IGN` and `LinuxSigaction` types, but no call
+   reaches `sigaction`. bh_sys blocks the four forwarded signals and reads them from a signalfd instead, so Ctrl-C
+   does not kill bloodhound while it runs.
 8. `[1..]` on a `str` gives a view; to keep it past the call use `.clone()` (`basename`).
 9. `std.sys.write_text` is atomic and durable (temp file, `fsync`, rename, directory `fsync`): about 50 ms per call on this
    host. For best-effort output use `std.sys.Fs.write(path, std.bytes.of_str(text))`. Blood has no `str.as_bytes()`;

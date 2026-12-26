@@ -111,6 +111,12 @@ pub fn HeldChild.abandon(move c: HeldChild) needs { Sys } {
     let _ = Sys.wait(pid, 0i32, mut out)
 }
 
+// Blocks until pid has exited, without reaping it: the child stays a zombie, so its pid cannot be reused meanwhile.
+pub fn wait_exited(pid: i32) -> bool needs { Sys } fails { SysError } {
+    let _ = ok(.Wait, Sys.wait_exited(pid))?
+    true
+}
+
 // Blocks until pid exits (or, with `nohang`, returns .None if it is still running).
 pub fn wait_child(pid: i32, nohang: bool) -> Option<ChildExit> needs { Sys } fails { SysError } {
     let out = std.bytes.Bytes.zeroed(80u64)

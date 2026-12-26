@@ -111,7 +111,7 @@ catalog) is optional and later.
 
 | Dir | Package | Role | Status |
 |---|---|---|---|
-| sys | bh_sys | std-style libc extern declarations (syscall, mmap, fork/execve, wait4, ...), ring drains, held spawn (exec path separate from argv), resolve_exe, signal forwarding via std.sys.Signals | C shim being removed |
+| sys | bh_sys | std-style libc extern declarations (syscall, mmap, fork/execve, wait4, ...), ring drains, held spawn (exec path separate from argv), resolve_exe, signal forwarding via std.sys.Signals | done: pure Blood, no C |
 | model | bh_model | Capture records, star-schema row types, stack trie, interning, summary types | being reworked to the star schema |
 | elf | bh_elf | ELF symbols (address lookup), build-id, debuglink, compressed sections; header, section and phdr layer from `binfmt` | done (pkg/elf/README.md lists what binfmt lacks) |
 | dwarf | bh_dwarf | DWARF 4/5 `.debug_info` (subprograms, inline chains) and DWARF 5 line tables (binfmt only reads lines up to v4) | kept |

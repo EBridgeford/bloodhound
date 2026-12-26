@@ -30,6 +30,7 @@ pub shareable extern service Raw {
     fn c_sigaction(sig: i32, act: u64, @ptr mut old: [u8]) -> i32 fails { std.os.Errno } = "sigaction"
     fn c_sigprocmask(how: i32, @ptr set: [u8], @ptr mut old: [u8]) -> i32 fails { std.os.Errno } = "sigprocmask"
     fn c_signalfd(fd: i32, @ptr mask: [u8], flags: i32) -> i32 fails { std.os.Errno } = "signalfd"
+    fn c_waitid(idtype: i32, id: i32, @ptr mut info: [u8], options: i32) -> i32 fails { std.os.Errno } = "waitid"
     fn c_syscall6(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 fails { std.os.Errno } = "syscall"
 }
 

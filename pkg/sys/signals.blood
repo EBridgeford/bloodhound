@@ -70,6 +70,13 @@ pub fn SignalForwarder.fd(f: SignalForwarder) -> i32 {
 // blocked).
 pub fn SignalForwarder.close(move f: SignalForwarder) needs { Sys } {
     let SignalForwarder { fd, undo } = move f
+    // Discard what is pending: the child is gone, so a signal that arrived now has nothing to be forwarded to.
+    // Unblocking would otherwise deliver it with its default action.
+    let scratch = std.bytes.Bytes.zeroed(128u64)
+    let draining = true
+    while draining {
+        if Sys.read(fd, mut scratch.slice_mut(0u64, 128u64)) < SIGINFO_SIZE { draining = false }
+    }
     let _ = Sys.close(fd)
     if undo != 0u64 {
         let scratch = std.bytes.Bytes.zeroed(8u64)

@@ -119,6 +119,35 @@ test "SignalForwarder forwards a signal this process sent to the held child" {
     }
 }
 
+test "wait_exited leaves the child a zombie, then wait_child reaps its exit" {
+    provide { Sys.Live, Raw, Child, std.sys.SystemEnv } {
+        let c = match try spawn_inherit(["sh", "-c", "exit 3"]) {
+            .Ok(c) => c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let pid = c.pid
+        match try HeldChild.release(move c) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match try wait_exited(pid) {
+            .Ok(b) => assert b,
+            .Err(_) => assert false,
+        }
+        let e = match try wait_child(pid, false) {
+            .Ok(.Some(e)) => e,
+            _ => {
+                assert false
+                return
+            },
+        }
+        assert e.exit_code == 3u64
+    }
+}
+
 test "an abandoned held child never runs" {
     provide { Sys.Live, Raw, Child, std.sys.SystemEnv } {
         let c = spawn_inherit(["sh", "-c", "exit 0"])?

@@ -219,14 +219,19 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
         }
         let _ = bh_sys.HeldChild.release(move child) ?? 0i32
         let t_rel = bh_sys.mono_ns()
-        let ce: Option<bh_sys.ChildExit> = match try bh_sys.wait_child(pid, false) {
-            .Ok(c) => c,
-            .Err(_) => .None,
+        // The child stays a zombie until the collector has stopped (no forwarded signal can reach a reused pid).
+        match try bh_sys.wait_exited(pid) {
+            .Ok(_) => (),
+            .Err(_) => (),
         }
         let t_exit = bh_sys.mono_ns()
         stop.store(true, std.sync.Ordering.Release)
         let g = std.tasks.Task.join_ok(move t)
         let warmed = std.tasks.Task.join_ok(move w)
+        let ce: Option<bh_sys.ChildExit> = match try bh_sys.wait_child(pid, false) {
+            .Ok(c) => c,
+            .Err(_) => .None,
+        }
         (g, ce, t_rel, t_exit, warmed)
     }
     bh_sys.SignalForwarder.close(move fwd)

@@ -457,7 +457,7 @@ pub fn collect_until(move s: Session, move agg: bh_model.Aggregates, stop: std.s
     Collected { session: sess, agg: a, stats }
 }
 
-// Sleeps for ms (poll on no fds: the shim's poll(2) with a timeout).
+// Sleeps for ms (poll on no fds: bh_sys's poll(2) with a timeout).
 pub fn sleep_ms(ms: i32) needs { bh_sys.Sys } {
     let empty = std.bytes.Bytes.new()
     let none = std.bytes.Bytes.new()

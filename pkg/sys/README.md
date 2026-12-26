@@ -85,17 +85,18 @@ every record and forwards a signal only if a process sent it: `ssi_code` SI_USER
 with `ssi_pid != 0`. A terminal ^C (SI_KERNEL) is not forwarded, since the foreground group already delivered it to
 the target. The held child unblocks the four signals before `execve`, because a mask survives exec.
 
-`close` closes the signalfd and unblocks only the bits this forwarder newly blocked.
+`close` drains whatever is still pending on the signalfd and discards it (the child is gone, so there is nothing to
+forward it to), closes the signalfd, and unblocks only the bits this forwarder newly blocked. Without the drain, a signal
+that was pending when the mask came off would take its default action.
+
+The main thread waits with `waitid(WNOWAIT)` (`wait_exited`): the child exits but stays a zombie, so its pid cannot be
+reused while the collector may still forward to it. The cli joins the collector, then reaps with `wait_child`.
 
 ## Limits
 
 - `sigprocmask` is per thread. Open the forwarder before the threads that must see the block exist: a thread created
   later inherits the mask, an earlier one keeps its default dispositions. The cli opens it before the collector.
-- A signal that is blocked and still pending when `close` unblocks it takes its default action, as it would without
-  bloodhound.
-- Between `wait_child` returning in the main thread and the collector stopping, a signal that arrives is forwarded to
-  a pid that is already reaped (and may have been reused). The window is short but not closed. The cli closes the
-  forwarder only after the collector has joined.
+- A signal that arrives between `close`'s drain and its unblock can still take its default action (a small window).
 - `poll` takes at most 64 fds. There is no epoll binding: the collector's fds fit one poll call, and poll costs one
   syscall per wakeup just as epoll_wait would.
 - A failed open of the perf session still forwards signals (the collector idles on the signalfd until stop).
