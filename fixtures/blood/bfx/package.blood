@@ -1,0 +1,9 @@
+Package {
+    name: "bfx"
+    entry: "bfx.main"
+    // Least caps: files for the Fs scenarios, Env for args, Clock for sleepy, Process for fork,
+    // Scheduler for the PoolTasks threads scenario, Stdio for usage errors on stderr.
+    caps: [.Fs, .Env, .Clock, .Process, .Scheduler, .Stdio]
+    // The tests write to /dev/null and run scenarios on PoolTasks.
+    test_caps: [.Fs, .Scheduler]
+}

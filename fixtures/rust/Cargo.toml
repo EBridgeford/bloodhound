@@ -1,0 +1,15 @@
+[package]
+name = "bh-fixtures"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Target programs with known syscall and CPU profiles for bloodhound's tests (see ../README.md)"
+
+[[bin]]
+name = "rfx"
+path = "src/main.rs"
+
+# Debug info for symbolization; frame pointers (set in .cargo/config.toml) for perf callchains.
+[profile.release]
+debug = 2
+panic = "abort"

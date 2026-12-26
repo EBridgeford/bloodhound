@@ -1,0 +1,50 @@
+namespace bfx
+
+test "num_arg reads a number, takes the default when absent, and rejects text" {
+    let v = std.Vec.with_capacity<str>(2u64)
+    v.push("42")
+    v.push("x")
+    assert num_arg(v.view_of(), 0u64, 7u64)? == 42u64
+    assert num_arg(v.view_of(), 5u64, 7u64)? == 7u64
+    let bad: Option<u64> = try num_arg(v.view_of(), 1u64, 7u64)
+    assert bad.is_none()
+}
+
+test "run refuses a missing or unknown scenario" {
+    provide { std.sys.Clock.Live } {
+        provide { std.sys.SystemFs } {
+        provide { std.sys.SystemProcess } {
+        provide { std.tasks.PoolTasks } {
+            let none = std.Vec.with_capacity<str>(1u64)
+            let r0: Option<()> = try run(none.view_of())
+            assert r0.is_none()
+            let unknown = std.Vec.with_capacity<str>(1u64)
+            unknown.push("bogus")
+            let r1: Option<()> = try run(unknown.view_of())
+            assert r1.is_none()
+        }
+    }
+    }
+    }
+}
+
+test "small-writes and buffered-writes complete against /dev/null" {
+    provide { std.sys.Clock.Live } {
+        provide { std.sys.SystemFs } {
+        provide { std.sys.SystemProcess } {
+        provide { std.tasks.PoolTasks } {
+            let a = std.Vec.with_capacity<str>(2u64)
+            a.push("small-writes")
+            a.push("100")
+            let ra: Option<()> = try run(a.view_of())
+            assert ra.is_some()
+            let b = std.Vec.with_capacity<str>(2u64)
+            b.push("buffered-writes")
+            b.push("9000")
+            let rb: Option<()> = try run(b.view_of())
+            assert rb.is_some()
+        }
+    }
+    }
+    }
+}

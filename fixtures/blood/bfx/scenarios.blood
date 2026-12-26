@@ -1,0 +1,149 @@
+namespace bfx
+
+// The scenarios of bfx, one per rfx scenario (see ../README.md). Every scenario that bloodhound
+// is expected to see as a distinct function is @inline(never) so its symbol survives.
+
+pub const DEV_NULL: str = "/dev/null"
+pub const UNIT_ITERS: u64 = 1048576u64
+pub const UNITS_PER_ITER: u64 = 10u64
+pub const BUF_CAP: u64 = 8192u64
+pub const PAGE: u64 = 4096u64
+
+// Opens /dev/null for writing (an existing file: no create, no truncate).
+fn open_dev_null() -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open(DEV_NULL, std.sys.OpenHow.WriteOnly)?
+}
+
+// One write(2) per call: Fs.write_all on a 1-byte view is not buffered.
+@inline(never)
+pub fn small_writes(n: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = open_dev_null()?
+    defer std.sys.Fs.close_quiet(move fd)
+    let one = std.bytes.Bytes.zeroed(1u64)
+    for _ in 0..n {
+        std.sys.Fs.write_all(fd, one.view_of())?
+    }
+}
+
+// The same bytes batched in an 8 KiB Bytes: about n / 8192 large write(2) calls.
+@inline(never)
+pub fn buffered_writes(n: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = open_dev_null()?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(BUF_CAP)
+    for _ in 0..n {
+        buf.push_byte(0u8)
+        if buf.len() == BUF_CAP {
+            std.sys.Fs.write_all(fd, buf.view_of())?
+            buf.clear()
+        }
+    }
+    if !buf.is_empty() {
+        std.sys.Fs.write_all(fd, buf.view_of())?
+    }
+}
+
+// CPU kernel: an LCG with a black_box per step so the loop survives optimisation. Wrapping
+// arithmetic, so the multiply never traps.
+@overflow(wrap)
+fn spin(units: u64, seed: u64) -> u64 {
+    let acc = seed
+    for i in 0..units * UNIT_ITERS {
+        acc = (acc * 6364136223846793005u64 + i).black_box()
+    }
+    acc
+}
+
+@inline(never)
+pub fn hot_spin(units: u64) -> u64 {
+    spin(units, 0x9E3779B97F4A7C15u64)
+}
+
+@inline(never)
+pub fn warm_spin(units: u64) -> u64 {
+    spin(units, 0xC2B2AE3D27D4EB4Fu64)
+}
+
+@inline(never)
+pub fn cold_spin(units: u64) -> u64 {
+    spin(units, 0x165667B19E3779F9u64)
+}
+
+// The `+ 1` keeps this a real caller: without it LLVM tail-calls warm_spin and the frame vanishes.
+@inline(never)
+@overflow(wrap)
+pub fn hot_path_parent(units: u64) -> u64 {
+    warm_spin(units) + 1u64
+}
+
+// Self split by construction: hot_spin 70%, warm_spin 20%, cold_spin 10%.
+@inline(never)
+@overflow(wrap)
+pub fn hot(n: u64) -> u64 {
+    let acc = 0u64
+    for _ in 0..n {
+        acc = acc + hot_spin(7u64)
+        acc = acc + hot_path_parent(2u64)
+        acc = acc + cold_spin(UNITS_PER_ITER - 9u64)
+    }
+    acc.black_box()
+}
+
+// Off-CPU: a sleep through the Clock service.
+@inline(never)
+pub fn sleepy_wait(ms: u64) needs { std.sys.Clock } {
+    std.time.sleep(std.time.millis(ms.to_i64()))
+}
+
+@inline(never)
+pub fn sleepy(n: u64, ms: u64) needs { std.sys.Clock } {
+    for _ in 0..n {
+        sleepy_wait(ms)
+    }
+}
+
+// Threads: t pool tasks each doing n small writes, then joined. The PoolTasks pool has its own
+// width, so the number of clone calls is min(t, width) or so; the write count is exactly t * n.
+@inline(never)
+pub fn threads(t: u64, n: u64) needs { std.sys.Fs, std.tasks.Tasks } {
+    let ids = std.Vec.filled<u64>(t, 0u64)
+    let _ = std.tasks.par_map(ids.view_of(), |_: u64| -> u64 {
+        try { small_writes(n)?; 0u64 } catch { _ => 1u64 }
+    })
+}
+
+// Faults: a fresh zeroed buffer of mb MiB, one byte written per page (one minor fault each).
+@inline(never)
+pub fn faults(mb: u64) {
+    let len = mb * 1048576u64
+    let buf = std.bytes.Bytes.zeroed(len)
+    let off = 0u64
+    while off < len {
+        let page = buf.slice_mut(off, off + 1u64)
+        page[0u64] = 1u8
+        off = off + PAGE
+    }
+    let _ = buf.view_of().len().black_box()
+}
+
+// Errors: n opens of a path that does not exist (openat with ENOENT each).
+@inline(never)
+pub fn enoent(n: u64) -> u64 needs { std.sys.Fs } {
+    let missing = 0u64
+    for i in 0..n {
+        let path = "/nonexistent/bfx/$i"
+        match try std.sys.Fs.open(path, std.sys.OpenHow.Read) {
+            .Ok(fd) => std.sys.Fs.close_quiet(move fd),
+            .Err(_) => missing = missing + 1u64,
+        }
+    }
+    missing.black_box()
+}
+
+// Processes: n children (`true` from PATH), each spawned and waited for.
+@inline(never)
+pub fn fork(n: u64) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    for _ in 0..n {
+        let _ = std.sys.Process.run(std.sys.command("true"))?
+    }
+}
