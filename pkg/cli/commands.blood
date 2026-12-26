@@ -7,7 +7,7 @@ pub const USAGE: str = r#"usage: bloodhound <command> [options]
       Observe CMD (its stdout and stderr pass through). Writes the run directory DIR/<run_id>/ (DIR defaults to
       runs/; run_id is <label>-<UTC>-<4 hex>) and prints its summary on stdout unless --quiet. Exits with CMD's status.
       e.g. bloodhound run -- out/fixtures/rfx hot
-  top RUN [--kind function|syscall|off_cpu] [--by self|total|count|time] [-n N]
+  top RUN [--kind function|on_cpu|off_cpu|syscall] [--by self|total|count|time] [-n N]
       The hottest rows of a run, as compact JSON. RUN is a run directory, or last (the newest run under runs/).
       e.g. bloodhound top last --by total -n 5
   report RUN
