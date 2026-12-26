@@ -52,4 +52,4 @@ the repro shown.
    ```blood
    pub fn dollar_in_string() -> str { "a$LT$b" }
    ```
-   Result: `unbound_name: \`$LT\` in a string interpolates LT: write $$ for a literal $`.
+   Result: `unbound_name: `$LT` in a string interpolates LT: write $$ for a literal $`.
