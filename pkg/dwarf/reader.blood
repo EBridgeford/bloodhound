@@ -1,0 +1,416 @@
+namespace bh_dwarf
+
+// Absent offset, index or value.
+const NONE: u64 = 0xffffffffffffffffu64
+
+// DW_TAG_* and DW_AT_* codes this reader uses (DWARF 5 numbering, same in 4).
+const TAG_INLINED: u64 = 0x1du64
+const TAG_SUBPROGRAM: u64 = 0x2eu64
+const TAG_CU: u64 = 0x11u64
+const TAG_PARTIAL: u64 = 0x3cu64
+const TAG_SKELETON: u64 = 0x4au64
+const TAG_TYPE_UNIT: u64 = 0x41u64
+const AT_SIBLING: u64 = 0x01u64
+const AT_NAME: u64 = 0x03u64
+const AT_STMT_LIST: u64 = 0x10u64
+const AT_LOW_PC: u64 = 0x11u64
+const AT_HIGH_PC: u64 = 0x12u64
+const AT_LANGUAGE: u64 = 0x13u64
+const AT_COMP_DIR: u64 = 0x1bu64
+const AT_PRODUCER: u64 = 0x25u64
+const AT_ABSTRACT_ORIGIN: u64 = 0x31u64
+const AT_SPECIFICATION: u64 = 0x47u64
+const AT_CALL_COLUMN: u64 = 0x57u64
+const AT_RANGES: u64 = 0x55u64
+const AT_CALL_FILE: u64 = 0x58u64
+const AT_CALL_LINE: u64 = 0x59u64
+const AT_LINKAGE_NAME: u64 = 0x6eu64
+const AT_STR_OFFSETS_BASE: u64 = 0x72u64
+const AT_ADDR_BASE: u64 = 0x73u64
+const AT_RNGLISTS_BASE: u64 = 0x74u64
+const AT_MIPS_LINKAGE_NAME: u64 = 0x2007u64
+
+// Every way a corrupt, truncated or unsupported section can fail. Lookups never fail: a unit
+// that does not parse counts as having no symbols.
+pub enum DwarfError {
+    Truncated { at: u64 },
+    Malformed { what: str },
+    Unsupported { what: str },
+}
+
+// A read position inside one section, bounded by `end`. Invariant: at <= end <= section length.
+@derive(Copy) pub struct Cur { pub at: u64, pub end: u64 }
+
+// A bounded cursor over `d` from `at` to `end`.
+pub fn cur(d: [u8], at: u64, end: u64) -> Cur fails { DwarfError } {
+    if end > d.len() || at > end { fail .Malformed { what: "range outside section" } }
+    Cur { at: at, end: end }
+}
+
+pub fn need(c: Cur, n: u64) fails { DwarfError } {
+    if n > c.end - c.at { fail .Truncated { at: c.at } }
+}
+
+pub fn skip(mut c: Cur, n: u64) fails { DwarfError } {
+    need(c, n)?
+    c.at = c.at + n
+}
+
+pub fn byte_at(d: [u8], at: u64) -> u8 fails { DwarfError } {
+    if at >= d.len() { fail .Truncated { at: at } }
+    d[at]
+}
+
+// Little-endian unsigned integer of n (at most 8) bytes; advances the cursor.
+@overflow(wrap) pub fn fixed(d: [u8], mut c: Cur, n: u64) -> u64 fails { DwarfError } {
+    if n > 8u64 { fail .Malformed { what: "integer wider than 8 bytes" } }
+    need(c, n)?
+    let v: u64 = 0u64
+    for i in 0u64..n {
+        v = v | (byte_at(d, c.at + i)?.to_u64() << (i * 8u64))
+    }
+    c.at = c.at + n
+    v
+}
+
+// Random-access fixed-width read at `at`.
+@overflow(wrap) pub fn fixed_at(d: [u8], at: u64, n: u64) -> u64 fails { DwarfError } {
+    let c = cur(d, at, d.len())?
+    fixed(d, mut c, n)?
+}
+
+// Unsigned LEB128.
+@overflow(wrap) pub fn uleb(d: [u8], mut c: Cur) -> u64 fails { DwarfError } {
+    let v: u64 = 0u64
+    let shift: u64 = 0u64
+    while true {
+        let b = fixed(d, mut c, 1u64)?
+        if shift < 64u64 { v = v | ((b & 0x7fu64) << shift) }
+        shift = shift + 7u64
+        if (b & 0x80u64) == 0u64 { break }
+        if shift >= 70u64 { fail .Malformed { what: "LEB128 longer than 10 bytes" } }
+    }
+    v
+}
+
+// Signed LEB128.
+@overflow(wrap) pub fn sleb(d: [u8], mut c: Cur) -> i64 fails { DwarfError } {
+    let v: u64 = 0u64
+    let shift: u64 = 0u64
+    let b: u64 = 0u64
+    while true {
+        b = fixed(d, mut c, 1u64)?
+        if shift < 64u64 { v = v | ((b & 0x7fu64) << shift) }
+        shift = shift + 7u64
+        if (b & 0x80u64) == 0u64 { break }
+        if shift >= 70u64 { fail .Malformed { what: "LEB128 longer than 10 bytes" } }
+    }
+    if shift < 64u64 && (b & 0x40u64) != 0u64 { v = v | (NONE << shift) }
+    v.to_i64()
+}
+
+// Offset of the NUL that ends the string starting at `at`, searching no further than `end`.
+@overflow(wrap) pub fn cstr_end(d: [u8], at: u64, end: u64) -> u64 fails { DwarfError } {
+    if end > d.len() || at > end { fail .Truncated { at: at } }
+    let i = at
+    while i < end {
+        if d[i] == 0u8 { return i }
+        i = i + 1u64
+    }
+    fail .Truncated { at: at }
+}
+
+// The string at [at, end) up to its NUL, decoded lossily.
+pub fn cstr_at(d: [u8], at: u64, end: u64) -> str fails { DwarfError } {
+    let e = cstr_end(d, at, end)?
+    std.text.from_utf8_lossy(d[at..e])
+}
+
+// A NUL-terminated string at the cursor; advances past the NUL.
+pub fn read_cstr(d: [u8], mut c: Cur) -> str fails { DwarfError } {
+    let e = cstr_end(d, c.at, c.end)?
+    let s = std.text.from_utf8_lossy(d[c.at..e])
+    c.at = e + 1u64
+    s
+}
+
+// An attribute value as read from the DIE, before the unit's bases (str_offsets, addr, rnglists)
+// are known. Forms that point into another section stay unresolved until used.
+pub enum Av {
+    Num(u64),
+    Addr(u64),
+    Str(str),
+    StrOff(u64),
+    LineStrOff(u64),
+    StrIdx(u64),
+    AddrIdx(u64),
+    RngIdx(u64),
+    Ref(u64),
+    Blk,
+    Nothing,
+}
+
+// What a form needs from its unit. Offsets are always 32-bit (64-bit DWARF is rejected).
+pub struct Ctx { pub version: u64, pub addr_size: u64, pub cu_off: u64 }
+
+// Reads one attribute value of form `form` (`ic` is the abbreviation's implicit constant).
+@overflow(wrap) pub fn read_form(d: [u8], mut c: Cur, form: u64, ic: u64, cx: Ctx) -> Av fails { DwarfError } {
+    let w = cx.addr_size
+    match form {
+        0x01u64 => .Addr(fixed(d, mut c, w)?),
+        0x03u64 => { let n = fixed(d, mut c, 2u64)?; skip(mut c, n)?; .Blk },
+        0x04u64 => { let n = fixed(d, mut c, 4u64)?; skip(mut c, n)?; .Blk },
+        0x05u64 => .Num(fixed(d, mut c, 2u64)?),
+        0x06u64 => .Num(fixed(d, mut c, 4u64)?),
+        0x07u64 => .Num(fixed(d, mut c, 8u64)?),
+        0x08u64 => {
+            let e = cstr_end(d, c.at, c.end)?
+            let s = std.text.from_utf8_lossy(d[c.at..e])
+            c.at = e + 1u64
+            .Str(s)
+        },
+        0x09u64 => { let n = uleb(d, mut c)?; skip(mut c, n)?; .Blk },
+        0x0au64 => { let n = fixed(d, mut c, 1u64)?; skip(mut c, n)?; .Blk },
+        0x0bu64 => .Num(fixed(d, mut c, 1u64)?),
+        0x0cu64 => .Num(fixed(d, mut c, 1u64)?),
+        0x0du64 => .Num(sleb(d, mut c)?.to_u64()),
+        0x0eu64 => .StrOff(fixed(d, mut c, 4u64)?),
+        0x0fu64 => .Num(uleb(d, mut c)?),
+        0x10u64 => .Ref(fixed(d, mut c, if cx.version == 2u64 { w } else { 4u64 })?),
+        0x11u64 => .Ref(cx.cu_off + fixed(d, mut c, 1u64)?),
+        0x12u64 => .Ref(cx.cu_off + fixed(d, mut c, 2u64)?),
+        0x13u64 => .Ref(cx.cu_off + fixed(d, mut c, 4u64)?),
+        0x14u64 => .Ref(cx.cu_off + fixed(d, mut c, 8u64)?),
+        0x15u64 => .Ref(cx.cu_off + uleb(d, mut c)?),
+        0x16u64 => { let f = uleb(d, mut c)?; read_form(d, mut c, f, ic, cx)? },
+        0x17u64 => .Num(fixed(d, mut c, 4u64)?),
+        0x18u64 => { let n = uleb(d, mut c)?; skip(mut c, n)?; .Blk },
+        0x19u64 => .Num(1u64),
+        0x1au64 => .StrIdx(uleb(d, mut c)?),
+        0x1bu64 => .AddrIdx(uleb(d, mut c)?),
+        0x1cu64 => .Num(fixed(d, mut c, 4u64)?),
+        0x1du64 => .Num(fixed(d, mut c, 4u64)?),
+        0x1eu64 => { skip(mut c, 16u64)?; .Blk },
+        0x1fu64 => .LineStrOff(fixed(d, mut c, 4u64)?),
+        0x20u64 => .Num(fixed(d, mut c, 8u64)?),
+        0x21u64 => .Num(ic),
+        0x22u64 => .Num(uleb(d, mut c)?),
+        0x23u64 => .RngIdx(uleb(d, mut c)?),
+        0x24u64 => .Num(fixed(d, mut c, 8u64)?),
+        0x25u64 => .StrIdx(fixed(d, mut c, 1u64)?),
+        0x26u64 => .StrIdx(fixed(d, mut c, 2u64)?),
+        0x27u64 => .StrIdx(fixed(d, mut c, 3u64)?),
+        0x28u64 => .StrIdx(fixed(d, mut c, 4u64)?),
+        0x29u64 => .AddrIdx(fixed(d, mut c, 1u64)?),
+        0x2au64 => .AddrIdx(fixed(d, mut c, 2u64)?),
+        0x2bu64 => .AddrIdx(fixed(d, mut c, 3u64)?),
+        0x2cu64 => .AddrIdx(fixed(d, mut c, 4u64)?),
+        0x1f01u64 => .AddrIdx(uleb(d, mut c)?),
+        0x1f02u64 => .StrIdx(uleb(d, mut c)?),
+        0x1f20u64 => .Num(fixed(d, mut c, 4u64)?),
+        0x1f21u64 => .Num(fixed(d, mut c, 4u64)?),
+        _ => fail .Unsupported { what: "attribute form" },
+    }
+}
+
+// An abbreviation: the tag, whether children follow, and the attribute specs.
+pub struct AttrSpec { pub name: u64, pub form: u64, pub ic: u64 }
+pub struct Abbrev { pub code: u64, pub tag: u64, pub children: bool, pub attrs: Vec<AttrSpec> }
+
+// The abbreviation table at `at` in .debug_abbrev.
+@overflow(wrap) pub fn parse_abbrevs(d: [u8], at: u64) -> Vec<Abbrev> fails { DwarfError } {
+    let c = cur(d, at, d.len())?
+    let out = Vec.new<Abbrev>()
+    while true {
+        let code = uleb(d, mut c)?
+        if code == 0u64 { break }
+        let tag = uleb(d, mut c)?
+        let ch = fixed(d, mut c, 1u64)?
+        let attrs = Vec.new<AttrSpec>()
+        while true {
+            let name = uleb(d, mut c)?
+            let form = uleb(d, mut c)?
+            if name == 0u64 && form == 0u64 { break }
+            let ic: u64 = 0u64
+            if form == 0x21u64 { ic = sleb(d, mut c)?.to_u64() }
+            attrs.push(AttrSpec { name: name, form: form, ic: ic })
+        }
+        out.push(Abbrev { code: code, tag: tag, children: ch != 0u64, attrs: attrs })
+    }
+    out
+}
+
+// Index in `t` of the abbreviation with this code (codes are usually 1..n in order).
+pub fn abbrev_index(t: [Abbrev], code: u64) -> u64 fails { DwarfError } {
+    if code >= 1u64 && code <= t.len() && t[code - 1u64].code == code { return code - 1u64 }
+    let i: u64 = 0u64
+    while i < t.len() {
+        if t[i].code == code { return i }
+        i = i + 1u64
+    }
+    fail .Malformed { what: "unknown abbreviation code" }
+}
+
+// A unit header (DWARF 2-5, 32-bit format). `die_off` is the first DIE; `end` the unit end.
+@derive(Copy) pub struct Hdr {
+    pub off: u64, pub end: u64, pub version: u64, pub unit_type: u64,
+    pub addr_size: u64, pub abbrev_off: u64, pub die_off: u64,
+}
+
+@overflow(wrap) pub fn read_header(d: [u8], at: u64) -> Hdr fails { DwarfError } {
+    let c = cur(d, at, d.len())?
+    let len = fixed(d, mut c, 4u64)?
+    if len == 0xffffffffu64 { fail .Unsupported { what: "64-bit DWARF format" } }
+    if len > d.len() - c.at { fail .Malformed { what: "unit length past end of section" } }
+    let end = c.at + len
+    let h = cur(d, c.at, end)?
+    let version = fixed(d, mut h, 2u64)?
+    if version < 2u64 || version > 5u64 { fail .Unsupported { what: "DWARF version" } }
+    let unit_type: u64 = 1u64
+    let addr_size: u64 = 8u64
+    let abbrev_off: u64 = 0u64
+    if version >= 5u64 {
+        unit_type = fixed(d, mut h, 1u64)?
+        addr_size = fixed(d, mut h, 1u64)?
+        abbrev_off = fixed(d, mut h, 4u64)?
+        if unit_type == 2u64 || unit_type == 6u64 { skip(mut h, 12u64)? }
+        if unit_type == 4u64 || unit_type == 5u64 { skip(mut h, 8u64)? }
+    } else {
+        abbrev_off = fixed(d, mut h, 4u64)?
+        addr_size = fixed(d, mut h, 1u64)?
+    }
+    if addr_size != 4u64 && addr_size != 8u64 { fail .Unsupported { what: "address size" } }
+    Hdr { off: at, end: end, version: version, unit_type: unit_type, addr_size: addr_size, abbrev_off: abbrev_off, die_off: h.at }
+}
+
+// Bases a unit's indexed forms are relative to; defaults are the header sizes the spec implies.
+@derive(Copy) pub struct Bases { pub str_base: u64, pub addr_base: u64, pub rng_base: u64, pub addr_size: u64 }
+
+pub fn default_bases(addr_size: u64) -> Bases {
+    Bases { str_base: 8u64, addr_base: 8u64, rng_base: 12u64, addr_size: addr_size }
+}
+
+// A pc range [lo, hi); `idx` is whatever the table it lives in indexes (a function, a unit).
+@derive(Copy) pub struct PcRange { pub lo: u64, pub hi: u64, pub idx: u64 }
+
+pub fn num_of(av: Av) -> u64 {
+    match av {
+        .Num(v) => v,
+        _ => 0u64,
+    }
+}
+
+pub fn ref_of(av: Av) -> u64 {
+    match av {
+        .Ref(v) => v,
+        _ => NONE,
+    }
+}
+
+// A string attribute, resolved through its section. Fails on a missing or bad reference.
+@overflow(wrap) pub fn str_of(s: DwarfSections, b: Bases, av: Av) -> str fails { DwarfError } {
+    match av {
+        .Str(x) => x.clone(),
+        .StrOff(o) => cstr_at(s.str, o, s.str.len())?,
+        .LineStrOff(o) => cstr_at(s.line_str, o, s.line_str.len())?,
+        .StrIdx(i) => {
+            let so = fixed_at(s.str_offsets, b.str_base + i * 4u64, 4u64)?
+            cstr_at(s.str, so, s.str.len())?
+        },
+        _ => fail .Malformed { what: "string expected" },
+    }
+}
+
+// An address-class index into .debug_addr.
+@overflow(wrap) pub fn addr_index(s: DwarfSections, b: Bases, i: u64) -> u64 fails { DwarfError } {
+    fixed_at(s.addr, b.addr_base + i * b.addr_size, b.addr_size)?
+}
+
+@overflow(wrap) pub fn addr_of(s: DwarfSections, b: Bases, av: Av) -> u64 fails { DwarfError } {
+    match av {
+        .Addr(a) => a,
+        .AddrIdx(i) => addr_index(s, b, i)?,
+        _ => fail .Malformed { what: "address expected" },
+    }
+}
+
+// An absolute high pc: DW_FORM_addr is absolute, a constant is an offset from low.
+@overflow(wrap) pub fn high_abs(s: DwarfSections, b: Bases, av: Av, low: u64) -> u64 fails { DwarfError } {
+    match av {
+        .Num(off) => low + off,
+        .Addr(a) => a,
+        .AddrIdx(i) => addr_index(s, b, i)?,
+        _ => fail .Malformed { what: "high_pc" },
+    }
+}
+
+// Appends [lo, hi) to `out` when it is non-empty.
+pub fn push_pc(mut out: Vec<PcRange>, lo: u64, hi: u64) {
+    if hi > lo { out.push(PcRange { lo: lo, hi: hi, idx: 0u64 }) }
+}
+
+// A DW_AT_ranges value as pc ranges, relative to `base`. Any failure yields no ranges.
+@overflow(wrap) pub fn read_ranges(s: DwarfSections, b: Bases, version: u64, av: Av, base: u64) -> Vec<PcRange> fails { DwarfError } {
+    let out = Vec.new<PcRange>()
+    match av {
+        .Num(off) => {
+            if version >= 5u64 { rnglist5(s, b, off, base, mut out)? } else { ranges4(s, b, off, base, mut out)? }
+        },
+        .RngIdx(i) => {
+            let off = fixed_at(s.rnglists, b.rng_base + i * 4u64, 4u64)?
+            rnglist5(s, b, b.rng_base + off, base, mut out)?
+        },
+        _ => {},
+    }
+    out
+}
+
+// DWARF 4 .debug_ranges: (begin, end) pairs, a (max, addr) pair selects a new base, (0, 0) ends.
+@overflow(wrap) fn ranges4(s: DwarfSections, b: Bases, start: u64, base0: u64, mut out: Vec<PcRange>) fails { DwarfError } {
+    let c = cur(s.ranges, start, s.ranges.len())?
+    let base = base0
+    let all = if b.addr_size == 4u64 { 0xffffffffu64 } else { NONE }
+    while true {
+        let lo = fixed(s.ranges, mut c, b.addr_size)?
+        let hi = fixed(s.ranges, mut c, b.addr_size)?
+        if lo == 0u64 && hi == 0u64 { break }
+        if lo == all { base = hi } else { push_pc(mut out, base + lo, base + hi) }
+    }
+}
+
+// DWARF 5 .debug_rnglists entries (DW_RLE_*).
+@overflow(wrap) fn rnglist5(s: DwarfSections, b: Bases, start: u64, base0: u64, mut out: Vec<PcRange>) fails { DwarfError } {
+    let c = cur(s.rnglists, start, s.rnglists.len())?
+    let base = base0
+    while true {
+        let kind = fixed(s.rnglists, mut c, 1u64)?
+        if kind == 0u64 { break }
+        if kind == 1u64 {
+            base = addr_index(s, b, uleb(s.rnglists, mut c)?)?
+        } else if kind == 2u64 {
+            let lo = addr_index(s, b, uleb(s.rnglists, mut c)?)?
+            let hi = addr_index(s, b, uleb(s.rnglists, mut c)?)?
+            push_pc(mut out, lo, hi)
+        } else if kind == 3u64 {
+            let lo = addr_index(s, b, uleb(s.rnglists, mut c)?)?
+            let len = uleb(s.rnglists, mut c)?
+            push_pc(mut out, lo, lo + len)
+        } else if kind == 4u64 {
+            let lo = uleb(s.rnglists, mut c)?
+            let hi = uleb(s.rnglists, mut c)?
+            push_pc(mut out, base + lo, base + hi)
+        } else if kind == 5u64 {
+            base = fixed(s.rnglists, mut c, b.addr_size)?
+        } else if kind == 6u64 {
+            let lo = fixed(s.rnglists, mut c, b.addr_size)?
+            let hi = fixed(s.rnglists, mut c, b.addr_size)?
+            push_pc(mut out, lo, hi)
+        } else if kind == 7u64 {
+            let lo = fixed(s.rnglists, mut c, b.addr_size)?
+            let len = uleb(s.rnglists, mut c)?
+            push_pc(mut out, lo, lo + len)
+        } else {
+            fail .Unsupported { what: "range list entry kind" }
+        }
+    }
+}

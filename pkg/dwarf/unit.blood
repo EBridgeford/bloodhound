@@ -1,0 +1,369 @@
+namespace bh_dwarf
+
+// The root DIE of a unit: the attributes the index and the DIE walk need.
+pub struct RawAttr { pub name: u64, pub av: Av }
+
+pub struct Root {
+    pub name: str,
+    pub comp_dir: str,
+    pub producer: str,
+    pub language: u64,
+    pub stmt_list: u64,
+    pub low: u64,
+    pub has_low: bool,
+    pub high: u64,
+    pub has_high: bool,
+    pub ranges: Av,
+    pub bases: Bases,
+    pub children: bool,
+    pub next: u64,
+}
+
+// Reads the root DIE at the unit's first DIE. Bases are read first, so indexed forms in the
+// root itself (DW_FORM_strx, DW_FORM_addrx) resolve.
+@overflow(wrap) pub fn read_root(s: DwarfSections, h: Hdr, t: [Abbrev]) -> Root fails { DwarfError } {
+    let c = cur(s.info, h.die_off, h.end)?
+    let code = uleb(s.info, mut c)?
+    let ai = abbrev_index(t, code)?
+    let tag = t[ai].tag
+    if tag != TAG_CU && tag != TAG_PARTIAL && tag != TAG_SKELETON {
+        fail .Malformed { what: "unit does not start with a compile, partial or skeleton DIE" }
+    }
+    let cx = Ctx { version: h.version, addr_size: h.addr_size, cu_off: h.off }
+    let raw = Vec.new<RawAttr>()
+    for a in t[ai].attrs {
+        let av = read_form(s.info, mut c, a.form, a.ic, cx)?
+        raw.push(RawAttr { name: a.name, av: av })
+    }
+    let b = default_bases(h.addr_size)
+    for r in raw {
+        if r.name == AT_STR_OFFSETS_BASE { b.str_base = num_of(r.av.clone()) }
+        if r.name == AT_ADDR_BASE { b.addr_base = num_of(r.av.clone()) }
+        if r.name == AT_RNGLISTS_BASE { b.rng_base = num_of(r.av.clone()) }
+    }
+    let rt = Root { name: "", comp_dir: "", producer: "", language: NONE, stmt_list: NONE, low: 0u64, has_low: false, high: 0u64, has_high: false, ranges: .Nothing, bases: b, children: t[ai].children, next: c.at }
+    let hi_av: Av = .Nothing
+    for r in raw {
+        if r.name == AT_NAME { rt.name = str_of(s, b, r.av.clone()) ?? "" }
+        else if r.name == AT_COMP_DIR { rt.comp_dir = str_of(s, b, r.av.clone()) ?? "" }
+        else if r.name == AT_PRODUCER { rt.producer = str_of(s, b, r.av.clone()) ?? "" }
+        else if r.name == AT_LANGUAGE { rt.language = num_of(r.av.clone()) }
+        else if r.name == AT_STMT_LIST { rt.stmt_list = num_of(r.av.clone()) }
+        else if r.name == AT_LOW_PC {
+            let lo = addr_of(s, b, r.av.clone()) ?? NONE
+            if lo != NONE {
+                rt.low = lo
+                rt.has_low = true
+            }
+        }
+        else if r.name == AT_HIGH_PC { hi_av = r.av.clone() }
+        else if r.name == AT_RANGES { rt.ranges = r.av.clone() }
+    }
+    if rt.has_low {
+        let hv = high_abs(s, b, hi_av, rt.low) ?? NONE
+        if hv != NONE {
+            rt.high = hv
+            rt.has_high = true
+        }
+    }
+    rt.next = c.at
+    rt
+}
+
+// A function (DW_TAG_subprogram) or inlined call (DW_TAG_inlined_subroutine) DIE. `off` is its
+// absolute .debug_info offset; `parent` indexes the enclosing function in the unit (or NONE).
+pub struct FnDie {
+    pub off: u64,
+    pub tag: u64,
+    pub depth: u64,
+    pub parent: u64,
+    pub name: str,
+    pub linkage: str,
+    pub origin: u64,
+    pub spec: u64,
+    pub call_file: u64,
+    pub call_line: u64,
+    pub call_col: u64,
+    pub low: u64,
+    pub has_low: bool,
+    pub high_av: Av,
+    pub ranges: Av,
+}
+
+// Reads a function DIE's attributes.
+@overflow(wrap) fn read_fn(s: DwarfSections, b: Bases, cx: Ctx, mut c: Cur, attrs: [AttrSpec], off: u64, tag: u64, parent: u64, depth: u64) -> FnDie fails { DwarfError } {
+    let fd = FnDie { off: off, tag: tag, depth: depth, parent: parent, name: "", linkage: "", origin: NONE, spec: NONE, call_file: 0u64, call_line: 0u64, call_col: 0u64, low: 0u64, has_low: false, high_av: .Nothing, ranges: .Nothing }
+    for a in attrs {
+        let av = read_form(s.info, mut c, a.form, a.ic, cx)?
+        if a.name == AT_NAME { fd.name = str_of(s, b, av.clone()) ?? "" }
+        else if a.name == AT_LINKAGE_NAME || a.name == AT_MIPS_LINKAGE_NAME { fd.linkage = str_of(s, b, av.clone()) ?? "" }
+        else if a.name == AT_ABSTRACT_ORIGIN { fd.origin = ref_of(av.clone()) }
+        else if a.name == AT_SPECIFICATION { fd.spec = ref_of(av.clone()) }
+        else if a.name == AT_LOW_PC {
+            let lo = addr_of(s, b, av.clone()) ?? NONE
+            if lo != NONE {
+                fd.low = lo
+                fd.has_low = true
+            }
+        }
+        else if a.name == AT_HIGH_PC { fd.high_av = av.clone() }
+        else if a.name == AT_RANGES { fd.ranges = av.clone() }
+        else if a.name == AT_CALL_FILE { fd.call_file = num_of(av.clone()) }
+        else if a.name == AT_CALL_LINE { fd.call_line = num_of(av.clone()) }
+        else if a.name == AT_CALL_COLUMN { fd.call_col = num_of(av.clone()) }
+    }
+    fd
+}
+
+// Adds the pc ranges of one function DIE, tagged with its index `idx`.
+@overflow(wrap) fn push_fn_pcs(s: DwarfSections, b: Bases, version: u64, base: u64, fd: FnDie, idx: u64, mut pcs: Vec<PcRange>) {
+    let rs = read_ranges(s, b, version, fd.ranges.clone(), base) ?? Vec.new<PcRange>()
+    if rs.len() > 0u64 {
+        for r in rs { pcs.push(PcRange { lo: r.lo, hi: r.hi, idx: idx }) }
+    } else if fd.has_low {
+        let hi = high_abs(s, b, fd.high_av.clone(), fd.low) ?? NONE
+        if hi != NONE && hi > fd.low { pcs.push(PcRange { lo: fd.low, hi: hi, idx: idx }) }
+    }
+}
+
+// Per-unit symbol data, built on first use: functions and inlined calls, their pc ranges sorted by
+// start, the line table sorted by address, and the file table (full paths).
+pub struct UnitCode {
+    pub fns: Vec<FnDie>,
+    pub pcs: Vec<PcRange>,
+    pub pc_max: Vec<u64>,
+    pub rows: Vec<LineRow>,
+    pub files: Vec<str>,
+}
+
+pub fn UnitCode.empty() -> UnitCode {
+    UnitCode { fns: Vec.new<FnDie>(), pcs: Vec.new<PcRange>(), pc_max: Vec.new<u64>(), rows: Vec.new<LineRow>(), files: Vec.new<str>() }
+}
+
+// Parses one unit's DIE tree and line program. Any structural failure fails the whole unit.
+@overflow(wrap) pub fn parse_unit(s: DwarfSections, h: Hdr) -> UnitCode fails { DwarfError } {
+    let t = parse_abbrevs(s.abbrev, h.abbrev_off)?
+    let root = read_root(s, h, t)?
+    let base = if root.has_low { root.low } else { 0u64 }
+    let cx = Ctx { version: h.version, addr_size: h.addr_size, cu_off: h.off }
+    let fns = Vec.new<FnDie>()
+    let pcs = Vec.new<PcRange>()
+    // One entry per open DIE with children: the nearest enclosing function (or NONE).
+    let stack = Vec.new<u64>()
+    let c = cur(s.info, root.next, h.end)?
+    if root.children { stack.push(NONE) }
+    while stack.len() > 0u64 {
+        let at = c.at
+        if at >= c.end { break }
+        let code = uleb(s.info, mut c)?
+        if code == 0u64 {
+            stack.truncate(stack.len() - 1u64)
+        } else {
+            let ai = abbrev_index(t, code)?
+            let tag = t[ai].tag
+            let parent = stack[stack.len() - 1u64]
+            if tag == TAG_SUBPROGRAM || tag == TAG_INLINED {
+                let depth = if parent == NONE { 0u64 } else { fns[parent].depth + 1u64 }
+                let fd = read_fn(s, root.bases, cx, mut c, t[ai].attrs, at, tag, parent, depth)?
+                let idx = fns.len()
+                push_fn_pcs(s, root.bases, h.version, base, fd, idx, mut pcs)
+                fns.push(fd)
+                if t[ai].children { stack.push(idx) }
+            } else {
+                // Other DIEs only need their attributes stepped over.
+                for a in t[ai].attrs {
+                    read_form(s.info, mut c, a.form, a.ic, cx)?
+                }
+                if t[ai].children { stack.push(parent) }
+            }
+        }
+    }
+    let (files, rows) = parse_lines(s, root.stmt_list, root.comp_dir) ?? (Vec.new<str>(), Vec.new<LineRow>())
+    pcs.sort_by({ (a: PcRange, b: PcRange) -> std.Ordering => a.lo.cmp(b.lo) })
+    let pc_max = Vec.new<u64>()
+    let run: u64 = 0u64
+    for p in pcs {
+        if p.hi > run { run = p.hi }
+        pc_max.push(run)
+    }
+    UnitCode { fns: fns, pcs: pcs, pc_max: pc_max, rows: rows, files: files }
+}
+
+// Positions of the spans containing `addr`. `pc_max` is the running maximum of `hi`, so the walk
+// back from the last span starting at or before `addr` stops as soon as nothing further can match.
+pub fn stab(pcs: [PcRange], pc_max: [u64], addr: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let lo: u64 = 0u64
+    let hi: u64 = pcs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if pcs[mid].lo <= addr { lo = mid + 1u64 } else { hi = mid }
+    }
+    let j = lo
+    while j > 0u64 {
+        j = j - 1u64
+        if pc_max[j] <= addr { break }
+        if pcs[j].hi > addr { out.push(j) }
+    }
+    out
+}
+
+// The line row covering `addr`: the last row at or before it, unless that row ends a sequence.
+pub fn find_row(rows: [LineRow], addr: u64) -> Option<LineRow> {
+    let lo: u64 = 0u64
+    let hi: u64 = rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if rows[mid].addr <= addr { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 { return .None }
+    let r = rows[lo - 1u64]
+    if r.end { return .None }
+    .Some(r)
+}
+
+// Index of the function DIE at absolute offset `off`, or NONE.
+pub fn UnitCode.find_fn(c: UnitCode, off: u64) -> u64 {
+    if off == NONE { return NONE }
+    let lo: u64 = 0u64
+    let hi: u64 = c.fns.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if c.fns[mid].off < off { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < c.fns.len() && c.fns[lo].off == off { return lo }
+    NONE
+}
+
+// A name (linkage when `linkage`), following abstract origins and specifications a few levels.
+pub fn UnitCode.name_walk(c: UnitCode, idx: u64, linkage: bool, depth: u64) -> str {
+    if idx == NONE || depth > 4u64 { return "" }
+    let f = c.fns[idx]
+    if linkage && f.linkage.len() > 0u64 { return f.linkage.clone() }
+    if !linkage && f.name.len() > 0u64 { return f.name.clone() }
+    let o = UnitCode.name_walk(c, UnitCode.find_fn(c, f.origin), linkage, depth + 1u64)
+    if o.len() > 0u64 { return o }
+    UnitCode.name_walk(c, UnitCode.find_fn(c, f.spec), linkage, depth + 1u64)
+}
+
+// The plain name of a function DIE.
+pub fn UnitCode.name_of(c: UnitCode, idx: u64) -> str {
+    UnitCode.name_walk(c, idx, false, 0u64)
+}
+
+// The mangled name when there is one, else the plain name.
+pub fn UnitCode.label_of(c: UnitCode, idx: u64) -> str {
+    let l = UnitCode.name_walk(c, idx, true, 0u64)
+    if l.len() > 0u64 { return l }
+    UnitCode.name_walk(c, idx, false, 0u64)
+}
+
+pub fn UnitCode.file_name(c: UnitCode, idx: u64) -> str {
+    if idx < c.files.len() { return c.files[idx].clone() }
+    ""
+}
+
+// Symbolizes `addr` in this unit, innermost frame first. Empty when the unit does not cover it.
+pub fn UnitCode.locate(c: UnitCode, addr: u64) -> Vec<Location> {
+    let out = Vec.new<Location>()
+    let best: u64 = NONE
+    let best_depth: u64 = 0u64
+    let best_lo: u64 = 0u64
+    for j in stab(c.pcs, c.pc_max, addr) {
+        let p = c.pcs[j]
+        let d = c.fns[p.idx].depth
+        if best == NONE || d > best_depth || (d == best_depth && p.lo > best_lo) {
+            best = p.idx
+            best_depth = d
+            best_lo = p.lo
+        }
+    }
+    let chain = Vec.new<u64>()
+    let k = best
+    while k != NONE && chain.len() < c.fns.len() {
+        chain.push(k)
+        k = c.fns[k].parent
+    }
+    let has_row = false
+    let row_file = ""
+    let row_line: u64 = 0u64
+    let row_col: u64 = 0u64
+    if find_row(c.rows, addr) is .Some(r) {
+        has_row = true
+        row_file = UnitCode.file_name(c, r.file)
+        row_line = r.line
+        row_col = r.col
+    }
+    if chain.len() == 0u64 {
+        if has_row {
+            out.push(Location { function: "", name: "", file: row_file, line: row_line, column: row_col, inline_depth: 0u64 })
+        }
+        return out
+    }
+    let n = chain.len()
+    let i: u64 = 0u64
+    while i < n {
+        let fi = chain[i]
+        let function = UnitCode.label_of(c, fi)
+        let name = UnitCode.name_of(c, fi)
+        let file = ""
+        let line: u64 = 0u64
+        let col: u64 = 0u64
+        if i == 0u64 {
+            file = row_file.clone()
+            line = row_line
+            col = row_col
+        } else {
+            let inner = c.fns[chain[i - 1u64]]
+            file = UnitCode.file_name(c, inner.call_file)
+            line = inner.call_line
+            col = inner.call_col
+        }
+        out.push(Location { function: function, name: name, file: file, line: line, column: col, inline_depth: n - 1u64 - i })
+        i = i + 1u64
+    }
+    out
+}
+
+// Diagnostics: one line per function DIE and per pc range, for checking the walk against
+// `llvm-dwarfdump`.
+pub fn UnitCode.describe(c: UnitCode) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("fns=")
+    out.push_u64(c.fns.len())
+    out.push_str(" pcs=")
+    out.push_u64(c.pcs.len())
+    out.push_str(" rows=")
+    out.push_u64(c.rows.len())
+    out.push_str(" files=")
+    out.push_u64(c.files.len())
+    out.push_byte(10u8)
+    for i in 0u64..c.fns.len() {
+        let f = c.fns[i]
+        out.push_str("fn #")
+        out.push_u64(i)
+        out.push_str(" off=")
+        out.push_u64(f.off)
+        out.push_str(" tag=")
+        out.push_u64(f.tag)
+        out.push_str(" depth=")
+        out.push_u64(f.depth)
+        out.push_str(" parent=")
+        out.push_u64(f.parent)
+        out.push_str(" low=")
+        out.push_u64(f.low)
+        out.push_str(" name=")
+        out.push_str(f.name.clone())
+        out.push_byte(10u8)
+    }
+    for p in c.pcs {
+        out.push_str("pc ")
+        out.push_u64(p.lo)
+        out.push_byte(45u8)
+        out.push_u64(p.hi)
+        out.push_str(" fn=")
+        out.push_u64(p.idx)
+        out.push_byte(10u8)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}

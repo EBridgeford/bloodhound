@@ -1,0 +1,175 @@
+namespace bh_dwarf_tool
+
+// One section file from the dump directory; a missing file is an empty section.
+fn load_section(dir: str, name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p = std.path.join(dir, name)
+    if std.sys.Fs.exists(p)? { return std.sys.Fs.read(p)? }
+    Vec.new<u8>()
+}
+
+// A hexadecimal address, with or without 0x.
+fn parse_addr(s: str) -> Option<u64> {
+    let t = s.trim()
+    let b = std.bytes.of_str(t)
+    let start: u64 = 0u64
+    if t.starts_with("0x") { start = 2u64 }
+    if start >= b.len() { return .None }
+    let v: u64 = 0u64
+    for i in start..b.len() {
+        let c = b[i]
+        let d: u64 = if c >= 48u8 && c <= 57u8 {
+            (c - 48u8).to_u64()
+        } else if c >= 97u8 && c <= 102u8 {
+            (c - 87u8).to_u64()
+        } else if c >= 65u8 && c <= 70u8 {
+            (c - 55u8).to_u64()
+        } else {
+            return .None
+        }
+        if v > 0x0fffffffffffffffu64 { return .None }
+        v = v * 16u64 + d
+    }
+    .Some(v)
+}
+
+// Addresses from the arguments: each is a hex address, or @FILE with one address per line.
+fn read_addrs(args: [str]) -> Vec<u64> needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let out = Vec.new<u64>()
+    for i in 0u64..args.len() {
+        let a = args[i].clone()
+        if a.starts_with("@") {
+            let text = std.sys.Fs.read_text(a[1u64..a.len()].clone())?
+            for line in text.lines() {
+                if parse_addr(line) is .Some(v) { out.push(v) }
+            }
+        } else if parse_addr(a) is .Some(v) {
+            out.push(v)
+        } else {
+            std.sys.Stdio.eprintln("bad address: $a")
+        }
+    }
+    out
+}
+
+// Appends `s` as a JSON string literal.
+fn json_str(s: str, mut out: std.bytes.Bytes) {
+    out.push_byte(34u8)
+    for b in std.bytes.of_str(s) {
+        if b == 34u8 {
+            out.push_str("\\\"")
+        } else if b == 92u8 {
+            out.push_str("\\\\")
+        } else if b < 32u8 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit(b >> 4u8))
+            out.push_byte(hex_digit(b & 15u8))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34u8)
+}
+
+fn hex_digit(v: u8) -> u8 {
+    if v < 10u8 { 48u8 + v } else { 87u8 + v }
+}
+
+fn push_hex(v: u64, mut out: std.bytes.Bytes) {
+    out.push_str("0x")
+    let shift: u64 = 60u64
+    while true {
+        out.push_byte(hex_digit(((v >> shift) & 15u64).to_u8()))
+        if shift == 0u64 { break }
+        shift = shift - 4u64
+    }
+}
+
+// Writes the JSON for one address: its language and its frames, innermost first.
+fn push_result(addr: u64, lang: Option<u64>, locs: Vec<bh_dwarf.Location>, mut out: std.bytes.Bytes) {
+    out.push_str("{\"addr\":\"")
+    push_hex(addr, mut out)
+    out.push_str("\",\"language\":")
+    if lang is .Some(l) { out.push_u64(l) } else { out.push_str("null") }
+    out.push_str(",\"frames\":[")
+    let first = true
+    for l in locs {
+        if !first { out.push_byte(44u8) }
+        first = false
+        out.push_str("{\"function\":")
+        json_str(l.function, mut out)
+        out.push_str(",\"name\":")
+        json_str(l.name, mut out)
+        out.push_str(",\"file\":")
+        json_str(l.file, mut out)
+        out.push_str(",\"line\":")
+        out.push_u64(l.line)
+        out.push_str(",\"column\":")
+        out.push_u64(l.column)
+        out.push_str(",\"inline_depth\":")
+        out.push_u64(l.inline_depth)
+        out.push_byte(125u8)
+    }
+    out.push_str("]}")
+}
+
+// dwarf_tool <sections dir> <hex addr | @file>...   symbolize addresses; JSON on stdout
+// dwarf_tool <sections dir> --units                   list the indexed units
+// dwarf_tool <sections dir> --describe <hex addr>     dump the functions of the unit covering it
+// The JSON is {"units":N,"results":[{addr,language,frames:[...]}]}, results in argument order.
+pub fn main() fails { std.sys.IoError, std.Malformed, bh_dwarf.DwarfError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 1u64 {
+            std.sys.Stdio.eprintln("usage: dwarf_tool <sections dir> <hex addr | @file>...")
+            return
+        }
+        let dir = args[0u64].clone()
+        let secs = bh_dwarf.DwarfSections {
+            info: load_section(dir, "debug_info")?,
+            abbrev: load_section(dir, "debug_abbrev")?,
+            line: load_section(dir, "debug_line")?,
+            str: load_section(dir, "debug_str")?,
+            line_str: load_section(dir, "debug_line_str")?,
+            str_offsets: load_section(dir, "debug_str_offsets")?,
+            addr: load_section(dir, "debug_addr")?,
+            ranges: load_section(dir, "debug_ranges")?,
+            rnglists: load_section(dir, "debug_rnglists")?,
+            aranges: load_section(dir, "debug_aranges")?,
+            loclists: load_section(dir, "debug_loclists")?,
+        }
+        if args.len() > 1u64 && args[1u64] == "--units" {
+            let dw = bh_dwarf.Dwarf.load(secs)?
+            for i in 0u64..dw.units.len() {
+                let u = dw.units[i]
+                let line = "unit ${i} off=${u.hdr.off} end=${u.hdr.end} version=${u.hdr.version} lang=${u.language} name=${u.name} ranges=${u.ranges.len()}\n"
+                std.sys.Stdio.write_out(std.bytes.of_str(line))?
+            }
+            return
+        }
+        if args.len() > 2u64 && args[1u64] == "--describe" {
+            // Diagnostics: the parsed functions and pc ranges of every unit covering the address.
+            let a = parse_addr(args[2u64]) ?? 0u64
+            let dw = bh_dwarf.Dwarf.load(secs)?
+            for j in bh_dwarf.stab(dw.spans, dw.span_max, a) {
+                let uidx = dw.spans[j].idx
+                let code = bh_dwarf.parse_unit(dw.secs, dw.units[uidx].hdr) ?? bh_dwarf.UnitCode.empty()
+                std.sys.Stdio.write_out(std.bytes.of_str(bh_dwarf.UnitCode.describe(code)))?
+            }
+            return
+        }
+        let addrs = read_addrs(args[1u64..args.len()])?
+        let dw = bh_dwarf.Dwarf.load(secs)?
+        let results = dw.lookup_many(addrs)
+        let out = std.bytes.Bytes.new()
+        out.push_str("{\"units\":")
+        out.push_u64(dw.units.len())
+        out.push_str(",\"results\":[")
+        for i in 0u64..addrs.len() {
+            if i > 0u64 { out.push_byte(44u8) }
+            let lang = dw.language(addrs[i])
+            push_result(addrs[i], lang, results[i].clone(), mut out)
+        }
+        out.push_str("]}\n")
+        std.sys.Stdio.write_out(out.view_of())?
+    }
+}
