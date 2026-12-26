@@ -1,0 +1,118 @@
+namespace bpfc
+
+// The checks on a built BPF object: what the kernel verifier and the loader rely on. Reads the
+// object bytes through elf.blood; a failure names the program and the offending instruction.
+
+// Instructions a program may hold (the unprivileged limit of the verifier).
+pub const MAX_INSNS: u64 = 4096u64
+pub const R_BPF_64_64: u64 = 1u64
+pub const R_BPF_64_32: u64 = 10u64
+pub const OP_CALL: u64 = 133u64
+pub const OP_LDDW: u64 = 24u64
+pub const STT_FUNC: u64 = 2u64
+
+// The relocation at byte offset off of section sec, or NONE.
+fn reloc_at(obj: ElfObject, sec: u64, off: u64) -> u64 {
+    let n = obj.relocs.len()
+    let i: u64 = 0u64
+    let found = NONE
+    while i < n {
+        if found == NONE && obj.relocs[i].target == sec && obj.relocs[i].offset == off {
+            found = i
+        }
+        i = i + 1u64
+    }
+    found
+}
+
+// Checks one program section (sec, of the object) and returns its one-line report.
+fn check_program(d: [u8], obj: ElfObject, name: str, sec: u64) -> str fails { Failure } {
+    let s = obj.sections[sec].clone()
+    let size = s.size
+    let n = size / 8u64
+    if size % 8u64 != 0u64 || n == 0u64 {
+        fail Failure { message: "program '$name': section ${s.name} is empty or not whole instructions" }
+    }
+    if n > MAX_INSNS {
+        fail Failure { message: "program '$name' has $n instructions; the limit is $MAX_INSNS" }
+    }
+    let ids = helper_ids()
+    let helpers: u64 = 0u64
+    let maps: u64 = 0u64
+    let i: u64 = 0u64
+    while i < n {
+        let off = i * 8u64
+        let op = uint_at(d, s.offset + off, 1u64)?
+        let src = uint_at(d, s.offset + off + 1u64, 1u64)? >> 4u64
+        let imm = uint_at(d, s.offset + off + 4u64, 4u64)?
+        if op == OP_CALL {
+            if src == 0u64 {
+                if !helper_known(ids, imm) {
+                    fail Failure { message: "program '$name' at insn $i calls helper id $imm, which the probes may not call" }
+                }
+                helpers = helpers + 1u64
+            } else if src == 1u64 {
+                let r = reloc_at(obj, sec, off)
+                if r == NONE || obj.relocs[r].rtype != R_BPF_64_32 {
+                    fail Failure { message: "program '$name' at insn $i: a BPF-to-BPF call without a function relocation" }
+                }
+            } else {
+                fail Failure { message: "program '$name' at insn $i: a call with source register $src" }
+            }
+        } else if op == OP_LDDW {
+            let r = reloc_at(obj, sec, off)
+            if r == NONE || obj.relocs[r].rtype != R_BPF_64_64 {
+                fail Failure { message: "program '$name' at insn $i: a 64-bit immediate that is not a map reference" }
+            }
+            let sym = obj.symbols[obj.relocs[r].sym].name.clone()
+            if !starts(sym, "bhmap_") {
+                fail Failure { message: "program '$name' at insn $i: a reference to '$sym', which is not a probe map" }
+            }
+            maps = maps + 1u64
+            i = i + 1u64
+        }
+        i = i + 1u64
+    }
+    "  $name: $n insns, $helpers helper calls, $maps map references"
+}
+
+// Checks a whole object built for program name with export names exports. Returns one report line.
+pub fn check_object(d: [u8], obj: ElfObject, name: str, exports: [str]) -> str fails { Failure } {
+    if obj.machine != EM_BPF {
+        let m = obj.machine
+        fail Failure { message: "program '$name': the object is not BPF (machine $m)" }
+    }
+    let lic = section_named(obj, "license")
+    if lic == NONE {
+        fail Failure { message: "program '$name': no license section" }
+    }
+    let lo = obj.sections[lic].offset
+    let is_gpl = std.text.from_utf8_lossy(d[lo..lo + 3u64]) == "GPL" && d[lo + 3u64] == 0u8
+    if !is_gpl {
+        fail Failure { message: "program '$name': the license is not GPL" }
+    }
+    let report = Vec.new<str>()
+    let k: u64 = 0u64
+    while k < exports.len() {
+        let e = exports[k].clone()
+        let sec_name = section_for(e)?
+        let sec = section_named(obj, sec_name)
+        if sec == NONE {
+            fail Failure { message: "program '$name': the export '$e' has no section $sec_name" }
+        }
+        let sym_ok = false
+        let j: u64 = 0u64
+        while j < obj.symbols.len() {
+            if obj.symbols[j].name == e && obj.symbols[j].shndx == sec && (obj.symbols[j].info & 15u64) == STT_FUNC {
+                sym_ok = true
+            }
+            j = j + 1u64
+        }
+        if !sym_ok {
+            fail Failure { message: "program '$name': the export '$e' is not a function in $sec_name" }
+        }
+        report.push(check_program(d, obj, e, sec)?)
+        k = k + 1u64
+    }
+    join_lines(report)
+}
