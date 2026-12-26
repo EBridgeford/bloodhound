@@ -21,6 +21,7 @@ pub const REC_SWITCH_CPU_WIDE: u64 = 15u64
 
 pub const MISC_SWITCH_OUT: u64 = 8192u64
 pub const MISC_SWITCH_OUT_PREEMPT: u64 = 16384u64
+pub const MISC_COMM_EXEC: u64 = 8192u64
 pub const PROT_EXEC: u64 = 4u64
 pub const TRAILER: u64 = 32u64
 // Callchain entries at or above this are PERF_CONTEXT_* markers (or kernel addresses), not user addresses.
@@ -146,7 +147,7 @@ priv fn dispatch(rec: [u8], kind: u64, misc: u64, layout: SampleLayout, mut agg:
     } else if kind == REC_MMAP {
         on_mmap(rec, mut agg, mut state)
     } else if kind == REC_COMM {
-        on_comm(rec, mut agg, mut state)
+        on_comm(rec, misc, mut agg, mut state)
     } else if kind == REC_FORK {
         on_thread(rec, false, mut agg, mut state)
     } else if kind == REC_EXIT {
@@ -320,7 +321,7 @@ priv fn add_map(pid: u32, start: u64, end: u64, pgoff: u64, move path: str, mut 
 }
 
 // COMM: body pid, tid, then the name.
-priv fn on_comm(rec: [u8], mut agg: bh_model.Aggregates, mut state: DecodeState) {
+priv fn on_comm(rec: [u8], misc: u64, mut agg: bh_model.Aggregates, mut state: DecodeState) {
     if rec.len() < 16u64 + TRAILER {
         state.stats.truncated = state.stats.truncated + 1u64
         return
@@ -329,6 +330,9 @@ priv fn on_comm(rec: [u8], mut agg: bh_model.Aggregates, mut state: DecodeState)
     let tid = le32(rec, 12u64).to_u32()
     state.stats.comms = state.stats.comms + 1u64
     agg.set_comm(pid, tid, name_at(rec, 16u64))
+    if (misc & MISC_COMM_EXEC) != 0u64 && rec.len() >= 16u64 + TRAILER {
+        agg.add_exec(pid, tid, le64(rec, rec.len() - TRAILER + 8u64))
+    }
 }
 
 // FORK (exited = false) and EXIT: body pid, ppid, tid, ptid, time.

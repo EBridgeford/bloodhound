@@ -1,0 +1,92 @@
+namespace bloodhound
+
+// hist RUN NAME [--kind syscall|function|phase]: a latency distribution of one name's spans from its KLL sketch
+// (sketches/<kind>.<name>.kll, written at seal). Without --kind the kinds are tried in the order syscall, function,
+// phase. With a window the sketch is rebuilt from the spans in it (the total is still exact).
+
+@derive(std.Json)
+pub struct HistOut {
+    run: str
+    kind: str
+    name: str
+    source: str
+    count: u64
+    min_ns: f64
+    p50_ns: f64
+    p90_ns: f64
+    p99_ns: f64
+    p999_ns: f64
+    max_ns: f64
+    total_ns: u64
+}
+
+// The kinds a name is looked up in: the one given, else every span kind that has sketches.
+priv fn hist_kinds(kind: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    if kind.is_empty() {
+        out.push("syscall")
+        out.push("function")
+        out.push("phase")
+    } else {
+        out.push(kind.clone())
+    }
+    out
+}
+
+// The sketch of one name from the run's sketch files, with the kind it was found under.
+priv fn sketch_file_stats(dir: str, kind: str, name: str) -> Option<HistOut> needs { std.sys.Fs } {
+    let got = std.sys.Fs.read_regular_bounded("${dir}/${bh_capture.sketch_file(kind.clone(), name.clone())}", 1073741824u64) ?? std.bytes.Bytes.new()
+    if got.len() == 0u64 { return .None }
+    match bh_capture.read_sketch(got.view_of()) {
+        .Some(r) => match bh_capture.sketch_stats(r.total, r.kll) {
+            .Some(st) => .Some(HistOut { run: dir.clone(), kind: kind.clone(), name: name.clone(), source: "sketch", count: st.count, min_ns: st.min, p50_ns: st.p50, p90_ns: st.p90, p99_ns: st.p99, p999_ns: st.p999, max_ns: st.max, total_ns: st.total }),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+// The same distribution rebuilt from the spans of the window (the spans table's batches the window overlaps).
+priv fn window_stats(dir: str, kind: str, name: str, w: Window) -> Option<HistOut> needs { std.sys.Fs } {
+    let rows: Option<Vec<SpanRead>> = try span_rows(dir.clone(), kind.clone(), w)
+    let durs = Vec.new<u64>()
+    match rows {
+        .Some(list) => {
+            for s in list {
+                if s.name == name { durs.push(s.dur) }
+            }
+        },
+        .None => {},
+    }
+    if durs.len() == 0u64 { return .None }
+    match bh_capture.sketch_of(durs.view_of()) {
+        .Some(o) => match bh_capture.sketch_stats(o.total, o.kll) {
+            .Some(st) => .Some(HistOut { run: dir.clone(), kind: kind.clone(), name: name.clone(), source: "window", count: st.count, min_ns: st.min, p50_ns: st.p50, p90_ns: st.p90, p99_ns: st.p99, p999_ns: st.p999, max_ns: st.max, total_ns: st.total }),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+pub fn hist_cmd(run: str, name: str, kind: str, win: WindowArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let dir = match resolve_run(run.clone()) {
+        .Some(d) => d,
+        .None => {
+            std.sys.Stdio.eprintln("bloodhound: no run called last (run the program first with bloodhound run)")
+            return 1u8
+        },
+    }
+    let w = resolve_window(win, run_origin(dir.clone()))
+    for k in hist_kinds(kind.clone()) {
+        let found = if w.active { window_stats(dir.clone(), k.clone(), name.clone(), w.clone()) } else { sketch_file_stats(dir.clone(), k.clone(), name.clone()) }
+        match found {
+            .Some(h) => {
+                emit(std.json.encode(h))
+                return 0u8
+            },
+            .None => {},
+        }
+    }
+    std.sys.Stdio.eprintln("bloodhound: no sketch or span named ${name} in ${dir} (see sketches/ for the names)")
+    1u8
+}
