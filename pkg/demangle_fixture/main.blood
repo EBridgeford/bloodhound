@@ -1,0 +1,6 @@
+namespace bh_demangle_fixture
+
+pub fn main() {
+    let v = bh_demangle_fixture.fx.spike_main()
+    let _ = v
+}

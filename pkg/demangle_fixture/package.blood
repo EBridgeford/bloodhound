@@ -1,0 +1,5 @@
+Package {
+    name: "bh_demangle_fixture"
+    version: "0.1.0"
+    caps: []
+}
