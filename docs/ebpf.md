@@ -51,7 +51,7 @@ runs. Flags:
 - `--aggregate-only`: totals only, no spans (the lowest overhead).
 - `--syscall-stacks`: a user stack per syscall span (about 1.1 µs per call, so off by default).
 - `--probe FUNCTION` (repeatable; `BINARY:FUNCTION` for another module): a uprobe/uretprobe pair. The totals
-  (calls, total and max time) go to the manifest's `probes`. Per-call spans for probes are not built yet.
+  (calls, total and max time) go to the manifest's `probes`, and each probed call is a span (kind `function`).
 
 What the run writes from the tier, per run:
 
