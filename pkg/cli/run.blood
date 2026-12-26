@@ -142,18 +142,22 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
     let opts = bh_perf.Options { hz: a.hz, off_cpu: a.offcpu, fault_stacks: a.faults, ..bh_perf.Options.default() }
     let state = std.sync.Atomic.new(0u64)
     let stop = std.sync.Atomic.new(false)
+    let t_start = bh_sys.mono_ns()
     let joined = scope {
         let t = fork { gather(pid, opts, state, stop, POLL_MS) }
         while state.load(std.sync.Ordering.Acquire) == 0u64 {
             bh_perf.sleep_ms(1i32)
         }
         let _ = bh_sys.HeldChild.release(move child) ?? 0i32
+        let t_rel = bh_sys.mono_ns()
         let ce = bh_sys.wait_child(pid, false) ?? .None
+        let t_exit = bh_sys.mono_ns()
         stop.store(true, std.sync.Ordering.Release)
         let g = std.tasks.Task.join_ok(move t)
-        (g, ce)
+        (g, ce, t_rel, t_exit)
     }
-    let (g, ce_opt) = joined
+    let (g, ce_opt, t_rel, t_exit) = joined
+    let t_wait_done = bh_sys.mono_ns()
     let wall_ns = bh_sys.mono_ns() - t0
     let ce = match ce_opt {
         .Some(c) => c,
@@ -168,12 +172,15 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
         default_db(label)
     } else { a.db.clone() }
     let id = "${label}-${t0}"
+    let t_sym0 = bh_sys.mono_ns()
     let sym = bh_symbolize.symbolize(g.agg)
+    let t_sym1 = bh_sys.mono_ns()
     let report = build_report(move label, move id, a.cmd.clone(), wall_ns, ce, a.hz, move kernel, move g, move sym)
     bh_analyze.derive(mut report)
     let baseline = load_baseline(a)
     let summary = bh_analyze.summarize(report, db, baseline)
     let text = bh_analyze.Summary.encode_pretty(summary) ?? bh_analyze.Summary.encode(summary)
+    let t_an = bh_sys.mono_ns()
     let status = status_of(ce.exit_code)
     match try bh_store.write_report(report, text, db) {
         .Ok(_) => {},
@@ -182,6 +189,7 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
             return 70u8
         },
     }
+    let t_wr = bh_sys.mono_ns()
     let side = "${db}.summary.json"
     let _ = std.sys.write_text(side, text) ?? ()
     if a.json == "-" {
@@ -190,5 +198,9 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
         let _ = std.sys.write_text(a.json, text) ?? ()
     }
     note(a.quiet, "wrote ${db} and ${side}")
+    if (std.sys.Env.var("BLOODHOUND_TIMING") ?? "").len() > 0u64 {
+        let ms = 1000000u64
+        std.sys.Stdio.eprintln("bloodhound: timing setup ${(t_rel - t_start) / 1000u64} us, target ${(t_exit - t_rel) / ms} ms, collector tail ${(t_wait_done - t_exit) / 1000u64} us, symbolize ${(t_sym1 - t_sym0) / ms} ms, analyze ${(t_an - t_sym1) / 1000u64} us, store and write ${(t_wr - t_an) / 1000u64} us")
+    }
     status
 }

@@ -1,0 +1,43 @@
+namespace bloodhound
+
+test "run takes flags, then the command after --" {
+    let a = parse_run(["--db", "x.db", "--hz", "499", "--quiet", "--", "out/fixtures/rfx", "hot"])?
+    assert a.db == "x.db"
+    assert a.hz == 499u64
+    assert a.quiet
+    assert a.json == "-"
+    assert a.offcpu
+    assert a.label == "rfx"
+    assert a.cmd.len() == 2u64
+    assert a.cmd[1u64] == "hot"
+}
+
+test "run without -- is a usage error" {
+    let r = try parse_run(["out/fixtures/rfx"])
+    assert r.is_err()
+}
+
+test "run without a command is a usage error" {
+    let r = try parse_run(["--quiet", "--"])
+    assert r.is_err()
+}
+
+test "an unknown flag is a usage error" {
+    let r = try parse_run(["--frobnicate", "--", "true"])
+    assert r.is_err()
+}
+
+test "hz must be a positive rate" {
+    let r = try parse_run(["--hz", "0", "--", "true"])
+    assert r.is_err()
+}
+
+test "a value flag at the end is a usage error" {
+    let r = try parse_run(["--db"])
+    assert r.is_err()
+}
+
+test "the label defaults to the command's basename" {
+    let a = parse_run(["--", "/usr/bin/sleep", "1"])?
+    assert a.label == "sleep"
+}
