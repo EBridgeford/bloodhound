@@ -1,0 +1,24 @@
+namespace bh_demangle_tool
+
+// Reads symbols on stdin, one per line, and writes one line per symbol: language, hash and name,
+// tab-separated. The oracle script (scripts/test.d/demangle.sh) drives it.
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let input = std.sys.Stdio.read_all_bytes(1073741824u64)?
+        let text = std.text.from_utf8_lossy(input.view_of())
+        let lines = text.lines()
+        let out = std.bytes.Bytes.with_capacity(1048576u64)
+        let i: u64 = 0u64
+        while i < lines.len() {
+            let d = bh_demangle.demangle(lines[i])
+            out.push_str(bh_model.Lang.name(d.lang))
+            out.push_str("\t")
+            out.push_str(d.hash)
+            out.push_str("\t")
+            out.push_str(d.name)
+            out.push_str("\n")
+            i = i + 1u64
+        }
+        std.sys.Stdio.write_out(out)?
+    }
+}
