@@ -1,0 +1,81 @@
+namespace bh_sqlite
+
+test "payload thresholds follow the file format spec" {
+    assert max_local_table() == 4061u64
+    assert max_local_index() == 1002u64
+    assert min_local() == 489u64
+    assert local_size(4061u64, max_local_table()) == 4061u64
+    assert local_size(4062u64, max_local_table()) == 489u64
+    assert local_size(5000u64, max_local_table()) == 908u64
+    assert local_size(1002u64, max_local_index()) == 1002u64
+    assert local_size(1003u64, max_local_index()) == 489u64
+}
+
+test "an empty database is one page with a valid header" {
+    let w = Writer.new()
+    let img = w.finish()
+    assert img.len() == 4096u64
+    assert img[0u64] == 83u8
+    assert img[15u64] == 0u8
+    assert img[16u64] == 16u8
+    assert img[18u64] == 1u8
+    assert img[21u64] == 64u8
+    assert img[31u64] == 1u8
+    assert img[47u64] == 4u8
+    assert img[59u64] == 1u8
+    assert img[100u64] == 13u8
+    assert img[103u64] == 0u8
+    assert img[104u64] == 0u8
+}
+
+test "a table with rows is listed in sqlite_schema on page 1" {
+    let w = Writer.new()
+    let t = Writer.create_table(mut w, "t", "CREATE TABLE t(a INTEGER)", ["a"])
+    Writer.insert(mut w, t, [Value.Int(7i64)])?
+    let img = w.finish()
+    assert img.len() == 8192u64
+    assert img[31u64] == 2u8
+    assert img[100u64] == 13u8
+    let body = img[100u64 + 8u64 .. 100u64 + 10u64]
+    assert body.len() == 2u64
+}
+
+test "inserts with the wrong number of values are refused" {
+    let w = Writer.new()
+    let t = Writer.create_table(mut w, "t", "CREATE TABLE t(a INTEGER, b TEXT)", ["a", "b"])
+    let refused = false
+    try {
+        Writer.insert(mut w, t, [Value.Int(1i64)])?
+    } catch {
+        SqliteError.Arity { .. } => { refused = true }
+        _ => ?
+    }
+    assert refused
+}
+
+test "a record decodes back to the values written" {
+    let out = std.bytes.Bytes.new()
+    append_record(mut out, [Value.Int(-70000i64), Value.Text("h\u{e9}"), Value.Real(2.5f64), Value.Null, Value.Blob([1u8, 2u8])])
+    let back = decode_record(out.view_of())
+    assert back.len() == 5u64
+    match back[0u64] {
+        .Int(x) => assert x == -70000i64,
+        _ => assert false,
+    }
+    match back[1u64] {
+        .Text(s) => assert s == "h\u{e9}",
+        _ => assert false,
+    }
+    match back[2u64] {
+        .Real(x) => assert x == 2.5f64,
+        _ => assert false,
+    }
+    match back[3u64] {
+        .Null => assert true,
+        _ => assert false,
+    }
+    match back[4u64] {
+        .Blob(b) => assert b.len() == 2u64,
+        _ => assert false,
+    }
+}

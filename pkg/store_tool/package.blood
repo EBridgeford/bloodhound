@@ -5,5 +5,7 @@ Package {
     test_caps: [.Fs]
     deps: [
         Dep { name: "bh_sqlite", source: .Path { path: "../sqlite" }, caps: [.Fs] }
+        Dep { name: "bh_model", source: .Path { path: "../model" } }
+        Dep { name: "bh_store", source: .Path { path: "../store" }, caps: [.Fs] }
     ]
 }

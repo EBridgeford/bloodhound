@@ -2,8 +2,9 @@ namespace bh_store_tool
 
 // Generates deterministic SQLite files for scripts/test.d/store.sh and the sample run DB.
 // Usage: store_tool SCENARIO OUT.db [N]
-// Scenarios: mixed (every serial type), blobs (overflow chains), many (N rows, two indexes),
-// empty (0 rows, index, view), schema (N tables, long schema that spans pages), sample (a run).
+// Scenarios: mixed (every serial type, a join view), blobs (overflow chains), many (N rows, two
+// indexes), empty (0 rows, index, view), bigkeys (N indexed keys up to 3000 bytes, overflow in indexes),
+// schema (N tables, long schema that spans pages), sample (a run, via bh_store).
 
 priv fn blob_of(n: u64, k: u64) -> Vec<u8> {
     let b = std.bytes.Bytes.zeroed(n)
@@ -28,6 +29,13 @@ priv fn build_mixed() -> Vec<u8> fails { bh_sqlite.SqliteError } {
     bh_sqlite.Writer.insert(mut w, t, [bh_sqlite.Value.Int(8i64), bh_sqlite.Value.Int(-8388608i64), bh_sqlite.Value.Real(1.0e300f64), bh_sqlite.Value.Text("neg"), bh_sqlite.Value.Null])?
     bh_sqlite.Writer.insert(mut w, t, [bh_sqlite.Value.Int(9i64), bh_sqlite.Value.Int(140737488355327i64), bh_sqlite.Value.Real(0.0f64), bh_sqlite.Value.Text("five"), bh_sqlite.Value.Null])?
     bh_sqlite.Writer.insert(mut w, t, [bh_sqlite.Value.Int(10i64), bh_sqlite.Value.Int(1i64), bh_sqlite.Value.Real(3.141592653589793f64), bh_sqlite.Value.Text("one"), bh_sqlite.Value.Null])?
+    let labels = bh_sqlite.Writer.create_table(mut w, "labels", "CREATE TABLE labels(id INTEGER, label TEXT)", ["id", "label"])
+    let k = 1u64
+    while k <= 10u64 {
+        bh_sqlite.Writer.insert(mut w, labels, [bh_sqlite.Value.Int(k.to_i64()), bh_sqlite.Value.Text("label$k")])?
+        k = k + 1u64
+    }
+    bh_sqlite.Writer.create_view(mut w, "v_labeled", "CREATE VIEW v_labeled AS SELECT m.id, l.label, m.c FROM mixed AS m JOIN labels AS l ON l.id = m.id")
     bh_sqlite.Writer.finish(mut w)
 }
 
@@ -65,6 +73,35 @@ priv fn build_empty() -> Vec<u8> fails { bh_sqlite.SqliteError } {
     bh_sqlite.Writer.finish(mut w)
 }
 
+// Text keys from 0 to about 3000 bytes (plus one 20000-byte key), indexed: index entries spill to
+// overflow pages and interior index pages hold spilled separators.
+priv fn text_key(i: u64, len: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("k")
+    b.push_u64(i)
+    b.push_str(":")
+    let j = 0u64
+    while j < len {
+        b.push_byte(97u8 + ((i + j) % 26u64).to_u8())
+        j = j + 1u64
+    }
+    std.bytes.Bytes.into_str_lossy(move b)
+}
+
+priv fn build_bigkeys(n: u64) -> Vec<u8> fails { bh_sqlite.SqliteError } {
+    let w = bh_sqlite.Writer.new()
+    let t = bh_sqlite.Writer.create_table(mut w, "k", "CREATE TABLE k(id INTEGER, t TEXT)", ["id", "t"])
+    let _ = bh_sqlite.Writer.create_index(mut w, "k_t", t, [1u64], "CREATE INDEX k_t ON k(t)")?
+    let i = 1u64
+    while i <= n {
+        let len = (i * 37u64) % 3000u64
+        bh_sqlite.Writer.insert(mut w, t, [bh_sqlite.Value.Int(i.to_i64()), bh_sqlite.Value.Text(text_key(i, len))])?
+        i = i + 1u64
+    }
+    bh_sqlite.Writer.insert(mut w, t, [bh_sqlite.Value.Int((n + 1u64).to_i64()), bh_sqlite.Value.Text(text_key(n + 1u64, 20000u64))])?
+    bh_sqlite.Writer.finish(mut w)
+}
+
 // n tables, each with a long CREATE TABLE, so sqlite_schema needs interior pages on page 1.
 priv fn build_schema(n: u64) -> Vec<u8> fails { bh_sqlite.SqliteError } {
     let w = bh_sqlite.Writer.new()
@@ -79,11 +116,17 @@ priv fn build_schema(n: u64) -> Vec<u8> fails { bh_sqlite.SqliteError } {
     bh_sqlite.Writer.finish(mut w)
 }
 
-pub fn main() fails { bh_sqlite.SqliteError, std.sys.IoError } {
+pub fn main() fails { bh_sqlite.SqliteError, bh_store.StoreError, std.sys.IoError } {
     provide { std.sys.Host } {
         let args = std.os.args()
         if args.len() < 2u64 {
-            std.sys.Stdio.eprintln("usage: store_tool mixed|blobs|many|empty|schema OUT.db [N]")
+            std.sys.Stdio.eprintln("usage: store_tool mixed|blobs|many|empty|bigkeys|schema|sample OUT.db [N]")
+            return
+        }
+        if args[0] == "sample" {
+            let report = sample_report()
+            let summary = std.json.encode(report)
+            bh_store.write_report(report, summary, args[1])?
             return
         }
         let n = if args.len() > 2u64 { std.num.parse_u64(args[2]) ?? 0u64 } else { 0u64 }
@@ -91,6 +134,7 @@ pub fn main() fails { bh_sqlite.SqliteError, std.sys.IoError } {
             else if args[0] == "blobs" { build_blobs()? }
             else if args[0] == "many" { build_many(n)? }
             else if args[0] == "empty" { build_empty()? }
+            else if args[0] == "bigkeys" { build_bigkeys(n)? }
             else { build_schema(n)? }
         bh_sqlite.write_file(args[1], image.view_of())?
     }
