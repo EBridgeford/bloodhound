@@ -133,6 +133,65 @@ run_one rfx-hot out/fixtures/rfx hot
 run_one rfx-threads out/fixtures/rfx threads 8 20000
 run_one bfx-mixed out/fixtures/bfx mixed
 
+# The snippets in docs/tables.md, run as written (pyarrow and polars read the hot run's tables).
+cat > "$T/snip_pa.py" <<'PY'
+# /// script
+# dependencies = ["pyarrow"]
+# ///
+# Self and total shares of one function on the on-CPU samples, through the stack trie (pyarrow only).
+import sys
+import pyarrow.ipc as ipc
+
+run, func = sys.argv[1], sys.argv[2]
+tables = f"{run}/tables"
+stacks = ipc.open_file(f"{tables}/stacks.arrow").read_all()
+frames = ipc.open_file(f"{tables}/frames.arrow").read_all()
+functions = ipc.open_file(f"{tables}/functions.arrow").read_all()
+samples = ipc.open_file(f"{tables}/samples.arrow").read_all()
+
+# The function's id, then the frames that belong to it.
+names = functions.column("name").to_pylist()
+fid = functions.column("function_id").to_pylist()[names.index(func)]
+hit = {f for f, g in zip(frames.column("frame_id").to_pylist(), frames.column("function_id").to_pylist()) if g == fid}
+
+# Parents come before children in the trie, so one pass marks every node with the function somewhere above it.
+frame_of = stacks.column("frame_id").to_pylist()
+parent_of = stacks.column("parent_id").to_pylist()
+under = [False] * stacks.num_rows
+for i in range(1, stacks.num_rows):
+    under[i] = frame_of[i] in hit or under[parent_of[i]]
+
+on_cpu = [s for s, e in zip(samples.column("stack_id").to_pylist(), samples.column("event").to_pylist()) if e == "on_cpu"]
+self_n = sum(1 for s in on_cpu if frame_of[s] in hit)
+total_n = sum(1 for s in on_cpu if under[s])
+print(f"{func}: self {100 * self_n / len(on_cpu):.1f} %, total {100 * total_n / len(on_cpu):.1f} %")
+PY
+cat > "$T/snip_pl.py" <<'PY'
+# /// script
+# dependencies = ["polars"]
+# ///
+# The same self share in polars: join the samples to their leaf frame's function, then count by name.
+import sys
+import polars as pl
+
+run = sys.argv[1]
+t = f"{run}/tables"
+samples = pl.read_ipc(f"{t}/samples.arrow")
+stacks = pl.read_ipc(f"{t}/stacks.arrow")
+frames = pl.read_ipc(f"{t}/frames.arrow")
+functions = pl.read_ipc(f"{t}/functions.arrow")
+
+leaf = (samples.filter(pl.col("event") == "on_cpu")
+        .join(stacks.select("stack_id", "frame_id"), on="stack_id", how="left")
+        .join(frames.select("frame_id", "function_id"), on="frame_id", how="left")
+        .join(functions.select("function_id", "name"), on="function_id", how="left"))
+total = leaf.height
+print(leaf.group_by("name").len().sort("len", descending=True).with_columns((pl.col("len") * 100 / total).round(1).alias("self_pct")).head(3))
+PY
+uv run --quiet "$T/snip_pa.py" "$T/rfx-hot.db.run" rfx::hot_spin | grep -q "rfx::hot_spin: self 7[0-9]" || fail "docs/tables.md pyarrow snippet"
+uv run --quiet "$T/snip_pl.py" "$T/rfx-hot.db.run" | grep -q "rfx::hot_spin" || fail "docs/tables.md polars snippet"
+echo "trace: docs/tables.md pyarrow and polars snippets run"
+
 # The sealed tables of the hot run are the same tables a second run writes: the run directory is not a cache.
 [ "$(jq -r '.hot_functions[0].function' "$T/rfx-hot.json")" = "rfx::hot_spin" ] || fail "rfx top function is not hot_spin"
 
