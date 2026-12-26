@@ -1,0 +1,63 @@
+namespace bh_sys
+
+// libc, bound directly: this package has no C source. A call that returns -1 fails with errno (std.os.Errno);
+// the Sys layer turns that into the -errno convention. Addresses cross as u64 (memory this package mapped or
+// that libc returned); buffers cross as `@ptr` (the flat pointer of a slice, the length is passed separately).
+pub shareable extern service Raw {
+    fn c_syscall_perf(nr: i64, @ptr attr: [u8], a1: i64, a2: i64, a3: i64, a4: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn c_syscall_bpf(nr: i64, cmd: i64, @ptr mut attr: [u8], size: i64) -> i64 fails { std.os.Errno } = "syscall"
+    fn c_ioctl(fd: i32, req: u64, arg: u64) -> i32 fails { std.os.Errno } = "ioctl"
+    fn c_close(fd: i32) -> i32 fails { std.os.Errno } = "close"
+    fn c_read(fd: i32, mut buf: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn c_write(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn c_mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, off: i64) -> i64 fails { std.os.Errno } = "mmap"
+    fn c_munmap(addr: u64, len: u64) -> i32 fails { std.os.Errno } = "munmap"
+    fn c_memcpy_to(dst: u64, @ptr src: [u8], n: u64) -> u64 = "memcpy"
+    fn c_memcpy_from(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
+    fn c_strlen(s: u64) -> u64 = "strlen"
+    fn c_getenv(@ptr name: [u8]) -> u64 = "getenv"
+    fn c_realpath(@ptr path: [u8], @ptr mut out: [u8]) -> u64 = "realpath"
+    fn c_stat(@ptr path: [u8], @ptr mut st: [u8]) -> i32 fails { std.os.Errno } = "stat"
+    fn c_access(@ptr path: [u8], mode: i32) -> i32 fails { std.os.Errno } = "access"
+    fn c_poll(@ptr mut fds: [u8], nfds: u64, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn c_clock_gettime(clk: i32, @ptr mut ts: [u8]) -> i32 fails { std.os.Errno } = "clock_gettime"
+    fn c_kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill"
+    fn c_getpid() -> i32 = "getpid"
+    fn c_sysconf(name: i32) -> i64 = "sysconf"
+    fn c_pipe2(@ptr mut fds: [u8], flags: i32) -> i32 fails { std.os.Errno } = "pipe2"
+    fn c_fork() -> i32 fails { std.os.Errno } = "fork"
+    fn c_wait4(pid: i32, @ptr mut status: [u8], options: i32, @ptr mut ru: [u8]) -> i32 fails { std.os.Errno } = "wait4"
+    fn c_sigaction(sig: i32, act: u64, @ptr mut old: [u8]) -> i32 fails { std.os.Errno } = "sigaction"
+    fn c_sigprocmask(how: i32, @ptr set: [u8], @ptr mut old: [u8]) -> i32 fails { std.os.Errno } = "sigprocmask"
+    fn c_signalfd(fd: i32, @ptr mask: [u8], flags: i32) -> i32 fails { std.os.Errno } = "signalfd"
+    fn c_waitid(idtype: i32, id: i32, @ptr mut info: [u8], options: i32) -> i32 fails { std.os.Errno } = "waitid"
+    fn c_syscall6(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64, a5: i64) -> i64 fails { std.os.Errno } = "syscall"
+}
+
+// The child side of a held spawn. Only calls that are async-signal-safe, and no fails: the child runs
+// between fork and execve, where a failure cannot be reported.
+pub shareable extern service Child {
+    fn read_raw(fd: i32, @ptr mut buf: [u8], n: u64) -> i64 = "read"
+    fn close_raw(fd: i32) -> i32 = "close"
+    fn execve_raw(path: u64, argv: u64, envp: u64) -> i32 = "execve"
+    fn exit_raw(code: i32) -> i32 = "_exit"
+    fn sigprocmask_raw(how: i32, @ptr set: [u8], old: u64) -> i32 = "sigprocmask"
+}
+
+pub const SYS_PERF_EVENT_OPEN: i64 = 298i64
+pub const SYS_BPF: i64 = 321i64
+pub const SYS_GETTID: i64 = 186i64
+pub const SYS_TGKILL: i64 = 234i64
+// sizeof(struct perf_event_attr) in linux/perf_event.h: the size the attr is stamped with.
+pub const PERF_ATTR_SIZE: u64 = 144u64
+pub const PROT_RW: i32 = 3i32
+pub const MAP_PRIVATE_ANON: i32 = 34i32
+pub const O_CLOEXEC: i32 = 524288i32
+pub const SIG_UNBLOCK: i32 = 1i32
+// The signals SignalForwarder watches (SIGHUP 1, SIGINT 2, SIGQUIT 3, SIGTERM 15) as bits of a sigset_t's first word.
+pub const FORWARDED_SIGNAL_BITS: u64 = 16391u64
+
+// The -errno of a failed libc call.
+pub fn neg_errno(e: std.os.Errno) -> i64 {
+    0i64 - e.code.to_i64()
+}

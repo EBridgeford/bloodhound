@@ -9,9 +9,9 @@ priv fn work_cmd() -> str {
 
 // Wall ns for one run of the workload. With `with_session`, the child is observed at Options.default()
 // (999 Hz, stacks, switch-outs, counters) by a collector on a pool worker, from open to exit.
-priv fn timed(with_session: bool) -> u64 needs { bh_sys.Sys, std.tasks.Tasks, std.sys.Stdio } fails { bh_sys.SysError } {
+priv fn timed(with_session: bool) -> u64 needs { bh_sys.Sys, std.tasks.Tasks, std.sys.Stdio, std.sys.Env } fails { bh_sys.SysError } {
     let t0 = bh_sys.mono_ns()
-    let c = bh_sys.spawn_held(["sh", "-c", work_cmd()])?
+    let c = bh_sys.spawn_inherit(["sh", "-c", work_cmd()])?
     if with_session {
         let out = observe_held(move c, Options.default())
         if !out.ok { std.sys.Stdio.eprintln("session refused: ${out.error}") }
@@ -28,7 +28,7 @@ priv fn median(mut v: Vec<u64>) -> u64 {
     v[v.len() / 2u64]
 }
 
-priv fn overhead(runs: u64) -> () needs { bh_sys.Sys, std.tasks.Tasks, std.sys.Stdio } fails { bh_sys.SysError } {
+priv fn overhead(runs: u64) -> () needs { bh_sys.Sys, std.tasks.Tasks, std.sys.Stdio, std.sys.Env } fails { bh_sys.SysError } {
     let off = Vec.new<u64>()
     let on = Vec.new<u64>()
     let _ = timed(false)?
@@ -72,10 +72,73 @@ priv fn decode_rate(chunks: u64) -> () needs { bh_sys.Sys, std.sys.Stdio } {
 }
 
 pub fn main() needs { std.sys.Stdio } {
-    provide { bh_sys.Sys, std.tasks.PoolTasks } {
+    provide { bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child, std.tasks.PoolTasks, std.sys.Host } {
         decode_rate(200u64)
+        try { drain_bench()? } catch {
+            e => std.sys.Stdio.eprintln("drain bench failed: ${e}")
+        }
         try { overhead(5u64)? } catch {
             e => std.sys.Stdio.eprintln("overhead bench failed: ${e}")
         }
     }
+}
+
+// The perf ring drain on a synthetic ring (no kernel): 72-byte samples are written into a 4 MiB data area
+// (after one metadata page), then drained round after round; only the drain is timed. The old C drain
+// (byte loop) was measured the same way; the numbers are in pkg/sys/README.md.
+priv fn poke_u64(addr: u64, v: u64) needs { bh_sys.Sys } {
+    let b = std.bytes.Bytes.zeroed(8u64)
+    b.put_u64_le(0u64, v)
+    let _ = bh_sys.Sys.poke(addr, b.view_of())
+}
+
+// Writes src into the data area at offset at, split where the area wraps.
+priv fn poke_wrapped(data_base: u64, data: u64, at: u64, src: std.bytes.Bytes) needs { bh_sys.Sys } {
+    let n = src.len()
+    let first = if n < data - at { n } else { data - at }
+    let _ = bh_sys.Sys.poke(data_base + at, src.view_of()[0u64..first])
+    if n > first {
+        let _ = bh_sys.Sys.poke(data_base, src.view_of()[first..n])
+    }
+}
+
+priv fn drain_bench() -> () needs { bh_sys.Sys, std.sys.Stdio } fails { bh_sys.SysError } {
+    let data: u64 = 4194304u64
+    let page: u64 = 4096u64
+    let rec_len: u64 = 72u64
+    let mapped = bh_sys.Sys.map_anon(page + data)
+    let base = bh_sys.ok(.Mmap, mapped)?
+    poke_u64(base + bh_sys.PERF_DATA_OFFSET, page)
+    poke_u64(base + bh_sys.PERF_DATA_SIZE, data)
+    let rec = std.bytes.Bytes.zeroed(rec_len)
+    rec.set(0u64, 9u8)
+    rec.set(6u64, 72u8)
+    let k: u64 = 8u64
+    while k < rec_len {
+        rec.set(k, (k % 256u64).to_u8())
+        k = k + 1u64
+    }
+    let out = std.bytes.Bytes.zeroed(data)
+    let pos: u64 = 0u64
+    let total: u64 = 0u64
+    let recs: u64 = 0u64
+    let ns: u64 = 0u64
+    let round: u64 = 0u64
+    while round < 512u64 {
+        let target = pos + 2097152u64
+        while pos < target {
+            poke_wrapped(base + page, data, pos % data, rec)
+            pos = pos + rec_len
+        }
+        poke_u64(base + bh_sys.PERF_DATA_HEAD, pos)
+        let t0 = bh_sys.mono_ns()
+        let n = bh_sys.Sys.perf_ring_drain(base, mut out)
+        ns = ns + (bh_sys.mono_ns() - t0)
+        total = total + n.to_u64()
+        recs = recs + n.to_u64() / rec_len
+        round = round + 1u64
+    }
+    let mb_s = if ns == 0u64 { 0u64 } else { total * 1000u64 / ns }
+    let mrec_s = if ns == 0u64 { 0u64 } else { recs * 1000u64 / ns }
+    std.sys.Stdio.eprintln("perf ring drain (Blood): ${total} bytes, ${recs} records in ${ns / 1000000u64} ms: ${mb_s} MB/s, ${mrec_s} M records/s")
 }

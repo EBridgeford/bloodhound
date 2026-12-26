@@ -1,7 +1,7 @@
 namespace bh_sys
 
-// perf_event_attr for a software counter on this process (type, size, config, flags), the
-// smallest layout the kernel accepts (PERF_ATTR_SIZE_VER0 is 64 bytes).
+// Every test provides the layer and the extern services it needs: Sys.Live with Raw and Child (see sys.blood).
+// perf_event_attr for a software counter on this process (type, size, config, flags).
 priv fn sw_counter_attr(config: u64) -> std.bytes.Bytes {
     let a = std.bytes.Bytes.zeroed(64u64)
     a.put_u32_le(0u64, 1u32) // PERF_TYPE_SOFTWARE
@@ -11,8 +11,19 @@ priv fn sw_counter_attr(config: u64) -> std.bytes.Bytes {
     a
 }
 
+priv fn bytes_str(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+priv fn spin_until(stop: std.sync.Atomic<bool>) -> u64 {
+    while !stop.load(std.sync.Ordering.Acquire) { }
+    1u64
+}
+
 test "perf_event_open counts task clock on this process" {
-    provide { Sys } {
+    provide { Sys.Live, Raw, Child } {
         let attr = sw_counter_attr(1u64) // PERF_COUNT_SW_TASK_CLOCK
         let fd = ok(.PerfEventOpen, Sys.perf_event_open(attr.view_of(), 0i32, -1i32, -1i32, 0u64))?
         let spin: u64 = 0u64
@@ -24,13 +35,15 @@ test "perf_event_open counts task clock on this process" {
         let rd = std.bytes.Reader.new(buf.view_of())
         let v: u64 = rd.u64_le() ?? 0u64
         assert v > 0u64
+        let reset = Sys.ioctl(fd.to_i32(), 9219u64, 0u64) // PERF_EVENT_IOC_RESET
+        assert reset == 0i64
         let _ = Sys.close(fd.to_i32())
     }
 }
 
 test "a held child runs only after release and reports its exit" {
-    provide { Sys } {
-        let c = spawn_held(["sh", "-c", "exit 7"])?
+    provide { Sys.Live, Raw, Child, std.sys.SystemEnv } {
+        let c = spawn_inherit(["sh", "-c", "exit 7"])?
         let pid = c.pid
         let early: Option<ChildExit> = wait_child(pid, true) ?? .None
         assert early.is_none()
@@ -41,15 +54,142 @@ test "a held child runs only after release and reports its exit" {
     }
 }
 
+test "spawn_held takes the exec path apart from argv[0], and passes env through" {
+    provide { Sys.Live, Raw, Child } {
+        let sh = resolve_exe("sh")?
+        let c = spawn_held(sh, ["abcdefg", "-c", "[ $0 = abcdefg ] && exit 7; exit 1"], ["BH_T=42"])?
+        let pid = c.pid
+        let _ = HeldChild.release(move c)?
+        let .Some(e) = wait_child(pid, false)? else { assert false; return }
+        assert e.exit_code == 7u64
+        let d = spawn_held(sh, ["x", "-c", "exit $$BH_T"], ["BH_T=42"])?
+        let pid2 = d.pid
+        let _ = HeldChild.release(move d)?
+        let .Some(f) = wait_child(pid2, false)? else { assert false; return }
+        assert f.exit_code == 42u64
+    }
+}
+
+test "SignalForwarder forwards a signal this process sent to the held child" {
+    provide { Sys.Live, Raw, Child, std.sys.SystemEnv } {
+        let fwd = match try SignalForwarder.open() {
+            .Ok(f) => f,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let fd = SignalForwarder.fd(fwd)
+        let c = match try spawn_inherit(["sleep", "30"]) {
+            .Ok(c) => c,
+            .Err(_) => {
+                SignalForwarder.close(move fwd)
+                assert false
+                return
+            },
+        }
+        let pid = c.pid
+        match forward_pending(fd, pid) {
+            .Some(_) => assert false,
+            .None => (),
+        }
+        match try HeldChild.release(move c) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        // A signal sent by this thread (tgkill: si_code SI_TKILL, si_pid = us) is queued while blocked; the
+        // signalfd reads it, and it is forwarded to the child.
+        let me = Sys.getpid().to_i32()
+        let tid = Sys.gettid().to_i32()
+        assert Sys.tgkill(me, tid, SIGTERM) == 0i64
+        match forward_pending(fd, pid) {
+            .Some(s) => assert s == SIGTERM,
+            .None => assert false,
+        }
+        let e = match try wait_child(pid, false) {
+            .Ok(.Some(e)) => e,
+            _ => {
+                assert false
+                return
+            },
+        }
+        assert e.signalled
+        assert e.exit_code == 143u64
+        SignalForwarder.close(move fwd)
+    }
+}
+
+test "wait_exited leaves the child a zombie, then wait_child reaps its exit" {
+    provide { Sys.Live, Raw, Child, std.sys.SystemEnv } {
+        let c = match try spawn_inherit(["sh", "-c", "exit 3"]) {
+            .Ok(c) => c,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let pid = c.pid
+        match try HeldChild.release(move c) {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match try wait_exited(pid) {
+            .Ok(b) => assert b,
+            .Err(_) => assert false,
+        }
+        let e = match try wait_child(pid, false) {
+            .Ok(.Some(e)) => e,
+            _ => {
+                assert false
+                return
+            },
+        }
+        assert e.exit_code == 3u64
+    }
+}
+
 test "an abandoned held child never runs" {
-    provide { Sys } {
-        let c = spawn_held(["sh", "-c", "exit 0"])?
+    provide { Sys.Live, Raw, Child, std.sys.SystemEnv } {
+        let c = spawn_inherit(["sh", "-c", "exit 0"])?
         HeldChild.abandon(move c)
     }
 }
 
+// Spawns and reaps n children, one at a time; false if any exit status is wrong.
+priv fn spawn_rounds(n: u64) -> bool needs { Sys, std.sys.Env } fails { SysError } {
+    let i: u64 = 0u64
+    while i < n {
+        let c = spawn_inherit(["sh", "-c", "exit 3"])?
+        let pid = c.pid
+        let _ = HeldChild.release(move c)?
+        let code = match wait_child(pid, false)? {
+            .Some(e) => e.exit_code,
+            .None => 0u64,
+        }
+        if code != 3u64 { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+test "200 held spawns complete while a pool worker spins" {
+    provide { Sys.Live, Raw, Child, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        let stop = std.sync.Atomic.new(false)
+        scope {
+            let spin = fork { spin_until(stop) }
+            let all = match try spawn_rounds(200u64) {
+                .Ok(v) => v,
+                .Err(_) => false,
+            }
+            stop.store(true, std.sync.Ordering.Release)
+            let _ = std.tasks.Task.join_ok(move spin)
+            assert all
+        }
+    }
+}
+
 test "the binding is callable from a pool worker" {
-    provide { Sys, std.tasks.PoolTasks } {
+    provide { Sys.Live, Raw, Child, std.tasks.PoolTasks } {
         let me = Sys.getpid()
         scope {
             let t = fork { Sys.getpid() }
@@ -59,7 +199,7 @@ test "the binding is callable from a pool worker" {
 }
 
 test "mono_ns moves forward" {
-    provide { Sys } {
+    provide { Sys.Live, Raw, Child } {
         let a = mono_ns()
         let b = mono_ns()
         assert b >= a
@@ -67,17 +207,87 @@ test "mono_ns moves forward" {
     }
 }
 
+test "pipe, write, poll, read and close" {
+    provide { Sys.Live, Raw, Child } {
+        let fds = std.bytes.Bytes.zeroed(8u64)
+        assert Sys.pipe2(mut fds.slice_mut(0u64, 8u64), O_CLOEXEC) == 0i64
+        let rd = std.bytes.Reader.new(fds.view_of())
+        let rfd = (rd.u32_le() ?? 0u32).to_i32()
+        let wfd = (rd.u32_le() ?? 0u32).to_i32()
+        let msg = bytes_str("x")
+        assert Sys.write(wfd, msg.view_of()) == 1i64
+        let pfd = std.bytes.Bytes.zeroed(4u64)
+        pfd.put_u32_le(0u64, rfd.to_u32())
+        let rev = std.bytes.Bytes.zeroed(2u64)
+        assert Sys.poll(pfd.view_of(), 1000i32, mut rev.slice_mut(0u64, 2u64)) == 1i64
+        assert rev.byte(0u64) == 1u8
+        let got = std.bytes.Bytes.zeroed(1u64)
+        assert Sys.read(rfd, mut got.slice_mut(0u64, 1u64)) == 1i64
+        assert got.byte(0u64) == 120u8
+        assert Sys.close(rfd) == 0i64
+        assert Sys.close(rfd) == 0i64 - 9i64
+        assert Sys.close(wfd) == 0i64
+    }
+}
+
+test "kill with signal 0 reaches this process, getpid and sysconf answer" {
+    provide { Sys.Live, Raw, Child } {
+        assert Sys.kill(Sys.getpid().to_i32(), 0i32) == 0i64
+        assert Sys.getpid() > 0i64
+        assert Sys.page_size() > 0i64
+        assert Sys.ncpus() >= 1i64
+    }
+}
+
+test "map_anon, poke and peek round-trip through libc memcpy" {
+    provide { Sys.Live, Raw, Child } {
+        let addr = ok(.Mmap, Sys.map_anon(4096u64))?
+        let src = bytes_str("bloodhound")
+        assert Sys.poke(addr, src.view_of()) == 10i64
+        let out = std.bytes.Bytes.zeroed(10u64)
+        assert Sys.peek(addr, mut out.slice_mut(0u64, 10u64)) == 10i64
+        assert out.to_str()? == "bloodhound"
+        assert Sys.munmap(addr, 4096u64) == 0i64
+    }
+}
+
+test "perf_drain copies whole records across the wrap and advances the tail" {
+    provide { Sys.Live, Raw, Child } {
+        let base = ok(.Mmap, Sys.map_anon(4096u64 + 64u64))?
+        store_u64(base + PERF_DATA_OFFSET, 4096u64)
+        store_u64(base + PERF_DATA_SIZE, 64u64)
+        store_u64(base + PERF_DATA_TAIL, 56u64)
+        store_u64(base + PERF_DATA_HEAD, 88u64)
+        // two 16-byte records at 56 and 8 (the first wraps): header { type 9, misc 0, size 16 } then 8 body bytes
+        let rec = std.bytes.Bytes.zeroed(16u64)
+        rec.set(0u64, 9u8)
+        rec.set(6u64, 16u8)
+        rec.set(8u64, 7u8)
+        write_wrapped(base + 4096u64, 64u64, 56u64, rec.view_of())
+        write_wrapped(base + 4096u64, 64u64, 8u64, rec.view_of())
+        let out = std.bytes.Bytes.zeroed(64u64)
+        let n = perf_drain(base, mut out)
+        assert n == 32i64
+        assert out.byte(0u64) == 9u8
+        assert out.byte(16u64) == 9u8
+        assert load_u64(base + PERF_DATA_TAIL) == 88u64
+        let again = perf_drain(base, mut out)
+        assert again == 0i64
+    }
+}
+
 test "resolve_exe searches PATH and keeps a name with a slash as given" {
-    provide { Sys } {
+    provide { Sys.Live, Raw, Child } {
         let p = resolve_exe("sh")?
         assert p.starts_with("/")
         assert p.ends_with("/sh")
         assert resolve_exe("out/x")? == "out/x"
+        assert realpath("/") == "/"
     }
 }
 
 test "resolve_exe fails for a missing or empty name" {
-    provide { Sys } {
+    provide { Sys.Live, Raw, Child } {
         let missing = match try resolve_exe("no-such-program-bh-xyz") {
             .Ok(_) => false,
             .Err(_) => true,
@@ -91,9 +301,9 @@ test "resolve_exe fails for a missing or empty name" {
     }
 }
 
-test "spawn_held with a missing program fails as ENOENT without a child" {
-    provide { Sys } {
-        let r = match try spawn_held(["no-such-program-bh-xyz"]) {
+test "spawn_inherit with a missing program fails as ENOENT without a child" {
+    provide { Sys.Live, Raw, Child, std.sys.SystemEnv } {
+        let r = match try spawn_inherit(["no-such-program-bh-xyz"]) {
             .Ok(c) => {
                 HeldChild.abandon(move c)
                 -1i64
@@ -101,5 +311,30 @@ test "spawn_held with a missing program fails as ENOENT without a child" {
             .Err(e) => e.errno,
         }
         assert r == ENOENT
+    }
+}
+
+test "SignalForwarder restores the mask on close and forwards nothing when nothing was sent" {
+    provide { Sys.Live, Raw, Child } {
+        let before = std.bytes.Bytes.zeroed(8u64)
+        assert Sys.sigprocmask(SIG_BLOCK, 0u64, mut before.slice_mut(0u64, 8u64)) == 0i64
+        let fwd = match try SignalForwarder.open() {
+            .Ok(f) => f,
+            .Err(_) => {
+                assert false
+                return
+            },
+        }
+        let fd = SignalForwarder.fd(fwd)
+        match forward_pending(fd, Sys.getpid().to_i32()) {
+            .Some(_) => assert false,
+            .None => (),
+        }
+        SignalForwarder.close(move fwd)
+        let after = std.bytes.Bytes.zeroed(8u64)
+        assert Sys.sigprocmask(SIG_BLOCK, 0u64, mut after.slice_mut(0u64, 8u64)) == 0i64
+        let br = std.bytes.Reader.new(before.view_of())
+        let ar = std.bytes.Reader.new(after.view_of())
+        assert (br.u64_le() ?? 1u64) == (ar.u64_le() ?? 2u64)
     }
 }

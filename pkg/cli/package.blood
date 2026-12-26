@@ -2,13 +2,13 @@ Package {
     name: "bloodhound"
     version: "0.1.0"
     entry: "bloodhound.main"
-    caps: [.Fs, .Env, .Stdio, .Scheduler]
+    caps: [.Fs, .Env, .Stdio, .Scheduler, .Process]
     test_caps: [.Fs, .Stdio, .Scheduler]
     deps: [
         Dep { name: "bh_sys", source: .Path { path: "../sys" }, allow_ffi: true }
         Dep { name: "bh_model", source: .Path { path: "../model" } }
-        Dep { name: "bh_capture", source: .Path { path: "../capture" }, caps: [.Fs, .Scheduler, .Stdio] }
-        Dep { name: "bh_perf", source: .Path { path: "../perf" }, caps: [.Scheduler, .Stdio] }
+        Dep { name: "bh_capture", source: .Path { path: "../capture" }, caps: [.Fs, .Scheduler, .Stdio, .Env] }
+        Dep { name: "bh_perf", source: .Path { path: "../perf" }, caps: [.Scheduler, .Stdio, .Env] }
         Dep { name: "bh_symbolize", source: .Path { path: "../symbolize" }, caps: [.Fs] }
         Dep { name: "bh_analyze", source: .Path { path: "../analyze" } }
         Dep { name: "bh_store", source: .Path { path: "../store" }, caps: [.Fs] }

@@ -390,7 +390,7 @@ pub fn BpfSession.drain(mut s: BpfSession) -> Vec<SyscallSpan> needs { bh_sys.Sy
     if s.ring_cons == 0u64 { return out }
     let more = true
     while more {
-        let n = bh_sys.Sys.bpf_ring_drain(s.ring_cons, s.ring_prod, RING_BYTES, mut s.scratch.slice_mut(0u64, DRAIN_BYTES))
+        let n = bh_sys.Sys.bpf_ring_drain(s.ring_cons, s.ring_prod, RING_BYTES, mut s.scratch)
         if n <= 0i64 {
             more = false
         } else {

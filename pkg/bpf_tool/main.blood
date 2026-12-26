@@ -208,14 +208,8 @@ fn watch(mut s: bh_bpf.BpfSession, pid: i32) -> (u64, Vec<bh_bpf.SyscallSpan>) n
 
 // Runs argv under the eBPF tier and returns the report. Errors are the process's (spawn), not the tier's.
 fn run(argv: Vec<str>, offcpu: bool, probes: Vec<bh_bpf.ProbeSpec>, aggregate: bool, stacks: bool) -> str needs { bh_sys.Sys, bh_bpf.Libc, std.sys.Fs, std.sys.Env } fails { bh_sys.SysError } {
-    let spawn_argv = Vec.new<str>()
-    spawn_argv.push(resolve_exe(argv[0].clone()))
-    let a: u64 = 1u64
-    while a < argv.len() {
-        spawn_argv.push(argv[a].clone())
-        a = a + 1u64
-    }
-    let held = bh_sys.spawn_held(spawn_argv)?
+    // argv as typed (argv[0] included); the program found on PATH is the exec path, so the target sees its own name.
+    let held = bh_sys.spawn_held(resolve_exe(argv[0].clone()), argv.clone(), bh_sys.inherited_env())?
     let pid = held.pid
     let opts = bh_bpf.BpfOptions { syscalls: true, off_cpu: offcpu, events: !aggregate, aggregate_only: aggregate, syscall_stacks: stacks, probes: probes.clone() }
     let open = try bh_bpf.BpfSession.open(pid, opts)
@@ -278,7 +272,7 @@ fn run(argv: Vec<str>, offcpu: bool, probes: Vec<bh_bpf.ProbeSpec>, aggregate: b
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, bh_sys.Sys, bh_bpf.Libc } {
+    provide { std.sys.Host, bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child, bh_bpf.Libc } {
         let args = std.os.args()
         let offcpu = false
         let aggregate = false

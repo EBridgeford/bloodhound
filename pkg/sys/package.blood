@@ -1,13 +1,9 @@
 Package {
     name: "bh_sys"
-    version: "0.1.0"
+    version: "0.2.0"
     caps: []
-    test_caps: [.Scheduler]
+    test_caps: [.Scheduler, .Process, .Env, .Stdio]
     ffi: Ffi {
-        symbols: ["bh_*"]
-        linux: Link {
-            c_sources: ["bh_sys.c"]
-            c_flags: ["-std=gnu11", "-O2", "-Wall", "-Wextra"]
-        }
+        symbols: ["syscall", "ioctl", "close", "read", "write", "mmap", "munmap", "memcpy", "strlen", "getenv", "realpath", "stat", "access", "poll", "clock_gettime", "kill", "getpid", "sysconf", "pipe2", "fork", "wait4", "sigaction", "sigprocmask", "signalfd", "waitid", "execve", "_exit"]
     }
 }

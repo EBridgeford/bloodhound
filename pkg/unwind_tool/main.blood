@@ -66,7 +66,7 @@ pub struct State {
 }
 
 pub fn main() -> u8 {
-    provide { bh_sys.Sys, std.sys.Host } {
+    provide { bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child, std.sys.Host } {
         let argv = std.os.args()
         run(argv)
     }
@@ -370,7 +370,7 @@ priv fn apply(mut st: State, move pending: Vec<Pending>) needs { std.sys.Fs, std
 // Copies the ring's complete records into buf; returns the byte count.
 priv fn drain(base: i64, mut buf: std.bytes.Bytes) -> u64 needs { bh_sys.Sys } {
     let cap = buf.len()
-    let r = bh_sys.Sys.perf_ring_drain(base.to_u64(), mut buf.slice_mut(0u64, cap))
+    let r = bh_sys.Sys.perf_ring_drain(base.to_u64(), mut buf)
     if r < 0i64 {
         0u64
     } else {
@@ -416,7 +416,7 @@ priv fn run(argv: Vec<str>) -> u8 needs { bh_sys.Sys, std.sys.Fs, std.sys.Env, s
         return 2u8
     }
     let prog = argv.slice(1u64, argv.len())
-    let c = match try bh_sys.spawn_held(prog) {
+    let c = match try bh_sys.spawn_held(prog[0u64].clone(), prog.clone(), bh_sys.inherited_env()) {
         .Ok(c) => c,
         .Err(e) => {
             std.sys.Stdio.eprintln("spawn failed: ${e}")

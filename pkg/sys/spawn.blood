@@ -1,0 +1,140 @@
+namespace bh_sys
+
+// A child started by spawn_held: it has not exec'd yet. Linear so the gate is always released (or the child
+// killed): a held child that is dropped would block forever.
+pub linear struct HeldChild {
+    pid: i32
+    priv gate: i32
+}
+
+// Starts exec_path with argv (argv[0] as the program sees it) and env (NAME=VALUE entries), held before
+// execve: the child blocks reading a pipe until HeldChild.release closes the gate. Attach observers to the pid,
+// then release. Everything the child needs is built before fork, in an anonymous mapping. Between fork and execve
+// the child makes only read, close, execve and _exit (Sys.fork_held), and exits 127 if execve fails.
+pub fn spawn_held(exec_path: str, argv: Vec<str>, env: Vec<str>) -> HeldChild needs { Sys } fails { SysError } {
+    if argv.len() == 0u64 { fail SysError { call: .Spawn, errno: EINVAL } }
+    let strs = std.bytes.Bytes.new()
+    strs.push_str(exec_path)
+    strs.push_byte(0u8)
+    let aoff: Vec<u64> = Vec.new()
+    for i in 0u64..argv.len() {
+        aoff.push(strs.len())
+        strs.push_str(argv[i].clone())
+        strs.push_byte(0u8)
+    }
+    let eoff: Vec<u64> = Vec.new()
+    for j in 0u64..env.len() {
+        eoff.push(strs.len())
+        strs.push_str(env[j].clone())
+        strs.push_byte(0u8)
+    }
+    let argc = argv.len()
+    let envc = env.len()
+    let strs_len = strs.len()
+    let ptrs_len = 8u64 * (argc + 1u64 + envc + 1u64)
+    let page = page_size_or(4096u64)
+    let map_len = (strs_len + ptrs_len + page - 1u64) / page * page
+    let base = Sys.map_anon(map_len)
+    if base < 0i64 { fail SysError { call: .Mmap, errno: 0i64 - base } }
+    let base = base.to_u64()
+    let _ = Sys.poke(base, strs.view_of())
+    let ptrs = std.bytes.Bytes.zeroed(ptrs_len)
+    for i in 0u64..argc {
+        ptrs.put_u64_le(8u64 * i, base + aoff[i])
+    }
+    for j in 0u64..envc {
+        ptrs.put_u64_le(8u64 * (argc + 1u64 + j), base + eoff[j])
+    }
+    let _ = Sys.poke(base + strs_len, ptrs.view_of())
+    let argv_addr = base + strs_len
+    let envp_addr = argv_addr + 8u64 * (argc + 1u64)
+    let fds = std.bytes.Bytes.zeroed(8u64)
+    let pr = Sys.pipe2(mut fds.slice_mut(0u64, 8u64), O_CLOEXEC)
+    if pr < 0i64 {
+        let _ = Sys.munmap(base, map_len)
+        fail SysError { call: .Pipe, errno: 0i64 - pr }
+    }
+    let rd = std.bytes.Reader.new(fds.view_of())
+    let rfd = (rd.u32_le() ?? 0u32).to_i32()
+    let wfd = (rd.u32_le() ?? 0u32).to_i32()
+    let forked = Sys.fork_held(rfd, wfd, base, argv_addr, envp_addr)
+    if forked < 0i64 {
+        let _ = Sys.release(rfd)
+        let _ = Sys.release(wfd)
+        let _ = Sys.munmap(base, map_len)
+        fail SysError { call: .Spawn, errno: 0i64 - forked }
+    }
+    // Parent: the child has its own copy of the block; the read end is the child's.
+    let _ = Sys.release(rfd)
+    let _ = Sys.munmap(base, map_len)
+    HeldChild { pid: forked.to_i32(), gate: wfd }
+}
+
+// Starts argv[0] (resolved by resolve_exe, so the child issues exactly one execve) with argv as typed and this
+// process's environment. Not found: SysError ENOENT, without forking.
+pub fn spawn_inherit(argv: Vec<str>) -> HeldChild needs { Sys, std.sys.Env } fails { SysError } {
+    if argv.len() == 0u64 { fail SysError { call: .Spawn, errno: EINVAL } }
+    let exe = match try resolve_exe(argv[0u64].clone()) {
+        .Ok(p) => p,
+        .Err(_) => fail SysError { call: .Spawn, errno: ENOENT },
+    }
+    spawn_held(exe, argv, inherited_env())?
+}
+
+// This process's environment as NAME=VALUE strings, for spawn_held.
+pub fn inherited_env() -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = Vec.new()
+    for b in std.os.environ_bytes() {
+        env.push(b.clone().into_str_lossy())
+    }
+    env
+}
+
+priv fn page_size_or(dflt: u64) -> u64 needs { Sys } {
+    let v = Sys.page_size()
+    if v > 0i64 { v.to_u64() } else { dflt }
+}
+
+// Lets a held child exec. Closing the write end makes its read return 0.
+pub fn HeldChild.release(move c: HeldChild) -> i32 needs { Sys } fails { SysError } {
+    let HeldChild { pid, gate } = move c
+    let _ = ok(.Release, Sys.release(gate))?
+    pid
+}
+
+// Kills a held child that will never be released (setup failed), and reaps it.
+pub fn HeldChild.abandon(move c: HeldChild) needs { Sys } {
+    let HeldChild { pid, gate } = move c
+    let _ = Sys.kill(pid, SIGKILL)
+    let _ = Sys.release(gate)
+    let out = std.bytes.Bytes.zeroed(80u64)
+    let _ = Sys.wait(pid, 0i32, mut out)
+}
+
+// Blocks until pid has exited, without reaping it: the child stays a zombie, so its pid cannot be reused meanwhile.
+pub fn wait_exited(pid: i32) -> bool needs { Sys } fails { SysError } {
+    let _ = ok(.Wait, Sys.wait_exited(pid))?
+    true
+}
+
+// Blocks until pid exits (or, with `nohang`, returns .None if it is still running).
+pub fn wait_child(pid: i32, nohang: bool) -> Option<ChildExit> needs { Sys } fails { SysError } {
+    let out = std.bytes.Bytes.zeroed(80u64)
+    let opts: i32 = if nohang { WNOHANG } else { 0i32 }
+    let r = ok(.Wait, Sys.wait(pid, opts, mut out))?
+    if r == 0u64 { return .None }
+    let rd = std.bytes.Reader.new(out.view_of())
+    let exit_code = rd.u64_le() ?? 0u64
+    let signalled = rd.u64_le() ?? 0u64
+    let utime_ns = rd.u64_le() ?? 0u64
+    let stime_ns = rd.u64_le() ?? 0u64
+    let maxrss_kb = rd.u64_le() ?? 0u64
+    let minflt = rd.u64_le() ?? 0u64
+    let majflt = rd.u64_le() ?? 0u64
+    let nvcsw = rd.u64_le() ?? 0u64
+    let nivcsw = rd.u64_le() ?? 0u64
+    let blockio = rd.u64_le() ?? 0u64
+    .Some(ChildExit {
+        pid, exit_code, signalled: signalled == 1u64, utime_ns, stime_ns, maxrss_kb, minflt, majflt, nvcsw, nivcsw, blockio
+    })
+}

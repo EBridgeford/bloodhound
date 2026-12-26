@@ -1,0 +1,110 @@
+namespace bh_sys
+
+// Forwards SIGHUP, SIGINT, SIGQUIT and SIGTERM that reach bloodhound to the held child, with no polling.
+// SignalForwarder.open blocks the four signals in the calling thread and opens a signalfd on them. The
+// signals then wait in the signalfd instead of taking their default action, and whoever waits on fd()
+// (the collector, which adds it to its poll set) reads them with forward_pending. The main thread just
+// blocks in wait_child, so an idle run costs no wakeups.
+//
+// Rules:
+// - A signal is forwarded only if a process sent it: si_code SI_USER (0), SI_QUEUE (-1) or SI_TKILL (-6) with
+//   si_pid != 0. A terminal ^C (SI_KERNEL) is not forwarded: the foreground group already delivered it to the
+//   target, so forwarding would deliver it twice.
+// - sigprocmask is per thread. Open the forwarder before the threads that must see the block exist: a thread
+//   created later inherits the mask, an earlier one keeps its default dispositions. The held child unblocks the
+//   four signals before execve (fork_held), since a mask survives exec.
+// - close unblocks the bits this forwarder newly blocked. A signal still pending then is delivered with its
+//   default action, as it would have been without bloodhound's forwarder.
+pub linear struct SignalForwarder {
+    priv fd: i32
+    priv undo: u64
+}
+
+pub const SIG_BLOCK: i32 = 0i32
+// SFD_CLOEXEC | SFD_NONBLOCK (<sys/signalfd.h>).
+pub const SFD_FLAGS: i32 = 526336i32
+// The signalfd_siginfo record is 128 bytes. ssi_signo is at 0, ssi_code (i32) at 8 and ssi_pid at 12.
+pub const SIGINFO_SIZE: i64 = 128i64
+pub const SI_USER: u32 = 0u32
+pub const SI_QUEUE: u32 = 4294967295u32
+pub const SI_TKILL: u32 = 4294967290u32
+
+// The forwarded signals (as sigset bits) that are not ignored now: a signal left at SIG_IGN, such as a background
+// job's SIGINT, stays ignored, so it is not blocked and never reaches the signalfd.
+pub fn watched_bits() -> u64 needs { Sys } {
+    let want: u64 = 0u64
+    for n in [1i32, 2i32, 3i32, 15i32] {
+        if Sys.ignored(n) == 0i64 {
+            want = want | (1u64 << (n.to_u64() - 1u64))
+        }
+    }
+    want
+}
+
+// Blocks the watched signals in this thread and opens their signalfd. Fails SysError (and leaves the mask as
+// it was) if either step fails.
+pub fn SignalForwarder.open() -> SignalForwarder needs { Sys } fails { SysError } {
+    let bits = watched_bits()
+    let prev = std.bytes.Bytes.zeroed(8u64)
+    let r = Sys.sigprocmask(SIG_BLOCK, bits, mut prev.slice_mut(0u64, 8u64))
+    if r < 0i64 { fail SysError { call: .Signal, errno: 0i64 - r } }
+    let rd = std.bytes.Reader.new(prev.view_of())
+    let before = rd.u64_le() ?? 0u64
+    let undo = bits & ~before
+    let fd = Sys.signalfd(bits, SFD_FLAGS)
+    if fd < 0i64 {
+        if undo != 0u64 {
+            let _ = Sys.sigprocmask(SIG_UNBLOCK, undo, mut prev.slice_mut(0u64, 8u64))
+        }
+        fail SysError { call: .Signal, errno: 0i64 - fd }
+    }
+    SignalForwarder { fd: fd.to_i32(), undo }
+}
+
+// The signalfd to poll for readability (POLLIN means forward_pending has something to read).
+pub fn SignalForwarder.fd(f: SignalForwarder) -> i32 {
+    f.fd
+}
+
+// Closes the signalfd and unblocks the bits this forwarder blocked (only those: a bit blocked before open stays
+// blocked).
+pub fn SignalForwarder.close(move f: SignalForwarder) needs { Sys } {
+    let SignalForwarder { fd, undo } = move f
+    // Discard what is pending: the child is gone, so a signal that arrived now has nothing to be forwarded to.
+    // Unblocking would otherwise deliver it with its default action.
+    let scratch = std.bytes.Bytes.zeroed(128u64)
+    let draining = true
+    while draining {
+        if Sys.read(fd, mut scratch.slice_mut(0u64, 128u64)) < SIGINFO_SIZE { draining = false }
+    }
+    let _ = Sys.close(fd)
+    if undo != 0u64 {
+        let scratch = std.bytes.Bytes.zeroed(8u64)
+        let _ = Sys.sigprocmask(SIG_UNBLOCK, undo, mut scratch.slice_mut(0u64, 8u64))
+    }
+}
+
+// Reads every signal pending on fd (a non-blocking signalfd from SignalForwarder.fd) and sends each one that a
+// process sent to pid. Returns the last signal forwarded, or .None when none was. Never blocks.
+pub fn forward_pending(fd: i32, pid: i32) -> Option<i32> needs { Sys } {
+    let buf = std.bytes.Bytes.zeroed(128u64)
+    let last: Option<i32> = .None
+    let more = true
+    while more {
+        let n = Sys.read(fd, mut buf.slice_mut(0u64, 128u64))
+        if n < SIGINFO_SIZE {
+            more = false
+        } else {
+            let rd = std.bytes.Reader.new(buf.view_of())
+            let signo = rd.u32_le() ?? 0u32
+            let _errno = rd.u32_le()
+            let code = rd.u32_le() ?? 0u32
+            let sender = rd.u32_le() ?? 0u32
+            if sender != 0u32 && (code == SI_USER || code == SI_QUEUE || code == SI_TKILL) {
+                let _ = Sys.kill(pid, signo.to_i32())
+                last = .Some(signo.to_i32())
+            }
+        }
+    }
+    last
+}

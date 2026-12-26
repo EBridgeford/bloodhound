@@ -1,0 +1,144 @@
+namespace bh_sys
+
+// Drains of kernel-shared rings, in Blood over libc memcpy: a ring's memory is read with one memcpy per run of
+// bytes, never byte by byte, and never through a pointer dereference (so no std.Unsafe). These helpers need
+// `Raw`; the Sys.Live ops provide it.
+
+// Offsets of the fields this drain uses in struct perf_event_mmap_page (uapi, 64-bit).
+pub const PERF_DATA_HEAD: u64 = 1024u64
+pub const PERF_DATA_TAIL: u64 = 1032u64
+pub const PERF_DATA_OFFSET: u64 = 1040u64
+pub const PERF_DATA_SIZE: u64 = 1048u64
+
+// Copies n bytes from addr (memory this process mapped) into dst at offset at.
+pub fn copy_in(mut dst: std.bytes.Bytes, at: u64, addr: u64, n: u64) needs { Raw } {
+    let _ = Raw.c_memcpy_from(mut dst.slice_mut(at, at + n), addr, n)
+}
+
+// Copies src to addr (memory this process mapped).
+pub fn copy_out(addr: u64, src: [u8]) needs { Raw } {
+    let _ = Raw.c_memcpy_to(addr, src, src.len())
+}
+
+// Writes src into a ring's data area at offset at, wrapping at the data's end (data_base is the data's address).
+pub fn write_wrapped(data_base: u64, data: u64, at: u64, src: [u8]) needs { Raw } {
+    let n = src.len()
+    let first = if n < data - at { n } else { data - at }
+    let _ = Raw.c_memcpy_to(data_base + at, src[0u64..first], first)
+    if n > first {
+        let _ = Raw.c_memcpy_to(data_base, src[first..n], n - first)
+    }
+}
+
+pub fn load_u64(addr: u64) -> u64 needs { Raw } {
+    let b = std.bytes.Bytes.zeroed(8u64)
+    copy_in(mut b, 0u64, addr, 8u64)
+    let rd = std.bytes.Reader.new(b.view_of())
+    rd.u64_le() ?? 0u64
+}
+
+pub fn load_u32(addr: u64) -> u32 needs { Raw } {
+    let b = std.bytes.Bytes.zeroed(4u64)
+    copy_in(mut b, 0u64, addr, 4u64)
+    let rd = std.bytes.Reader.new(b.view_of())
+    rd.u32_le() ?? 0u32
+}
+
+pub fn store_u64(addr: u64, v: u64) needs { Raw } {
+    let b = std.bytes.Bytes.zeroed(8u64)
+    b.put_u64_le(0u64, v)
+    copy_out(addr, b.view_of())
+}
+
+// Rounds x up to a multiple of 8.
+pub fn align8(x: u64) -> u64 {
+    (x + 7u64) / 8u64 * 8u64
+}
+
+// Drains a perf_event mmap ring (metadata page at base, then data_size bytes of data) into out: whole records
+// only, oldest first, as many as fit in out. Advances data_tail with release ordering. Returns the bytes
+// written (0: nothing).
+pub fn perf_drain(base: u64, mut out: std.bytes.Bytes) -> i64 needs { Raw } {
+    let data_off = load_u64(base + PERF_DATA_OFFSET)
+    let size = load_u64(base + PERF_DATA_SIZE)
+    let head = load_u64(base + PERF_DATA_HEAD)
+    std.sync.fence(std.sync.Ordering.Acquire)
+    let tail = load_u64(base + PERF_DATA_TAIL)
+    if size == 0u64 || head <= tail { return 0i64 }
+    let want = head - tail
+    let cap = out.len()
+    let avail0 = if want < cap { want } else { cap }
+    let avail = if avail0 > size { size } else { avail0 }
+    let start = tail % size
+    let data = base + data_off
+    // The data area is mapped once: a run that crosses its end is two copies.
+    let first = if avail < size - start { avail } else { size - start }
+    copy_in(mut out, 0u64, data + start, first)
+    if avail > first {
+        copy_in(mut out, first, data, avail - first)
+    }
+    // Walk the records now in out: each header is { type u32, misc u16, size u16 }.
+    let pos: u64 = 0u64
+    let more = true
+    while more && pos + 8u64 <= avail {
+        let sz = out.byte(pos + 6u64).to_u64() | (out.byte(pos + 7u64).to_u64() << 8u64)
+        if sz < 8u64 || pos + sz > avail {
+            more = false
+        } else {
+            pos = pos + sz
+        }
+    }
+    if pos == 0u64 { return 0i64 }
+    std.sync.fence(std.sync.Ordering.Release)
+    store_u64(base + PERF_DATA_TAIL, tail + pos)
+    pos.to_i64()
+}
+
+// Drains a BPF_MAP_TYPE_RINGBUF: cons is the consumer page (read-write), prod the producer page followed by the
+// data area (mapped twice). Each record goes to out as [u32 len][len bytes], padded to 8. Discarded records are
+// skipped and a busy one stops the drain. Returns the bytes written. page is the producer page's size.
+pub fn bpf_drain(cons: u64, prod: u64, data_size: u64, page: u64, mut out: std.bytes.Bytes) -> i64 needs { Raw } {
+    let c0 = load_u64(cons)
+    let p = load_u64(prod)
+    std.sync.fence(std.sync.Ordering.Acquire)
+    let data = prod + page
+    let cap = out.len()
+    let mask = data_size - 1u64
+    let c = c0
+    let n: u64 = 0u64
+    let more = true
+    while more && c < p {
+        let len = load_u32(data + (c & mask)).to_u64()
+        if len & 2147483648u64 != 0u64 {
+            more = false
+        } else {
+            let body = len & 1073741823u64
+            let rec = align8(body + 8u64)
+            let discard = len & 1073741824u64 != 0u64
+            if !discard {
+                let need = align8(4u64 + body)
+                if n + need > cap {
+                    more = false
+                } else {
+                    out.set(n, (body & 255u64).to_u8())
+                    out.set(n + 1u64, ((body >> 8u64) & 255u64).to_u8())
+                    out.set(n + 2u64, ((body >> 16u64) & 255u64).to_u8())
+                    out.set(n + 3u64, ((body >> 24u64) & 255u64).to_u8())
+                    copy_in(mut out, n + 4u64, data + (c & mask) + 8u64, body)
+                    let k = n + 4u64 + body
+                    while k < n + need {
+                        out.set(k, 0u8)
+                        k = k + 1u64
+                    }
+                    n = n + need
+                }
+            }
+            if more {
+                c = c + rec
+                std.sync.fence(std.sync.Ordering.Release)
+                store_u64(cons, c)
+            }
+        }
+    }
+    n.to_i64()
+}

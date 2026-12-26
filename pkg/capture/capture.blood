@@ -223,24 +223,27 @@ pub fn replay_live(dir: str, flushed: std.sync.Atomic<u64>, finished: std.sync.A
     Replayed { agg, stats: state.stats, spool_files: n, chunks: frames }
 }
 
-// Polls the fds of every session in one call, then sleeps when there are none (as the live collector did).
-priv fn poll_all(sessions: Vec<bh_perf.Session>, poll_ms: i32) needs { bh_sys.Sys } {
-    let fds = std.bytes.Bytes.with_capacity(4u64 * bh_perf.POLL_MAX_FDS)
+// Polls the fds of every session and the signal forwarder's descriptor (the last entry) in one call. When that
+// descriptor is readable, the signals that arrived are forwarded to pid.
+priv fn poll_all(sessions: Vec<bh_perf.Session>, poll_ms: i32, sig_fd: i32, pid: i32) needs { bh_sys.Sys } {
+    let fds = std.bytes.Bytes.with_capacity(4u64 * (bh_perf.POLL_MAX_FDS + 1u64))
     let n: u64 = 0u64
     for s in sessions {
         for fd in bh_perf.Session.fds(s) {
-            if n < bh_perf.POLL_MAX_FDS {
+            if n + 1u64 < bh_perf.POLL_MAX_FDS {
                 fds.push_u32_le(fd.to_u32())
                 n = n + 1u64
             }
         }
     }
-    if n == 0u64 {
-        bh_perf.sleep_ms(poll_ms)
-        return
-    }
+    let sig_at = n
+    fds.push_u32_le(sig_fd.to_u32())
+    n = n + 1u64
     let revents = std.bytes.Bytes.zeroed(2u64 * n)
-    let _ = bh_sys.Sys.poll(fds.view_of(), poll_ms, mut revents.slice_mut(0u64, revents.len()))
+    let r = bh_sys.Sys.poll(fds.view_of(), poll_ms, mut revents.slice_mut(0u64, revents.len()))
+    if r > 0i64 && (revents.byte(2u64 * sig_at) & 1u8) != 0u8 {
+        let _ = bh_sys.forward_pending(sig_fd, pid)
+    }
 }
 
 // Takes every ring's whole records into the spool buffer (no decoding), spooling when it is full.
@@ -270,13 +273,13 @@ pub struct Collected {
 // every counter_ms, then takes once more so nothing the target produced is lost, flushes the spool, writes the
 // counter log and reads each session's final counters before closing it. Never fails: a write error is
 // counted in the capture's meta.
-pub fn collect(move sessions: Vec<bh_perf.Session>, move cap: Capture, stop: std.sync.Atomic<bool>, flushed: std.sync.Atomic<u64>, poll_ms: i32, counter_ms: u64) -> Collected needs { bh_sys.Sys, std.sys.Fs } {
+pub fn collect(move sessions: Vec<bh_perf.Session>, move cap: Capture, stop: std.sync.Atomic<bool>, flushed: std.sync.Atomic<u64>, poll_ms: i32, counter_ms: u64, sig_fd: i32, pid: i32) -> Collected needs { bh_sys.Sys, std.sys.Fs } {
     let ss = sessions
     let c = cap
     let period = counter_ms * 1000000u64
     let next = bh_sys.mono_ns() + period
     while !stop.load(std.sync.Ordering.Acquire) {
-        poll_all(ss, poll_ms)
+        poll_all(ss, poll_ms, sig_fd, pid)
         take_all(mut ss, mut c, flushed)
         let now = bh_sys.mono_ns()
         if now >= next {

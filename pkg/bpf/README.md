@@ -1,8 +1,8 @@
 # bh_bpf
 
 The eBPF tier's loader and session, in Blood. The probes are assembled in memory with bh_bpfasm
-(programs.blood): there are no ELF objects, no relocations, no llc and no C beyond the syscall shim in
-pkg/sys. `bh_bpf_tool` (pkg/bpf_tool) is the test driver; the CLI will call the same API.
+(programs.blood): there are no ELF objects, no relocations, no llc and no C anywhere: the syscalls are
+std-style libc bindings in pkg/sys. `bh_bpf_tool` (pkg/bpf_tool) is the test driver; the CLI will call the same API.
 
 ## API
 

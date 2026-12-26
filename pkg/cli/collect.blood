@@ -27,9 +27,11 @@ pub fn ebpf_seam() -> bh_model.Collector {
 }
 
 // Runs on a pool worker: opens the perf session on the held pid, publishes state, collects into the capture
-// until stop, and decodes the spool on a second worker as it is written. Closes the sessions. Never fails: an
-// open failure comes back as ok = false.
-pub fn gather(pid: i32, options: bh_perf.Options, state: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>, poll_ms: i32, move dir: str, counter_ms: u64) -> Gathered needs { bh_sys.Sys, std.sys.Fs, std.tasks.Tasks } {
+// until stop, and decodes the spool on a second worker as it is written. Closes the sessions. sig_fd is the
+// signal forwarder's descriptor (bh_sys.SignalForwarder): the collector polls it with the sessions, and a
+// readable one forwards the signals sent to bloodhound to pid. Never fails: an open failure comes back as
+// ok = false (and still forwards signals until stop).
+pub fn gather(pid: i32, options: bh_perf.Options, state: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>, poll_ms: i32, sig_fd: i32, move dir: str, counter_ms: u64) -> Gathered needs { bh_sys.Sys, std.sys.Fs, std.tasks.Tasks } {
     match try bh_perf.Session.open(pid, options) {
         .Ok(s) => {
             state.store(1u64, std.sync.Ordering.Release)
@@ -40,7 +42,7 @@ pub fn gather(pid: i32, options: bh_perf.Options, state: std.sync.Atomic<u64>, s
             sources.push_linear(move s)
             let (done, rep) = scope {
                 let rt = fork { bh_capture.replay_live(dir.clone(), flushed, finished) }
-                let done = bh_capture.collect(move sources, bh_capture.Capture.new(dir.clone(), pid), stop, flushed, poll_ms, counter_ms)
+                let done = bh_capture.collect(move sources, bh_capture.Capture.new(dir.clone(), pid), stop, flushed, poll_ms, counter_ms, sig_fd, pid)
                 finished.store(true, std.sync.Ordering.Release)
                 let rep = std.tasks.Task.join_ok(move rt)
                 (done, rep)
@@ -54,10 +56,27 @@ pub fn gather(pid: i32, options: bh_perf.Options, state: std.sync.Atomic<u64>, s
         },
         .Err(e) => {
             state.store(2u64, std.sync.Ordering.Release)
+            let idle = true
+            while idle && !stop.load(std.sync.Ordering.Acquire) {
+                idle = forward_wait(sig_fd, pid, poll_ms)
+            }
             Gathered {
                 ok: false, error: "${e}", agg: bh_model.Aggregates.new(), counters: Vec.new<bh_model.Counter>(),
                 collectors: [ebpf_seam()], capture: bh_capture.Capture.new(move dir, pid),
             }
         },
     }
+}
+// Waits up to poll_ms for the signal forwarder's descriptor alone (no sessions), forwarding what arrived. Returns
+// false only if the poll itself failed, so the caller does not spin on a broken descriptor.
+priv fn forward_wait(sig_fd: i32, pid: i32, poll_ms: i32) -> bool needs { bh_sys.Sys } {
+    let fds = std.bytes.Bytes.zeroed(4u64)
+    fds.put_u32_le(0u64, sig_fd.to_u32())
+    let revents = std.bytes.Bytes.zeroed(2u64)
+    let r = bh_sys.Sys.poll(fds.view_of(), poll_ms, mut revents.slice_mut(0u64, 2u64))
+    if r < 0i64 { return false }
+    if r > 0i64 && (revents.byte(0u64) & 1u8) != 0u8 {
+        let _ = bh_sys.forward_pending(sig_fd, pid)
+    }
+    true
 }

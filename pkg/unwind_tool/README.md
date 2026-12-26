@@ -54,4 +54,4 @@ deepest no-frame-pointer stack symbolizes through `main` to `_start`.
 - Perf rings are per CPU: a per-task ring with `cpu = -1` and `inherit` cannot be mapped (EINVAL), and 256 pages per
   ring exhausted the per-user locked-memory limit (EPERM on later CPUs), so `RING_PAGES` is 32.
 - Ring drain order across CPUs is not fixed, so the tool collects every record first and applies mmaps before samples.
-- The ring reader is `bh_sys.Sys.perf_ring_drain` with a C shim in pkg/sys; it is outside this package. See requests.
+- The ring reader is `bh_sys.Sys.perf_ring_drain` in pkg/sys (pure Blood over libc memcpy; no C).
