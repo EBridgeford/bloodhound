@@ -1,0 +1,42 @@
+namespace bpfc
+
+// bpfc: the Blood-to-BPF compiler driver for bloodhound's probes (README.md).
+//   bpfc build <probe package dir> --out <dir> [--embed <file.blood>]
+// std.os.args() starts at the first user argument, so "build" is args[0].
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 3u64 || args[0u64] != "build" {
+            std.sys.Stdio.eprintln("usage: bpfc build <probe package dir> --out <dir> [--embed <file.blood>]")
+            return 2u8
+        }
+        let dir = args[1u64].clone()
+        let out = ""
+        let embed = ""
+        let k: u64 = 2u64
+        while k + 1u64 < args.len() {
+            if args[k] == "--out" { out = args[k + 1u64].clone() }
+            if args[k] == "--embed" { embed = args[k + 1u64].clone() }
+            k = k + 2u64
+        }
+        if out == "" {
+            std.sys.Stdio.eprintln("bpfc build: --out <dir> is required")
+            return 2u8
+        }
+        try {
+            let report = build_probes(dir, out, embed)?
+            std.sys.Stdio.write_out(report)?
+            0u8
+        } catch {
+            Failure { message } => {
+                std.sys.Stdio.eprintln("bpfc: $message")
+                1u8
+            },
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bpfc: a file could not be read or written")
+                1u8
+            },
+        }
+    }
+}

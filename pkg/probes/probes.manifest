@@ -1,0 +1,18 @@
+# bpfc manifest for pkg/probes. One directive per line; '#' starts a comment.
+#   program NAME EXPORT...                    one BPF object per program, named NAME.o
+#   map NAME TYPE KEY_SIZE VALUE_SIZE MAX_ENTRIES FLAGS
+#       TYPE is the BPF_MAP_TYPE number (1 hash, 2 array, 5 percpu_hash, 6 percpu_array,
+#       7 stack_trace, 27 ringbuf). Maps are defined per object, and only the maps a program uses are emitted.
+program syscalls bh_raw_tp__sys_enter bh_raw_tp__sys_exit
+program sched bh_raw_tp__sched_switch
+program uprobe bh_uprobe__entry bh_uretprobe__ret
+map targets 1 8 8 4096 0
+map inflight 1 8 24 16384 0
+map stats 6 4 560 512 0
+map stacks 7 4 1016 4096 0
+map events 27 0 0 262144 0
+map config 2 4 32 1 0
+map offcpu_start 1 8 16 16384 0
+map offcpu 1 24 8 16384 0
+map uentry 1 8 8 16384 0
+map ustats 6 4 536 1024 0

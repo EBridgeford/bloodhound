@@ -1,0 +1,92 @@
+namespace bh_probes
+
+// The BPF side of bloodhound's probes, written in the restricted Blood subset that bpfc compiles.
+// Nothing here runs in userspace: bpfc turns each call on `Bpf` into a BPF helper call, a map
+// reference or a plain load/store, and every map or config field lives in the layouts in README.md.
+
+// A map key of 8 bytes (hash maps: tgid, tid, function id).
+@repr(C) @derive(Copy)
+pub struct K8 { k: u64 }
+
+// A map key of 4 bytes (array maps are indexed by u32).
+@repr(C) @derive(Copy)
+pub struct K4 { k: u32 }
+
+// A single 8-byte map value.
+@repr(C) @derive(Copy)
+pub struct Word { v: u64 }
+
+// An in-flight syscall: stored at sys_enter, consumed at sys_exit.
+@repr(C) @derive(Copy)
+pub struct Inflight { nr: u64, start: u64, stack: i64 }
+
+// An off-CPU start: stored at switch-out.
+@repr(C) @derive(Copy)
+pub struct OffStart { start: u64, stack: i64 }
+
+// The off-CPU accumulation key.
+@repr(C) @derive(Copy)
+pub struct OffKey { tgid: u64, tid: u64, stack: i64 }
+
+// Helper calls, map references and the raw memory accesses that bpfc rewrites.
+pub extern service Bpf {
+    fn map_targets() -> u64 = "bh_map_targets"
+    fn map_inflight() -> u64 = "bh_map_inflight"
+    fn map_stats() -> u64 = "bh_map_stats"
+    fn map_stacks() -> u64 = "bh_map_stacks"
+    fn map_events() -> u64 = "bh_map_events"
+    fn map_config() -> u64 = "bh_map_config"
+    fn map_offcpu_start() -> u64 = "bh_map_offcpu_start"
+    fn map_offcpu() -> u64 = "bh_map_offcpu"
+    fn map_uentry() -> u64 = "bh_map_uentry"
+    fn map_ustats() -> u64 = "bh_map_ustats"
+
+    fn lookup8(map: u64, key: K8) -> u64 = "bpf_map_lookup_elem"
+    fn lookup4(map: u64, key: K4) -> u64 = "bpf_map_lookup_elem"
+    fn lookup_offkey(map: u64, key: OffKey) -> u64 = "bpf_map_lookup_elem"
+    fn update8(map: u64, key: K8, value: Word, flags: u64) -> i64 = "bpf_map_update_elem"
+    fn update8_inflight(map: u64, key: K8, value: Inflight, flags: u64) -> i64 = "bpf_map_update_elem"
+    fn update8_offstart(map: u64, key: K8, value: OffStart, flags: u64) -> i64 = "bpf_map_update_elem"
+    fn update_offkey(map: u64, key: OffKey, value: Word, flags: u64) -> i64 = "bpf_map_update_elem"
+    fn delete8(map: u64, key: K8) -> i64 = "bpf_map_delete_elem"
+    fn ktime_ns() -> u64 = "bpf_ktime_get_ns"
+    fn pid_tgid() -> u64 = "bpf_get_current_pid_tgid"
+    fn stackid(ctx: u64, map: u64, flags: u64) -> i64 = "bpf_get_stackid"
+    fn ringbuf_reserve(map: u64, size: u64, flags: u64) -> u64 = "bpf_ringbuf_reserve"
+    fn ringbuf_submit(data: u64, flags: u64) = "bpf_ringbuf_submit"
+    fn attach_cookie(ctx: u64) -> u64 = "bpf_get_attach_cookie"
+    fn read_kernel4(mut dst: K4, size: u64, src: u64) -> i64 = "bpf_probe_read_kernel"
+
+    fn ld_u64(p: u64, off: u64) -> u64 = "bh_ld_u64"
+    fn ld_i64(p: u64, off: u64) -> i64 = "bh_ld_u64"
+    fn st_u64(p: u64, off: u64, v: u64) = "bh_st_u64"
+    fn st_u32(p: u64, off: u64, v: u32) = "bh_st_u32"
+}
+
+// config.flags bit 0: per-event mode (user stack ids and ringbuf records).
+pub const CFG_PER_EVENT: u64 = 1u64
+// BPF_F_USER_STACK.
+pub const STACK_USER: u64 = 256u64
+// The low 32 bits of bpf_get_current_pid_tgid(): the tid.
+pub const TID_MASK: u64 = 4294967295u64
+
+// floor(log2(ns)) for the latency histograms (0 for 0 and 1, never above 63): the same bucket as
+// bh_model.hist_bucket. The loop is bounded, so the verifier accepts it.
+@overflow(wrap)
+pub fn hist_bucket(d: u64) -> u64 {
+    let b: u64 = 0u64
+    let v: u64 = d
+    while v > 1u64 && b < 63u64 {
+        v = v >> 1u64
+        b = b + 1u64
+    }
+    b
+}
+
+// config.flags, or 0 while the loader has not filled the config map.
+@overflow(wrap)
+pub fn config_flags() -> u64 needs { Bpf } {
+    let c = Bpf.lookup4(Bpf.map_config(), K4 { k: 0u32 })
+    if c == 0u64 { return 0u64 }
+    Bpf.ld_u64(c, 0u64)
+}

@@ -1,0 +1,288 @@
+namespace bpfc
+
+// The IR rewriter. Input: the linked Blood IR of one probe package (every shard, one module).
+// Output: a BPF-only module, with the export wrappers, helper calls, map references, memory
+// intrinsics, trap blocks and target attributes rewritten as README.md describes. Pure: text in,
+// text out. Anything it cannot rewrite is left in place, and check.blood rejects it afterwards.
+
+// The BPF helpers the probes may call, by linux/bpf.h enum bpf_func_id.
+pub fn helper_id(name: str) -> u64 {
+    match name {
+        "bpf_map_lookup_elem" => 1u64,
+        "bpf_map_update_elem" => 2u64,
+        "bpf_map_delete_elem" => 3u64,
+        "bpf_ktime_get_ns" => 5u64,
+        "bpf_get_current_pid_tgid" => 14u64,
+        "bpf_get_current_comm" => 16u64,
+        "bpf_perf_event_output" => 25u64,
+        "bpf_get_stackid" => 27u64,
+        "bpf_probe_read_user" => 112u64,
+        "bpf_probe_read_kernel" => 113u64,
+        "bpf_ringbuf_output" => 130u64,
+        "bpf_ringbuf_reserve" => 131u64,
+        "bpf_ringbuf_submit" => 132u64,
+        "bpf_ringbuf_discard" => 133u64,
+        "bpf_get_attach_cookie" => 174u64,
+        _ => NONE,
+    }
+}
+
+pub fn helper_names() -> Vec<str> {
+    let v = Vec.new<str>()
+    v.push("bpf_map_lookup_elem")
+    v.push("bpf_map_update_elem")
+    v.push("bpf_map_delete_elem")
+    v.push("bpf_ktime_get_ns")
+    v.push("bpf_get_current_pid_tgid")
+    v.push("bpf_get_current_comm")
+    v.push("bpf_perf_event_output")
+    v.push("bpf_get_stackid")
+    v.push("bpf_probe_read_user")
+    v.push("bpf_probe_read_kernel")
+    v.push("bpf_ringbuf_output")
+    v.push("bpf_ringbuf_reserve")
+    v.push("bpf_ringbuf_submit")
+    v.push("bpf_ringbuf_discard")
+    v.push("bpf_get_attach_cookie")
+    v
+}
+
+// The helper ids a probe may call; the checker accepts exactly these.
+pub fn helper_ids() -> Vec<u64> {
+    let v = Vec.new<u64>()
+    for name in move helper_names() {
+        v.push(helper_id(name))
+    }
+    v
+}
+
+// Concatenates parts, in order.
+pub fn cats(parts: [str]) -> str {
+    let out = std.text.with_capacity(0u64)
+    for p in parts {
+        std.text.push(mut out, p)
+    }
+    out
+}
+
+// The name in `@name` or `@"name"` of a define, declare or call line, or "" when there is none.
+pub fn symbol_of(t: str) -> str {
+    let at = find_at(t, "@", 0u64)
+    if at == NONE { return "" }
+    let rest = tail(t, at + 1u64)
+    if starts(rest, "\"") {
+        sub(rest, 1u64, find_at(rest, "\"", 1u64))
+    } else {
+        sub(rest, 0u64, find_at(rest, "(", 0u64))
+    }
+}
+
+// The return type of a define line: the braces of an aggregate, else the word before the name.
+pub fn define_ret(t: str) -> str {
+    let at = find_at(t, " @", 0u64)
+    let head = if at == NONE { t } else { sub(t, 0u64, at) }
+    let k = find_at(head, "{", 0u64)
+    if k != NONE { tail(head, k) } else { last_word(head) }
+}
+
+// Blood's trap functions are followed by `unreachable`; they become a return of the enclosing type.
+fn ret_stub(ret: str) -> str {
+    if ret == "void" { return "  ret void" }
+    if ret == "ptr" { return "  ret ptr null" }
+    if starts(ret, "{") { return cats(["  ret ", ret.clone(), " zeroinitializer"]) }
+    cats(["  ret ", ret.clone(), " 0"])
+}
+
+// Removes every `key"value"` target attribute (with the space before it) from a line.
+pub fn strip_attr(line: str, key: str) -> str {
+    let k = find_at(line, key, 0u64)
+    if k == NONE { return line.clone() }
+    let vstart = k + std.text.len(key)
+    let vend = find_at(line, "\"", vstart + 1u64)
+    if vend == NONE { return line.clone() }
+    let cut = if k > 0u64 && sub(line, k - 1u64, k) == " " { k - 1u64 } else { k }
+    let joined = cats([sub(line, 0u64, cut), tail(line, vend + 1u64)])
+    strip_attr(joined, key)
+}
+
+// The line with `fastcc` removed (both sides of a call must agree, and the probes use the C calling
+// convention) and the target attributes the BPF backend rejects removed.
+fn fix_line(l: str) -> str {
+    let a = replace_all(l, "fastcc ", "")
+    let b = strip_attr(a, "\"target-cpu\"=")
+    let c = strip_attr(b, "\"probe-stack\"=")
+    let d = strip_attr(c, "\"stack-probe-size\"=")
+    let e = strip_attr(d, "\"target-features\"=")
+    strip_attr(e, "\"tune-cpu\"=")
+}
+
+// Rewrites the helper calls on a line: `@bpf_x(` becomes `inttoptr (i64 ID to ptr)(`.
+fn rewrite_helpers(line: str) -> str {
+    if !contains(line, "@bpf_") { return line.clone() }
+    let out = line.clone()
+    for name in move helper_names() {
+        let target = cats(["@", name.clone()])
+        if contains(out, target) {
+            let id = helper_id(name)
+            out = replace_all(out, target, "inttoptr (i64 $id to ptr)")
+        }
+    }
+    out
+}
+
+// Whether a declared symbol is one the rewriter replaces (probe helpers, maps and intrinsics).
+fn is_probe_symbol(name: str) -> bool {
+    starts(name, "bh_") || starts(name, "bpf_")
+}
+
+// The index of the `}` line that ends a function body starting at `from`.
+fn body_end(lines: [str], from: u64) -> u64 fails { Failure } {
+    let j = from
+    while j < lines.len() {
+        if trimmed(lines[j]) == "}" { return j }
+        j = j + 1u64
+    }
+    fail Failure { message: "a function body has no closing brace" }
+}
+
+// The callee of an export wrapper: the `@name` of its `call ... (i64 %p0)` line.
+fn body_callee(lines: [str], from: u64, end: u64) -> str {
+    let j = from
+    let found = ""
+    while j < end {
+        let t = trimmed(lines[j])
+        if contains(t, "(i64 %p0)") && contains(t, "call ") {
+            found = sub(t, find_at(t, "@", 0u64), find_at(t, "(i64 %p0)", 0u64))
+        }
+        j = j + 1u64
+    }
+    found
+}
+
+// The arguments of an intrinsic call, each as "TY VALUE", from after `marker` to the last `)`.
+fn intrinsic_args(t: str, marker: str) -> Vec<str> {
+    let s0 = find_at(t, "(", find_at(t, marker, 0u64)) + 1u64
+    let e = rfind_at(t, ")")
+    split_top(sub(t, s0, e))
+}
+
+// A map reference (`%d = call i64 @bh_map_NAME()`) becomes the address of the map global.
+fn map_ref(t: str) -> str {
+    let dst = sub(t, 0u64, find_at(t, " = ", 0u64))
+    let s0 = find_at(t, "@bh_map_", 0u64) + 8u64
+    let name = sub(t, s0, find_at(t, "(", s0))
+    cats(["  ", dst, " = ptrtoint ptr @bhmap_", name, " to i64"])
+}
+
+// A memory load (`%d = call i64 (...) @bh_ld_u64(i64 P, i64 OFF)`): an inttoptr, a gep and a load.
+// Offsets may be constants or values; the verifier decides whether the access is in bounds.
+fn load_lines(t: str, n: u64, wide: bool) -> Vec<str> {
+    let args = intrinsic_args(t, "@bh_ld_u")
+    let p = last_word(args[0u64])
+    let off = last_word(args[1u64])
+    let dst = sub(t, 0u64, find_at(t, " = ", 0u64))
+    let ty = if wide { "i64" } else { "i32" }
+    let al = if wide { "8" } else { "4" }
+    let out = Vec.new<str>()
+    out.push(cats(["  %bpfc.ip$n = inttoptr i64 ", p, " to ptr"]))
+    out.push(cats(["  %bpfc.gp$n = getelementptr i8, ptr %bpfc.ip$n, i64 ", off]))
+    out.push(cats(["  ", dst, " = load ", ty, ", ptr %bpfc.gp$n, align ", al]))
+    out
+}
+
+// A memory store (`call void (...) @bh_st_u64(i64 P, i64 OFF, i64 V)`): an inttoptr, a gep and a store.
+fn store_lines(t: str, n: u64) -> Vec<str> {
+    let args = intrinsic_args(t, "@bh_st_u")
+    let p = last_word(args[0u64])
+    let off = last_word(args[1u64])
+    let ty = first_word(args[2u64])
+    let v = last_word(args[2u64])
+    let al = if ty == "i64" { "8" } else { "4" }
+    let out = Vec.new<str>()
+    out.push(cats(["  %bpfc.ip$n = inttoptr i64 ", p, " to ptr"]))
+    out.push(cats(["  %bpfc.gp$n = getelementptr i8, ptr %bpfc.ip$n, i64 ", off]))
+    out.push(cats(["  store ", ty, " ", v, ", ptr %bpfc.gp$n, align ", al]))
+    out
+}
+
+// The rewritten module: export wrappers, every line rewritten, the map globals and the license.
+// `exports` and `sections` are parallel: sections[k] is the ELF section of exports[k].
+pub fn rewrite_module(lines: [str], exports: [str], sections: [str], maps: [MapDef]) -> Vec<str> fails { Failure } {
+    let out = Vec.new<str>()
+    let n: u64 = 0u64
+    let ret: str = "void"
+    let total = lines.len()
+    let i: u64 = 0u64
+    while i < total {
+        let line = lines[i].clone()
+        let t = trimmed(line)
+        if starts(t, "target datalayout") {
+            i = i + 1u64
+        } else if starts(t, "target triple") {
+            out.push("target triple = \"bpf\"")
+            i = i + 1u64
+        } else if starts(t, "define ") {
+            ret = define_ret(t)
+            let name = symbol_of(t)
+            let at = index_of(exports, name)
+            if at != NONE {
+                let end = body_end(lines, i + 1u64)?
+                let callee = body_callee(lines, i + 1u64, end)
+                let sec = sections[at].clone()
+                out.push(cats(["define i64 @", name, "(i64 %p0) section \"", sec, "\" {"]))
+                out.push("entry:")
+                out.push(cats(["  %r = call i64 ", callee, "(i64 %p0)"]))
+                out.push("  ret i64 %r")
+                out.push("}")
+                i = end + 1u64
+            } else {
+                out.push(fix_line(line))
+                i = i + 1u64
+            }
+        } else if starts(t, "declare ") && is_probe_symbol(symbol_of(t)) {
+            i = i + 1u64
+        } else if contains(t, "call void @__blood_trap_") && i + 1u64 < total && trimmed(lines[i + 1u64]) == "unreachable" {
+            out.push(ret_stub(ret))
+            i = i + 2u64
+        } else if contains(t, "@bh_map_") {
+            out.push(map_ref(t))
+            i = i + 1u64
+        } else if contains(t, "@bh_ld_u") {
+            for l in move load_lines(t, n, contains(t, "@bh_ld_u64(")) {
+                out.push(move l)
+            }
+            n = n + 1u64
+            i = i + 1u64
+        } else if contains(t, "@bh_st_u") {
+            for l in move store_lines(t, n) {
+                out.push(move l)
+            }
+            n = n + 1u64
+            i = i + 1u64
+        } else {
+            out.push(fix_line(rewrite_helpers(line)))
+            i = i + 1u64
+        }
+    }
+    for m in maps {
+        out.push(map_def(m))
+    }
+    out.push("@bh_license = global [4 x i8] c\"GPL\\00\", section \"license\", align 1")
+    out
+}
+
+// The map global for one map: five u32 fields (type, key size, value size, max entries, flags) in
+// section .maps, named bhmap_NAME (README.md).
+pub fn map_def(m: MapDef) -> str {
+    "@bhmap_${m.name} = global { i32, i32, i32, i32, i32 } { i32 ${m.map_type}, i32 ${m.key_size}, i32 ${m.value_size}, i32 ${m.max_entries}, i32 ${m.flags} }, section \".maps\", align 4"
+}
+
+// The ELF section of a probe export: bh_raw_tp__X is raw_tracepoint/X, bh_uprobe__X is uprobe/X,
+// bh_uretprobe__X is uretprobe/X and bh_tp__X is tracepoint/X.
+pub fn section_for(name: str) -> str fails { Failure } {
+    if starts(name, "bh_raw_tp__") { return cats(["raw_tracepoint/", tail(name, std.text.len("bh_raw_tp__"))]) }
+    if starts(name, "bh_uretprobe__") { return cats(["uretprobe/", tail(name, std.text.len("bh_uretprobe__"))]) }
+    if starts(name, "bh_uprobe__") { return cats(["uprobe/", tail(name, std.text.len("bh_uprobe__"))]) }
+    if starts(name, "bh_tp__") { return cats(["tracepoint/", tail(name, std.text.len("bh_tp__"))]) }
+    fail Failure { message: "export '$name' has no probe kind (bh_raw_tp__, bh_uprobe__, bh_uretprobe__ or bh_tp__)" }
+}

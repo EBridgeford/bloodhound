@@ -1,0 +1,76 @@
+namespace bpfc
+
+// The probe manifest (pkg/probes/probes.manifest): the programs (one BPF object each, with the
+// export names that are its roots) and the maps (their BPF_MAP_TYPE and sizes).
+
+pub struct Program {
+    name: str
+    exports: Vec<str>
+}
+
+pub struct MapDef {
+    name: str
+    map_type: u64
+    key_size: u64
+    value_size: u64
+    max_entries: u64
+    flags: u64
+}
+
+pub struct Manifest {
+    programs: Vec<Program>
+    maps: Vec<MapDef>
+}
+
+// Parses the manifest text. Errors name the line.
+pub fn parse_manifest(text: str) -> Manifest fails { Failure } {
+    let programs = Vec.new<Program>()
+    let maps = Vec.new<MapDef>()
+    let ln: u64 = 0u64
+    let all = std.text.lines(text)
+    for raw in move all {
+        ln = ln + 1u64
+        let t = trimmed(raw)
+        if t.len() != 0u64 && !starts(t, "#") {
+            let w = words(t)
+            let kind = if w.len() == 0u64 { "" } else { w[0u64].clone() }
+            if kind == "program" {
+                if w.len() < 3u64 {
+                    fail Failure { message: "manifest line $ln: program needs a name and at least one export" }
+                }
+                let exports = Vec.new<str>()
+                let k: u64 = 2u64
+                while k < w.len() {
+                    exports.push(move w[k].clone())
+                    k = k + 1u64
+                }
+                programs.push(move Program { name: w[1u64].clone(), exports: exports })
+            } else if kind == "map" {
+                if w.len() != 7u64 {
+                    fail Failure { message: "manifest line $ln: map needs NAME TYPE KEY VALUE MAX FLAGS" }
+                }
+                let nums = Vec.new<u64>()
+                let k: u64 = 2u64
+                while k < 7u64 {
+                    let v = std.text.parse_u64(w[k]) ?? NONE
+                    if v == NONE {
+                        fail Failure { message: "manifest line $ln: '$w[k]' is not a number" }
+                    }
+                    nums.push(v)
+                    k = k + 1u64
+                }
+                maps.push(move MapDef {
+                    name: w[1u64].clone(),
+                    map_type: nums[0u64],
+                    key_size: nums[1u64],
+                    value_size: nums[2u64],
+                    max_entries: nums[3u64],
+                    flags: nums[4u64],
+                })
+            } else {
+                fail Failure { message: "manifest line $ln: unknown directive '$kind'" }
+            }
+        }
+    }
+    Manifest { programs: programs, maps: maps }
+}

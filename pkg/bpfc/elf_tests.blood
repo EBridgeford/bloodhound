@@ -1,0 +1,24 @@
+namespace bpfc
+
+test "little-endian reads and bounds" {
+    let d = Vec.new<u8>()
+    d.push(1u8)
+    d.push(2u8)
+    assert uint_at(d, 0u64, 2u64)? == 0x0201u64
+    let msg = try { uint_at(d, 1u64, 2u64)?; 0u64 } catch { Failure { message } => 1u64 }
+    assert msg == 1u64
+}
+
+test "hex of bytes" {
+    let d = Vec.new<u8>()
+    d.push(171u8)
+    d.push(1u8)
+    assert hex_of(d) == "ab01"
+}
+
+test "a short file is not an ELF object" {
+    let d = Vec.new<u8>()
+    d.push(127u8)
+    let msg = try { parse_elf(d)?; "" } catch { Failure { message } => message }
+    assert contains(msg, "only 1 bytes")
+}
