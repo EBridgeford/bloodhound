@@ -82,10 +82,10 @@ pub fn build_probes(dir: str, out_dir: str, embed: str) -> str needs { std.sys.P
         fail Failure { message: "$dir/package.blood has no entry" }
     }
     let man = parse_manifest(read_text(cats([dir.clone(), "/probes.manifest"]))?)?
-    let work = cats([out_dir.clone(), "/work"])
+    let work = "out/bpfc-work"
     let _ = run("mkdir", ["-p", work.clone()], "")?
     let ir = cats([work.clone(), "/ir.ll"])
-    let _ = run("blood", ["build", entry.clone(), "--emit", "ir", "--release", "-o", ir.clone()], dir)?
+    let _ = run("blood", ["build", entry.clone(), "--emit", "ir", "--release", "-o", ir.clone()], "")?
     let shards = shard_names(read_text(cats([ir.clone(), "/MANIFEST.txt"]))?)
     let paths = Vec.new<str>()
     for s in move shards {
@@ -113,7 +113,14 @@ pub fn build_probes(dir: str, out_dir: str, embed: str) -> str needs { std.sys.P
     let lines = std.text.lines(read_text(all)?)
     let rewritten = rewrite_module(lines, exports, sections, man.maps)?
     let rw = cats([work.clone(), "/rw.ll"])
-    std.sys.Fs.write_atomic(rw, join_lines(rewritten))?
+    let rw_text = join_lines(rewritten)
+    let lic = ""
+    for raw in std.text.lines(rw_text.clone()) {
+        if contains(raw, "@bh_license = ") {
+            lic = raw.clone()
+        }
+    }
+    std.sys.Fs.write_atomic(rw.clone(), rw_text)?
 
     let fns = Vec.new<str>()
     let reports = Vec.new<str>()
@@ -124,6 +131,7 @@ pub fn build_probes(dir: str, out_dir: str, embed: str) -> str needs { std.sys.P
         let obj = cats([out_dir.clone(), "/", p.name.clone(), ".o"])
         let lst = cats([out_dir.clone(), "/", p.name.clone(), ".lst"])
         let ext_args = Vec.new<str>()
+        ext_args.push("--recursive")
         for e in p.exports {
             ext_args.push(cats(["--func=", e.clone()]))
         }
@@ -132,6 +140,11 @@ pub fn build_probes(dir: str, out_dir: str, embed: str) -> str needs { std.sys.P
         ext_args.push("-o")
         ext_args.push(ext.clone())
         let _ = run(llvm_tool("llvm-extract"), ext_args, "")?
+        // llvm-extract drops globals no function uses: the license is put back here.
+        let ext_text = read_text(ext.clone())?
+        if !contains(ext_text, "@bh_license") {
+            std.sys.Fs.write_atomic(ext.clone(), cats([ext_text, "\n", lic.clone()]))?
+        }
         let public = Vec.new<str>()
         for e in p.exports {
             public.push(e.clone())
@@ -144,7 +157,7 @@ pub fn build_probes(dir: str, out_dir: str, embed: str) -> str needs { std.sys.P
         check_calls(optlines)?
         check_stack(optlines)?
         let _ = run(llvm_tool("llc"), ["-march=bpfel", "-mcpu=v3", "-O2", "-filetype=obj", opt.clone(), "-o", obj.clone()], "")?
-        let listing = run(llvm_tool("llvm-objdump"), ["-dr", obj.clone()], "")?
+        let listing = run(llvm_tool("llvm-objdump"), ["-dr", cats([p.name.clone(), ".o"])], out_dir.clone())?
         std.sys.Fs.write_atomic(lst, listing)?
         let bytes = read_bytes(obj.clone())?
         let d = bytes.view_of()
