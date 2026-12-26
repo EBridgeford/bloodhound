@@ -108,6 +108,28 @@ priv fn syscall_rows(agg: bh_model.Aggregates) -> Vec<bh_model.SyscallStat> {
     out
 }
 
+// The report's uprobe rows, from the eBPF tier's probes.
+priv fn probe_rows(ps: Vec<bh_bpf.ProbeRow>) -> Vec<bh_model.ProbeStat> {
+    let out = Vec.new<bh_model.ProbeStat>()
+    for p in ps {
+        out.push(bh_model.ProbeStat { function: p.function, module: p.binary, calls: p.calls, total_ns: p.total_ns, max_ns: p.max_ns, hist: p.hist })
+    }
+    out
+}
+
+// A --probe value as a uprobe spec: BINARY:FUNCTION, or FUNCTION in the target binary.
+priv fn probe_spec(v: str, move exe: str) -> bh_bpf.ProbeSpec {
+    let n = v.len()
+    let k = n
+    let found = false
+    while k > 0u64 && !found {
+        k = k - 1u64
+        if v.byte(k) == 58u8 { found = true }
+    }
+    if !found || k == 0u64 || k + 1u64 >= n { return bh_bpf.ProbeSpec { binary: exe, symbol: v.clone() } }
+    bh_bpf.ProbeSpec { binary: v[0u64..k].clone(), symbol: v[k + 1u64..n].clone() }
+}
+
 // The report's thread rows, from the aggregates.
 priv fn thread_rows(agg: bh_model.Aggregates) -> Vec<bh_model.ThreadStat> {
     let out = Vec.new<bh_model.ThreadStat>()
@@ -134,6 +156,7 @@ priv fn absolute(p: str) -> str needs { std.sys.Env } {
 priv fn build_report(move label: str, move id: str, move argv: Vec<str>, move exe: str, wall_ns: u64, ce: bh_sys.ChildExit, hz: u64, move kernel: str, move g: Gathered, move sym: bh_symbolize.Symbolized) -> bh_model.Report needs { std.sys.Env } {
     let cwd: str = std.sys.Env.var("PWD") ?? ""
     let syscalls = syscall_rows(g.agg)
+    let probes = probe_rows(g.probes.clone())
     let threads = thread_rows(g.agg)
     let lost = g.agg.lost
     let empty_stacks = g.agg.empty_stacks
@@ -154,7 +177,7 @@ priv fn build_report(move label: str, move id: str, move argv: Vec<str>, move ex
         frames: sym.frames,
         stacks: sym.stacks,
         samples: sym.samples,
-        probes: Vec.new<bh_model.ProbeStat>(),
+        probes,
         lost,
         empty_stacks,
     }
@@ -199,7 +222,7 @@ priv fn shared_objects() -> Vec<str> needs { std.sys.Fs } {
 
 // Runs the target under observation and writes the run directory <out>/<run_id>/: manifest.json, summary.json,
 // tables/*.arrow, sketches/ and (until sealed) capture/. Returns the target's exit status.
-pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals } {
+pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals } {
     let t0 = bh_sys.mono_ns()
     // Resolve the program once (PATH search here, not in the child), so the child issues one execve.
     let exe = match try bh_sys.resolve_exe(a.cmd[0u64].clone()) {
@@ -233,7 +256,10 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
     // Ctrl-C reaches the target through the process group already; a signal sent to bloodhound (kill -TERM, a
     // script) is forwarded to the target while it runs (bh_sys.SignalForwarder: only signals a process sent).
     let sig_fd = bh_sys.SignalForwarder.fd(fwd)
-    let opts = bh_perf.Options { hz: a.hz, off_cpu: a.offcpu, fault_stacks: a.faults, ..bh_perf.Options.default() }
+    let opts = bh_perf.Options { hz: a.hz, off_cpu: a.offcpu, fault_stacks: a.faults, regs_stack: a.unwind == "cfi", stack_bytes: a.stack_bytes, ..bh_perf.Options.default() }
+    let probes = Vec.new<bh_bpf.ProbeSpec>()
+    for v in a.probes.clone() { probes.push(probe_spec(v, exe.clone())) }
+    let bopts = bh_bpf.BpfOptions { syscalls: true, off_cpu: a.offcpu, events: !a.aggregate_only, aggregate_only: a.aggregate_only, syscall_stacks: a.syscall_stacks, probes }
     let state = std.sync.Atomic.new(0u64)
     let stop = std.sync.Atomic.new(false)
     let label = a.label.clone()
@@ -255,7 +281,7 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
         if p != real && !warm_paths.contains(p.clone()) { warm_paths.push(p.clone()) }
     }
     let joined = scope {
-        let t = fork { gather(pid, opts, state, stop, POLL_MS, sig_fd, capdir.clone(), cms) }
+        let t = fork { gather(pid, opts, state, stop, POLL_MS, sig_fd, capdir.clone(), cms, a.ebpf, bopts) }
         let w = fork { bh_symbolize.warm_all(warm_paths) }
         while state.load(std.sync.Ordering.Acquire) == 0u64 {
             bh_perf.sleep_ms(1i32)
@@ -280,7 +306,7 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
     bh_sys.SignalForwarder.close(move fwd)
     let (g, ce_opt, t_rel, t_exit, warmed) = joined
     let t_wait_done = bh_sys.mono_ns()
-    let Gathered { ok, error, agg, counters, collectors, capture } = move g
+    let Gathered { ok, error, agg, counters, collectors, capture, bpf, probes, unwind } = move g
     let wall_ns = bh_sys.mono_ns() - t0
     let ce = match ce_opt {
         .Some(c) => c,
@@ -292,13 +318,13 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
         bh_capture.Phase { name: "target", begin_ns: t_rel, end_ns: t_exit },
     ]
     bh_capture.Capture.write_meta(capture, phases)
-    let g = Gathered { ok, error, agg, counters, collectors, capture }
+    let g = Gathered { ok, error, agg, counters, collectors, capture, bpf, probes, unwind }
 
     let kernel = kernel_release()
     let t_sym0 = bh_sys.mono_ns()
     let sym = bh_symbolize.symbolize_warm(g.agg, move warmed)
     // Seal: the tables and manifest into the run directory (replay and symbolize are done).
-    let sealed = bh_capture.seal(g.capture, rd.clone(), g.agg, sym, phases)
+    let sealed = bh_capture.seal(g.capture, rd.clone(), g.agg, sym, phases, g.bpf, g.unwind)
     if !sealed.ok { note(a.quiet, "sealing ${rd}: ${sealed.failed} table(s) failed") }
     // The raw logs are only needed to seal: remove them once the run is sealed, unless --keep-raw.
     if sealed.ok && !a.keep_raw { let _ = bh_capture.remove_raw(g.capture) }

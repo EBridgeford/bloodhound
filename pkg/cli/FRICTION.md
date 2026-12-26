@@ -26,4 +26,11 @@ Blood 0.0.23. Entries are written as they were hit; the symbolize entries apply 
 10. `default_db` probed one name per run with `Fs.exists`, so a directory with N old `<label>-<n>.db` files cost N existence
    checks per run. Std has no directory listing (`std.sys.Fs` lists nothing), so it now doubles and bisects. Repro: 160
    files in `out/bloodhound`; a run with no `--db` took 60 ms, now 28 ms.
-11. 
+11.
+
+## ebpf-run (Blood 0.0.23)
+
+13. **`gather` needs the eBPF libc service in its `needs` and in `provide` at the root.** Adding `bh_bpf.Libc` to
+    `dispatch` and `run_target` was the only way the worker's call type-checked; `provide { ..., bh_bpf.Libc }` in
+    `main` is the root. Repro: call `BpfSession.open` from a function without `bh_bpf.Libc` in its `needs`
+    (`service_wiring`).

@@ -147,6 +147,7 @@ pub fn Capture.write_meta(c: Capture, phases: [Phase]) needs { std.sys.Fs } {
 
 // What replay gives back: the aggregates (what bh_analyze reads), the decode totals and how much spool it read.
 pub struct Replayed {
+    unwind: CfiTally
     agg: bh_model.Aggregates
     stats: bh_perf.DecodeStats
     spool_files: u64
@@ -155,7 +156,7 @@ pub struct Replayed {
 
 // Decodes one spool file into agg and state. Returns the number of frames decoded (a frame that runs past the
 // end of the file is not decoded).
-priv fn decode_file(dir: str, n: u64, layout: bh_perf.SampleLayout, mut agg: bh_model.Aggregates, mut state: bh_perf.DecodeState) -> u64 needs { std.sys.Fs } {
+priv fn decode_file(dir: str, n: u64, layout: bh_perf.SampleLayout, mut agg: bh_model.Aggregates, mut state: bh_perf.DecodeState, mut cfi: Cfi) -> u64 needs { std.sys.Fs } {
     let bytes = std.sys.Fs.read_regular_bounded("${dir}/perf-${n}.bin", MAX_SPOOL_FILE) ?? std.bytes.Bytes.new()
     let view = bytes.view_of()
     let total = view.len()
@@ -164,7 +165,11 @@ priv fn decode_file(dir: str, n: u64, layout: bh_perf.SampleLayout, mut agg: bh_
     while at + 8u64 <= total {
         let len = bh_perf.le32(view, at + 4u64)
         if at + 8u64 + len > total { break }
-        let _ = bh_perf.decode(view[at + 8u64..at + 8u64 + len], layout, mut agg, mut state)
+        if cfi.on {
+            decode_frame(view[at + 8u64..at + 8u64 + len], layout.clone(), mut agg, mut state, mut cfi)
+        } else {
+            let _ = bh_perf.decode(view[at + 8u64..at + 8u64 + len], layout, mut agg, mut state)
+        }
         frames = frames + 1u64
         at = at + 8u64 + len
     }
@@ -202,17 +207,18 @@ pub fn parse_u64(s: str) -> u64 {
 // Decodes the spool as it is written, on its own thread: spool file n is decoded once `flushed` is past it, so
 // when the target exits only the last file is left. Returns when the collector has set `finished` and every
 // published file is decoded. The decoder is the same one the live path always used, fed in spool order.
-pub fn replay_live(dir: str, flushed: std.sync.Atomic<u64>, finished: std.sync.Atomic<bool>) -> Replayed needs { std.sys.Fs, bh_sys.Sys } {
+pub fn replay_live(dir: str, flushed: std.sync.Atomic<u64>, finished: std.sync.Atomic<bool>, cfi_on: bool) -> Replayed needs { std.sys.Fs, bh_sys.Sys } {
     let layout = bh_perf.SampleLayout { fault_ids: read_faults(dir.clone()) }
     let agg = bh_model.Aggregates.new()
     let state = bh_perf.DecodeState.new()
+    let cfi = Cfi.new(cfi_on)
     let n: u64 = 0u64
     let frames: u64 = 0u64
     loop {
         let done = finished.load(std.sync.Ordering.Acquire)
         let have = flushed.load(std.sync.Ordering.Acquire)
         if n < have {
-            frames = frames + decode_file(dir.clone(), n, layout.clone(), mut agg, mut state)
+            frames = frames + decode_file(dir.clone(), n, layout.clone(), mut agg, mut state, mut cfi)
             n = n + 1u64
         } else if done {
             break
@@ -220,12 +226,12 @@ pub fn replay_live(dir: str, flushed: std.sync.Atomic<u64>, finished: std.sync.A
             bh_perf.sleep_ms(1i32)
         }
     }
-    Replayed { agg, stats: state.stats, spool_files: n, chunks: frames }
+    Replayed { agg, stats: state.stats, spool_files: n, chunks: frames, unwind: cfi.tally }
 }
 
 // Polls the fds of every session and the signal forwarder's descriptor (the last entry) in one call. When that
 // descriptor is readable, the signals that arrived are forwarded to pid.
-priv fn poll_all(sessions: Vec<bh_perf.Session>, poll_ms: i32, sig_fd: i32, pid: i32) needs { bh_sys.Sys } {
+priv fn poll_all(sessions: Vec<bh_perf.Session>, extra: [i32], poll_ms: i32, sig_fd: i32, pid: i32) needs { bh_sys.Sys } {
     let fds = std.bytes.Bytes.with_capacity(4u64 * (bh_perf.POLL_MAX_FDS + 1u64))
     let n: u64 = 0u64
     for s in sessions {
@@ -235,6 +241,12 @@ priv fn poll_all(sessions: Vec<bh_perf.Session>, poll_ms: i32, sig_fd: i32, pid:
                 n = n + 1u64
             }
         }
+    }
+    let k: u64 = 0u64
+    while k < extra.len() && n + 1u64 < bh_perf.POLL_MAX_FDS {
+        fds.push_u32_le(extra[k].to_u32())
+        n = n + 1u64
+        k = k + 1u64
     }
     let sig_at = n
     fds.push_u32_le(sig_fd.to_u32())
@@ -263,33 +275,46 @@ priv fn spool(mut c: Capture, flushed: std.sync.Atomic<u64>) needs { std.sys.Fs 
 // What the collector hands back: the capture (spooled, counters in memory), the final counters and the
 // collectors, and the fault ids replay needs.
 pub struct Collected {
+    bpf: Vec<bh_bpf.BpfSession>
+    bcap: BpfCapture
     cap: Capture
     counters: Vec<bh_model.Counter>
     collectors: Vec<bh_model.Collector>
     fault_ids: Vec<u64>
 }
 
-// The collector loop, run on a pool worker. It polls and takes the rings until stop, ticking the counters
-// every counter_ms, then takes once more so nothing the target produced is lost, flushes the spool, writes the
-// counter log and reads each session's final counters before closing it. Never fails: a write error is
-// counted in the capture's meta.
-pub fn collect(move sessions: Vec<bh_perf.Session>, move cap: Capture, stop: std.sync.Atomic<bool>, flushed: std.sync.Atomic<u64>, poll_ms: i32, counter_ms: u64, sig_fd: i32, pid: i32) -> Collected needs { bh_sys.Sys, std.sys.Fs } {
+// The collector loop, run on a pool worker. It polls the perf rings and the eBPF ring maps (their fds) until stop,
+// takes them into the spools, ticking the counters every counter_ms, then takes once more so nothing the target
+// produced is lost, flushes the spools, writes the counter log and reads each perf session's final counters before
+// closing it. The eBPF sessions come back open: the caller reads their totals and closes them after the run.
+// Never fails: a write error is counted in the capture's meta.
+pub fn collect(move sessions: Vec<bh_perf.Session>, move bpf: Vec<bh_bpf.BpfSession>, move bcap: BpfCapture, move cap: Capture, stop: std.sync.Atomic<bool>, flushed: std.sync.Atomic<u64>, poll_ms: i32, counter_ms: u64, sig_fd: i32, pid: i32) -> Collected needs { bh_sys.Sys, std.sys.Fs } {
     let ss = sessions
     let c = cap
+    let bs = bpf
+    let bc = bcap
+    let bfds = Vec.new<i32>()
+    for b in bs.clone() {
+        for fd in bh_bpf.BpfSession.fds(b) { bfds.push(fd) }
+    }
     let period = counter_ms * 1000000u64
     let next = bh_sys.mono_ns() + period
     while !stop.load(std.sync.Ordering.Acquire) {
-        poll_all(ss, poll_ms, sig_fd, pid)
+        poll_all(ss, bfds.view_of(), poll_ms, sig_fd, pid)
         take_all(mut ss, mut c, flushed)
+        BpfCapture.take(mut bc, mut bs)
         let now = bh_sys.mono_ns()
         if now >= next {
             tick(mut c, now, ss)
             spool(mut c, flushed)
+            BpfCapture.spool(mut bc)
             next = now + period
         }
     }
     take_all(mut ss, mut c, flushed)
+    BpfCapture.take(mut bc, mut bs)
     spool(mut c, flushed)
+    BpfCapture.spool(mut bc)
     tick(mut c, bh_sys.mono_ns(), ss)
     spool(mut c, flushed)
     Capture.finish_counters(c)
@@ -303,5 +328,5 @@ pub fn collect(move sessions: Vec<bh_perf.Session>, move cap: Capture, stop: std
     }
     Vec.drain_with(move ss) { move x => bh_perf.Session.close(move x) }
     c.fault_ids = fault_ids.clone()
-    Collected { cap: c, counters, collectors, fault_ids }
+    Collected { cap: c, counters, collectors, fault_ids, bpf: bs, bcap: bc }
 }

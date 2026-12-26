@@ -195,7 +195,9 @@ leaf = (samples.filter(pl.col("event") == "on_cpu")
 total = leaf.height
 print(leaf.group_by("name").len().sort("len", descending=True).with_columns((pl.col("len") * 100 / total).round(1).alias("self_pct")).head(3))
 PY
-uv run --quiet "$T/snip_pa.py" "$RFX_HOT" rfx::hot_spin | grep -q "rfx::hot_spin: self 7[0-9]" || fail "docs/tables.md pyarrow snippet"
+# rfx hot is 70% hot_spin by construction (fixtures/rust/src/main.rs); ~1000 samples put the sampled share within a
+# point or two of 70, so the band is 60..80 (about seven standard errors), not 70..79.
+uv run --quiet "$T/snip_pa.py" "$RFX_HOT" rfx::hot_spin | grep -Eq "rfx::hot_spin: self (6[0-9]|7[0-9]|80)\.[0-9] %" || fail "docs/tables.md pyarrow snippet"
 uv run --quiet "$T/snip_pl.py" "$RFX_HOT" | grep -q "rfx::hot_spin" || fail "docs/tables.md polars snippet"
 echo "trace: docs/tables.md pyarrow and polars snippets run"
 

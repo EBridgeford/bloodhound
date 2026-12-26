@@ -61,7 +61,7 @@ priv fn finish_table(run_dir: str, name: str, schema: arrow.Schema, batches: Vec
 }
 
 // Samples: one row per sample, sorted by (tid, ts). stack_id is the trie node (see write_stacks).
-priv fn write_samples(run_dir: str, move recs: Vec<bh_model.SampleRec>, trie_of: Map<u64, u64>) -> TableStat needs { std.sys.Fs } fails { arrow.Error } {
+priv fn write_samples(run_dir: str, move recs: Vec<bh_model.SampleRec>, trie_of: Map<u64, u64>, bpf_off: bool) -> TableStat needs { std.sys.Fs } fails { arrow.Error } {
     let n = recs.len()
     let ts = Vec.with_capacity<u64>(n)
     let tid = Vec.with_capacity<u32>(n)
@@ -74,7 +74,11 @@ priv fn write_samples(run_dir: str, move recs: Vec<bh_model.SampleRec>, trie_of:
         tid.push(r.tid)
         stack.push(trie_of.get(r.stack) ?? 0u64)
         weight.push(r.weight)
-        kind.push(kinds.id(bh_model.SampleKind.name(r.kind)))
+        let label = match r.kind {
+            .OffCpu => if bpf_off { "off_cpu_bpf" } else { "off_cpu" },
+            _ => bh_model.SampleKind.name(r.kind),
+        }
+        kind.push(kinds.id(label))
     }
     let fs = Vec.new<arrow.Field>()
     fs.push(field_u64("ts_ns"))
@@ -184,33 +188,84 @@ priv fn write_threads(run_dir: str, agg: bh_model.Aggregates) -> TableStat needs
     finish_table(run_dir, "threads", schema, batches, stats, n)
 }
 
-// Spans: run phases and one span per thread lifetime (first to last event), sorted by (tid, start). The thread
-// spans carry the thread's comm as the name. Phases are on tid 0.
+// Spans: run phases, one span per thread lifetime (first to last event) and the eBPF syscall spans (calls), sorted
+// by (tid, start). Thread spans carry the thread's comm as the name; phases are on tid 0. Spans nest per thread: a
+// stack over the sorted rows gives each span its parent (parent_span_id, 1-based, 0 for none) and its depth.
 pub struct SpanRow {
     tid: u32
     start: u64
     dur: u64
     kind: str
     name: str
+    a0: u64
+    a1: u64
+    a2: u64
+    a3: u64
+    ret: i64
+    stack: u64
 }
 
-priv fn write_spans(run_dir: str, phases: [Phase], agg: bh_model.Aggregates) -> TableStat needs { std.sys.Fs } fails { arrow.Error } {
+// A span with no arguments, return value or stack.
+priv fn plain_row(tid: u32, start: u64, dur: u64, move kind: str, move name: str) -> SpanRow {
+    SpanRow { tid, start, dur, kind, name, a0: 0u64, a1: 0u64, a2: 0u64, a3: 0u64, ret: 0i64, stack: 0u64 }
+}
+
+// The eBPF syscall spans of the spool as span rows: the syscall's name, arguments, return value and its stack's
+// trie node (0 without a stack). Empty when the run had no span capture.
+priv fn bpf_span_rows(bpf: BpfCapture, trie_of: Map<u64, u64>) -> Vec<SpanRow> needs { std.sys.Fs } {
+    let out = Vec.new<SpanRow>()
+    if !bpf.spans { return out }
+    for sp in bpf.read_spans() {
+        let node: u64 = match try bpf.stacks.get(sp.stack_id) {
+            .Ok(a) => trie_of.get(a) ?? 0u64,
+            .Err(_) => 0u64,
+        }
+        // nr at or above NR_LIMIT is a uprobe's call (the probe's index plus NR_LIMIT), named from the probe list.
+        let nr = sp.nr.to_u64()
+        let kind = if nr >= 512u64 { "function" } else { "syscall" }
+        let name = if nr >= 512u64 {
+            if nr - 512u64 < bpf.probes.len() { bpf.probes[nr - 512u64].function.clone() } else { "?" }
+        } else { bh_model.syscall_name(nr) }
+        out.push(SpanRow { tid: sp.tid, start: sp.start_ns, dur: sp.dur_ns, kind, name, a0: sp.a0, a1: sp.a1, a2: sp.a2, a3: sp.a3, ret: sp.ret, stack: node })
+    }
+    out
+}
+
+priv fn write_spans(run_dir: str, phases: [Phase], agg: bh_model.Aggregates, move calls: Vec<SpanRow>) -> TableStat needs { std.sys.Fs } fails { arrow.Error } {
     let rows = Vec.new<SpanRow>()
     for p in phases {
-        rows.push(SpanRow { tid: 0u32, start: p.begin_ns, dur: if p.end_ns > p.begin_ns { p.end_ns - p.begin_ns } else { 0u64 }, kind: "phase", name: p.name.clone() })
+        let dur = if p.end_ns > p.begin_ns { p.end_ns - p.begin_ns } else { 0u64 }
+        rows.push(plain_row(0u32, p.begin_ns, dur, "phase", p.name.clone()))
     }
     for tid in agg.threads.keys() {
         match agg.threads.get_view(tid) {
             .Some(t) => {
                 if t.first_ns > 0u64 && t.last_ns >= t.first_ns {
-                    rows.push(SpanRow { tid: t.tid, start: t.first_ns, dur: t.last_ns - t.first_ns, kind: "thread", name: t.comm.clone() })
+                    rows.push(plain_row(t.tid, t.first_ns, t.last_ns - t.first_ns, "thread", t.comm.clone()))
                 }
             },
             .None => {},
         }
     }
+    for c in move calls { rows.push(c) }
     std.Vec.sort_by_key(mut rows, |r| (r.tid.to_u64(), r.start))
     let n = rows.len()
+    let parent = Vec.filled<u64>(n, 0u64)
+    let depth = Vec.filled<u64>(n, 0u64)
+    let open = Vec.new<u64>()
+    for i in 0u64..n {
+        let tid = rows[i].tid
+        let start = rows[i].start
+        loop {
+            if open.len() == 0u64 { break }
+            let top = open[open.len() - 1u64]
+            if rows[top].tid == tid && rows[top].start + rows[top].dur > start { break }
+            let _ = open.pop() ?? 0u64
+        }
+        if open.len() > 0u64 { parent[i] = open[open.len() - 1u64] + 1u64 }
+        depth[i] = open.len()
+        open.push(i)
+    }
     let kinds = bh_model.Interner.new()
     let names = bh_model.Interner.new()
     let ids = Vec.with_capacity<u64>(n)
@@ -219,18 +274,25 @@ priv fn write_spans(run_dir: str, phases: [Phase], agg: bh_model.Aggregates) -> 
     let tid = Vec.with_capacity<u32>(n)
     let start = Vec.with_capacity<u64>(n)
     let dur = Vec.with_capacity<u64>(n)
-    let zero = Vec.with_capacity<u64>(n)
-    let zi = zero_i64(n)
-    let next: u64 = 0u64
-    for r in rows {
-        next = next + 1u64
-        ids.push(next)
-        tid.push(r.tid)
-        start.push(r.start)
-        dur.push(r.dur)
-        kind.push(kinds.id(r.kind))
-        name.push(names.id(r.name))
-        zero.push(0u64)
+    let a0 = Vec.with_capacity<u64>(n)
+    let a1 = Vec.with_capacity<u64>(n)
+    let a2 = Vec.with_capacity<u64>(n)
+    let a3 = Vec.with_capacity<u64>(n)
+    let ret = Vec.with_capacity<i64>(n)
+    let stack = Vec.with_capacity<u64>(n)
+    for i in 0u64..n {
+        ids.push(i + 1u64)
+        tid.push(rows[i].tid)
+        start.push(rows[i].start)
+        dur.push(rows[i].dur)
+        kind.push(kinds.id(rows[i].kind.clone()))
+        name.push(names.id(rows[i].name.clone()))
+        a0.push(rows[i].a0)
+        a1.push(rows[i].a1)
+        a2.push(rows[i].a2)
+        a3.push(rows[i].a3)
+        ret.push(rows[i].ret)
+        stack.push(rows[i].stack)
     }
     let fs = Vec.new<arrow.Field>()
     fs.push(field_u64("span_id"))
@@ -260,18 +322,79 @@ priv fn write_spans(run_dir: str, phases: [Phase], agg: bh_model.Aggregates) -> 
         cols.push(col_u64(dur.view_of(), from, to))
         cols.push(col_dict(kind.view_of(), from, to, kinds.clone())?)
         cols.push(col_dict(name.view_of(), from, to, names.clone())?)
-        cols.push(col_u64(zero.view_of(), from, to))
-        cols.push(col_u64(zero.view_of(), from, to))
-        cols.push(col_u64(zero.view_of(), from, to))
-        cols.push(col_u64(zero.view_of(), from, to))
-        cols.push(col_u64(zero.view_of(), from, to))
-        cols.push(col_u64(zero.view_of(), from, to))
-        cols.push(col_u64(zero.view_of(), from, to))
-        cols.push(col_i64(zi.view_of(), from, to))
+        cols.push(col_u64(parent.view_of(), from, to))
+        cols.push(col_u64(depth.view_of(), from, to))
+        cols.push(col_u64(stack.view_of(), from, to))
+        cols.push(col_u64(a0.view_of(), from, to))
+        cols.push(col_u64(a1.view_of(), from, to))
+        cols.push(col_u64(a2.view_of(), from, to))
+        cols.push(col_u64(a3.view_of(), from, to))
+        cols.push(col_i64(ret.view_of(), from, to))
         batches.push(arrow.RecordBatch.new(schema.clone(), cols)?)
         stats.push(ts_range(start.view_of(), from, to))
     }
     finish_table(run_dir, "spans", schema, batches, stats, n)
+}
+
+// Syscall totals: the in-kernel counters of each syscall called (exact, whatever the span ring dropped), by number.
+// hist is the log2 latency histogram as 64 comma-separated counts, one dictionary value per row.
+priv fn write_syscall_totals(run_dir: str, agg: bh_model.Aggregates) -> TableStat needs { std.sys.Fs } fails { arrow.Error } {
+    let names = bh_model.Interner.new()
+    let hists = bh_model.Interner.new()
+    let nr = Vec.new<u64>()
+    let name = Vec.new<u64>()
+    let calls = Vec.new<u64>()
+    let errors = Vec.new<u64>()
+    let total = Vec.new<u64>()
+    let mn = Vec.new<u64>()
+    let mx = Vec.new<u64>()
+    let bytes = Vec.new<u64>()
+    let hist = Vec.new<u64>()
+    for k in 0u64..512u64 {
+        match agg.syscalls.get_view(k) {
+            .Some(s) => {
+                let txt = ""
+                for b in 0u64..s.hist.len() { txt = "${txt}${s.hist[b]}," }
+                nr.push(k)
+                name.push(names.id(bh_model.syscall_name(k)))
+                calls.push(s.calls)
+                errors.push(s.errors)
+                total.push(s.total_ns)
+                mn.push(s.min_ns)
+                mx.push(s.max_ns)
+                bytes.push(s.bytes)
+                hist.push(hists.id(txt))
+            },
+            .None => {},
+        }
+    }
+    let n = nr.len()
+    let fs = Vec.new<arrow.Field>()
+    fs.push(field_u64("nr"))
+    fs.push(field_dict("name"))
+    fs.push(field_u64("calls"))
+    fs.push(field_u64("errors"))
+    fs.push(field_u64("total_ns"))
+    fs.push(field_u64("min_ns"))
+    fs.push(field_u64("max_ns"))
+    fs.push(field_u64("bytes"))
+    fs.push(field_dict("hist"))
+    let schema = arrow.Schema.new(fs)
+    let batches = Vec.new<arrow.RecordBatch>()
+    if n > 0u64 {
+        let cols = Vec.new<arrow.Array>()
+        cols.push(col_u64(nr.view_of(), 0u64, n))
+        cols.push(col_dict(name.view_of(), 0u64, n, names.clone())?)
+        cols.push(col_u64(calls.view_of(), 0u64, n))
+        cols.push(col_u64(errors.view_of(), 0u64, n))
+        cols.push(col_u64(total.view_of(), 0u64, n))
+        cols.push(col_u64(mn.view_of(), 0u64, n))
+        cols.push(col_u64(mx.view_of(), 0u64, n))
+        cols.push(col_u64(bytes.view_of(), 0u64, n))
+        cols.push(col_dict(hist.view_of(), 0u64, n, hists.clone())?)
+        batches.push(arrow.RecordBatch.new(schema.clone(), cols)?)
+    }
+    finish_table(run_dir, "syscall_totals", schema, batches, no_ts_batches(n), n)
 }
 
 // Dimension tables have no time column: their one batch is listed with its row count and zero bounds.
@@ -449,7 +572,7 @@ pub struct Sealed {
 // symbolization its frames and stacks, phases its run phases, and the capture supplies the counter log, the
 // counter names and the spool totals. Writes are best effort per table: a failed table is counted in failed and
 // absent from the manifest, and ok is false.
-pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_symbolize.Symbolized, phases: [Phase]) -> Sealed needs { std.sys.Fs } {
+pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_symbolize.Symbolized, phases: [Phase], bpf: BpfCapture, unwind: CfiTally) -> Sealed needs { std.sys.Fs } {
     let _ = std.sys.Fs.make_dir_all("${run_dir}/tables") ?? ()
     // The stack trie: every symbolized stack, interned leaf first, so shared prefixes share nodes. trie_of maps
     // an aggregate stack id (the symbolization's StackRow id) to its trie node.
@@ -469,7 +592,9 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
     let tables = Vec.new<TableStat>()
     let failed: u64 = 0u64
     let rows: u64 = 0u64
-    match try write_samples(run_dir.clone(), move recs, trie_of) {
+    let calls = bpf_span_rows(bpf.clone(), trie_of.clone())
+    let ncalls = calls.len()
+    match try write_samples(run_dir.clone(), move recs, trie_of.clone(), bpf.offcpu) {
         .Ok(t) => { rows = rows + t.rows; tables.push(t) },
         .Err(_) => { failed = failed + 1u64 },
     }
@@ -486,9 +611,15 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
         .Ok(t) => { rows = rows + t.rows; tables.push(t) },
         .Err(_) => { failed = failed + 1u64 },
     }
-    match try write_spans(run_dir.clone(), phases, agg.clone()) {
+    match try write_spans(run_dir.clone(), phases, agg.clone(), calls) {
         .Ok(t) => { rows = rows + t.rows; tables.push(t) },
         .Err(_) => { failed = failed + 1u64 },
+    }
+    if bpf.active {
+        match try write_syscall_totals(run_dir.clone(), agg.clone()) {
+            .Ok(t) => { rows = rows + t.rows; tables.push(t) },
+            .Err(_) => { failed = failed + 1u64 },
+        }
     }
     match try write_threads(run_dir.clone(), agg.clone()) {
         .Ok(t) => { rows = rows + t.rows; tables.push(t) },
@@ -509,6 +640,19 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
     }
     body = "${body}  },\n  \"lost\": ${agg.lost},\n  \"empty_stacks\": ${agg.empty_stacks},\n"
     body = "${body}  \"spool\": {\"files\": ${capture.spool_files}, \"bytes\": ${capture.spool_bytes}, \"write_errors\": ${capture.write_errors}},\n"
+    let on = if bpf.active { "true" } else { "false" }
+    let src = if bpf.offcpu { "ebpf" } else { "perf" }
+    body = "${body}  \"bpf\": {\"active\": ${on}, \"spans\": ${ncalls}, \"drops\": ${bpf.drops}, \"spool\": {\"files\": ${bpf.files}, \"bytes\": ${bpf.spool_bytes}, \"write_errors\": ${bpf.write_errors}}, \"offcpu\": \"${src}\"},\n"
+    let uw = "{\"mode\": \"${if unwind.on { "cfi" } else { "fp" }}\", \"samples\": ${unwind.samples}, \"unwound\": ${unwind.unwound}, \"no_regs\": ${unwind.no_regs}, \"stack_bytes\": ${unwind.stack_bytes}, \"stack_truncated\": ${unwind.stack_truncated}, \"frames_cfi\": ${unwind.frames_cfi}, \"frames_fp\": ${unwind.frames_fp}, \"modules\": ${unwind.modules}, \"tables_failed\": ${unwind.tables_failed}}"
+    body = "${body}  \"unwind\": ${uw},\n"
+    let pj = ""
+    let pn: u64 = 0u64
+    for p in bpf.probes.clone() {
+        if pn > 0u64 { pj = "${pj}, " }
+        pj = "${pj}{\"function\": \"${p.function}\", \"module\": \"${p.module}\", \"calls\": ${p.calls}, \"total_ns\": ${p.total_ns}, \"max_ns\": ${p.max_ns}}"
+        pn = pn + 1u64
+    }
+    body = "${body}  \"probes\": [${pj}],\n"
     body = "${body}  \"failed_tables\": ${failed}\n}\n"
     let out = std.bytes.Bytes.new()
     out.push_str(body)

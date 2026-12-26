@@ -41,6 +41,84 @@ The wrapper gives the capabilities to the bloodhound process only. A target that
 executes without them (they are not ambient), so the target itself runs unprivileged. Check with
 `getcap /run/wrappers/bin/bloodhound`.
 
+## Using it from bloodhound
+
+`bloodhound run` turns the tier on by default when the kernel allows it. The collector opens the eBPF session on the
+held child before the target runs, so the target's first syscall is counted, and it reads the ring while the target
+runs. Flags:
+
+- `--no-ebpf`: the tier is off; the collectors list says `disabled by --no-ebpf`.
+- `--aggregate-only`: totals only, no spans (the lowest overhead).
+- `--syscall-stacks`: a user stack per syscall span (about 1.1 µs per call, so off by default).
+- `--probe FUNCTION` (repeatable; `BINARY:FUNCTION` for another module): a uprobe/uretprobe pair. The totals
+  (calls, total and max time) go to the manifest's `probes`, and each probed call is a span (kind `function`).
+
+What the run writes from the tier, per run:
+
+| table or field | from | notes |
+|---|---|---|
+| `spans` rows with `kind = syscall` | the spool (`bpf-<n>.bin`, raw ring records) | nested per thread (`parent_span_id`, `depth`), with args, `ret` and `stack_id` when `--syscall-stacks` |
+| `syscall_totals` | the in-kernel per-CPU counters | exact whatever the ring dropped; `hist` is 64 log2 buckets as comma-separated counts |
+| `samples` with `event = off_cpu_bpf` | the `sched_switch` off-CPU map | **supersedes** the perf tier's approximation (`off_cpu`): when eBPF is active the summary and the samples table read eBPF's off-CPU only |
+| `manifest.json` `bpf` | the session | `active`, `spans`, `drops` (ring reserve failures), `spool`, `offcpu` (`ebpf` or `perf`) |
+| `manifest.json` `probes` | the uprobe maps | calls, total and max ns per probe |
+
+The summary's syscall rows, findings (`syscall.excessive`, `syscall.small_io`, `syscall.errors`, `syscall.slow`)
+and top syscalls come from the in-kernel totals, so they are exact even when spans are dropped.
+
+## Measured
+
+In the test VM (KVM, 2 vCPUs, medians of 5 runs; `scripts/test.d/e2e/job.sh` prints them). The target phase is the
+time from the release to the exit, reported by `BLOODHOUND_TIMING`; the wall time is the whole `bloodhound run`,
+which includes setup, symbolization and seal.
+
+| run | plain | events (default) | aggregate-only |
+|---|---|---|---|
+| `rfx small-writes 200000`, target phase | 113 ms | 207 ms | 180 ms |
+| the same, wall time | 113 ms | 443 ms | 246 ms |
+| `rfx small-writes 10`, wall time | 8 ms | 127 ms | 129 ms |
+
+Per syscall, end to end (target phase minus plain, over 200 000 calls): **about 470 ns** with spans and
+**about 335 ns** aggregate-only. The target phase also pays for the perf tier's sampling (999 Hz), which runs in
+these numbers. The fixed cost of a `bloodhound run` (the wall time at 10 writes, above the plain 8 ms) is about
+110 ms of setup, symbolization and seal, and it does not grow with the calls. The seal of 200 000 spans is most of
+the events wall time over aggregate-only (about 200 ms).
+
+`--unwind cfi` on `rfx hot 500` (about 4.6 s, 5 runs each): target phase 4602 ms with fp, 4635 ms with cfi (+0.7%).
+The perf spool grows from 0.71 MB to 79 MB: 4771 samples carry a 16 KB stack snapshot each (about 16.6 KB per
+sample), so the snapshot is the cost, not the registers. `--stack-bytes` sets it.
+
+Spans and drops add up to the totals: for every run, spans + drops = the totals' calls (checked in
+`scripts/test.d/e2e/check.py`). The spans are spooled raw during the run and decoded at seal, so the collector never decodes.
+
+## Host use
+
+The eBPF tier needs CAP_BPF and CAP_PERFMON (or root). Without them `bloodhound run` still runs the perf tier and
+reports the eBPF collector as inactive with the reason; `doctor` says the same. `bloodhound doctor` without the capabilities (unprivileged, on the host):
+
+    {"kernel":"7.4.0","perf_event_paranoid":"2","perf_sampling_on_child":true,"perf_detail":"ok","ebpf_active":false,"ebpf_detail":"bpf: EPERM (needs CAP_BPF and CAP_PERFMON)"}
+
+With the capabilities (the same process privileges the wrapper gives, measured as root in the test VM):
+
+    {"kernel":"6.18.68","perf_event_paranoid":"2","perf_sampling_on_child":true,"perf_detail":"ok","ebpf_active":true,"ebpf_detail":""}
+
+On NixOS, give the built binary the two capabilities through a wrapper, so users do not run bloodhound as root:
+
+```nix
+security.wrappers.bloodhound = {
+  source = "${bloodhound}/bin/bloodhound";   # the built binary (this flake's package, or the path of a build)
+  owner = "root";
+  group = "root";
+  permissions = "u+rx,g+x,o+x";
+  capabilities = "cap_bpf,cap_perfmon+ep";
+};
+```
+
+Then `getcap /run/wrappers/bin/bloodhound` shows `cap_bpf,cap_perfmon=ep`. The capabilities belong to the bloodhound
+process only: a target bloodhound spawns does not get them (they are not ambient), so the target runs unprivileged.
+`doctor` then reports `ebpf_active: true`. (The snippet is not applied to any machine here; it is the wrapper
+form the design calls for.)
+
 ## Trying it
 
 ```sh
@@ -138,10 +216,35 @@ would need the thread to stay on its CPU between enter and exit, which it does n
 would avoid the hash, if the kernel's helpers for it are available to raw tracepoints on the kernels we
 target.
 
+## Unwinding: `--unwind cfi`
+
+`--unwind fp` (the default) takes the frame-pointer chain from the kernel's callchain. `--unwind cfi` makes the perf
+session also copy each on-CPU sample's user registers and a snapshot of the user stack (`PERF_SAMPLE_REGS_USER`
+and `PERF_SAMPLE_STACK_USER`, `--stack-bytes`, 16 KB by default). The replay thread unwinds each sample with
+`bh_unwind` from the `.eh_frame` of every module the process maps (MMAP2), one unwinder per pid, as the spool is
+decoded. This is not done at seal, so the spool holds the raw snapshots and the target pays only for the kernel's copy.
+
+The manifest's `unwind` block says how the frames were found: `mode`, `samples`, `unwound` (samples with a CFI
+unwind), `no_regs` (samples without registers, kept on their callchain), `stack_truncated`, `frames_cfi`,
+`frames_fp` (frames from bh_unwind's frame-pointer fallback), `modules` and `tables_failed`. These are per sample:
+the stack trie interns the resulting stacks as before, so a stack carries no per-frame source.
+
+Checked in the VM: `rfx hot 50` with cfi unwinds every sample by CFI (no fallback frames). `rfx-nofp`, the same crate
+built with `-C force-frame-pointers=no`, unwinds every sample with CFI and its deepest stacks reach `main`
+(`scripts/test.d/e2e/check.py`). The frame-pointer walk on that build also reaches `main` for some samples (printed as
+INFO), so the walk is not useless there; CFI is what makes the deep stacks complete.
+
 ## Limits
 
 - x86_64 only: the arguments come from the pt_regs layout of that ABI.
-- Uprobes fire in the target process only.
+- Uprobes fire in the target process only. Each probed call is a span (kind `function`, named after the probe, nested
+  like syscalls) when eBPF spans are on, and the probe's totals (calls, total and max time, the histogram) go to the
+  manifest's `probes`. With `--aggregate-only` there are totals only.
+- `--unwind cfi` unwinds the on-CPU samples only; off-CPU and fault stacks stay on the frame-pointer chain. The
+  replay unwinds with bh_unwind's tables, so a module without `.eh_frame` falls back to frame pointers (counted in
+  `tables_failed` and `frames_fp`).
+- The eBPF off-CPU samples carry ts = 0 (the in-kernel map keeps totals per stack, not times), so the samples table's
+  time column is not meaningful for `off_cpu_bpf`.
 - Targets are not removed from the target map when they exit, so a reused pid would be followed.
 - `BpfSession.close` closes the attachment fds and unmaps the ring, not the map and program fds.
 - The spans need a reader: drain while the target runs, or the ring drops them (counted, not lost from the totals).

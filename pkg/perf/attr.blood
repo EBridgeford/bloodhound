@@ -42,6 +42,11 @@ pub const SAMPLE_CALLCHAIN: u64 = 32u64
 pub const SAMPLE_CPU: u64 = 128u64
 pub const SAMPLE_PERIOD: u64 = 256u64
 pub const SAMPLE_IDENTIFIER: u64 = 65536u64
+pub const SAMPLE_REGS_USER: u64 = 4096u64
+pub const SAMPLE_STACK_USER: u64 = 8192u64
+// The x86-64 user registers a CFI unwind needs, in perf's index order (BX 1, BP 6, SP 7, IP 8, R12..R15 20..23): the
+// eight values a REGS_USER record carries for this mask.
+pub const REGS_USER_MASK: u64 = 0xf001c2u64
 
 // read_format bits.
 pub const READ_TOTAL_TIME_ENABLED: u64 = 1u64
