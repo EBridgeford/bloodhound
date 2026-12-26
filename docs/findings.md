@@ -5,6 +5,26 @@ What each finding code means for an agent, and what to change. Codes are stable;
 names a `subject` (a syscall, a function, a thread) and a `metric`; `value` and `threshold` are in
 the metric's unit. Rust fixes assume the target is a Rust program; Blood fixes assume a Blood one.
 
+## Drill-down
+
+summary.json shows the top rows only. Each row carries the ids that open the rest of the run:
+
+- `hot_functions[].function_id`, `by_physical[].function_id` and `off_cpu[].function_id`: the row of the run's
+  `functions` table (the same ids `bloodhound top` uses).
+- `top_syscalls[].nr`, and `findings[].nr` on `syscall.*`: the syscall number.
+- `findings[].function_id` on `cpu.*`: the function the finding is about.
+- `findings[].next`: the command to run next. CPU findings: `bloodhound top DIR --kind function --by self`;
+  syscall findings: `bloodhound hist DIR NAME` (the syscall's histogram); data quality: `bloodhound report DIR`.
+- `findings` holds the first 5 findings, most severe first, without the `data.collector_missing` notes (those are in
+  `run.inactive`); `findings_total` counts all of them.
+- `findings.json` beside `summary.json` holds every finding, notes included, with the same ids and `next` (the e2e
+  checks read it).
+- `metrics.json` beside `summary.json` holds the flat metric table (the names in `pkg/analyze/README.md`).
+- `dir` is the run directory the summary describes; `next` lists the query commands for it.
+
+Stack ids (for `bloodhound explain`) are not in the summary yet. The trie's node ids are assigned at seal, and the
+report does not carry them.
+
 ## Syscalls
 
 ### `syscall.excessive`

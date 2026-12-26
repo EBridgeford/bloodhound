@@ -175,8 +175,8 @@ check("stacks: a write span's stack reaches small_writes", reach)
 
 # Findings from the eBPF data (the analysis reads the aggregates the spans and totals fill).
 def codes(name):
-    summary = json.load(open(f"{run_dir(name)}/summary.json"))
-    return {f["code"] for f in summary["findings"]}
+    findings = json.load(open(f"{run_dir(name)}/findings.json"))
+    return {f["code"] for f in findings}
 
 
 check("small_writes: syscall.excessive and syscall.small_io fire from eBPF data",

@@ -104,7 +104,10 @@ pub fn build_functions(r: bh_model.Report) -> Vec<bh_model.FunctionStat> {
     let pos_key: Vec<u64> = []
     let pos_of: Map<u64, u64> = Map.new<u64, u64>()
     let p = 0u64
+    let fids = bh_model.Interner.new()
+    let key_fid: Vec<u64> = [0u64]
     for f in r.frames {
+        let fid = fids.id(f.function.clone())
         let name = frame_name(f)
         let k = "${name}\n${f.module}"
         let ki = match index.lookup(k) {
@@ -113,6 +116,7 @@ pub fn build_functions(r: bh_model.Report) -> Vec<bh_model.FunctionStat> {
                 let n = names.len()
                 index.insert(k.clone(), n)
                 names.push(name.clone())
+                key_fid.push(fid)
                 modules.push(f.module.clone())
                 langs.push(f.lang)
                 n
@@ -215,6 +219,7 @@ pub fn build_functions(r: bh_model.Report) -> Vec<bh_model.FunctionStat> {
                 let user_line = if up == no_pos { 0u64 } else { r.frames[up].line }
                 let inlined_into = if bpos == no_pos || sites.outer[bpos] == bpos { "" } else { frame_name(r.frames[sites.outer[bpos]]) }
                 rows.push(bh_model.FunctionStat {
+                    function_id: key_fid[kk],
                     function: names[kk].clone(),
                     module: modules[kk].clone(),
                     file,

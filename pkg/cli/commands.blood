@@ -34,11 +34,19 @@ pub fn resolve_run(arg: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
+// The metrics.json of a run directory, as text ("{}" when it is missing).
+fn metrics_of(dir: str) -> str needs { std.sys.Fs } {
+    match read_opt("${dir}/metrics.json") {
+        .Some(t) => t,
+        .None => "{}",
+    }
+}
+
 // The summary of a run directory, decoded, or .None when it is missing or not a summary.
 pub fn load_summary(dir: str) -> Option<bh_analyze.Summary> needs { std.sys.Fs } {
     match read_opt("${dir}/summary.json") {
         .Some(t) => {
-            match try bh_analyze.Summary.decode(t) {
+            match try bh_analyze.Summary.load(t, metrics_of(dir.clone())) {
                 .Ok(s) => .Some(s),
                 .Err(_) => .None,
             }
