@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Proofs for pkg/bpf (bh_bpf) and bh_bpf_tool: the probes load through the real kernel verifier and
 # attach in a KVM test VM (docs/vm.md), and the counts match strace -f -c run in the same VM.
-# Skips with exit 0 when /dev/kvm is not usable. Run from anywhere; needs the devshell (nix develop -c).
+# Skips with exit 0 when /dev/kvm is not usable. Needs the devshell (nix develop -c ...).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 
@@ -36,7 +36,8 @@ else
     fi
 fi
 
-# The VM job: loads and attaches everything, runs the strace comparisons and the off-CPU and uprobe checks.
+# The VM job, written next to the outputs: loads and attaches everything, runs the strace comparisons,
+# and checks the off-CPU and uprobe results.
 job=out/bpf-proof-job.sh
 cat > "$job" <<'JOB'
 #!/usr/bin/env bash
@@ -46,72 +47,71 @@ D=out/bpf-proof
 rm -rf "$D"; mkdir -p "$D"
 T=out/bh_bpf_tool
 fails=0
-row() { # NAME OURS STRACE RESULT
-    printf '  %-34s ours %-12s strace %-12s %s
-' "$1" "$2" "$3" "$4"
+row() { # NAME OURS STRACE RESULT (PASS, FAIL or blank); a FAIL row fails the job
+    printf '  %-34s ours %-12s strace %-16s %s\n' "$1" "$2" "$3" "$4"
+    if [ "$4" = FAIL ]; then fails=1; fi
 }
-verdict() { if [ "$1" = 1 ]; then echo PASS; else echo FAIL; fails=1; fi; }
+verdict() { if [ "$1" = 1 ]; then echo PASS; else echo FAIL; fi; }
 ours_calls() { jq -r --arg n "$2" '[.syscalls[] | select(.name == $n) | .calls] | add // 0' "$1"; }
 ours_errs() { jq -r --arg n "$2" '[.syscalls[] | select(.name == $n) | .errors] | add // 0' "$1"; }
 ours_bytes() { jq -r --arg n "$2" '[.syscalls[] | select(.name == $n) | .bytes] | add // 0' "$1"; }
 # strace -c rows: "% time seconds usecs/call calls [errors] name"
-st_calls() { awk -v n="$2" '$1 ~ /^[0-9.]+$/ && $NF == n { print $4 }' "$1" | head -1; }
-st_errs() { awk -v n="$2" '$1 ~ /^[0-9.]+$/ && $NF == n { if (NF == 6) print $5; else print 0 }' "$1" | head -1; }
-st_calls_or0() { local v; v=$(st_calls "$1" "$2"); echo "${v:-0}"; }
-st_errs_or0() { local v; v=$(st_errs "$1" "$2"); echo "${v:-0}"; }
-loaded() { jq -e '[.collectors[] | select(.active == true)] | length > 0' "$1" > /dev/null; }
+st_calls() { awk -v n="$2" '$1 ~ /^[0-9.]+$/ && $NF == n { print $4; exit }' "$1"; }
+st_errs() { awk -v n="$2" '$1 ~ /^[0-9.]+$/ && $NF == n { if (NF == 6) print $5; else print 0; exit }' "$1"; }
+or0() { if [ -n "$1" ]; then echo "$1"; else echo 0; fi; }
+st_calls_or0() { or0 "$(st_calls "$1" "$2")"; }
+st_errs_or0() { or0 "$(st_errs "$1" "$2")"; }
 
-# run NAME CMD...: our report and strace -f -c of the same command, both with the target's stdout to a file.
+# run_pair NAME CMD...: our report (bh_bpf_tool) and strace -f -c of the same command, the target's
+# stdout going to a file. The first word is resolved to its absolute path for strace.
 run_pair() {
     local name=$1; shift
-    local first=$1; local abs
-    abs=$(command -v "$first" || echo "$first")
-    case "$first" in */*) abs=$first ;; esac
-    strace -f -c -o "$D/$name.strace" "$abs" "${@:2}" > "$D/$name.target" 2>&1 || true
-    "$T" -- "$@" > "$D/$name.raw" 2> "$D/$name.err" || true
+    local first=$1 abs
+    shift
+    abs=$first
+    case "$first" in */*) ;; *) abs=$(command -v "$first") ;; esac
+    strace -f -c -o "$D/$name.strace" "$abs" "$@" > "$D/$name.target" 2>&1 || true
+    "$T" -- "$first" "$@" > "$D/$name.raw" 2> "$D/$name.err" || true
     grep -o '{"exit_code".*' "$D/$name.raw" > "$D/$name.json" || true
 }
 
 echo "== 1. programs load, verify and attach"
-run_pair small "out/fixtures/rfx" small-writes 5000
-if loaded "$D/small.json" && jq -e '.collectors[] | select(.name == "ebpf.syscalls") | .active' "$D/small.json" > /dev/null; then
+run_pair small out/fixtures/rfx small-writes 5000
+if jq -e '[.collectors[] | select(.name == "ebpf.syscalls") | .active] | all' "$D/small.json" > /dev/null 2>&1; then
     row "ebpf.syscalls attached" "active" "" PASS
 else
-    row "ebpf.syscalls attached" "$(jq -c '.collectors' "$D/small.json" 2>/dev/null | head -c 60)" "" FAIL; fails=1
-    cat "$D/small.err" | head -40
+    row "ebpf.syscalls attached" "inactive" "" FAIL
+    head -40 "$D/small.err"
 fi
 
 echo "== 2. syscall counts against strace -f -c (write and openat: calls and errors must match)"
 cmp_case() { # NAME CMD...
     local name=$1; shift
     run_pair "$name" "$@"
-    local w_o w_s o_o o_s e_o e_s
-    w_o=$(ours_calls "$D/$name.json" write); w_s=$(st_calls_or0 "$D/$name.strace" write)
-    e_o=$(ours_errs "$D/$name.json" openat); e_s=$(st_errs_or0 "$D/$name.strace" openat)
+    local w_o w_s ew_o ew_s o_o o_s e_o e_s
+    w_o=$(ours_calls "$D/$name.json" write);  w_s=$(st_calls_or0 "$D/$name.strace" write)
+    ew_o=$(ours_errs "$D/$name.json" write);  ew_s=$(st_errs_or0 "$D/$name.strace" write)
     o_o=$(ours_calls "$D/$name.json" openat); o_s=$(st_calls_or0 "$D/$name.strace" openat)
-    local ew_o ew_s
-    ew_o=$(ours_errs "$D/$name.json" write); ew_s=$(st_errs_or0 "$D/$name.strace" write)
-    row "$name: write calls" "$w_o" "$w_s" "$(verdict $([ "$w_o" = "$w_s" ] && [ "$ew_o" = "$ew_s" ] && echo 1 || echo 0))"
+    e_o=$(ours_errs "$D/$name.json" openat);  e_s=$(st_errs_or0 "$D/$name.strace" openat)
+    row "$name: write calls/errors" "$w_o/$ew_o" "$w_s/$ew_s" "$(verdict $([ "$w_o" = "$w_s" ] && [ "$ew_o" = "$ew_s" ] && echo 1 || echo 0))"
     row "$name: openat calls/errors" "$o_o/$e_o" "$o_s/$e_s" "$(verdict $([ "$o_o" = "$o_s" ] && [ "$e_o" = "$e_s" ] && echo 1 || echo 0))"
-    echo "    (write errors: ours $ew_o, strace $ew_s)"
 }
-cmp_case small_w "out/fixtures/rfx" small-writes 5000
-cmp_case enoent "out/fixtures/rfx" enoent 200
-cmp_case threads "out/fixtures/rfx" threads 2 1000
-cmp_case bfx_small "out/fixtures/bfx" small-writes 5000
+cmp_case small_w out/fixtures/rfx small-writes 5000
+cmp_case enoent out/fixtures/rfx enoent 200
+cmp_case threads out/fixtures/rfx threads 2 1000
+cmp_case bfx_small out/fixtures/bfx small-writes 5000
 bytes=$(ours_bytes "$D/small_w.json" write)
-row "write bytes (small-writes 5000)" "$bytes" "5000" "$([ "$bytes" = 5000 ] && echo PASS || { echo FAIL; fails=1; })"
+row "write bytes (small-writes 5000)" "$bytes" "5000" "$(verdict $([ "$bytes" = 5000 ] && echo 1 || echo 0))"
 
 echo "== 3. children are followed (rfx fork 3)"
-run_pair fork "out/fixtures/rfx" fork 3
+run_pair fork out/fixtures/rfx fork 3
 for n in execve openat; do
-    a=$(ours_calls "$D/fork.json" $n); b=$(st_calls_or0 "$D/fork.strace" $n)
+    a=$(ours_calls "$D/fork.json" "$n"); b=$(st_calls_or0 "$D/fork.strace" "$n")
     row "fork: $n calls" "$a" "$b" "$(verdict $([ "$a" = "$b" ] && echo 1 || echo 0))"
 done
-a=$(ours_calls "$D/fork.json" wait4); row "fork: wait4 calls" "$a" "$(st_calls_or0 "$D/fork.strace" wait4)" ""
 
 echo "== 3b. the shell case (argv[0] resolved to its absolute path, no PATH probing)"
-run_pair shell "sh" -c true
+run_pair shell sh -c true
 a=$(ours_calls "$D/shell.json" execve); b=$(st_calls_or0 "$D/shell.strace" execve)
 ae=$(ours_errs "$D/shell.json" execve); be=$(st_errs_or0 "$D/shell.strace" execve)
 row "sh -c true: execve calls/errors" "$a/$ae" "$b/$be" "$(verdict $([ "$a" = "$b" ] && [ "$ae" = "$be" ] && echo 1 || echo 0))"
@@ -120,76 +120,29 @@ echo "== 4. off-CPU (rfx sleepy 3 50): total >= 150 ms, top stack in sleepy_wait
 setarch x86_64 -R "$T" --offcpu -- out/fixtures/rfx sleepy 3 50 > "$D/offcpu.raw" 2>&1 || true
 grep -o '{"exit_code".*' "$D/offcpu.raw" > "$D/offcpu.json" || true
 total=$(jq '[.offcpu[].ns] | add // 0' "$D/offcpu.json")
-row "off-CPU total ns" "$total" ">=150000000" "$([ "$total" -ge 150000000 ] && echo PASS || { echo FAIL; fails=1; })"
-# sleepy_wait ends in a tail call to std::thread::sleep, so it leaves no frame of its own; the blocked
-# stack's leaf user frame is its caller sleepy (the sleepy_wait call site). Accept a frame in either.
+row "off-CPU total ns" "$total" ">=150000000" "$(verdict $([ "$total" -ge 150000000 ] && echo 1 || echo 0))"
+# sleepy_wait ends in a tail call to std::thread::sleep, so it leaves no frame of its own; the leaf user
+# frame is its caller sleepy (the sleepy_wait call site). A frame in either symbol passes.
 read -r sw_start sw_size _ < <(llvm-nm -S --defined-only out/fixtures/rfx | grep '11sleepy_wait$' | head -1)
 read -r sl_start sl_size _ < <(llvm-nm -S --defined-only out/fixtures/rfx | grep '6sleepy$' | head -1)
 sw_lo=$((16#$sw_start)); sw_hi=$((sw_lo + 16#$sw_size))
 sl_lo=$((16#$sl_start)); sl_hi=$((sl_lo + 16#$sl_size))
 in=0
 while read -r addr; do
-    off=$((addr - 0x555555554000))
+    off=$((addr - 0x555555554000))   # PIE base with ASLR off (setarch -R)
     if [ "$off" -ge "$sw_lo" ] && [ "$off" -lt "$sw_hi" ]; then in=1; fi
     if [ "$off" -ge "$sl_lo" ] && [ "$off" -lt "$sl_hi" ]; then in=1; fi
 done < <(jq -r '[.offcpu[]] | sort_by(-.ns) | .[0].stack[]' "$D/offcpu.json")
-row "top stack in sleepy_wait/sleepy" "$(printf '0x%x' $((16#$sw_start)))" "" "$(verdict $in)"
+row "top stack in sleepy_wait/sleepy" "frame" "-" "$(verdict $in)"
 
 echo "== 5. uprobe on hot_spin (rfx hot 50: one call per iteration)"
 "$T" --probe "$PWD/out/fixtures/rfx:hot_spin" -- out/fixtures/rfx hot 50 > "$D/probe.raw" 2>&1 || true
 grep -o '{"exit_code".*' "$D/probe.raw" > "$D/probe.json" || true
 calls=$(jq '[.probes[] | select(.function == "hot_spin") | .calls] | add // 0' "$D/probe.json")
 row "hot_spin calls" "$calls" "50" "$(verdict $([ "$calls" = 50 ] && echo 1 || echo 0))"
-jq -e '[.collectors[] | select(.name | startswith("ebpf.uprobe")) | .active] | all' "$D/probe.json" > /dev/null || { echo "  uprobe collector inactive"; fails=1; }
-
-echo "== done: $([ "$fails" = 0 ] && echo ALL PASS || echo FAILURES)"
-exit "$fails"
-JOB
-chmod +x "$job"
-
-vm_status=0
-scripts/vm-run --timeout 900 -- bash "$job" || vm_status=$?
-if [ "$vm_status" -ne 0 ] || [ "$host_fail" -ne 0 ]; then
-    echo "bpf: FAILED (vm exit $vm_status, host $host_fail)" >&2
-    exit 1
+if ! jq -e '[.collectors[] | select(.name | startswith("ebpf.uprobe")) | .active] | all' "$D/probe.json" > /dev/null 2>&1; then
+    echo "  uprobe collector inactive"; fails=1
 fi
-echo "bpf: all proofs passed"
- | head -1)
-read -r sl_start sl_size _ < <(llvm-nm -S --defined-only out/fixtures/rfx | grep '6sleepyrow "top stack in sleepy_wait" "$(printf '0x%x..0x%x' "$lo" "$hi")" "" "$(verdict $in)"
-
-echo "== 5. uprobe on hot_spin (rfx hot 50: one call per iteration)"
-"$T" --probe "$PWD/out/fixtures/rfx:hot_spin" -- out/fixtures/rfx hot 50 > "$D/probe.raw" 2>&1 || true
-grep -o '{"exit_code".*' "$D/probe.raw" > "$D/probe.json" || true
-calls=$(jq '[.probes[] | select(.function == "hot_spin") | .calls] | add // 0' "$D/probe.json")
-row "hot_spin calls" "$calls" "50" "$(verdict $([ "$calls" = 50 ] && echo 1 || echo 0))"
-jq -e '[.collectors[] | select(.name | startswith("ebpf.uprobe")) | .active] | all' "$D/probe.json" > /dev/null || { echo "  uprobe collector inactive"; fails=1; }
-
-echo "== done: $([ "$fails" = 0 ] && echo ALL PASS || echo FAILURES)"
-exit "$fails"
-JOB
-chmod +x "$job"
-
-vm_status=0
-scripts/vm-run --timeout 900 -- bash "$job" || vm_status=$?
-if [ "$vm_status" -ne 0 ] || [ "$host_fail" -ne 0 ]; then
-    echo "bpf: FAILED (vm exit $vm_status, host $host_fail)" >&2
-    exit 1
-fi
-echo "bpf: all proofs passed"
- | head -1)
-in=0
-while read -r addr; do
-    off=$(( addr - 0x555555554000 ))
-    if (( (off >= 16#$sw_start && off < 16#$sw_start + 16#$sw_size) || (off >= 16#$sl_start && off < 16#$sl_start + 16#$sl_size) )); then in=1; fi
-done < <(jq -r '[.offcpu[]] | sort_by(-.ns) | .[0].stack[]' "$D/offcpu.json")
-row "top stack in sleepy_wait" "$(printf '0x%x..0x%x' "$lo" "$hi")" "" "$(verdict $in)"
-
-echo "== 5. uprobe on hot_spin (rfx hot 50: one call per iteration)"
-"$T" --probe "$PWD/out/fixtures/rfx:hot_spin" -- out/fixtures/rfx hot 50 > "$D/probe.raw" 2>&1 || true
-grep -o '{"exit_code".*' "$D/probe.raw" > "$D/probe.json" || true
-calls=$(jq '[.probes[] | select(.function == "hot_spin") | .calls] | add // 0' "$D/probe.json")
-row "hot_spin calls" "$calls" "50" "$(verdict $([ "$calls" = 50 ] && echo 1 || echo 0))"
-jq -e '[.collectors[] | select(.name | startswith("ebpf.uprobe")) | .active] | all' "$D/probe.json" > /dev/null || { echo "  uprobe collector inactive"; fails=1; }
 
 echo "== done: $([ "$fails" = 0 ] && echo ALL PASS || echo FAILURES)"
 exit "$fails"
