@@ -1,0 +1,55 @@
+namespace bh_model
+
+test "interned ids are dense and stable" {
+    let s = Interner.new()
+    assert s.id("main") == 0u64
+    assert s.id("exit") == 1u64
+    assert s.id("main") == 0u64
+    assert s.len() == 2u64
+    assert s.get(1u64) == "exit"
+    assert s.get(9u64) == ""
+    let k = IdTable.new()
+    assert k.intern([1u64, 2u64]) == 0u64
+    assert k.intern([2u64, 1u64]) == 1u64
+    assert k.intern([1u64, 2u64]) == 0u64
+    assert k.count == 2u64
+}
+
+test "stacks are trie nodes: a shared prefix shares nodes" {
+    let t = StackTrie.new()
+    // leaf first: [leaf=3, mid=2, root=1] and [leaf=4, mid=2, root=1]
+    let a = t.intern_leaf_first([3u64, 2u64, 1u64])
+    let b = t.intern_leaf_first([4u64, 2u64, 1u64])
+    let a2 = t.intern_leaf_first([3u64, 2u64, 1u64])
+    assert a == a2
+    assert a != b
+    // root, 1, 1-2, 1-2-3, 1-2-4
+    assert t.len() == 5u64
+    assert t.frames(a) == [1u64, 2u64, 3u64]
+    assert t.frames(b) == [1u64, 2u64, 4u64]
+    assert t.depth(a) == 3u64
+    assert t.frames(0u64).is_empty()
+}
+
+test "a sample is under a frame when the frame is on its path" {
+    let t = StackTrie.new()
+    let a = t.intern_leaf_first([3u64, 2u64, 1u64])
+    let b = t.intern_leaf_first([9u64, 1u64])
+    assert t.contains_frame(a, 2u64)
+    assert t.contains_frame(a, 1u64)
+    assert t.contains_frame(a, 3u64)
+    assert !t.contains_frame(a, 9u64)
+    assert t.contains_frame(b, 1u64)
+    assert !t.contains_frame(b, 2u64)
+    assert !t.contains_frame(0u64, 1u64)
+}
+
+test "counter reads round trip through the fixed-width record" {
+    let empty: Vec<u8> = []
+    let buf = CounterRead { ts_ns: 123456789u64, counter_id: 7u64, value: 42u64 }.encode(empty)
+    assert buf.len() == COUNTER_RECORD_BYTES
+    let r = CounterRead.decode(buf, 0u64)
+    assert r.ts_ns == 123456789u64
+    assert r.counter_id == 7u64
+    assert r.value == 42u64
+}
