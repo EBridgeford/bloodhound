@@ -1,0 +1,47 @@
+namespace bh_sqlite
+
+priv fn varint_bytes(v: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    put_varint(mut b, v)
+    b
+}
+
+test "varints round trip at every width" {
+    let samples: Vec<u64> = [0u64, 1u64, 127u64, 128u64, 16383u64, 16384u64, 2097151u64, 268435455u64, 4294967295u64, 72057594037927935u64, 72057594037927936u64, 18446744073709551615u64]
+    for v in samples {
+        let b = varint_bytes(v)
+        assert b.len() == varint_len(v)
+        let (got, next) = read_varint(b.view_of(), 0u64)
+        assert got == v
+        assert next == b.len()
+    }
+    assert varint_len(127u64) == 1u64
+    assert varint_len(128u64) == 2u64
+    assert varint_len(72057594037927935u64) == 8u64
+    assert varint_len(72057594037927936u64) == 9u64
+}
+
+test "records round trip through decode" {
+    let row: Vec<Value> = [Value.Null, Value.Int(0i64), Value.Int(1i64), Value.Int(-1i64), Value.Int(300i64), Value.Int(-70000i64), Value.Int(9223372036854775807i64), Value.Int(-9223372036854775807i64), Value.Real(2.5f64), Value.Text("héllo ✓"), Value.Blob([0u8, 255u8, 7u8])]
+    let out = std.bytes.Bytes.new()
+    let n = append_record(mut out, row)
+    assert n == out.len()
+    let back = decode_record(out.view_of())
+    assert back.len() == row.len()
+    assert record_cmp(out.view_of(), out.view_of()) == .Equal
+}
+
+test "record order follows SQLite collation" {
+    let a = std.bytes.Bytes.new()
+    let b = std.bytes.Bytes.new()
+    let c = std.bytes.Bytes.new()
+    let d = std.bytes.Bytes.new()
+    append_record(mut a, [Value.Int(-5i64), Value.Text("b")])
+    append_record(mut b, [Value.Int(3i64), Value.Text("a")])
+    append_record(mut c, [Value.Int(3i64), Value.Text("ab")])
+    append_record(mut d, [Value.Null])
+    assert record_cmp(a.view_of(), b.view_of()) == .Less
+    assert record_cmp(b.view_of(), c.view_of()) == .Less
+    assert record_cmp(d.view_of(), a.view_of()) == .Less
+    assert record_cmp(c.view_of(), b.view_of()) == .Greater
+}
