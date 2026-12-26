@@ -1,7 +1,7 @@
 # bloodhound DB schema (`bloodhound.db.v1`)
 
-Each run is one SQLite 3 file (`bloodhound run` writes it; `bh_store.write_report` builds it from a
-`bh_model.Report`). Agents query it with `sqlite3 run.db`. Every table and column is named after the
+Each run is one SQLite 3 file. `bh_store.write_report` writes it from a `bh_model.Report`; the
+bloodhound CLI calls it after the run. Agents query it with `sqlite3 run.db`. Every table and column is named after the
 field of the Report type it stores, so the JSON summary and the DB use the same words. Identifiers that
 are SQL keywords are bracket-quoted in the schema (the `end` column of `mappings` is `[end]`).
 
@@ -44,7 +44,7 @@ A stack is a row of `stack_frames` per frame: `stack` is the id the `samples` ro
 
 - `hot_functions`: on-CPU functions by `self_pct` descending, with `location` (`file:line`, empty when unknown).
 - `top_syscalls`: every syscall with `avg_ns`, `avg_bytes`, and `calls_rank` and `time_rank` (1 = most calls, most total time). Sorted by calls; `ORDER BY time_rank` sorts by time.
-- `folded_stacks`: one row per (kind, stack): `folded` is the stack in Brendan Gregg's format, `root;...;leaf`, with `count` and `weight`. Pipe `kind`, `folded` and `weight` to `flamegraph.pl` (use `weight` for on-CPU time). Needs SQLite 3.44+ for `group_concat(... ORDER BY ...)`.
+- `folded_stacks`: one row per (kind, stack): `folded` is the stack in Brendan Gregg's format, `root;...;leaf`, with `count` and `weight`. Feed `folded` and `count` (or `weight`, for time) to `flamegraph.pl`. Needs SQLite 3.44+ for `group_concat(... ORDER BY ...)`.
 - `off_cpu_functions`: off-CPU functions by `self_weight` (ns blocked) descending.
 - `thread_summary`: threads by `on_cpu_ns`, with `on_cpu_pct` of the run's wall time.
 - `findings_by_severity`: findings ordered high to info, then by code.
