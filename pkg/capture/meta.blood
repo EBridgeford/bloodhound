@@ -37,6 +37,8 @@ pub struct RunMeta {
     kernel: str
     perf_event_paranoid: str
     governor: str
+    // The run this one was re-sealed from (bloodhound seal), "" for a run sealed by run.
+    resealed_from: str = ""
 }
 
 // The meta block of a plain (unobserved) set: the observation fields are zero or empty.

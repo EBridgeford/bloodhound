@@ -1,0 +1,50 @@
+namespace bh_capture
+
+pub const FACTS_SCHEMA: str = "bloodhound.facts.v1"
+
+// What a seal needs and the spool does not hold: the run's identity (run_id, label, argv, cwd, exe, hz, kernel), what
+// the target did (wall time, exit status, the wait4 rusage), the final counter reads, the collectors and the run's meta.
+// observe writes it as capture/run.json before sealing, so `bloodhound seal` can rebuild the whole run from the capture.
+@derive(Show, Eq, std.Json)
+pub struct RunFacts {
+    schema: str = FACTS_SCHEMA
+    run_id: str
+    label: str
+    argv: Vec<str>
+    cwd: str
+    exe: str
+    hz: u64
+    wall_ns: u64
+    target_wall_ns: u64 = 0u64
+    bpf_drops: u64 = 0u64
+    stack_losses: u64 = 0u64
+    exit_code: u64
+    signalled: bool
+    usage: bh_model.Usage
+    kernel: str
+    counters: Vec<bh_model.Counter>
+    collectors: Vec<bh_model.Collector>
+    meta: RunMeta
+}
+
+// Writes capture/run.json (dir/run.json). False on any failure.
+pub fn write_facts(dir: str, f: RunFacts) -> bool needs { std.sys.Fs } {
+    let v = std.bytes.Bytes.new()
+    v.push_str(std.json.encode(f))
+    write_file("${dir}/run.json", v.view_of())
+}
+
+// The space-separated fields of one meta.txt line.
+pub fn split_fields(line: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= line.len() {
+        if i == line.len() || line.byte(i) == 32u8 {
+            if i > start { out.push(line[start..i].clone()) }
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    out
+}

@@ -59,3 +59,25 @@ as the manifest's `meta` (docs/tables.md, "Run metadata"). `plain_meta()` is the
 - **CFI** (`cfi.blood`): with `--unwind cfi` the replay thread handles the on-CPU samples itself: each one's registers
   and stack snapshot go to bh_unwind, with the module tables from MMAP2 (one unwinder per pid). The manifest's `unwind`
   block tallies the frames by how they were found. Samples without registers keep their callchain.
+
+## Re-sealing a kept capture (bloodhound seal)
+
+`run --keep-raw` leaves capture/ whole, and `bloodhound seal CAPTURE` rebuilds the run from it into a new run
+directory (the same tables, manifest, summary, metrics, findings and sketches, except run_id and the seal time). The
+capture is only read. Two files make it self-contained:
+
+- `run.json` (`RunFacts`, facts.blood): what the spool does not hold: the run's id, label, argv, cwd, exe, hz, wall
+  time, exit status and wait4 rusage, kernel, the final counter reads, the collectors and the run's RunMeta. observe
+  writes it before sealing.
+- `meta.txt`: the pid, fault ids, counter names, phases and spool totals (as before).
+
+`open_capture` reads both; `replay_capture` decodes the whole spool on the calling thread, with the same decoder and
+order as `replay_live`. The re-seal's meta is the capture's, with `resealed_from` set to the original run id.
+
+Refusals are typed (`SealError`, reseal.blood), and each names the piece: a mapped binary that is gone
+(`MissingBinary`), a binary whose build-id changed since the run (`Changed`), a capture without run.json or with no
+spool line (`NoCapture`), and what cannot be rebuilt (`Unsupported`). A run with the eBPF tier active is refused:
+its in-kernel totals, stack map and probes are not kept in the capture (the perf tier and --unwind cfi are kept).
+
+`remove_raw` now deletes run.json and the bpf-<n>.bin eBPF spool with the perf spool, so a normal run leaves no capture/.
+Tests: scripts/test.d/reseal.sh (two seals byte-identical, re-seal equal to the run with pyarrow, the refusals, the time).

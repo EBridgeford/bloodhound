@@ -1,0 +1,85 @@
+namespace bh_capture
+
+// What seal refuses, and why. Each message names the piece that is missing or changed.
+@derive(Show, Eq)
+pub enum SealError {
+    NoCapture(str)
+    Changed(str)
+    MissingBinary(str)
+    Unsupported(str)
+}
+
+pub fn SealError.message(e: SealError) -> str {
+    match e {
+        .NoCapture(what) => "the capture is incomplete: ${what}",
+        .Changed(what) => "the binary changed since the run: ${what}",
+        .MissingBinary(p) => "the binary ${p} is gone, and the capture maps it for symbolization",
+        .Unsupported(what) => "this capture cannot be sealed: ${what}",
+    }
+}
+
+// A capture read back: its run facts, and the meta.txt fields seal needs (counter names, phases, spool totals).
+pub struct OpenedCapture {
+    facts: RunFacts
+    names: Vec<str>
+    phases: Vec<Phase>
+    spool_files: u64
+    spool_bytes: u64
+    write_errors: u64
+}
+
+// Reads a capture back. A capture without run.json (made before this bloodhound kept the run's facts) or without a
+// spool line in meta.txt is NoCapture, naming the file.
+pub fn open_capture(dir: str) -> OpenedCapture needs { std.sys.Fs } fails { SealError } {
+    let facts_text = std.sys.Fs.read_text("${dir}/run.json") ?? ""
+    if facts_text.is_empty() {
+        fail SealError.NoCapture("${dir}/run.json is missing (capture it again with run --keep-raw)")
+    }
+    let facts: RunFacts = match try std.json.decode<RunFacts>(facts_text) {
+        .Ok(f) => f,
+        .Err(e) => { fail SealError.Unsupported("${dir}/run.json: ${e}") },
+    }
+    let text = std.sys.Fs.read_text("${dir}/meta.txt") ?? ""
+    if text.is_empty() { fail SealError.NoCapture("${dir}/meta.txt is missing") }
+    let names = Vec.new<str>()
+    let phases = Vec.new<Phase>()
+    let spool_files: u64 = 0u64
+    let spool_bytes: u64 = 0u64
+    let write_errors: u64 = 0u64
+    let seen = false
+    for line in text.lines() {
+        let f = split_fields(line)
+        if f.len() < 2u64 { continue }
+        let k = f[0u64]
+        if k == "counter" {
+            names.push(f[1u64].clone())
+        } else if k == "phase" && f.len() >= 4u64 {
+            phases.push(Phase { name: f[3u64].clone(), begin_ns: parse_u64(f[1u64]), end_ns: parse_u64(f[2u64]) })
+        } else if k == "spool" && f.len() >= 4u64 {
+            seen = true
+            spool_files = parse_u64(f[1u64])
+            spool_bytes = parse_u64(f[2u64])
+            write_errors = parse_u64(f[3u64])
+        }
+    }
+    if !seen { fail SealError.NoCapture("${dir}/meta.txt has no spool line") }
+    OpenedCapture { facts, names, phases, spool_files, spool_bytes, write_errors }
+}
+
+// The capture of a sealed run as seal reads it: the spool and the counter log, with no collector state.
+pub fn Capture.reopen(move dir: str, move names: Vec<str>, spool_files: u64, spool_bytes: u64, write_errors: u64) -> Capture {
+    let c = Capture.new(dir, 0i32)
+    c.counter_names = names
+    c.spool_files = spool_files
+    c.spool_bytes = spool_bytes
+    c.write_errors = write_errors
+    c
+}
+
+// True when a path exists (lstat succeeds).
+pub fn file_exists(p: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(p) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}

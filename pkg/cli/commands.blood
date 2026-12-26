@@ -7,6 +7,10 @@ pub const USAGE: str = r#"usage: bloodhound <command> [options]
       Observe CMD (its stdout and stderr pass through). Writes the run directory DIR/<run_id>/ (DIR defaults to
       runs/; run_id is <label>-<UTC>-<4 hex>) and prints its summary on stdout unless --quiet. Exits with CMD's status.
       e.g. bloodhound run -- out/fixtures/rfx hot
+  seal CAPTURE [--out DIR] [--label NAME]
+      Re-seal a capture kept with run --keep-raw (CAPTURE is the run's capture/ directory) into a new run directory
+      DIR/<run_id>/ (DIR defaults to runs/), with the same content as the run's own seal. The capture is not changed.
+      Refuses, naming the piece, when a binary the run mapped is gone or its build-id changed. e.g. bloodhound seal runs/<id>/capture
   top RUN [--kind function|on_cpu|off_cpu|syscall] [--by self|total|count|time] [-n N] [--from-ms MS] [--to-ms MS]
       The hottest rows of a run, as compact JSON. RUN is a run directory, or last (the newest run under runs/). Each
       row has function_id and stack_id (its heaviest stack: explain takes it). --from-ms/--to-ms rank only the samples

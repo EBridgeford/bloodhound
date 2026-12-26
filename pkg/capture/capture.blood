@@ -229,6 +229,20 @@ pub fn replay_live(dir: str, flushed: std.sync.Atomic<u64>, finished: std.sync.A
     Replayed { agg, stats: state.stats, spool_files: n, chunks: frames, unwind: cfi.tally }
 }
 
+// Decodes a kept capture's whole spool in order, on the calling thread: the seal of `bloodhound seal`. The same
+// decoder and order as replay_live, so the aggregates are the ones the run had.
+pub fn replay_capture(dir: str, spool_files: u64, cfi_on: bool) -> Replayed needs { std.sys.Fs } {
+    let layout = bh_perf.SampleLayout { fault_ids: read_faults(dir.clone()) }
+    let agg = bh_model.Aggregates.new()
+    let state = bh_perf.DecodeState.new()
+    let cfi = Cfi.new(cfi_on)
+    let frames: u64 = 0u64
+    for n in 0u64..spool_files {
+        frames = frames + decode_file(dir.clone(), n, layout.clone(), mut agg, mut state, mut cfi)
+    }
+    Replayed { agg, stats: state.stats, spool_files, chunks: frames, unwind: cfi.tally }
+}
+
 // Polls the fds of every session and the signal forwarder's descriptor (the last entry) in one call. When that
 // descriptor is readable, the signals that arrived are forwarded to pid.
 priv fn poll_all(sessions: Vec<bh_perf.Session>, extra: [i32], poll_ms: i32, sig_fd: i32, pid: i32) needs { bh_sys.Sys } {

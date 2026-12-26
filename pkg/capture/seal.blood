@@ -151,7 +151,9 @@ priv fn write_threads(run_dir: str, agg: bh_model.Aggregates) -> TableStat needs
     let first = Vec.new<u64>()
     let last = Vec.new<u64>()
     let dict = bh_model.Interner.new()
-    for tid in agg.threads.keys() {
+    let keys = agg.threads.keys()
+    std.Vec.sort(mut keys)
+    for tid in keys {
         match agg.threads.get_view(tid) {
             .Some(t) => {
                 tids.push(t.tid)
@@ -718,13 +720,16 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
 }
 
 
-// Deletes the raw capture once it is sealed: the spool files, counters.bin, meta.txt and faults.txt, then the
+// Deletes the raw capture once it is sealed: the spool files, counters.bin, meta.txt, faults.txt and run.json, then the
 // directory. Missing files are fine (not every run writes each one). True when the directory is gone.
-pub fn remove_raw(c: Capture) -> bool needs { bh_sys.Sys } {
+pub fn remove_raw(c: Capture, bpf_files: u64) -> bool needs { bh_sys.Sys } {
     for n in 0u64..c.spool_files {
         let _ = bh_sys.remove_file("${c.dir}/perf-${n}.bin")
     }
-    for name in ["counters.bin", "meta.txt", "faults.txt"] {
+    for n in 0u64..bpf_files {
+        let _ = bh_sys.remove_file("${c.dir}/bpf-${n}.bin")
+    }
+    for name in ["counters.bin", "meta.txt", "faults.txt", "run.json"] {
         let _ = bh_sys.remove_file("${c.dir}/${name}")
     }
     bh_sys.remove_dir(c.dir.clone())
