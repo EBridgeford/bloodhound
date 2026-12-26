@@ -17,3 +17,8 @@ test-scripts:
     set -euo pipefail
     shopt -s nullglob
     for t in scripts/test.d/*.sh; do echo "== $t"; bash "$t"; done
+
+# Run a command as root in the KVM test VM: just vm-run -- CMD ARGS (see docs/vm.md).
+[positional-arguments]
+vm-run *ARGS:
+    scripts/vm-run "$@"
