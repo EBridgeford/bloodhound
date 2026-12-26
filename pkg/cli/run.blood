@@ -183,6 +183,17 @@ priv fn build_report(move label: str, move id: str, move argv: Vec<str>, move ex
     }
 }
 
+// The metrics.json beside a baseline summary.json ("{}" when it is missing or the path is not a summary).
+priv fn baseline_metrics(path: str) -> str needs { std.sys.Fs } {
+    if !path.ends_with("summary.json") { return "{}" }
+    let n = path.len()
+    let dir = path[0u64..n - 12u64].clone()
+    match read_opt("${dir}metrics.json") {
+        .Some(t) => t,
+        .None => "{}",
+    }
+}
+
 // The baseline summary for --baseline, or .None (with a note) when it cannot be read.
 priv fn load_baseline(a: RunArgs) -> Option<bh_analyze.Summary> needs { std.sys.Fs, std.sys.Stdio } {
     if a.baseline.is_empty() { return .None }
@@ -193,7 +204,7 @@ priv fn load_baseline(a: RunArgs) -> Option<bh_analyze.Summary> needs { std.sys.
             return .None
         },
     }
-    match try bh_analyze.Summary.decode(text) {
+    match try bh_analyze.Summary.load(text, baseline_metrics(a.baseline.clone())) {
         .Ok(s) => .Some(s),
         .Err(_) => {
             note(a.quiet, "baseline ${a.baseline} is not a bloodhound summary; running without it")
@@ -333,7 +344,8 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.T
     bh_analyze.derive(mut report)
     let baseline = load_baseline(a)
     let summary = bh_analyze.summarize(report, rd.clone(), baseline)
-    let text = bh_analyze.Summary.encode_pretty(summary) ?? bh_analyze.Summary.encode(summary)
+    let text = bh_analyze.Summary.encode(summary.clone())
+    let metrics_text = bh_analyze.Summary.encode_metrics(summary.clone())
     let t_an = bh_sys.mono_ns()
     let status = status_of(ce.exit_code)
     let side = "${rd}/summary.json"
@@ -341,6 +353,7 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.T
         note(a.quiet, "cannot write ${side}")
         return 70u8
     }
+    if !write_text("${rd}/metrics.json", metrics_text.clone()) { note(a.quiet, "cannot write ${rd}/metrics.json") }
     // runs/last names the newest run, for `last` in the query commands.
     let _ = write_text("${a.out}/last", id.clone())
     if !a.quiet { emit(text) }

@@ -1,10 +1,13 @@
 namespace bh_analyze
 
 pub const SUMMARY_SCHEMA: str = "bloodhound.summary.v1"
-pub const TOP_SYSCALLS: u64 = 10u64
-pub const TOP_FUNCTIONS: u64 = 10u64
-pub const TOP_OFF_CPU: u64 = 5u64
-pub const TOP_PHYSICAL: u64 = 10u64
+// The length of each list in summary.json. Everything else is behind a drill-down: the functions, frames and
+// stacks tables of the run directory, and the ids in each row (see docs/findings.md, "Drill-down").
+pub const TOP_SYSCALLS: u64 = 5u64
+pub const TOP_FUNCTIONS: u64 = 5u64
+pub const TOP_OFF_CPU: u64 = 3u64
+pub const TOP_PHYSICAL: u64 = 3u64
+pub const TOP_FINDINGS: u64 = 5u64
 
 @derive(Show, Eq, std.Json)
 pub struct CollectorNote {
@@ -44,61 +47,64 @@ pub struct Headline {
     ipc: Option<f64>
 }
 
+// `nr` is the syscall number: `bloodhound hist DIR NAME` reads the same syscall.
 @derive(Show, Eq, std.Json)
 pub struct SyscallRow {
+    nr: u64
     name: str
     calls: u64
     errors: u64
     total_ms: f64
-    avg_us: f64
-    avg_bytes: f64
     share_of_wall: f64
 }
 
+// `function_id` is the row's id in the functions table (`bloodhound top DIR` lists the same ids).
 @derive(Show, Eq, std.Json)
 pub struct HotRow {
+    function_id: u64
     function: str
-    file_line: str
+    self_pct: f64
+    total_pct: f64
     // The place in the user's code (see FunctionStat.user_file); "" when unknown.
     user_location: str
     // The physical function this one is inlined into; "" when it is not inlined.
     inlined_into: str
-    lang: str
-    self_pct: f64
-    total_pct: f64
 }
 
 // A physical function (see bh_analyze.top_physical) with its share of on-CPU leaf samples.
 @derive(Show, Eq, std.Json)
 pub struct PhysicalRow {
+    function_id: u64
     function: str
-    location: str
-    self_count: u64
     self_pct: f64
 }
 
 @derive(Show, Eq, std.Json)
 pub struct OffRow {
+    function_id: u64
     function: str
-    file_line: str
-    lang: str
     self_ms: f64
     total_ms: f64
 }
 
-// A finding as the summary shows it: the detail text stays in the database.
+// A finding as the summary shows it. `function_id` is set for cpu.* findings, `nr` for syscall.* findings (0
+// otherwise). `next` is the command that drills into it. The detail text stays in the run's tables.
 @derive(Show, Eq, std.Json)
 pub struct FindingRow {
     code: str
     severity: str
     subject: str
     title: str
-    metric: str
     value: f64
     threshold: f64
+    function_id: u64
+    nr: u64
+    next: str
 }
 
-// The agent-facing summary of one run. Compact on purpose: see README.md for the size budget.
+// The agent-facing summary of one run (summary.json). Compact on purpose: see README.md for the size budget.
+// `metrics` is not written to summary.json (it is `{}` there): the flat metric map is in metrics.json, which
+// Summary.load reads back for a baseline.
 @derive(Show, Eq, std.Json)
 pub struct Summary {
     schema: str = SUMMARY_SCHEMA
@@ -109,29 +115,34 @@ pub struct Summary {
     by_physical: Vec<PhysicalRow>
     off_cpu: Vec<OffRow>
     findings: Vec<FindingRow>
+    // How many findings the run has in all (`findings` holds the first TOP_FINDINGS, most severe first).
+    findings_total: u64
     diff: Option<Vec<MetricDelta>>
+    // The run directory this summary describes (the drill-down commands take it).
     dir: str
     next: Vec<str>
     metrics: Map<str, f64>
 }
 
-// Builds the summary of a derived report (call derive first). `baseline` adds a diff section.
-pub fn summarize(r: bh_model.Report, db_path: str, baseline: Option<Summary>) -> Summary {
+// Builds the summary of a derived report (call derive first). `dir` is the run directory. `baseline` adds a diff
+// section.
+pub fn summarize(r: bh_model.Report, dir: str, baseline: Option<Summary>) -> Summary {
     let s = Summary {
-        run: run_summary(r),
-        headline: headline_of(r),
-        top_syscalls: top_syscall_rows(r),
-        hot_functions: hot_rows(r),
-        by_physical: physical_rows(r),
-        off_cpu: off_rows(r),
-        findings: finding_rows(r),
+        run: run_summary(r.clone()),
+        headline: headline_of(r.clone()),
+        top_syscalls: top_syscall_rows(r.clone()),
+        hot_functions: hot_rows(r.clone()),
+        by_physical: physical_rows(r.clone()),
+        off_cpu: off_rows(r.clone()),
+        findings: finding_rows(r.clone(), dir.clone()),
+        findings_total: r.findings.len(),
         diff: .None,
-        dir: db_path.clone(),
-        next: next_hints(db_path),
-        metrics: metric_rows(r),
+        dir: dir.clone(),
+        next: next_hints(dir.clone()),
+        metrics: metric_rows(r.clone()),
     }
     match baseline {
-        .Some(b) => Summary { diff: .Some(diff(b, s)), ..s },
+        .Some(b) => Summary { diff: .Some(diff(b, s.clone())), ..s },
         .None => s,
     }
 }
@@ -175,7 +186,7 @@ fn headline_of(r: bh_model.Report) -> Headline {
         if s.kind == "off_cpu" { off_w = off_w + s.weight }
     }
     let busy = r.usage.user_ns + r.usage.sys_ns
-    let ipc: Option<f64> = match pair_rate(r, "instructions", "cycles") {
+    let ipc: Option<f64> = match pair_rate(r.clone(), "instructions", "cycles") {
         .Some(v) => .Some(round3(v)),
         .None => .None,
     }
@@ -203,12 +214,11 @@ fn top_syscall_rows(r: bh_model.Report) -> Vec<SyscallRow> {
     let rows: Vec<SyscallRow> = []
     for s in r.syscalls {
         rows.push(SyscallRow {
-            name: syscall_label(s),
+            nr: s.nr,
+            name: syscall_label(s.clone()),
             calls: s.calls,
             errors: s.errors,
             total_ms: round3(ms(s.total_ns)),
-            avg_us: round3(ratio(s.total_ns.to_f64(), s.calls.to_f64()) / 1000.0),
-            avg_bytes: round3(ratio(s.bytes.to_f64(), s.calls.to_f64())),
             share_of_wall: round3(ratio(s.total_ns.to_f64(), wall)),
         })
     }
@@ -224,17 +234,24 @@ fn cmp_syscall_row(a: SyscallRow, b: SyscallRow) -> std.Ordering {
     std.text.cmp(a.name, b.name)
 }
 
+// The functions table's id of a function by name (0 when the run has no such function).
+fn function_id_of(r: bh_model.Report, name: str) -> u64 {
+    for f in r.functions {
+        if f.function == name { return f.function_id }
+    }
+    0u64
+}
+
 fn hot_rows(r: bh_model.Report) -> Vec<HotRow> {
     let out: Vec<HotRow> = []
-    for f in top_kind(r, "on_cpu", TOP_FUNCTIONS) {
+    for f in top_kind(r.clone(), "on_cpu", TOP_FUNCTIONS) {
         out.push(HotRow {
+            function_id: f.function_id,
             function: f.function.clone(),
-            file_line: file_line(f.file, f.line),
-            user_location: file_line(f.user_file, f.user_line),
-            inlined_into: f.inlined_into.clone(),
-            lang: f.lang.name(),
             self_pct: round3(f.self_pct),
             total_pct: round3(f.total_pct),
+            user_location: file_line(f.user_file.clone(), f.user_line),
+            inlined_into: f.inlined_into.clone(),
         })
     }
     out
@@ -242,11 +259,10 @@ fn hot_rows(r: bh_model.Report) -> Vec<HotRow> {
 
 fn physical_rows(r: bh_model.Report) -> Vec<PhysicalRow> {
     let out: Vec<PhysicalRow> = []
-    for p in top_physical(r, TOP_PHYSICAL) {
+    for p in top_physical(r.clone(), TOP_PHYSICAL) {
         out.push(PhysicalRow {
+            function_id: function_id_of(r.clone(), p.function.clone()),
             function: p.function.clone(),
-            location: file_line(p.user_file, p.user_line),
-            self_count: p.self_count,
             self_pct: round3(p.self_pct),
         })
     }
@@ -257,9 +273,8 @@ fn off_rows(r: bh_model.Report) -> Vec<OffRow> {
     let out: Vec<OffRow> = []
     for f in top_by_weight(r, "off_cpu", TOP_OFF_CPU) {
         out.push(OffRow {
+            function_id: f.function_id,
             function: f.function.clone(),
-            file_line: file_line(f.file, f.line),
-            lang: f.lang.name(),
             self_ms: round3(ms(f.self_weight)),
             total_ms: round3(ms(f.total_weight)),
         })
@@ -267,30 +282,59 @@ fn off_rows(r: bh_model.Report) -> Vec<OffRow> {
     out
 }
 
-fn next_hints(db: str) -> Vec<str> {
+// The commands that drill into a run: the same run directory in each.
+fn next_hints(dir: str) -> Vec<str> {
     let v: Vec<str> = []
-    v.push("bloodhound top ${db} --kind function --by self")
-    v.push("bloodhound report ${db}")
+    v.push("bloodhound top ${dir} --kind function --by self")
+    v.push("bloodhound report ${dir}")
     v
 }
 
-fn finding_rows(r: bh_model.Report) -> Vec<FindingRow> {
+// The function a cpu.* finding is about (its subject is the function's name); 0 for the other codes.
+fn finding_function_id(r: bh_model.Report, code: str, subject: str) -> u64 {
+    if code.starts_with("cpu.") { function_id_of(r, subject) } else { 0u64 }
+}
+
+// The syscall number of a syscall.* finding (its subject is the syscall's label); 0 for the other codes.
+fn finding_nr(r: bh_model.Report, code: str, subject: str) -> u64 {
+    if !code.starts_with("syscall.") { return 0u64 }
+    for s in r.syscalls {
+        if syscall_label(s.clone()) == subject { return s.nr }
+    }
+    0u64
+}
+
+// The command to run next for a finding: the syscall's histogram, the run's report, or the functions table.
+fn finding_next(code: str, subject: str, dir: str) -> str {
+    if code.starts_with("syscall.") {
+        let name = if subject == "mmap/munmap" { "mmap" } else { subject }
+        return "bloodhound hist ${dir} ${name}"
+    }
+    if code.starts_with("data.") { return "bloodhound report ${dir}" }
+    "bloodhound top ${dir} --kind function --by self"
+}
+
+fn finding_rows(r: bh_model.Report, dir: str) -> Vec<FindingRow> {
     let out: Vec<FindingRow> = []
-    for f in r.findings {
-        out.push(FindingRow {
-            code: f.code.clone(),
-            severity: f.severity.name(),
-            subject: f.subject.clone(),
-            title: f.title.clone(),
-            metric: f.metric.clone(),
-            value: round3(f.value),
-            threshold: round3(f.threshold),
-        })
+    for f in r.findings.clone() {
+        if out.len() < TOP_FINDINGS {
+            out.push(FindingRow {
+                code: f.code.clone(),
+                severity: f.severity.name(),
+                subject: f.subject.clone(),
+                title: f.title.clone(),
+                value: round3(f.value),
+                threshold: round3(f.threshold),
+                function_id: finding_function_id(r.clone(), f.code.clone(), f.subject.clone()),
+                nr: finding_nr(r.clone(), f.code.clone(), f.subject.clone()),
+                next: finding_next(f.code.clone(), f.subject.clone(), dir.clone()),
+            })
+        }
     }
     out
 }
 
-// Every metric, by name, in report order (JSON: one object).
+// Every metric, by name (the metrics.json map).
 fn metric_rows(r: bh_model.Report) -> Map<str, f64> {
     let out: Map<str, f64> = Map.new<str, f64>()
     for m in r.metrics {
@@ -299,17 +343,19 @@ fn metric_rows(r: bh_model.Report) -> Map<str, f64> {
     out
 }
 
-// Compact JSON.
+// Compact JSON for summary.json (metrics left out: see Summary.encode_metrics).
 pub fn Summary.encode(s: Summary) -> str {
-    std.json.encode(s)
+    std.json.encode(Summary { metrics: Map.new<str, f64>(), ..s.clone() })
 }
 
-// Indented JSON, for people.
-pub fn Summary.encode_pretty(s: Summary) -> str fails { std.json.Bad } {
-    std.json.format_pretty(std.json.encode(s))?
+// The flat metric map, compact JSON (metrics.json in the run directory).
+pub fn Summary.encode_metrics(s: Summary) -> str {
+    std.json.encode(s.metrics.clone())
 }
 
-// Loads a summary written by encode (or encode_pretty), for use as a baseline.
-pub fn Summary.decode(text: str) -> Summary fails { std.json.Bad } {
-    std.json.decode<Summary>(text)?
+// Loads a summary.json and its metrics.json (the text of each) for use as a baseline.
+pub fn Summary.load(text: str, metrics_text: str) -> Summary fails { std.json.Bad } {
+    let s = std.json.decode<Summary>(text)?
+    let m = std.json.decode<Map<str, f64>>(metrics_text)?
+    Summary { metrics: m, ..s }
 }

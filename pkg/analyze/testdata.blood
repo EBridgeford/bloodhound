@@ -103,6 +103,7 @@ pub fn summary_with(rows: Vec<MetricRow>) -> Summary {
         hot_functions: [],
         off_cpu: [],
         findings: [],
+        findings_total: 0u64,
         diff: .None,
         dir: "",
         next: [],
