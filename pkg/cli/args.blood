@@ -14,6 +14,11 @@ pub struct RunArgs {
     offcpu: bool = true
     faults: bool = false
     quiet: bool = false
+    ebpf: bool = true
+    unwind: str = "fp"
+    aggregate_only: bool = false
+    syscall_stacks: bool = false
+    probes: Vec<str> = []
     cmd: Vec<str> = []
 }
 
@@ -64,6 +69,26 @@ pub fn parse_run(args: [str]) -> RunArgs fails { UsageError } {
         } else if x == "--quiet" {
             a.quiet = true
             i = i + 1u64
+        } else if x == "--unwind" {
+            let v = value_after(args, i, x)?
+            if v == "cfi" { fail UsageError { msg: "--unwind cfi is not built yet (the stack-snapshot capture and the bh_unwind integration); use the default fp" } }
+            if v != "fp" { fail UsageError { msg: "--unwind takes fp or cfi, got $v" } }
+            a.unwind = v
+            i = i + 2u64
+        } else if x == "--no-ebpf" {
+            a.ebpf = false
+            i = i + 1u64
+        } else if x == "--aggregate-only" {
+            a.aggregate_only = true
+            i = i + 1u64
+        } else if x == "--syscall-stacks" {
+            a.syscall_stacks = true
+            i = i + 1u64
+        } else if x == "--probe" {
+            let v = value_after(args, i, x)?
+            if v.is_empty() { fail UsageError { msg: "--probe needs a function name (FUNCTION or BINARY:FUNCTION)" } }
+            a.probes.push(v)
+            i = i + 2u64
         } else {
             fail UsageError { msg: "unknown option for run: $x (the target's command goes after --)" }
         }

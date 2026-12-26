@@ -377,9 +377,12 @@ pub fn BpfSession.collectors(s: BpfSession) -> Vec<bh_model.Collector> {
     s.collect.clone()
 }
 
-// The fds to poll: none. The ring is read with drain (the program submits without a wakeup).
+// The fd to poll for the ring: the ring map's own fd. The kernel wakes a poller when a record lands in an
+// empty ring, so the collector polls it with the perf rings and drains when it is readable. None without spans.
 pub fn BpfSession.fds(s: BpfSession) -> Vec<i32> {
-    Vec.new<i32>()
+    let out = Vec.new<i32>()
+    if s.events && s.ring_fd != 0u64 { out.push(s.ring_fd.to_i32()) }
+    out
 }
 
 // The per-event spans drained from the ring since the last call, oldest first. Call it while the target
@@ -398,6 +401,24 @@ pub fn BpfSession.drain(mut s: BpfSession) -> Vec<SyscallSpan> needs { bh_sys.Sy
         }
     }
     out
+}
+
+// Appends the records drained since the last call to out, unchanged: the framing spans.blood decodes, so the
+// collector can spool them during the run and decode after it. Returns the bytes appended.
+pub fn BpfSession.drain_raw(mut s: BpfSession, mut out: std.bytes.Bytes) -> u64 needs { bh_sys.Sys } {
+    let total: u64 = 0u64
+    if s.ring_cons == 0u64 { return total }
+    let more = true
+    while more {
+        let n = bh_sys.Sys.bpf_ring_drain(s.ring_cons, s.ring_prod, RING_BYTES, mut s.scratch)
+        if n <= 0i64 {
+            more = false
+        } else {
+            out.push_bytes(s.scratch.view_range(0u64, n.to_u64()))
+            total = total + n.to_u64()
+        }
+    }
+    total
 }
 
 // Spans the ring could not take (a reserve that failed), summed over the CPUs.
@@ -575,6 +596,24 @@ pub fn BpfSession.finish(s: BpfSession, mut agg: bh_model.Aggregates) -> Vec<Pro
     } else {
         Vec.new<ProbeRow>()
     }
+}
+
+// The ids of the user stacks the kernel recorded (bh_stacks), read after the target has exited. Empty when the
+// session has no stack map (no off-CPU capture and no syscall stacks).
+pub fn BpfSession.stack_ids(s: BpfSession) -> Vec<i64> needs { bh_sys.Sys, Libc } fails { BpfError } {
+    let out = Vec.new<i64>()
+    let fd = Maps.fd_or_zero(s.maps.clone(), "bh_stacks")
+    if fd == 0u64 { return out }
+    let keys = map_keys(fd, 4u64)?
+    for k in keys {
+        out.push(std.bytes.load_u32_le(k.view_of(), 0u64).to_u64().to_i64())
+    }
+    out
+}
+
+// The user stack of a recorded stack id, leaf first (see stack_ids).
+pub fn BpfSession.user_stack(s: BpfSession, id: i64) -> Vec<u64> needs { bh_sys.Sys, Libc } fails { BpfError } {
+    stack_ips(s.maps.clone(), id)?
 }
 
 // Unmaps the ring and closes every attachment fd the session holds (map and program fds stay open).

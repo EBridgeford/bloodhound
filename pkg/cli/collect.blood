@@ -1,17 +1,16 @@
 namespace bloodhound
 
-// The collector's place in a run: one pool thread that owns every perf session and spools what they produce
-// into the capture directory (bh_capture). Nothing is decoded here; replay decodes the spool after the target
-// exits. The main thread starts the child held, runs gather on a pool worker, releases the child once the
-// worker publishes its state, and blocks in wait_child. Sessions are opened inside the worker (a linear session
-// cannot cross the fork), so the only shared state is two atomics: `state` (0 pending, 1 sessions open,
-// 2 open failed) and `stop`.
-//
-// The eBPF tier adds a session of the same shape (fds, take, read counters, collectors, close): open it in
-// gather and it joins the same poll list. Until then the seam reports ebpf as not integrated.
+// The collector's place in a run: one pool thread that owns every perf session and every eBPF session, and spools
+// what they produce into the capture directory (bh_capture). Nothing is decoded here; replay decodes the perf spool
+// after the target exits, and seal decodes the eBPF spool. The main thread starts the child held, runs gather on a
+// pool worker, releases the child once the worker publishes its state, and blocks in wait_child. Sessions are opened
+// inside the worker (a linear session cannot cross the fork), so the only shared state is two atomics: `state`
+// (0 pending, 1 sessions open, 2 open failed) and `stop`. The eBPF sessions open before the release (so the target's
+// first syscall is counted) and their totals, off-CPU stacks, probes and stack map are read after the target exits.
 
-// What the collector hands back: the capture (spooled), the counters read after the final take, the
-// collectors and whether the perf tier opened at all (error says why when not). agg is filled by replay.
+// What the collector hands back: the capture (spooled), the counters read after the final take, the collectors and
+// whether the perf tier opened at all (error says why when not). agg is filled by replay. bpf is the eBPF spool and
+// probes the uprobe rows; both are empty when the eBPF tier did not run.
 pub struct Gathered {
     ok: bool
     error: str
@@ -19,19 +18,100 @@ pub struct Gathered {
     counters: Vec<bh_model.Counter>
     collectors: Vec<bh_model.Collector>
     capture: bh_capture.Capture
+    bpf: bh_capture.BpfCapture
+    probes: Vec<bh_bpf.ProbeRow>
 }
 
-// The eBPF tier's place in the collector list, until bh_bpf is integrated.
-pub fn ebpf_seam() -> bh_model.Collector {
-    bh_model.Collector { name: "ebpf", active: false, detail: "not integrated" }
+// The eBPF sessions opened on the held child, with their collectors (active, or why not) and whether off-CPU is on.
+pub struct EbpfOpen {
+    sessions: Vec<bh_bpf.BpfSession>
+    collectors: Vec<bh_model.Collector>
+    offcpu: bool
 }
 
-// Runs on a pool worker: opens the perf session on the held pid, publishes state, collects into the capture
-// until stop, and decodes the spool on a second worker as it is written. Closes the sessions. sig_fd is the
-// signal forwarder's descriptor (bh_sys.SignalForwarder): the collector polls it with the sessions, and a
-// readable one forwards the signals sent to bloodhound to pid. Never fails: an open failure comes back as
-// ok = false (and still forwards signals until stop).
-pub fn gather(pid: i32, options: bh_perf.Options, state: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>, poll_ms: i32, sig_fd: i32, move dir: str, counter_ms: u64) -> Gathered needs { bh_sys.Sys, std.sys.Fs, std.tasks.Tasks } {
+// The eBPF tier's totals after the target exited: the aggregates with its part added, its probes, its spool
+// description and any collector that failed to read.
+pub struct EbpfDone {
+    agg: bh_model.Aggregates
+    probes: Vec<bh_bpf.ProbeRow>
+    bpf: bh_capture.BpfCapture
+    collectors: Vec<bh_model.Collector>
+}
+
+// Opens the eBPF session on the held child, unless it is off (--no-ebpf). A refusal (EPERM without CAP_BPF and
+// CAP_PERFMON, and the like) is the collector's detail: the run goes on without the tier.
+priv fn open_ebpf(pid: i32, on: bool, opts: bh_bpf.BpfOptions) -> EbpfOpen needs { bh_sys.Sys, bh_bpf.Libc, std.sys.Fs } {
+    let sessions = Vec.new<bh_bpf.BpfSession>()
+    let collectors = Vec.new<bh_model.Collector>()
+    let offcpu = on && opts.off_cpu
+    if !on {
+        collectors.push(bh_model.Collector { name: "ebpf", active: false, detail: "disabled by --no-ebpf" })
+        return EbpfOpen { sessions, collectors, offcpu }
+    }
+    match try bh_bpf.BpfSession.open(pid, opts) {
+        .Ok(s) => {
+            for c in move bh_bpf.BpfSession.collectors(s.clone()) { collectors.push(c) }
+            sessions.push(s)
+        },
+        .Err(e) => {
+            let why = if e.is_permission() { "bpf: EPERM (needs CAP_BPF and CAP_PERFMON)" } else { bh_bpf.BpfError.message(e) }
+            collectors.push(bh_model.Collector { name: "ebpf", active: false, detail: why })
+        },
+    }
+    EbpfOpen { sessions, collectors, offcpu }
+}
+
+// After the target exited (its maps are still there): the eBPF totals and off-CPU samples go into the aggregates
+// (replacing the perf tier's off-CPU approximation when eBPF measured it), the probes are read, the user stacks that
+// the spans point at are interned, the drops are counted, and each session is closed.
+priv fn finish_ebpf(move agg0: bh_model.Aggregates, move sessions: Vec<bh_bpf.BpfSession>, move bcap0: bh_capture.BpfCapture) -> EbpfDone needs { bh_sys.Sys, bh_bpf.Libc } {
+    let agg = agg0
+    let bcap = bcap0
+    let probes = Vec.new<bh_bpf.ProbeRow>()
+    let collectors = Vec.new<bh_model.Collector>()
+    for s in move sessions {
+        if bcap.offcpu { bh_capture.supersede_offcpu(mut agg) }
+        match try bh_bpf.BpfSession.finish(s.clone(), mut agg) {
+            .Ok(rows) => { probes = rows },
+            .Err(e) => { collectors.push(bh_model.Collector { name: "ebpf.finish", active: false, detail: bh_bpf.BpfError.message(e) }) },
+        }
+        bcap.drops = bh_bpf.BpfSession.drops(s.clone()) ?? 0u64
+        let ids = match try bh_bpf.BpfSession.stack_ids(s.clone()) {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<i64>(),
+        }
+        for id in ids {
+            match try bh_bpf.BpfSession.user_stack(s.clone(), id) {
+                .Ok(ips) => {
+                    let sid = bh_model.Aggregates.intern_stack(mut agg, ips.view_of())
+                    bcap.stacks.insert(id, sid)
+                },
+                .Err(_) => {},
+            }
+        }
+        bh_bpf.BpfSession.close(move s)
+    }
+    for p in probes.clone() {
+        bcap.probes.push(bh_model.ProbeStat { function: p.function, module: p.binary, calls: p.calls, total_ns: p.total_ns, max_ns: p.max_ns, hist: p.hist })
+    }
+    EbpfDone { agg, probes, bpf: bcap, collectors }
+}
+
+// The eBPF tier's collectors, probes and spool for a run that opened without the perf tier (or with it): nothing
+// is read; the spool is empty and the sessions are closed.
+priv fn close_ebpf(move sessions: Vec<bh_bpf.BpfSession>) needs { bh_sys.Sys } {
+    for s in move sessions { bh_bpf.BpfSession.close(move s) }
+}
+
+// Runs on a pool worker: opens the eBPF session and the perf session on the held pid, publishes state, collects into
+// the captures until stop, and decodes the perf spool on a second worker as it is written. Closes the perf sessions
+// (the eBPF sessions are read and closed in finish_ebpf). sig_fd is the signal forwarder's descriptor
+// (bh_sys.SignalForwarder): the collector polls it with the sessions, and a readable one forwards the signals sent
+// to bloodhound to pid. Never fails: an open failure comes back as ok = false (and still forwards signals until stop).
+pub fn gather(pid: i32, options: bh_perf.Options, state: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>, poll_ms: i32, sig_fd: i32, move dir: str, counter_ms: u64, ebpf_on: bool, bopts: bh_bpf.BpfOptions) -> Gathered needs { bh_sys.Sys, std.sys.Fs, std.tasks.Tasks, bh_bpf.Libc } {
+    let eb = open_ebpf(pid, ebpf_on, bopts.clone())
+    let spans_on = bopts.events && !bopts.aggregate_only && eb.sessions.len() > 0u64
+    let ebpf_active = eb.sessions.len() > 0u64
     match try bh_perf.Session.open(pid, options) {
         .Ok(s) => {
             state.store(1u64, std.sync.Ordering.Release)
@@ -40,33 +120,39 @@ pub fn gather(pid: i32, options: bh_perf.Options, state: std.sync.Atomic<u64>, s
             let finished = std.sync.Atomic.new(false)
             let sources = Vec.new_linear<bh_perf.Session>()
             sources.push_linear(move s)
+            let bcap = bh_capture.BpfCapture.new(dir.clone(), ebpf_active, spans_on, eb.offcpu)
             let (done, rep) = scope {
                 let rt = fork { bh_capture.replay_live(dir.clone(), flushed, finished) }
-                let done = bh_capture.collect(move sources, bh_capture.Capture.new(dir.clone(), pid), stop, flushed, poll_ms, counter_ms, sig_fd, pid)
+                let done = bh_capture.collect(move sources, move eb.sessions, bcap, bh_capture.Capture.new(dir.clone(), pid), stop, flushed, poll_ms, counter_ms, sig_fd, pid)
                 finished.store(true, std.sync.Ordering.Release)
                 let rep = std.tasks.Task.join_ok(move rt)
                 (done, rep)
             }
             let collectors = done.collectors
-            collectors.push(ebpf_seam())
+            for c in move eb.collectors { collectors.push(c) }
+            let fin = finish_ebpf(rep.agg, done.bpf, done.bcap)
+            for c in move fin.collectors { collectors.push(c) }
             Gathered {
-                ok: true, error: "", agg: rep.agg, counters: done.counters,
-                collectors, capture: done.cap,
+                ok: true, error: "", agg: fin.agg, counters: done.counters,
+                collectors, capture: done.cap, bpf: fin.bpf, probes: fin.probes,
             }
         },
         .Err(e) => {
             state.store(2u64, std.sync.Ordering.Release)
+            close_ebpf(move eb.sessions)
             let idle = true
             while idle && !stop.load(std.sync.Ordering.Acquire) {
                 idle = forward_wait(sig_fd, pid, poll_ms)
             }
             Gathered {
                 ok: false, error: "${e}", agg: bh_model.Aggregates.new(), counters: Vec.new<bh_model.Counter>(),
-                collectors: [ebpf_seam()], capture: bh_capture.Capture.new(move dir, pid),
+                collectors: eb.collectors, capture: bh_capture.Capture.new(move dir, pid),
+                bpf: bh_capture.BpfCapture.new("", false, false, false), probes: Vec.new<bh_bpf.ProbeRow>(),
             }
         },
     }
 }
+
 // Waits up to poll_ms for the signal forwarder's descriptor alone (no sessions), forwarding what arrived. Returns
 // false only if the poll itself failed, so the caller does not spin on a broken descriptor.
 priv fn forward_wait(sig_fd: i32, pid: i32, poll_ms: i32) -> bool needs { bh_sys.Sys } {

@@ -111,15 +111,16 @@ priv fn probe_perf() -> (bool, str) needs { bh_sys.Sys, std.sys.Env } {
     r
 }
 
-pub fn doctor_cmd() -> u8 needs { std.sys.Env, bh_sys.Sys, std.sys.Fs, std.sys.Stdio } {
+pub fn doctor_cmd() -> u8 needs { std.sys.Env, bh_sys.Sys, bh_bpf.Libc, std.sys.Fs, std.sys.Stdio } {
     let (ok, detail) = probe_perf()
+    let ebpf = bh_bpf.probe_privileges()
     let d = Doctor {
         kernel: trimmed("/proc/sys/kernel/osrelease"),
         perf_event_paranoid: trimmed("/proc/sys/kernel/perf_event_paranoid"),
         perf_sampling_on_child: ok,
         perf_detail: detail,
-        ebpf_active: false,
-        ebpf_detail: "not integrated",
+        ebpf_active: ebpf.active,
+        ebpf_detail: ebpf.detail,
     }
     emit(std.json.encode(d))
     0u8

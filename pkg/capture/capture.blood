@@ -225,7 +225,7 @@ pub fn replay_live(dir: str, flushed: std.sync.Atomic<u64>, finished: std.sync.A
 
 // Polls the fds of every session and the signal forwarder's descriptor (the last entry) in one call. When that
 // descriptor is readable, the signals that arrived are forwarded to pid.
-priv fn poll_all(sessions: Vec<bh_perf.Session>, poll_ms: i32, sig_fd: i32, pid: i32) needs { bh_sys.Sys } {
+priv fn poll_all(sessions: Vec<bh_perf.Session>, extra: [i32], poll_ms: i32, sig_fd: i32, pid: i32) needs { bh_sys.Sys } {
     let fds = std.bytes.Bytes.with_capacity(4u64 * (bh_perf.POLL_MAX_FDS + 1u64))
     let n: u64 = 0u64
     for s in sessions {
@@ -235,6 +235,12 @@ priv fn poll_all(sessions: Vec<bh_perf.Session>, poll_ms: i32, sig_fd: i32, pid:
                 n = n + 1u64
             }
         }
+    }
+    let k: u64 = 0u64
+    while k < extra.len() && n + 1u64 < bh_perf.POLL_MAX_FDS {
+        fds.push_u32_le(extra[k].to_u32())
+        n = n + 1u64
+        k = k + 1u64
     }
     let sig_at = n
     fds.push_u32_le(sig_fd.to_u32())
@@ -263,33 +269,46 @@ priv fn spool(mut c: Capture, flushed: std.sync.Atomic<u64>) needs { std.sys.Fs 
 // What the collector hands back: the capture (spooled, counters in memory), the final counters and the
 // collectors, and the fault ids replay needs.
 pub struct Collected {
+    bpf: Vec<bh_bpf.BpfSession>
+    bcap: BpfCapture
     cap: Capture
     counters: Vec<bh_model.Counter>
     collectors: Vec<bh_model.Collector>
     fault_ids: Vec<u64>
 }
 
-// The collector loop, run on a pool worker. It polls and takes the rings until stop, ticking the counters
-// every counter_ms, then takes once more so nothing the target produced is lost, flushes the spool, writes the
-// counter log and reads each session's final counters before closing it. Never fails: a write error is
-// counted in the capture's meta.
-pub fn collect(move sessions: Vec<bh_perf.Session>, move cap: Capture, stop: std.sync.Atomic<bool>, flushed: std.sync.Atomic<u64>, poll_ms: i32, counter_ms: u64, sig_fd: i32, pid: i32) -> Collected needs { bh_sys.Sys, std.sys.Fs } {
+// The collector loop, run on a pool worker. It polls the perf rings and the eBPF ring maps (their fds) until stop,
+// takes them into the spools, ticking the counters every counter_ms, then takes once more so nothing the target
+// produced is lost, flushes the spools, writes the counter log and reads each perf session's final counters before
+// closing it. The eBPF sessions come back open: the caller reads their totals and closes them after the run.
+// Never fails: a write error is counted in the capture's meta.
+pub fn collect(move sessions: Vec<bh_perf.Session>, move bpf: Vec<bh_bpf.BpfSession>, move bcap: BpfCapture, move cap: Capture, stop: std.sync.Atomic<bool>, flushed: std.sync.Atomic<u64>, poll_ms: i32, counter_ms: u64, sig_fd: i32, pid: i32) -> Collected needs { bh_sys.Sys, std.sys.Fs } {
     let ss = sessions
     let c = cap
+    let bs = bpf
+    let bc = bcap
+    let bfds = Vec.new<i32>()
+    for b in bs.clone() {
+        for fd in bh_bpf.BpfSession.fds(b) { bfds.push(fd) }
+    }
     let period = counter_ms * 1000000u64
     let next = bh_sys.mono_ns() + period
     while !stop.load(std.sync.Ordering.Acquire) {
-        poll_all(ss, poll_ms, sig_fd, pid)
+        poll_all(ss, bfds.view_of(), poll_ms, sig_fd, pid)
         take_all(mut ss, mut c, flushed)
+        BpfCapture.take(mut bc, mut bs)
         let now = bh_sys.mono_ns()
         if now >= next {
             tick(mut c, now, ss)
             spool(mut c, flushed)
+            BpfCapture.spool(mut bc)
             next = now + period
         }
     }
     take_all(mut ss, mut c, flushed)
+    BpfCapture.take(mut bc, mut bs)
     spool(mut c, flushed)
+    BpfCapture.spool(mut bc)
     tick(mut c, bh_sys.mono_ns(), ss)
     spool(mut c, flushed)
     Capture.finish_counters(c)
@@ -303,5 +322,5 @@ pub fn collect(move sessions: Vec<bh_perf.Session>, move cap: Capture, stop: std
     }
     Vec.drain_with(move ss) { move x => bh_perf.Session.close(move x) }
     c.fault_ids = fault_ids.clone()
-    Collected { cap: c, counters, collectors, fault_ids }
+    Collected { cap: c, counters, collectors, fault_ids, bpf: bs, bcap: bc }
 }

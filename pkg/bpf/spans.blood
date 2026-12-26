@@ -45,3 +45,10 @@ priv fn decode_into(d: [u8], n: u64, mut out: Vec<SyscallSpan>) {
         pos = pos + (4u64 + len + 7u64) / 8u64 * 8u64
     }
 }
+
+// The spans of raw ring records (as BpfSession.drain_raw appended them), decoded: the seal's side of the spool.
+pub fn decode_records(d: [u8], n: u64) -> Vec<SyscallSpan> {
+    let out = Vec.new<SyscallSpan>()
+    decode_into(d, n, mut out)
+    out
+}
