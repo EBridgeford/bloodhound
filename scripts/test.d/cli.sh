@@ -125,6 +125,53 @@ ok "exit status passes through (3)"
 "$BH" --help | grep -q 'bloodhound run' || fail "--help"
 ok "report, doctor and --help"
 
+# --- signals: a signal sent to bloodhound by a process reaches the target; bloodhound waits, writes the DB and
+# the summary, and exits with the target's status (128 + signal). The helper runs in the background; bloodhound
+# runs in the foreground, because a background job in a non-interactive shell starts with SIGINT ignored.
+for SIG in INT TERM; do
+    want=130; [ "$SIG" = TERM ] && want=143
+    label="sig-$SIG-probe"
+    ( sleep 0.5; pkill -"$SIG" -f "label $label" ) &
+    set +e
+    s0=$(date +%s%N)
+    "$BH" run --quiet --label "$label" --db "$T/$label.db" --json "$T/$label.json" -- sleep 5
+    rc=$?
+    set -e
+    s1=$(date +%s%N)
+    wait
+    [ "$rc" -eq "$want" ] || fail "SIG$SIG: bloodhound exit $rc, expected $want"
+    ms=$(( (s1 - s0) / 1000000 ))
+    [ "$ms" -lt 2500 ] || fail "SIG$SIG: bloodhound took $ms ms after the signal (expected about 1 s)"
+    jq -e '.run.signalled == true and .run.exit_code == '"$want" "$T/$label.json" >/dev/null \
+        || fail "SIG$SIG: summary does not show signalled and exit $want"
+    off=$(jq -r '.headline.off_cpu_ms' "$T/$label.json")
+    awk -v p="$off" 'BEGIN { exit !(p >= 300) }' || fail "SIG$SIG: off_cpu_ms $off < 300"
+    [ "$(sqlite3 "$T/$label.db" 'PRAGMA integrity_check')" = "ok" ] || fail "SIG$SIG: integrity_check failed"
+    ok "SIG$SIG to bloodhound: exit $rc after $ms ms, summary signalled, off_cpu $off ms"
+done
+
+# --- exec: the program is resolved once, and the child issues exactly one execve for it --------------------
+if command -v strace >/dev/null 2>&1; then
+    strace -f -e trace=execve -o "$T/execve.txt" "$BH" run --quiet --label execve --db "$T/execve.db" \
+        --json "$T/execve.json" -- true
+    n=$(grep -c 'execve("[^"]*/true"' "$T/execve.txt" || true)
+    [ "$n" -eq 1 ] || fail "execve: $n execve calls for true, expected 1 (see $T/execve.txt)"
+    bad=$(grep -c 'execve("[^"]*/true".*= -1' "$T/execve.txt" || true)
+    [ "$bad" -eq 0 ] || fail "execve: $bad failed execve calls for true"
+    exe=$(sqlite3 "$T/execve.db" 'SELECT exe FROM run')
+    case "$exe" in /*/true) ok "execve: one execve for true; run.exe is $exe" ;; *) fail "run.exe is '$exe'" ;; esac
+else
+    echo "cli: strace not found; skipping the execve count"
+fi
+
+# A program that is not on PATH: exit 127, no child.
+set +e
+"$BH" run --quiet --db "$T/missing.db" --json /dev/null -- no-such-program-bh-xyz
+rc=$?
+set -e
+[ "$rc" -eq 127 ] || fail "missing program: exit $rc, expected 127"
+ok "missing program: exit 127"
+
 # --- overhead: bare target against the same target observed (median of 5) ----------------------------------
 scripts/overhead-bench -n 5 -- out/fixtures/rfx hot > "$T/overhead-plain.json"
 scripts/overhead-bench -n 5 --under out/bin/bh-quiet -- out/fixtures/rfx hot > "$T/overhead.json"

@@ -2,12 +2,15 @@
 // raw syscalls (perf_event_open, bpf), mmap'd ring buffers read with the kernel's memory ordering,
 // a child held before execve so events can be attached first, and wait4 with rusage.
 // Conventions: every pointer crosses as uint64_t (0 = NULL); buffers cross as (ptr, len); results
-// are >= 0 on success and -errno on failure. Nothing here allocates or keeps state.
+// are >= 0 on success and -errno on failure. Nothing here allocates. The one piece of state is the signal forwarder's target pid (bh_forward_signals),
+// the only static in this file.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/perf_event.h>
 #include <poll.h>
+#include <stdlib.h>
+#include <sys/stat.h>
 #include <signal.h>
 #include <stdint.h>
 #include <string.h>
@@ -151,7 +154,7 @@ int64_t bh_spawn_held(const uint8_t *argv_flat, size_t len, uint8_t *gate_out) {
         char c;
         close(pipefd[1]);
         while (read(pipefd[0], &c, 1) < 0 && errno == EINTR) {}
-        execvp(argv[0], argv);
+        execv(argv[0], argv); // argv[0] is a resolved path (bh_sys.resolve_exe): exactly one execve
         _exit(127);
     }
     close(pipefd[0]);
@@ -218,6 +221,71 @@ int64_t bh_clock_ns(int32_t clockid) {
     struct timespec ts;
     if (clock_gettime(clockid, &ts) < 0) return neg_errno();
     return (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec;
+}
+
+// Signal forwarding. bh_fwd_pid is the target of the forwarder: 0 (none) or the held child's pid. It is
+// written on the main thread and read by the handler; sig_atomic_t makes each access atomic with respect
+// to signal delivery.
+static volatile sig_atomic_t bh_fwd_pid = 0;
+
+static void bh_forward_handler(int sig, siginfo_t *info, void *ctx) {
+    (void)ctx;
+    int saved = errno;
+    pid_t target = (pid_t)bh_fwd_pid;
+    // Rule: forward only a signal sent by a process (si_pid != 0). A signal from the kernel or the tty (si_pid
+    // 0, e.g. ^C) already reached the target, which shares the foreground process group; forwarding it too
+    // would deliver it twice.
+    if (target > 0 && info->si_pid != 0) kill(target, sig);
+    errno = saved;
+}
+
+// Forwards SIGINT, SIGQUIT, SIGTERM and SIGHUP (sent by a process) to pid. Call with 0 after the child is
+// reaped, so a late signal cannot reach a recycled pid. A signal already ignored when this runs stays ignored
+// (a parent that ignores SIGINT, e.g. a background job, keeps its intent), and the handlers use SA_RESTART.
+// Caught signals reset to default on exec, so the target keeps the normal dispositions. Returns 0 or -errno.
+int64_t bh_forward_signals(int32_t pid) {
+    static const int sigs[] = {SIGINT, SIGQUIT, SIGTERM, SIGHUP};
+    if (pid < 0) return -EINVAL;
+    bh_fwd_pid = pid;
+    if (pid == 0) return 0;
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = bh_forward_handler;
+    sa.sa_flags = SA_SIGINFO | SA_RESTART;
+    sigemptyset(&sa.sa_mask);
+    for (size_t i = 0; i < sizeof sigs / sizeof sigs[0]; i++) {
+        struct sigaction cur;
+        if (sigaction(sigs[i], NULL, &cur) < 0) return neg_errno();
+        if (cur.sa_handler == SIG_IGN) continue;
+        if (sigaction(sigs[i], &sa, NULL) < 0) return neg_errno();
+    }
+    return 0;
+}
+
+// getenv(name) copied into out: the value's length, -ENOENT when unset, -E2BIG when it does not fit.
+int64_t bh_env_get(const uint8_t *name, size_t name_len, uint8_t *out, size_t cap) {
+    char key[256];
+    if (name_len == 0 || name_len >= sizeof key) return -EINVAL;
+    memcpy(key, name, name_len);
+    key[name_len] = 0;
+    const char *v = getenv(key);
+    if (!v) return -ENOENT;
+    size_t n = strlen(v);
+    if (n > cap) return -E2BIG;
+    memcpy(out, v, n);
+    return (int64_t)n;
+}
+
+// 1 when path (len bytes, no NUL) names a regular file this process may execute (access X_OK, the check
+// execvp makes), else 0. This is the only file metadata resolve_exe needs.
+int64_t bh_is_exec_file(const uint8_t *path, size_t len) {
+    char buf[4096];
+    struct stat st;
+    if (len == 0 || len >= sizeof buf) return 0;
+    memcpy(buf, path, len);
+    buf[len] = 0;
+    if (stat(buf, &st) < 0 || !S_ISREG(st.st_mode)) return 0;
+    return access(buf, X_OK) == 0 ? 1 : 0;
 }
 
 int64_t bh_getpid(void) { return (int64_t)getpid(); }

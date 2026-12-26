@@ -78,9 +78,15 @@ priv fn thread_rows(agg: bh_model.Aggregates) -> Vec<bh_model.ThreadStat> {
     out
 }
 
+// The program's path as it was run: the resolved name, made absolute against PWD when it was relative.
+priv fn absolute(p: str) -> str needs { std.sys.Env } {
+    if p.starts_with("/") { return p.clone() }
+    let cwd = std.sys.Env.var("PWD") ?? ""
+    if cwd.is_empty() { p.clone() } else { "${cwd}/${p}" }
+}
+
 // Everything the target did, as the report. bh_analyze.derive fills the derived parts afterwards.
-priv fn build_report(move label: str, move id: str, move argv: Vec<str>, wall_ns: u64, ce: bh_sys.ChildExit, hz: u64, move kernel: str, move g: Gathered, move sym: bh_symbolize.Symbolized) -> bh_model.Report needs { std.sys.Env } {
-    let exe: str = if sym.mappings.len() > 0u64 { sym.mappings[0u64].path.clone() } else { argv[0u64].clone() }
+priv fn build_report(move label: str, move id: str, move argv: Vec<str>, move exe: str, wall_ns: u64, ce: bh_sys.ChildExit, hz: u64, move kernel: str, move g: Gathered, move sym: bh_symbolize.Symbolized) -> bh_model.Report needs { std.sys.Env } {
     let cwd: str = std.sys.Env.var("PWD") ?? ""
     let syscalls = syscall_rows(g.agg)
     let threads = thread_rows(g.agg)
@@ -131,7 +137,18 @@ priv fn load_baseline(a: RunArgs) -> Option<bh_analyze.Summary> needs { std.sys.
 // Runs the target under observation and writes the results. Returns the target's exit status.
 pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let t0 = bh_sys.mono_ns()
-    let child = match try bh_sys.spawn_held(a.cmd.clone()) {
+    // Resolve the program once (PATH search here, not in the child), so the child issues one execve.
+    let exe = match try bh_sys.resolve_exe(a.cmd[0u64].clone()) {
+        .Ok(p) => absolute(p),
+        .Err(_) => {
+            note(a.quiet, "cannot start ${a.cmd[0u64]}: not found")
+            return 127u8
+        },
+    }
+    let argv = Vec.new<str>()
+    argv.push(exe.clone())
+    for i in 1u64..a.cmd.len() { argv.push(a.cmd[i].clone()) }
+    let child = match try bh_sys.spawn_held(argv) {
         .Ok(c) => c,
         .Err(e) => {
             note(a.quiet, "cannot start ${a.cmd[0u64]}: ${e}")
@@ -139,6 +156,9 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
         },
     }
     let pid = child.pid
+    // Ctrl-C reaches the target through the process group already; a signal sent to bloodhound by a process
+    // (kill -TERM, a script) is forwarded to the target. Disarmed as soon as the target is reaped.
+    let _ = bh_sys.forward_signals(pid) ?? ()
     let opts = bh_perf.Options { hz: a.hz, off_cpu: a.offcpu, fault_stacks: a.faults, ..bh_perf.Options.default() }
     let state = std.sync.Atomic.new(0u64)
     let stop = std.sync.Atomic.new(false)
@@ -151,6 +171,7 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
         let _ = bh_sys.HeldChild.release(move child) ?? 0i32
         let t_rel = bh_sys.mono_ns()
         let ce = bh_sys.wait_child(pid, false) ?? .None
+        let _ = bh_sys.forward_signals(0i32) ?? ()
         let t_exit = bh_sys.mono_ns()
         stop.store(true, std.sync.Ordering.Release)
         let g = std.tasks.Task.join_ok(move t)
@@ -175,7 +196,7 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
     let t_sym0 = bh_sys.mono_ns()
     let sym = bh_symbolize.symbolize(g.agg)
     let t_sym1 = bh_sys.mono_ns()
-    let report = build_report(move label, move id, a.cmd.clone(), wall_ns, ce, a.hz, move kernel, move g, move sym)
+    let report = build_report(move label, move id, a.cmd.clone(), exe, wall_ns, ce, a.hz, move kernel, move g, move sym)
     bh_analyze.derive(mut report)
     let baseline = load_baseline(a)
     let summary = bh_analyze.summarize(report, db, baseline)

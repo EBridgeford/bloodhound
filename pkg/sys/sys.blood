@@ -16,6 +16,9 @@ pub shareable extern service Sys {
     fn perf_ring_drain(base: u64, mut out: [u8]) -> i64 = "bh_perf_ring_drain"
     fn bpf_ring_drain(cons: u64, prod: u64, data_size: u64, mut out: [u8]) -> i64 = "bh_bpf_ring_drain"
     fn spawn_held(argv_flat: [u8], mut gate_out: [u8]) -> i64 = "bh_spawn_held"
+    fn forward_signals(pid: i32) -> i64 = "bh_forward_signals"
+    fn env_get(name: [u8], mut out: [u8]) -> i64 = "bh_env_get"
+    fn is_exec_file(path: [u8]) -> i64 = "bh_is_exec_file"
     fn release(gate: i32) -> i64 = "bh_release"
     fn wait(pid: i32, options: i32, mut out: [u8]) -> i64 = "bh_wait"
     fn kill(pid: i32, sig: i32) -> i64 = "bh_kill"
@@ -34,7 +37,7 @@ pub struct SysError {
 }
 
 @derive(Copy, Eq, Show)
-pub enum SysCall { PerfEventOpen, Bpf, Ioctl, Close, Read, Mmap, Munmap, Spawn, Release, Wait, Kill, Poll, Clock }
+pub enum SysCall { PerfEventOpen, Bpf, Ioctl, Close, Read, Mmap, Munmap, Spawn, Release, Wait, Kill, Poll, Clock, Signal }
 
 pub const EPERM: i64 = 1i64
 pub const ENOENT: i64 = 2i64
@@ -92,12 +95,20 @@ pub linear struct HeldChild {
     priv gate: i32
 }
 
-// Starts argv[0] (searched in PATH) with argv, held before execve. Attach observers to `pid`,
-// then `HeldChild.release` it.
+// Starts argv with argv[0] resolved by resolve_exe (so the child issues exactly one execve), held before
+// execve. Attach observers to `pid`, then `HeldChild.release` it. A program that is not found fails as
+// SysError ENOENT, without forking.
 pub fn spawn_held(argv: Vec<str>) -> HeldChild needs { Sys } fails { SysError } {
+    if argv.len() == 0u64 { fail SysError { call: .Spawn, errno: EINVAL } }
+    let exe = match try resolve_exe(argv[0u64].clone()) {
+        .Ok(p) => p,
+        .Err(_) => fail SysError { call: .Spawn, errno: ENOENT },
+    }
     let flat = std.bytes.Bytes.new()
-    for a in argv {
-        flat.push_str(a)
+    flat.push_str(exe)
+    flat.push_byte(0u8)
+    for i in 1u64..argv.len() {
+        flat.push_str(argv[i].clone())
         flat.push_byte(0u8)
     }
     let gate = std.bytes.Bytes.zeroed(4u64)
@@ -105,6 +116,46 @@ pub fn spawn_held(argv: Vec<str>) -> HeldChild needs { Sys } fails { SysError } 
     let rd = std.bytes.Reader.new(gate.view_of())
     let g: u32 = rd.u32_le() ?? 0u32
     HeldChild { pid: pid.to_i32(), gate: g.to_i32() }
+}
+
+// The file that exec would run for `name`, as execvp picks it: a name with a slash is used as given; otherwise
+// each PATH directory (an empty entry is the current directory) is tried for an executable regular file. PATH
+// comes through the shim (path_var), so callers need no Env capability. Not found: ExecNotFound.
+@derive(Show, Eq)
+pub struct ExecNotFound { name: str }
+
+// PATH, or the default execvp uses (/bin:/usr/bin) when it is unset or longer than 64 KiB.
+pub fn path_var() -> str needs { Sys } {
+    let key = std.bytes.Bytes.new()
+    key.push_str("PATH")
+    let out = std.bytes.Bytes.zeroed(65536u64)
+    let n = Sys.env_get(key.view_of(), mut out.slice_mut(0u64, 65536u64))
+    if n < 0i64 { return "/bin:/usr/bin" }
+    let v = out.view_of()
+    std.text.from_utf8_lossy(v[0u64..n.to_u64()])
+}
+
+priv fn bytes_of(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    b
+}
+
+pub fn resolve_exe(name: str) -> str needs { Sys } fails { ExecNotFound } {
+    if name.is_empty() { fail ExecNotFound { name: name.clone() } }
+    if name.contains("/") { return name.clone() }
+    for dir in path_var().split(":") {
+        let cand = if dir.is_empty() { name.clone() } else { "${dir}/${name}" }
+        let b = bytes_of(cand.clone())
+        if Sys.is_exec_file(b.view_of()) == 1i64 { return cand }
+    }
+    fail ExecNotFound { name: name.clone() }
+}
+
+// Forwards SIGINT, SIGQUIT, SIGTERM and SIGHUP that this process receives from another process to `pid`.
+// Call with 0 once the child is reaped (see bh_sys.c for the rule and the state it keeps).
+pub fn forward_signals(pid: i32) needs { Sys } fails { SysError } {
+    let _ = ok(.Signal, Sys.forward_signals(pid))?
 }
 
 // Lets the held child exec; returns its pid.
