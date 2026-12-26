@@ -29,7 +29,7 @@ cat > "$T/check.py" <<'PY'
 # ranges match the manifest, facts are sorted, the stack trie is consistent, and the samples under the top function
 # (through the trie) give the same self and total shares as the run's summary.
 # Usage: check.py RUN_DIR SUMMARY_JSON
-import json, sys
+import json, re, sys
 import pyarrow.ipc as ipc
 
 run, summary_path = sys.argv[1], sys.argv[2]
@@ -42,7 +42,7 @@ def check(cond, msg):
         bad.append(msg)
 
 # The column each table's manifest batch ranges are over.
-TS = {"samples": "ts_ns", "counters": "ts_ns", "spans": "start_ns", "threads": "first_ns"}
+TS = {"samples": "ts_ns", "events": "ts_ns", "counters": "ts_ns", "spans": "start_ns", "threads": "first_ns"}
 
 tables = {}
 for name, meta in manifest["tables"].items():
@@ -58,7 +58,7 @@ for name, meta in manifest["tables"].items():
             ts = rb.column(TS[name]).to_pylist()
             check(min(ts) == b["min_ts_ns"] and max(ts) == b["max_ts_ns"], f"{name} batch {i}: ts range does not match manifest")
 
-for name, col in [("samples", "event"), ("counters", "name"), ("spans", "kind"), ("spans", "name"), ("threads", "comm"), ("functions", "name"), ("frames", "module")]:
+for name, col in [("samples", "event"), ("events", "kind"), ("counters", "name"), ("spans", "kind"), ("spans", "name"), ("threads", "comm"), ("functions", "name"), ("frames", "module")]:
     t = tables.get(name)
     if t is None or t.num_rows == 0:
         continue
@@ -70,6 +70,35 @@ if tables.get("samples") is not None and tables["samples"].num_rows:
     s = tables["samples"]
     tid, ts = s["tid"].to_pylist(), s["ts_ns"].to_pylist()
     check(all((tid[i], ts[i]) <= (tid[i + 1], ts[i + 1]) for i in range(len(ts) - 1)), "samples are not sorted by (tid, ts)")
+
+# Events: sorted by (tid, ts), one of the known kinds, and the page faults carry a stack when the run kept them.
+if tables.get("events") is not None and tables["events"].num_rows:
+    e = tables["events"]
+    keys = list(zip(e["tid"].to_pylist(), e["ts_ns"].to_pylist()))
+    check(keys == sorted(keys), "events are not sorted by (tid, ts)")
+    kinds = set(e["kind"].to_pylist())
+    check(kinds <= {"switch_out", "fork", "exit", "exec", "page_fault"}, f"unknown event kinds {kinds}")
+    check(all(a == 0 for a in e["a1"].to_pylist()), "events a1 is not zero")
+    forks = e["kind"].to_pylist().count("fork")
+    check(forks <= tables["threads"].num_rows, f"fork events {forks} for {tables['threads'].num_rows} threads")
+
+# Sketches: one file per (kind, name) of the manifest's count, each with the header, and an exact total that matches the
+# spans of that name (the KLL sketch keeps no sum, so the header's total is checked here).
+import glob, os
+kll = sorted(glob.glob(f"{run}/sketches/*.kll"))
+check(len(kll) == manifest["sketches"]["files"], f"sketch files {len(kll)} vs manifest {manifest['sketches']['files']}")
+check(manifest["sketches"]["failed"] == 0, "sketch groups failed to write")
+spans = tables.get("spans")
+for path in kll:
+    raw = open(path, "rb").read()
+    check(raw[:8] == b"BHKLL001", f"{path}: no BHKLL001 header")
+    base = os.path.basename(path)[:-4]
+    kind, _, esc = base.partition(".")
+    name = re.sub(r"%([0-9A-F]{2})", lambda m: chr(int(m.group(1), 16)), esc)
+    total = int.from_bytes(raw[8:16], "little")
+    if spans is not None and spans.num_rows:
+        exact = sum(d for k, n, d in zip(spans["kind"].to_pylist(), spans["name"].to_pylist(), spans["dur_ns"].to_pylist()) if k == kind and n == name)
+        check(total == exact, f"{base}: sketch total {total} vs spans {exact}")
 
 if tables.get("spans") is not None and tables["spans"].num_rows:
     s = tables["spans"]

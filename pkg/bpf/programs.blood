@@ -8,6 +8,10 @@ pub const SPAN_BYTES: u64 = 80u64
 pub const INFLIGHT_BYTES: u64 = 72u64
 pub const RING_BYTES: u64 = 1048576u64
 pub const STACK_USER: i64 = 256i64
+// A stack the second stack map (bh_stacks2) recorded: its id carries this tag (the bucket index is below 4096).
+pub const STACK_TAG2: i64 = 1048576i64
+// get_stackid's refusal when another stack holds the bucket (BPF_F_REUSE_STACKID is not set).
+pub const STACK_EEXIST: i64 = -17i64
 pub const NR_LIMIT: i64 = 512i64
 pub const DROP_KEY_NONE: i64 = 0i64
 
@@ -17,6 +21,7 @@ pub struct Fds {
     inflight: u64
     stats: u64
     stacks: u64
+    stacks2: u64
     events: u64
     drops: u64
     offcpu_start: u64
@@ -36,6 +41,28 @@ priv fn bit_mask(bits: [u64; 11]) -> u64 {
         k = k + 1u64
     }
     m
+}
+
+// The user stack of the current task into s_stack (r7 is the context). get_stackid records a stack in one hash
+// bucket of the stack map (4096 buckets, no BPF_F_REUSE_STACKID): a different stack that hashed to the same bucket
+// is refused with -EEXIST, and the walk is lost. Every call of a syscall that walks the same stack then loses it
+// together, which is why the loss came in whole runs. So the walk is retried in the second map (bh_stacks2), and
+// its id carries STACK_TAG2. A walk that fails in both stays negative (the reader counts it as lost).
+priv fn emit_stackid(mut a: bh_bpfasm.Asm, f: Fds, s_stack: i64) {
+    let ok = a.label()
+    a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r7())
+    a.ld_map_fd(bh_bpfasm.r2(), f.stacks)
+    a.mov64_imm(bh_bpfasm.r3(), STACK_USER)
+    a.call_helper("get_stackid")
+    a.jmp_imm(.Jne, bh_bpfasm.r0(), STACK_EEXIST, ok)
+    a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r7())
+    a.ld_map_fd(bh_bpfasm.r2(), f.stacks2)
+    a.mov64_imm(bh_bpfasm.r3(), STACK_USER)
+    a.call_helper("get_stackid")
+    a.jmp_imm(.Jslt, bh_bpfasm.r0(), 0i64, ok)
+    a.add64_imm(bh_bpfasm.r0(), STACK_TAG2)
+    a.bind(ok)
+    a.stx(.DW, bh_bpfasm.r10(), s_stack, bh_bpfasm.r0())
 }
 
 // The assembled program's bytes, or the assembler's refusal as an object error.
@@ -186,11 +213,7 @@ pub fn sys_enter_prog(f: Fds, o: TaskOffsets, stacks: bool, events: bool) -> Vec
     a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r7(), 8i64)
     a.stx(.DW, bh_bpfasm.r10(), s_nr, bh_bpfasm.r1())
     if stacks {
-        a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r7())
-        a.ld_map_fd(bh_bpfasm.r2(), f.stacks)
-        a.mov64_imm(bh_bpfasm.r3(), STACK_USER)
-        a.call_helper("get_stackid")
-        a.stx(.DW, bh_bpfasm.r10(), s_stack, bh_bpfasm.r0())
+        emit_stackid(mut a, f.clone(), s_stack)
     } else {
         a.st_imm(.DW, bh_bpfasm.r10(), s_stack, 0i64)
     }
@@ -442,11 +465,7 @@ pub fn sched_switch_prog(f: Fds, o: TaskOffsets, stacks: bool) -> Vec<u8> fails 
     a.lookup(f.targets, s_key)
     a.jmp_imm(.Jeq, bh_bpfasm.r0(), 0i64, switch_in)
     if stacks {
-        a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r7())
-        a.ld_map_fd(bh_bpfasm.r2(), f.stacks)
-        a.mov64_imm(bh_bpfasm.r3(), STACK_USER)
-        a.call_helper("get_stackid")
-        a.stx(.DW, bh_bpfasm.r10(), s_stack, bh_bpfasm.r0())
+        emit_stackid(mut a, f.clone(), s_stack)
     } else {
         a.st_imm(.DW, bh_bpfasm.r10(), s_stack, 0i64)
     }

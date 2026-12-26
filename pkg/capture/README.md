@@ -21,7 +21,12 @@ The capture and seal side of a run (docs/design.md "Physical layout"). Two phase
 - `collect(sessions, capture, stop, flushed, poll_ms, counter_ms) -> Collected`: the collector loop.
 - `write_faults(dir, fault_ids)`: faults.txt, written before the live replayer starts.
 - `replay_live(dir, flushed, finished) -> Replayed`: the live decoder (`Replayed.agg`, `stats`).
-- `seal(capture, run_dir, agg, sym, phases) -> Sealed`: writes `<run_dir>/tables` and `manifest.json`.
+- `seal(capture, run_dir, agg, sym, phases) -> Sealed`: writes `<run_dir>/tables`, `sketches/` and `manifest.json`.
+- `write_events(run_dir, agg, trie_of) -> TableStat` (events.blood): the events table, sorted by (tid, ts).
+- `sketch_of(durs) -> Option<SketchOf>`, `encode_sketch`, `write_sketches(run_dir, kinds, names, durs) -> SketchTally`,
+  `read_sketch(bytes) -> Option<SketchRead>`, `sketch_stats(total, kll) -> Option<SketchStats>`, `sketch_file(kind, name)`
+  (sketches.blood).
+- `phase_origin(phases)`, `sketch_inputs(phases, calls)`: the manifest's origin and the sketches' inputs.
 - `write_file(path, bytes) -> bool`: create/truncate and write, no fsync.
 - `read_rss_kb(pid)`, `parse_u64(s)`, `batch_count(n)`, `ROWS_PER_BATCH`.
 
@@ -33,13 +38,13 @@ as the manifest's `meta` (docs/tables.md, "Run metadata"). `plain_meta()` is the
 
 ## Limits
 
-- Sketches (KLL per syscall and function) are not written: `sketches/` is created empty; no spans source until the
-  eBPF tier lands.
+- Sketches: one KLL per (kind, name) of the spans (phase, syscall, function); the sketch package keeps no sum, so the
+  exact total is in each file's header (`docs/tables.md` "sketches").
 - `--counter-ms` sets the counter period (`RunArgs.counter_ms`, default 100 ms).
-- The events table is not written (the next piece).
 - Replay is single-threaded: decoding one run's spool keeps pace with the collector at 999 Hz for the fixtures; it
   is not measured on a 16-CPU host under `threads 8` yet beyond the lost count (0 on rfx threads 8 20000).
-- Spans are phases and thread lifetimes only; events (context switches) are not tabled yet.
+- Events: switch-outs (with the preempt flag), forks, exits, execs and page faults (`events.blood`). Signals are not
+  recorded.
 
 ## eBPF and CFI (ebpf-run)
 

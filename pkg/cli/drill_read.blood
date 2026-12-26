@@ -1,0 +1,370 @@
+namespace bloodhound
+
+// Reading a sealed run for the drill-down commands (explain, hot-path, top's windows, hist): the stack trie with each
+// node's own and subtree sample counts, the frames and the function names. A window keeps the samples whose ts is in
+// it, and reads only the batches of the manifest whose ts range overlaps it (the Arrow footer has no statistics).
+
+pub const RUN_MAX_BYTES: u64 = 1073741824u64
+
+// A time window in ns, absolute on the run's clock: [from, to). active is false for the whole run.
+pub struct Window {
+    active: bool
+    from: u64
+    to: u64
+}
+
+pub fn whole_run() -> Window {
+    Window { active: false, from: 0u64, to: std.u64.MAX }
+}
+
+// A frame's place: its function (an index into the function names), module, file:line, inline level and address.
+pub struct FrameRow {
+    function_id: u64
+    module: str
+    file: str
+    line: u64
+    inline_depth: u64
+    addr: u64
+}
+
+// The stack trie of a run with its counts. Node 0 is the root (no frame). A node's self counts are the samples whose
+// stack is exactly that node (on-CPU samples; off-CPU blocked ns); its sub counts are the samples at or below it.
+// frames maps frame_id to its row. fn_names is indexed by function id. by_level maps "module|addr|depth" to the
+// function id of that inline level, so a frame's inlined_into is the entry at depth + 1.
+pub struct Tree {
+    parent: Vec<u64>
+    frame: Vec<u64>
+    depth: Vec<u64>
+    self_on: Vec<u64>
+    self_off: Vec<u64>
+    sub_on: Vec<u64>
+    sub_off: Vec<u64>
+    frames: Map<u64, FrameRow>
+    fn_names: Vec<str>
+    by_level: Map<str, u64>
+    total_on: u64
+    total_off: u64
+}
+
+// The values of a u64 column of a record batch.
+priv fn u64_col(b: arrow.RecordBatch, name: str) -> Vec<u64> fails { arrow.Error } {
+    let out = Vec.new<u64>()
+    match b.column_by_name(name.clone()) {
+        .Some(c) => match c {
+            .Primitive(p) => {
+                for i in 0u64..p.len() { out.push(p.u64_at(i)) }
+            },
+            _ => fail arrow.Error.UnsupportedType,
+        },
+        .None => fail arrow.Error.UnsupportedType,
+    }
+    out
+}
+
+// The strings of a dictionary column of a record batch.
+priv fn dict_col(b: arrow.RecordBatch, name: str) -> Vec<str> fails { arrow.Error } {
+    let out = Vec.new<str>()
+    match b.column_by_name(name.clone()) {
+        .Some(c) => match c {
+            .Dictionary(d) => {
+                match d.values() {
+                    .Binary(vals) => {
+                        for i in 0u64..d.len() {
+                            let k = d.key_index(i)
+                            out.push((vals.get_str(k)?) ?? "")
+                        }
+                    },
+                    _ => fail arrow.Error.UnsupportedType,
+                }
+            },
+            _ => fail arrow.Error.UnsupportedType,
+        },
+        .None => fail arrow.Error.UnsupportedType,
+    }
+    out
+}
+
+priv fn zeros_u64(n: u64) -> Vec<u64> {
+    let v = Vec.with_capacity<u64>(n)
+    for i in 0u64..n { v.push(0u64) }
+    v
+}
+
+// The per-batch ts ranges of a table, from manifest.json (lo[i], hi[i] for batch i).
+pub struct BatchRanges {
+    lo: Vec<u64>
+    hi: Vec<u64>
+    origin: u64
+}
+
+// The manifest's batch ranges of a table and the run's origin; None when the manifest does not read.
+pub fn manifest_ranges(dir: str, table: str) -> Option<BatchRanges> needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded("${dir}/manifest.json", 16777216u64)?
+        let v = std.json.Value.parse_bytes(bytes.view_of())?
+        let origin = v.get("origin_ns") ?? std.json.Value.from_u64(0u64)
+        let t = v.get("tables")?.get(table)?
+        let bs = t.get("batches")?
+        let lo = Vec.new<u64>()
+        let hi = Vec.new<u64>()
+        for i in 0u64..bs.len() {
+            let b = bs.at(i)?
+            lo.push(b.get("min_ts_ns")?.as_u64() ?? 0u64)
+            hi.push(b.get("max_ts_ns")?.as_u64() ?? 0u64)
+        }
+        Option.Some(BatchRanges { lo, hi, origin: origin.as_u64() ?? 0u64 })
+    } catch { _ => Option.None }
+}
+
+// The batch indexes of a table to read: every batch for the whole run, else the ones whose ts range overlaps the
+// window. Without manifest ranges every batch is read (the rows are filtered by ts anyway).
+priv fn batches_in(dir: str, table: str, n: u64, w: Window) -> Vec<u64> needs { std.sys.Fs } {
+    let out = Vec.new<u64>()
+    let ranges: Option<BatchRanges> = if w.active { manifest_ranges(dir.clone(), table.clone()) } else { Option.None }
+    match ranges {
+        .Some(r) => {
+            for i in 0u64..n {
+                if i < r.lo.len() && r.hi[i] >= w.from && r.lo[i] < w.to { out.push(i) }
+            }
+        },
+        .None => {
+            for i in 0u64..n { out.push(i) }
+        },
+    }
+    out
+}
+
+// The record batches of one table of a run, restricted by the window.
+pub fn table_batches(dir: str, table: str, w: Window) -> Vec<arrow.RecordBatch> needs { std.sys.Fs } fails { std.sys.IoError, arrow.Error } {
+    let bytes = std.sys.Fs.read_regular_bounded("${dir}/tables/${table}.arrow", RUN_MAX_BYTES)?
+    let rd = arrow.FileReader.new(bytes.view_of())?
+    let n = rd.num_batches()
+    let out = Vec.new<arrow.RecordBatch>()
+    for i in batches_in(dir.clone(), table, n, w) {
+        out.push(arrow.FileReader.read_batch(mut rd, bytes.view_of(), i)?)
+    }
+    out
+}
+
+// The --from-ms and --to-ms options as given (to_ms is u64::MAX when there is no upper bound).
+pub struct WindowArgs {
+    active: bool
+    from_ms: u64
+    to_ms: u64
+}
+
+// The window on the run's clock: milliseconds from the run's origin (manifest origin_ns, the start of the target).
+pub fn resolve_window(a: WindowArgs, origin: u64) -> Window {
+    if !a.active { return whole_run() }
+    let to = if a.to_ms == std.u64.MAX { std.u64.MAX } else { origin + a.to_ms * 1000000u64 }
+    Window { active: true, from: origin + a.from_ms * 1000000u64, to }
+}
+
+// The run's origin: manifest origin_ns (0 when the manifest does not read).
+pub fn run_origin(dir: str) -> u64 needs { std.sys.Fs } {
+    try {
+        let bytes = std.sys.Fs.read_regular_bounded("${dir}/manifest.json", 16777216u64)?
+        let v = std.json.Value.parse_bytes(bytes.view_of())?
+        v.get("origin_ns")?.as_u64() ?? 0u64
+    } catch { _ => 0u64 }
+}
+
+// The tree, its frames and functions and the counts of the samples in w. Fails when a table does not read.
+pub fn load_tree(dir: str, w: Window) -> Option<Tree> needs { std.sys.Fs } {
+    try { Option.Some(load_tree_or_fail(dir, w)?) } catch { _ => Option.None }
+}
+
+priv fn load_tree_or_fail(dir: str, w: Window) -> Tree needs { std.sys.Fs } fails { std.sys.IoError, arrow.Error } {
+    let fn_names = Vec.new<str>()
+    for b in table_batches(dir.clone(), "functions", whole_run())? {
+        for s in move dict_col(b, "name")? { fn_names.push(s) }
+    }
+    let frames = Map.new<u64, FrameRow>()
+    let by_level = Map.new<str, u64>()
+    for b in table_batches(dir.clone(), "frames", whole_run())? {
+        let fid = u64_col(b.clone(), "frame_id")?
+        let fnid = u64_col(b.clone(), "function_id")?
+        let module = dict_col(b.clone(), "module")?
+        let file = dict_col(b.clone(), "file")?
+        let line = u64_col(b.clone(), "line")?
+        let level = u64_col(b.clone(), "inline_depth")?
+        let addr = u64_col(b.clone(), "addr")?
+        for i in 0u64..fid.len() {
+            by_level.insert("${module[i]}|${addr[i]}|${level[i]}", fnid[i])
+            frames.insert(fid[i], FrameRow { function_id: fnid[i], module: module[i].clone(), file: file[i].clone(), line: line[i], inline_depth: level[i], addr: addr[i] })
+        }
+    }
+    let parent = Vec.new<u64>()
+    let frame = Vec.new<u64>()
+    let depth = Vec.new<u64>()
+    for b in table_batches(dir.clone(), "stacks", whole_run())? {
+        for p in move u64_col(b.clone(), "parent_id")? { parent.push(p) }
+        for f in move u64_col(b.clone(), "frame_id")? { frame.push(f) }
+        for d in move u64_col(b.clone(), "depth")? { depth.push(d) }
+    }
+    let n = parent.len()
+    let self_on = zeros_u64(n)
+    let self_off = zeros_u64(n)
+    for b in table_batches(dir.clone(), "samples", w.clone())? {
+        let ts = u64_col(b.clone(), "ts_ns")?
+        let st = u64_col(b.clone(), "stack_id")?
+        let wt = u64_col(b.clone(), "weight")?
+        let ev = dict_col(b.clone(), "event")?
+        for i in 0u64..ts.len() {
+            let inside = !w.active || (ts[i] >= w.from && ts[i] < w.to)
+            if inside && st[i] < n {
+                if ev[i] == "on_cpu" {
+                    self_on[st[i]] = self_on[st[i]] + 1u64
+                } else if ev[i].starts_with("off_cpu") {
+                    self_off[st[i]] = self_off[st[i]] + wt[i]
+                }
+            }
+        }
+    }
+    build_tree(parent, frame, depth, self_on, self_off, frames, fn_names, by_level)
+}
+
+// The tree with its subtree counts and totals. Every node's parent comes before it (the trie's invariant), so one
+// backward pass adds each subtree into its parent.
+pub fn build_tree(move parent: Vec<u64>, move frame: Vec<u64>, move depth: Vec<u64>, move self_on: Vec<u64>, move self_off: Vec<u64>, move frames: Map<u64, FrameRow>, move fn_names: Vec<str>, move by_level: Map<str, u64>) -> Tree {
+    let n = parent.len()
+    let sub_on = self_on.clone()
+    let sub_off = self_off.clone()
+    let total_on: u64 = 0u64
+    let total_off: u64 = 0u64
+    for i in 0u64..n {
+        total_on = total_on + self_on[i]
+        total_off = total_off + self_off[i]
+    }
+    let i = n
+    while i > 1u64 {
+        i = i - 1u64
+        let p = parent[i]
+        sub_on[p] = sub_on[p] + sub_on[i]
+        sub_off[p] = sub_off[p] + sub_off[i]
+    }
+    Tree { parent, frame, depth, self_on, self_off, sub_on, sub_off, frames, fn_names, by_level, total_on, total_off }
+}
+
+// The number of nodes (node ids are 0 .. n-1).
+pub fn Tree.len(t: Tree) -> u64 {
+    t.parent.len()
+}
+
+// A node's frame row, or None for the root and for a node whose frame is unknown.
+pub fn Tree.frame_row(t: Tree, node: u64) -> Option<FrameRow> {
+    if node == 0u64 || node >= t.frame.len() { return .None }
+    match t.frames.get_view(t.frame[node]) {
+        .Some(f) => .Some(f.to_owned()),
+        .None => .None,
+    }
+}
+
+// The function id of a node (len(fn_names) when there is none).
+pub fn Tree.function_id(t: Tree, node: u64) -> u64 {
+    match Tree.frame_row(t, node) {
+        .Some(f) => f.function_id,
+        .None => t.fn_names.len(),
+    }
+}
+
+// The name of a function id ("" when unknown).
+pub fn Tree.function_name(t: Tree, fid: u64) -> str {
+    if fid < t.fn_names.len() { t.fn_names[fid].clone() } else { "" }
+}
+
+// The name of a node's function ("" at the root or for an unknown frame).
+pub fn Tree.node_function(t: Tree, node: u64) -> str {
+    Tree.function_name(t, Tree.function_id(t, node))
+}
+
+// The nearest frame in the program's own sources, at the node or outward toward the root: its file and line.
+// ("", 0) when there is none.
+pub fn Tree.user_at(t: Tree, node: u64) -> (str, u64) {
+    let cur = node
+    while cur != 0u64 {
+        match Tree.frame_row(t, cur) {
+            .Some(f) => {
+                if bh_analyze.is_user_file(f.file.clone()) { return (f.file.clone(), f.line) }
+            },
+            .None => {},
+        }
+        cur = t.parent[cur]
+    }
+    ("", 0u64)
+}
+
+// The function that a node's frame is inlined into ("" when it is not inlined).
+pub fn Tree.inlined_into(t: Tree, node: u64) -> str {
+    match Tree.frame_row(t.clone(), node) {
+        .Some(f) => {
+            let key = "${f.module}|${f.addr}|${f.inline_depth + 1u64}"
+            let fid = t.by_level.get(key) ?? std.u64.MAX
+            if fid == std.u64.MAX { "" } else { Tree.function_name(t, fid) }
+        },
+        .None => "",
+    }
+}
+
+// The counts of a node for a kind: on-CPU samples, or off-CPU blocked ns. off selects off-CPU.
+pub fn Tree.self_count(t: Tree, node: u64, off: bool) -> u64 {
+    if off { t.self_off[node] } else { t.self_on[node] }
+}
+
+pub fn Tree.sub_count(t: Tree, node: u64, off: bool) -> u64 {
+    if off { t.sub_off[node] } else { t.sub_on[node] }
+}
+
+// The run's total for a kind (all samples of it in the window).
+pub fn Tree.total_count(t: Tree, off: bool) -> u64 {
+    if off { t.total_off } else { t.total_on }
+}
+
+// A percentage of a total, 0 when the total is 0.
+pub fn pct_of(part: u64, total: u64) -> f64 {
+    if total == 0u64 { 0.0 } else { 100.0 * part.to_f64() / total.to_f64() }
+}
+
+// The "file:line" of a place ("" when the file is unknown).
+pub fn place(file: str, line: u64) -> str {
+    if file.is_empty() { "" } else { "${file}:${line}" }
+}
+
+// Per function: its own and its total counts (total once per sample, through its outermost node), and the node
+// labelled with it that carries the most of each kind (its stack_id; 0 when it has none).
+pub struct FnTotals {
+    self_on: u64
+    total_on: u64
+    self_off: u64
+    total_off: u64
+    best_on: u64
+    best_off: u64
+}
+
+// Totals for every function id of the tree. The node walk is O(nodes * depth): only the window reads use it.
+pub fn fn_totals(t: Tree) -> Vec<FnTotals> {
+    let nf = t.fn_names.len()
+    let out = Vec.new<FnTotals>()
+    for f in 0u64..nf {
+        out.push(FnTotals { self_on: 0u64, total_on: 0u64, self_off: 0u64, total_off: 0u64, best_on: 0u64, best_off: 0u64 })
+    }
+    let n = t.parent.len()
+    for i in 1u64..n {
+        let fid = Tree.function_id(t.clone(), i)
+        if fid < nf {
+            let row = out[fid].clone()
+            let outermost = true
+            let up = t.parent[i]
+            while up != 0u64 {
+                if Tree.function_id(t.clone(), up) == fid { outermost = false }
+                up = t.parent[up]
+            }
+            let on = if outermost { row.total_on + t.sub_on[i] } else { row.total_on }
+            let off = if outermost { row.total_off + t.sub_off[i] } else { row.total_off }
+            let bon = if row.best_on == 0u64 || t.sub_on[i] > t.sub_on[row.best_on] { i } else { row.best_on }
+            let boff = if row.best_off == 0u64 || t.sub_off[i] > t.sub_off[row.best_off] { i } else { row.best_off }
+            out[fid] = FnTotals { self_on: row.self_on + t.self_on[i], total_on: on, self_off: row.self_off + t.self_off[i], total_off: off, best_on: bon, best_off: boff }
+        }
+    }
+    out
+}

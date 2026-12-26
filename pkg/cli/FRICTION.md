@@ -58,3 +58,23 @@ Blood 0.0.23. Entries are written as they were hit; the symbolize entries apply 
 
 5. `std.hash.xxh64(bytes.view_of(), 0u64)` on a whole ELF file works and is what identifies a target with no build-id.
    Note only: `std.sys.Fs.read_regular_bounded` returns `Bytes`, and `Bytes.len()` is already a `u64` (no `.to_u64()`).
+
+## drill (Blood 0.0.23)
+
+14. **`Map.get` returns a Result here (`NotFound`), so `match m.get(k) { .Some(..) => .. }` is an `unhandled_failure`.**
+    The working forms are `m.get(k) ?? default` (used by `span_totals` and `fn_totals`) and `try`. Repro:
+    `match index.get(s.name.clone()) { .Some(i) => i, .None => 0 }` in a function with no `fails` row.
+15. **`str.to_string()` does not exist.** Use `.clone()` or interpolation (`"${x}"`). Repro: `let u = kind_unit(off).to_string()`
+    (`dot_call`).
+16. **`std.num.parse_u64` and `parse_f64` fail (`Overflow`, `Malformed`), so a `match` over them needs `try` or `??`.**
+    The argument parsers use `parse_u64(v) ?? std.u64.MAX` and check the sentinel, which keeps the usage error in our words.
+17. **`try` wraps exactly one failure type.** `match try span_rows(..)` with `fails { std.sys.IoError, arrow.Error }` is
+    `type_mismatch`; `let listed: Option<Vec<SpanRead>> = try span_rows(..)` drops both and works. A function that returns
+    `Result<Vec<T>, A | B>` does not parse (`expected type argument separator`): use `fails { A, B }`.
+18. **A read parameter cannot be moved into the result (`moved_read_param`).** `build_tree(parent: Vec<u64>, ..) -> Tree { parent, .. }`
+    needs `move parent: Vec<u64>` and `move` at the call sites; the same for a `for x in xs` that pushes `x` (`for x in move xs`).
+19. **`std.json.Value.get` fails with `NotFound` and `as_u64` is an `Option`.** Walking `manifest.json` is
+    `try { ... ?.as_u64() ?? 0u64 } catch { _ => Option.None }`. A typed `std.json.decode` cannot take the manifest's
+    `tables` object, which is keyed by table name; that is why the reader walks `Value`.
+20. **`[a, b].to_vec()` is the way to build a `Vec` from an array in a test** (`[1u64, 2u64]` is `[u64; 2]`, and
+    passing it where `Vec<u64>` is expected is `type_mismatch`).

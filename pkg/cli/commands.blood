@@ -7,9 +7,23 @@ pub const USAGE: str = r#"usage: bloodhound <command> [options]
       Observe CMD (its stdout and stderr pass through). Writes the run directory DIR/<run_id>/ (DIR defaults to
       runs/; run_id is <label>-<UTC>-<4 hex>) and prints its summary on stdout unless --quiet. Exits with CMD's status.
       e.g. bloodhound run -- out/fixtures/rfx hot
-  top RUN [--kind function|syscall|off_cpu] [--by self|total|count|time] [-n N]
-      The hottest rows of a run, as compact JSON. RUN is a run directory, or last (the newest run under runs/).
+  top RUN [--kind function|on_cpu|off_cpu|syscall] [--by self|total|count|time] [-n N] [--from-ms MS] [--to-ms MS]
+      The hottest rows of a run, as compact JSON. RUN is a run directory, or last (the newest run under runs/). Each
+      row has function_id and stack_id (its heaviest stack: explain takes it). --from-ms/--to-ms rank only the samples
+      in that window (milliseconds from the run's start).
       e.g. bloodhound top last --by total -n 5
+  explain RUN STACK_ID [--kind on_cpu|off_cpu]
+      One stack as JSON: its frames root first (function, module, file:line, inlined_into, user_file:user_line), and
+      the node's own and subtree counts with their shares of the kind's total. STACK_ID comes from top or hot-path.
+      e.g. bloodhound explain last 42
+  hot-path RUN [--kind on_cpu|off_cpu] [--min-pct P] [-n N] [--from-ms MS] [--to-ms MS]
+      Where the time goes, as JSON: from the root, follow the heaviest child while it keeps at least P % (default 80)
+      of its parent, then list the N heaviest children (default 5) of the node where it stops.
+      e.g. bloodhound hot-path last --min-pct 70
+  hist RUN NAME [--kind syscall|function|phase] [--from-ms MS] [--to-ms MS]
+      A latency distribution of one span name, from the run's KLL sketch (sketches/): count, min, p50, p90, p99, p999,
+      max and total, in ns. A window rebuilds it from the spans in it.
+      e.g. bloodhound hist last write --kind syscall
   report RUN
       The run's summary.json.
   bench [--runs N] [--warmup K] [--plain] [--abba] [--out DIR] [--label NAME] [run options] -- CMD ARGS...
@@ -91,6 +105,10 @@ pub struct TopRow {
     value: f64
     metric: str
     user_location: str
+    // The function's id (u64::MAX for a syscall row, which names no function).
+    function_id: u64
+    // The trie node of the row's heaviest stack (explain takes it); 0 when the row has none.
+    stack_id: u64
 }
 
 @derive(std.Json)
@@ -189,18 +207,20 @@ pub fn read_functions(dir: str) -> Option<Vec<FnRow>> needs { std.sys.Fs } {
     try { Option.Some(read_functions_or_fail(dir)?) } catch { _ => Option.None }
 }
 
-// The user's location of a function, from the summary's hot rows ("" when the summary has none for it).
-priv fn user_loc(s: bh_analyze.Summary, name: str) -> str {
-    for h in s.hot_functions {
-        if h.function == name { return h.user_location.clone() }
+// The stack_id of a syscall name's heaviest call stack in a span list (0 when none).
+priv fn stack_named(rows: [SpanTot], name: str) -> u64 {
+    for r in rows {
+        if r.name == name { return r.best_stack }
     }
-    ""
+    0u64
 }
 
-// The hottest rows of a run, as compact JSON. Function and off-CPU rows come from the run's functions table (every
-// function the run saw, not only the summary's top rows). Syscall rows come from the summary: there are no syscall
-// spans until the eBPF tier lands.
-pub fn top_cmd(a: TopArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+// The hottest rows of a run, as compact JSON. Function and off-CPU rows are ranked from the run's stack tree, over the
+// window when one is given (the same counts as the functions table for the whole run). Each row carries its
+// function_id and the stack_id of its heaviest stack, which explain takes. Syscall rows come from the summary, or
+// from the spans of the window; a syscall row names no function (function_id is u64::MAX).
+pub fn top_cmd(call: TopCall) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let a = call.args
     let dir = match resolve_run(a.run.clone()) {
         .Some(d) => d,
         .None => {
@@ -208,49 +228,61 @@ pub fn top_cmd(a: TopArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             return 1u8
         },
     }
-    let s = match load_summary(dir.clone()) {
-        .Some(x) => x,
-        .None => {
-            std.sys.Stdio.eprintln("bloodhound: no summary in ${dir}")
-            return 1u8
-        },
-    }
+    let w = resolve_window(call.win.clone(), run_origin(dir.clone()))
     let rows = Vec.new<TopRow>()
     if a.kind == "syscall" {
-        for r in s.top_syscalls.clone() {
-            let v = if a.by == "count" { r.calls.to_f64() } else { r.total_ms }
-            let m = if a.by == "count" { "calls" } else { "total_ms" }
-            rows.push(TopRow { rank: 0u64, name: r.name.clone(), value: v, metric: m.clone(), user_location: "" })
+        if w.active {
+            for s in span_totals(dir.clone(), "syscall", w.clone()) {
+                let v = if a.by == "count" { s.calls.to_f64() } else { s.total_ns.to_f64() / 1000000.0 }
+                let m = if a.by == "count" { "calls" } else { "total_ms" }
+                rows.push(TopRow { rank: 0u64, name: s.name.clone(), value: v, metric: m.clone(), user_location: "", function_id: std.u64.MAX, stack_id: s.best_stack })
+            }
+        } else {
+            let s = match load_summary(dir.clone()) {
+                .Some(x) => x,
+                .None => {
+                    std.sys.Stdio.eprintln("bloodhound: no summary in ${dir}")
+                    return 1u8
+                },
+            }
+            let spans = span_totals(dir.clone(), "syscall", whole_run())
+            for r in s.top_syscalls.clone() {
+                let v = if a.by == "count" { r.calls.to_f64() } else { r.total_ms }
+                let m = if a.by == "count" { "calls" } else { "total_ms" }
+                rows.push(TopRow { rank: 0u64, name: r.name.clone(), value: v, metric: m.clone(), user_location: "", function_id: std.u64.MAX, stack_id: stack_named(spans.clone(), r.name.clone()) })
+            }
         }
     } else {
-        let fns = match read_functions(dir.clone()) {
-            .Some(f) => f,
+        let t = match load_tree(dir.clone(), w.clone()) {
+            .Some(x) => x,
             .None => {
-                std.sys.Stdio.eprintln("bloodhound: no functions table in ${dir}")
+                std.sys.Stdio.eprintln("bloodhound: no readable stack tables in ${dir}")
                 return 1u8
             },
         }
-        let on_total: u64 = 0u64
-        for i in 0u64..fns.len() { on_total = on_total + fns[i].self_on }
-        let base = if on_total == 0u64 { 1u64 } else { on_total }.to_f64()
-        for i in 0u64..fns.len() {
-            let name = fns[i].name.clone()
-            let (v, m) = if a.kind == "off_cpu" {
+        let off = a.kind == "off_cpu"
+        let base = Tree.total_count(t.clone(), false)
+        let base_f = if base == 0u64 { 1.0 } else { base.to_f64() }
+        let totals = fn_totals(t.clone())
+        for fid in 0u64..totals.len() {
+            let f = totals[fid].clone()
+            let (v, m) = if off {
                 if a.by == "self" {
-                    (fns[i].self_off_ns.to_f64() / 1000000.0, "self_off_cpu_ms")
+                    (f.self_off.to_f64() / 1000000.0, "self_off_cpu_ms")
                 } else {
-                    (fns[i].total_off_ns.to_f64() / 1000000.0, "total_off_cpu_ms")
+                    (f.total_off.to_f64() / 1000000.0, "total_off_cpu_ms")
                 }
             } else {
                 if a.by == "total" {
-                    (100.0 * fns[i].total_on.to_f64() / base, "total_pct")
+                    (100.0 * f.total_on.to_f64() / base_f, "total_pct")
                 } else {
-                    (100.0 * fns[i].self_on.to_f64() / base, "self_pct")
+                    (100.0 * f.self_on.to_f64() / base_f, "self_pct")
                 }
             }
             if v > 0.0 {
-                let loc = user_loc(s.clone(), name.clone())
-                rows.push(TopRow { rank: 0u64, name, value: v, metric: m.clone(), user_location: loc })
+                let node = if off { f.best_off } else { f.best_on }
+                let (uf, ul) = Tree.user_at(t.clone(), node)
+                rows.push(TopRow { rank: 0u64, name: Tree.function_name(t.clone(), fid), value: v, metric: m.clone(), user_location: place(uf, ul), function_id: fid, stack_id: node })
             }
         }
     }
@@ -260,7 +292,7 @@ pub fn top_cmd(a: TopArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     for r in sorted {
         if k < a.n {
             k = k + 1u64
-            out.push(TopRow { rank: k, name: r.name.clone(), value: r.value, metric: r.metric.clone(), user_location: r.user_location.clone() })
+            out.push(TopRow { rank: k, name: r.name.clone(), value: r.value, metric: r.metric.clone(), user_location: r.user_location.clone(), function_id: r.function_id, stack_id: r.stack_id })
         }
     }
     emit(std.json.encode(TopOut { run: dir.clone(), kind: a.kind.clone(), by: a.by.clone(), rows: out }))

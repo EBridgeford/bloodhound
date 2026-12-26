@@ -30,9 +30,39 @@ priv fn dispatch(argv: Vec<str>) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.task
             },
         }
     }
+    if cmd == "explain" {
+        match try parse_explain(rest) {
+            .Ok(a) => return explain_cmd(a.run.clone(), a.node, a.kind.clone()),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bloodhound: ${e.msg}")
+                std.sys.Stdio.eprintln(USAGE)
+                return 2u8
+            },
+        }
+    }
+    if cmd == "hot-path" {
+        match try parse_hot_path(rest) {
+            .Ok(a) => return hot_path_cmd(a.run.clone(), a.kind.clone(), a.min_pct, a.n, a.win.clone()),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bloodhound: ${e.msg}")
+                std.sys.Stdio.eprintln(USAGE)
+                return 2u8
+            },
+        }
+    }
+    if cmd == "hist" {
+        match try parse_hist(rest) {
+            .Ok(a) => return hist_cmd(a.run.clone(), a.name.clone(), a.kind.clone(), a.win.clone()),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bloodhound: ${e.msg}")
+                std.sys.Stdio.eprintln(USAGE)
+                return 2u8
+            },
+        }
+    }
     if cmd == "top" {
-        match try parse_top(rest) {
-            .Ok(a) => return top_cmd(a),
+        match try parse_top_call(rest) {
+            .Ok(c) => return top_cmd(c),
             .Err(e) => {
                 std.sys.Stdio.eprintln("bloodhound: ${e.msg}")
                 std.sys.Stdio.eprintln(USAGE)
