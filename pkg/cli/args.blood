@@ -1,0 +1,89 @@
+namespace bloodhound
+
+// A usage error: what was wrong with the command line. The program prints it with the usage and exits 2.
+@derive(Show, Eq)
+pub struct UsageError { msg: str }
+
+// The options of `bloodhound run`. `cmd` is the target's argv (after --).
+pub struct RunArgs {
+    db: str = ""
+    json: str = "-"
+    baseline: str = ""
+    label: str = ""
+    hz: u64 = 999u64
+    offcpu: bool = true
+    faults: bool = false
+    quiet: bool = false
+    cmd: Vec<str> = []
+}
+
+// The value after the flag at args[i], or a usage error when there is none.
+priv fn value_after(args: [str], i: u64, flag: str) -> str fails { UsageError } {
+    if i + 1u64 >= args.len() {
+        fail UsageError { msg: "$flag needs a value" }
+    }
+    args[i + 1u64].clone()
+}
+
+// Parses the arguments of `run`: flags, then -- and the target's command line.
+pub fn parse_run(args: [str]) -> RunArgs fails { UsageError } {
+    let a = RunArgs {}
+    let i: u64 = 0u64
+    let found = false
+    while i < args.len() {
+        let x = args[i]
+        if x == "--" {
+            found = true
+            i = i + 1u64
+            break
+        }
+        if x == "--db" {
+            a.db = value_after(args, i, x)?
+            i = i + 2u64
+        } else if x == "--json" {
+            a.json = value_after(args, i, x)?
+            i = i + 2u64
+        } else if x == "--baseline" {
+            a.baseline = value_after(args, i, x)?
+            i = i + 2u64
+        } else if x == "--label" {
+            a.label = value_after(args, i, x)?
+            i = i + 2u64
+        } else if x == "--hz" {
+            let v = value_after(args, i, x)?
+            let hz = std.num.parse_u64(v) ?? 0u64
+            if hz == 0u64 || hz > 10000u64 { fail UsageError { msg: "--hz needs a rate from 1 to 10000, got $v" } }
+            a.hz = hz
+            i = i + 2u64
+        } else if x == "--no-offcpu" {
+            a.offcpu = false
+            i = i + 1u64
+        } else if x == "--fault-stacks" {
+            a.faults = true
+            i = i + 1u64
+        } else if x == "--quiet" {
+            a.quiet = true
+            i = i + 1u64
+        } else {
+            fail UsageError { msg: "unknown option for run: $x (the target's command goes after --)" }
+        }
+    }
+    if !found { fail UsageError { msg: "run needs -- before the command to observe" } }
+    while i < args.len() {
+        a.cmd.push(args[i].clone())
+        i = i + 1u64
+    }
+    if a.cmd.len() == 0u64 { fail UsageError { msg: "run needs a command after --" } }
+    if a.label.is_empty() { a.label = basename(a.cmd[0u64]) }
+    a
+}
+
+// The last path component of p.
+pub fn basename(p: str) -> str {
+    let i = p.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if p.byte(i) == 47u8 { return p[i + 1u64..p.len()].clone() }
+    }
+    p.clone()
+}
