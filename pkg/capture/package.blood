@@ -1,0 +1,15 @@
+Package {
+    name: "bh_capture"
+    version: "0.1.0"
+    entry: "bh_capture.main"
+    caps: [.Fs, .Scheduler, .Stdio]
+    test_caps: [.Fs, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bh_sys", source: .Path { path: "../sys" }, allow_ffi: true }
+        Dep { name: "bh_model", source: .Path { path: "../model" } }
+        Dep { name: "bh_perf", source: .Path { path: "../perf" }, caps: [.Scheduler, .Stdio] }
+        Dep { name: "bh_symbolize", source: .Path { path: "../symbolize" }, caps: [.Fs] }
+        Dep { name: "arrow", source: .Blood }
+        Dep { name: "sketch", source: .Blood }
+    ]
+}
