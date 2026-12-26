@@ -6,48 +6,74 @@ Written in Blood, with no runtime dependencies beyond Blood's std and first-part
 libelf, SQLite or LLVM at runtime. See docs/design.md.
 
 ```sh
+out/bin/bloodhound run --label quick -- out/fixtures/rfx hot 100 > /dev/null
+out/bin/bloodhound top last --by total -n 5 | jq -c '.rows[] | {name, value}'
+```
+
+Build and gate (in the devshell, `nix develop`):
+
+```text
 nix develop -c just test                      # the full gate: blood check, blood test, scripts/test.d/*.sh
 nix develop -c just build                     # out/bin/bloodhound
-out/bin/bloodhound run --out runs -- ./my-program args
-out/bin/bloodhound top last --by total -n 5
 ```
+
+For agents, the optimization loop (pin a workload, measure a baseline, make one change, keep it only on a significant
+`better`) and the drill-down recipes are in `skill/bloodhound/SKILL.md`.
 
 ## Commands
 
-- `bloodhound run [--out DIR] [--label NAME] [--baseline SUMMARY.json] [--hz N] [--counter-ms N] [--no-offcpu]
-  [--fault-stacks] [--keep-raw] [--quiet] -- CMD ARGS...`: observes CMD (its output passes through) and writes the
-  run directory `DIR/<run_id>/` (DIR defaults to `runs/`). Prints the summary on stdout unless `--quiet`, and exits
-  with CMD's status. eBPF is on by default; `--no-ebpf`, `--aggregate-only` (in-kernel totals, no per-call
-  events), `--syscall-stacks`, `--probe FUNCTION` or `BINARY:FUNCTION` (a uprobe, repeatable), `--unwind fp|cfi`
-  (CFI unwinding for binaries without frame pointers) and `--stack-bytes N` tune it.
-- `bloodhound top RUN [--kind function|on_cpu|off_cpu|syscall] [--by self|total|count|time] [-n N]`: the hottest
-  rows of a run, as compact JSON.
-- `bloodhound report RUN`: the run's `summary.json`.
-- `bloodhound diff RUN_A RUN_B`: metric deltas between two runs, worst regression first.
-- `bloodhound doctor`: which observation tiers work on this host, and why, as JSON.
+```text
+bloodhound run [--out DIR] [--label NAME] [--baseline SUMMARY.json] [--hz N] [--counter-ms N]
+               [--no-offcpu] [--fault-stacks] [--keep-raw] [--quiet] [--no-ebpf] [--aggregate-only]
+               [--syscall-stacks] [--probe F|BIN:F] [--unwind fp|cfi] [--stack-bytes N] -- CMD ARGS...
+bloodhound bench [--runs N] [--warmup K] [--plain] [--abba] [--out DIR] [--label NAME] [run options]
+               -- CMD ARGS... [--vs CMD2 ARGS...]
+bloodhound top RUN [--kind function|on_cpu|off_cpu|syscall] [--by self|total|count|time] [-n N] [--from-ms MS] [--to-ms MS]
+bloodhound explain RUN STACK_ID [--kind on_cpu|off_cpu]
+bloodhound hot-path RUN [--kind on_cpu|off_cpu] [--min-pct P] [-n N] [--from-ms MS] [--to-ms MS]
+bloodhound hist RUN NAME [--kind syscall|function|phase] [--from-ms MS] [--to-ms MS]
+bloodhound report RUN
+bloodhound diff BASE CURRENT [--metric NAME] [--force]
+bloodhound doctor
+```
 
-RUN is a run directory, or `last`: the newest run under `runs/` (named in `runs/last`).
+- `run`: observes CMD (its output passes through) and writes `DIR/<run_id>/` (DIR defaults to `runs/`). Prints the
+  summary unless `--quiet`, and exits with CMD's status. eBPF is on by default when the host allows it.
+- `bench`: measures CMD `--runs` times (default 10, after `--warmup` 1), observed as `run` does, or with `--plain`
+  (rusage only). Writes a set directory `DIR/<set_id>/` and prints its path. `--abba --vs CMD2` interleaves two
+  commands and prints their diff.
+- `top`, `explain`, `hot-path`, `hist`, `report`: the drill-down queries on one run (`RUN` is a run directory or `last`).
+- `diff BASE CURRENT`: verdicts (`better`, `worse`, `same`, `inconclusive`) with 95 % intervals, per metric and for the
+  primary one. Exit 2 when the observation settings differ (`--force` compares anyway, for looking only).
+- `doctor`: which observation tiers work on this host, and why.
+
+Run `bloodhound --help` for the full usage text.
 
 ## Run directory
 
-```
+```text
 runs/<label>-<UTC>-<4 hex>/
-  manifest.json      the run's inputs, collectors, spool and probe counts (the e2e checks read these)
-  summary.json       the agent-facing summary: findings, hot rows, next hints
-  tables/*.arrow     star-schema tables as Arrow IPC files (readable with pyarrow, DuckDB's Arrow extension, ...)
-  sketches/          empty until the sketch piece lands
-runs/last            the id of the newest run
+  manifest.json      tables, row counts, the run's meta (tier, settings, target build-id, host)
+  summary.json       the agent-facing summary: headline, hot functions, findings (first 5), next
+  findings.json      every finding
+  metrics.json       the flat metric table
+  tables/*.arrow     star-schema tables as Arrow IPC files (readable with pyarrow, polars, DuckDB, ...)
+  sketches/          latency sketches: phase.setup and phase.target; with eBPF also syscall.* and function.*
+runs/last            the id of the newest run made by `run`
 ```
 
-The raw logs under `capture/` are removed once the run is sealed, unless `--keep-raw` is given.
+Bench sets are `runs/<set_id>/` with `set.json` and one run directory per measured run. The raw logs under `capture/`
+are removed once the run is sealed, unless `--keep-raw` is given (the eBPF tier currently leaves `capture/bpf-*.bin`).
 
 ## Privilege tiers
 
-The perf tier (on-CPU, off-CPU, counters) works unprivileged. The eBPF tier (syscall spans, in-kernel totals,
-uprobes) needs privileges: without them it reports inactive with EPERM in the run's summary, and the command
-still runs. `bloodhound doctor` says which tiers work here.
+The perf tier (on-CPU stacks, counters, off-CPU durations) works unprivileged. The eBPF tier (syscall spans and totals,
+true off-CPU stacks, uprobes) needs CAP_BPF and CAP_PERFMON, or root. Without them it reports inactive with EPERM in the
+run's summary, and the command still runs. `bloodhound doctor` says which tiers work here. This host is unprivileged;
+the eBPF tests run in a KVM test VM (docs/vm.md).
 
 ## Tests
 
-`just test` runs `blood check` and `blood test`, then every `scripts/test.d/*.sh`. `e2e.sh` runs the eBPF scenarios
-in the KVM test VM (docs/vm.md) and needs `/dev/kvm`; it skips that part without it.
+`just test` runs `blood check` and `blood test`, then every `scripts/test.d/*.sh`. `skill.sh` runs the runnable blocks
+of this README, the skill and the docs as written (see the convention in `skill/bloodhound/SKILL.md`). `e2e.sh` runs the
+eBPF scenarios in the KVM test VM (docs/vm.md) and needs `/dev/kvm`; it skips that part without it.

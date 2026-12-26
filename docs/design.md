@@ -96,34 +96,36 @@ runs/<run_id>/
 ## Querying
 
 Agents query through bloodhound's commands, each returning compact JSON:
-- `top`: hot functions, syscalls and off-CPU, with filters;
-- `diff`: two runs, joined on stable keys, with noise-aware verdicts;
+- `bench`: N measured runs of a command as a set (per-run metric vectors and per-function shares);
+- `top`: hot functions, syscalls and off-CPU, with filters and time windows;
+- `diff`: two runs or sets, joined on stable keys (`functions.key`), with noise-aware verdicts, and a refusal when the
+  observation settings differ;
 - `explain <stack_id>`: a stack as frames, with file:line and user-code location;
 - `hist`: a latency distribution from the KLL sketches;
 - `hot-path`: the dominant subtree;
-- `report`: the summary.
+- `report`: the summary;
+- `doctor`: which observation tiers work on this host.
 
 These use `arrow`'s readers and filter kernels where they fit. For ad hoc work, polars and pyarrow read the
-tables natively (DuckDB through its Arrow extension). A bsqlite export (dimensions, summaries, a cross-run
-catalog) is optional and later.
+tables natively (DuckDB through its Arrow extension). There is no database: the run directory and the bench set directory are the output. The optimization loop and the drill-down recipes are in `skill/bloodhound/SKILL.md`.
 
 ## Packages (`pkg/<dir>`; package and namespace `bh_<dir>` unless noted)
 
 | Dir | Package | Role | Status |
 |---|---|---|---|
 | sys | bh_sys | std-style libc extern declarations (syscall, mmap, fork/execve, wait4, ...), ring drains, held spawn (exec path separate from argv), resolve_exe, signal forwarding via std.sys.Signals | done: pure Blood, no C |
-| model | bh_model | Capture records, star-schema row types, stack trie, interning, summary types | being reworked to the star schema |
+| model | bh_model | Capture records, star-schema row types, stack trie, interning, summary types | done |
 | elf | bh_elf | ELF symbols (address lookup), build-id, debuglink, compressed sections; header, section and phdr layer from `binfmt` | done (pkg/elf/README.md lists what binfmt lacks) |
 | dwarf | bh_dwarf | DWARF 4/5 `.debug_info` (subprograms, inline chains) and DWARF 5 line tables (binfmt only reads lines up to v4) | kept |
-| unwind | bh_unwind | `.eh_frame`/`.eh_frame_hdr`/`.debug_frame` CFI unwinding of user register and stack snapshots | done as a library; capture integration next |
+| unwind | bh_unwind | `.eh_frame`/`.eh_frame_hdr`/`.debug_frame` CFI unwinding of user register and stack snapshots | done; capture uses it (`--unwind cfi`, docs/ebpf.md) |
 | demangle | bh_demangle | Rust legacy and v0, Blood, Itanium subset | kept |
 | perf | bh_perf | perf_event attrs and sessions, ring record decoding | kept |
 | bpfasm | bh_bpfasm | BPF instruction builder/assembler (typed insns, labels, map refs, helpers), disassembler | done; bpfc + llc deleted |
 | bpf | bh_bpf | Probes assembled in memory with bh_bpfasm (no ELF, no llc), maps, BTF offsets, attach, ringbuf syscall spans + exact per-CPU totals | done |
-| capture | bh_capture | Raw append logs per source, and the seal pipeline to the Arrow tables, manifest and sketches | new; replaces sqlite + store |
-| symbolize | bh_symbolize | Address → frames with elf + dwarf + demangle, per-module caches | kept |
-| analyze | bh_analyze | Metrics, findings (stable codes), summary, diff | adapting to the star schema |
-| cli | bloodhound | `run`, `report`, `top`, `diff`, `explain`, `hist`, `hot-path`, `doctor` | extending |
+| capture | bh_capture | Raw append logs per source, and the seal pipeline to the Arrow tables, manifest and sketches | done: replaces sqlite + store |
+| symbolize | bh_symbolize | Address → frames with elf + dwarf + demangle, per-module caches | kept; mappings are keyed by address alone (a per-process gap, docs/self-observation.md) |
+| analyze | bh_analyze | Metrics, findings (stable codes), summary, verdicts (diff, bench sets) | done |
+| cli | bloodhound | `run`, `bench`, `top`, `explain`, `hot-path`, `hist`, `report`, `diff`, `doctor` | done; the agent loop is in skill/bloodhound/SKILL.md |
 
 Fixtures: `fixtures/rust` (rfx) and `fixtures/blood/bfx` share scenario names and have strace-measured
 expectations. The agent skill lives in `skill/bloodhound/SKILL.md`.
