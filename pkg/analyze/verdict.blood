@@ -155,6 +155,13 @@ pub fn judge_metric(name: str, base: [f64], cur: [f64]) -> MetricVerdict {
         return mv
     }
     mv.method = "paired"
+    // Too few runs is the actionable reason ("run more"), so it is named before std's own checks: analyze_ns
+    // reports a zero value (common for sys_ns in one short run) as InvalidSamples ahead of the sample count.
+    let min_n = std.perf.stats.VerdictConfig.default().min_samples
+    if nb < min_n || nc < min_n {
+        mv.reason = "InsufficientSamples"
+        return mv
+    }
     let bs = to_samples(base, scale_of(name))
     let cs = to_samples(cur, scale_of(name))
     let v = std.perf.stats.analyze_ns(cs.view_of(), bs.view_of(), std.perf.stats.VerdictConfig.default())

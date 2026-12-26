@@ -59,3 +59,9 @@ update, so the error is easy to miss in a short function. Found in summary.blood
    `.clone()` on the second argument it was refused as "takes argument 2 by `view`". What compiled: the caller computes
    one scalar per side (`max_drops(b.metrics.view_of())`, a single view argument) and passes the two f64s. Pushing a
    borrowed `for w in <call>` item into a `Vec` needs `warnings.push(w.clone())`; `push(w)` is refused.
+
+## std.perf.stats.analyze_ns names InvalidSamples before InsufficientSamples (Blood 0.0.23)
+
+With one sample per side and a zero value (sys_ns of a 3 ms target), `analyze_ns([0], [5], VerdictConfig.default())` returns
+`Inconclusive { reason: InvalidSamples }`, although `min_samples` is 6. The actionable reason for an agent is "too few runs".
+bh_analyze.judge_metric checks `VerdictConfig.min_samples` itself before calling analyze_ns.

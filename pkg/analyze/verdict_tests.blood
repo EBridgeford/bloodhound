@@ -131,3 +131,10 @@ test "a function share: separated runs are up or down, close medians are same, f
     assert few.verdict == "inconclusive"
     assert few.reason == "InsufficientSamples"
 }
+test "one run per side with a zero value is too few runs, not invalid samples" {
+    let base = vals([0.0])
+    let cur = vals([4000000.0])
+    let v = judge_metric("sys_ns", base.view_of(), cur.view_of())
+    assert v.verdict == "inconclusive"
+    assert v.reason == "InsufficientSamples"
+}
