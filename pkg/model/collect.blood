@@ -94,7 +94,19 @@ pub struct StackCell {
     weight: u64 = 0
 }
 
+// One sample as it arrived, for the star-schema samples table (seal writes it; the aggregates above do not
+// need it). stack is the aggregate's stack id, so symbolization maps it to a trie node.
+pub struct SampleRec {
+    ts: u64
+    tid: u32
+    stack: u64
+    kind: SampleKind
+    weight: u64
+}
+
 pub struct Aggregates {
+    // Every sample, in arrival order (per-sample facts; sorted by (tid, ts) at seal).
+    recs: Vec<SampleRec> = []
     // Interned user stacks: runtime instruction addresses, leaf first.
     priv stack_ids: Map<Vec<u64>, u64>
     stacks: Vec<Vec<u64>>
@@ -117,6 +129,7 @@ pub fn Aggregates.new() -> Aggregates {
         stacks: [],
         cells: Map.new<u64, StackCell>(),
         threads: Map.new<u32, ThreadAgg>(),
+        recs: [],
         mappings: [],
         syscalls: Map.new<u64, SyscallAgg>(),
     }
@@ -150,6 +163,7 @@ pub fn Aggregates.add_sample(mut a: Aggregates, pid: u32, tid: u32, time_ns: u64
     a.thread(pid, tid)
     if ips.is_empty() { a.empty_stacks = a.empty_stacks + 1u64 }
     let stack = a.intern_stack(ips)
+    a.recs.push(SampleRec { ts: time_ns, tid, stack, kind, weight })
     let key = stack * SAMPLE_KINDS + kind.index()
     if !a.cells.contains(key) {
         a.cells.insert(key, StackCell { stack, kind })

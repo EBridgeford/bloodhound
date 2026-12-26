@@ -246,6 +246,9 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
     let id = "${label}-${t0}"
     let t_sym0 = bh_sys.mono_ns()
     let sym = bh_symbolize.symbolize_warm(g.agg, move warmed)
+    // Seal: the star-schema tables and manifest, next to the database (replay and symbolize are done).
+    let sealed = bh_capture.seal(g.capture, "${db}.run", g.agg, sym, phases)
+    if !sealed.ok { note(a.quiet, "sealing ${db}.run: ${sealed.failed} table(s) failed") }
     let t_sym1 = bh_sys.mono_ns()
     let report = build_report(move label, move id, a.cmd.clone(), exe, wall_ns, ce, a.hz, move kernel, move g, move sym)
     bh_analyze.derive(mut report)

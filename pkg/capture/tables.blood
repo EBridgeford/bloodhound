@@ -1,0 +1,81 @@
+namespace bh_capture
+
+// Arrow IPC file writer for the run's tables: zstd-compressed bodies, ~64K-row record batches, dictionary-encoded
+// string columns (kind, name, module, file, comm). Each dictionary is the table's whole value list, repeated in
+// every batch, so one dictionary id always means one content.
+
+pub const ROWS_PER_BATCH: u64 = 65536u64
+
+// The Arrow schema field for a u64, u32 or i64 column.
+pub fn field_u64(name: str) -> arrow.Field {
+    arrow.Field.new(name, arrow.DataType.UInt64, false)
+}
+
+pub fn field_u32(name: str) -> arrow.Field {
+    arrow.Field.new(name, arrow.DataType.UInt32, false)
+}
+
+pub fn field_i64(name: str) -> arrow.Field {
+    arrow.Field.new(name, arrow.DataType.Int64, false)
+}
+
+// A dictionary-encoded string column (int32 keys, utf8 values).
+pub fn field_dict(name: str) -> arrow.Field {
+    let dt = arrow.DataType.Dictionary {
+        key_type: arrow.DictKeyType.Int32,
+        value_type: Box.new(arrow.DataType.Utf8),
+        ordered: false,
+    }
+    arrow.Field.new(name, dt, false)
+}
+
+// A u64 column over rows [from, to).
+pub fn col_u64(vals: [u64], from: u64, to: u64) -> arrow.Array {
+    let b = arrow.UInt64Builder.with_capacity(to - from)
+    for i in from..to { b.append(vals[i]) }
+    b.finish()
+}
+
+pub fn col_u32(vals: [u32], from: u64, to: u64) -> arrow.Array {
+    let b = arrow.UInt32Builder.with_capacity(to - from)
+    for i in from..to { b.append(vals[i]) }
+    b.finish()
+}
+
+pub fn col_i64(vals: [i64], from: u64, to: u64) -> arrow.Array {
+    let b = arrow.Int64Builder.with_capacity(to - from)
+    for i in from..to { b.append(vals[i]) }
+    b.finish()
+}
+
+// A dictionary column over rows [from, to): keys are the ids in `ids` (ids index `dict`, the table's whole list).
+pub fn col_dict(ids: [u64], from: u64, to: u64, dict: bh_model.Interner) -> arrow.Array fails { arrow.Error } {
+    let keys = arrow.Int32Builder.with_capacity(to - from)
+    for i in from..to { keys.append(ids[i].to_i32()) }
+    let values = arrow.StringBuilder.new()
+    for k in 0u64..dict.len() { let _ = values.append(dict.get(k)) ?? () }
+    let d = arrow.DictionaryArray.from_parts(arrow.DictKeyType.Int32, false, primitive_of(keys.finish())?, values.finish())?
+    arrow.Array.Dictionary(d)
+}
+
+// The primitive array inside an Array (the builders above always produce one).
+priv fn primitive_of(move a: arrow.Array) -> arrow.PrimitiveArray fails { arrow.Error } {
+    match a {
+        .Primitive(p) => p,
+        _ => fail arrow.Error.UnsupportedType,
+    }
+}
+
+// Writes the batches as one IPC file (zstd bodies) to path. False on any failure.
+pub fn write_table(path: str, schema: arrow.Schema, batches: [arrow.RecordBatch]) -> bool needs { std.sys.Fs } {
+    let opts = arrow.IpcWriteOptions { alignment: 8u64, compression: arrow.IpcCompression.Zstd }
+    match try arrow.write_file_with(schema, batches, opts) {
+        .Ok(bytes) => write_file(path, bytes.view_of()),
+        .Err(_) => false,
+    }
+}
+
+// The row ranges of a table of n rows, in batches of ROWS_PER_BATCH.
+pub fn batch_count(n: u64) -> u64 {
+    (n + ROWS_PER_BATCH - 1u64) / ROWS_PER_BATCH
+}
