@@ -1,0 +1,98 @@
+namespace bh_probes
+
+// Per-syscall counts, errors, latency, bytes and histogram for the traced process tree, from the
+// raw_tracepoint sys_enter and sys_exit hooks. The aggregation stays in the kernel (PERCPU_ARRAY
+// `stats`, one SysStat per syscall number); userspace sums the CPUs. Layout: README.md.
+
+// The byte-counting syscalls (bh_model.syscall_counts_bytes): read, write, pread64, pwrite64,
+// readv, writev, sendfile, sendto, recvfrom, sendmsg, recvmsg, splice, copy_file_range, getdents64,
+// preadv, pwritev, preadv2, pwritev2.
+@overflow(wrap)
+fn counts_bytes(nr: u64) -> bool {
+    nr == 0u64 || nr == 1u64 || nr == 17u64 || nr == 18u64 || nr == 19u64 || nr == 20u64 || nr == 40u64 || nr == 44u64 || nr == 45u64 || nr == 46u64 || nr == 47u64 || nr == 217u64 || nr == 275u64 || nr == 295u64 || nr == 296u64 || nr == 326u64 || nr == 327u64 || nr == 328u64
+}
+
+// Folds one finished syscall into this CPU's SysStat (offsets in README.md).
+@overflow(wrap)
+fn record_stat(s: u64, nr: u64, ret: i64, dur: u64) needs { Bpf } {
+    let calls = Bpf.ld_u64(s, 0u64)
+    Bpf.st_u64(s, 0u64, calls + 1u64)
+    if ret < 0i64 && ret > -4096i64 {
+        Bpf.st_u64(s, 8u64, Bpf.ld_u64(s, 8u64) + 1u64)
+    }
+    Bpf.st_u64(s, 16u64, Bpf.ld_u64(s, 16u64) + dur)
+    if dur > Bpf.ld_u64(s, 24u64) {
+        Bpf.st_u64(s, 24u64, dur)
+    }
+    if calls == 0u64 || dur < Bpf.ld_u64(s, 32u64) {
+        Bpf.st_u64(s, 32u64, dur)
+    }
+    if ret > 0i64 && counts_bytes(nr) {
+        Bpf.st_u64(s, 40u64, Bpf.ld_u64(s, 40u64) + ret.to_u64())
+    }
+    let off = 48u64 + hist_bucket(dur) * 8u64
+    Bpf.st_u64(s, off, Bpf.ld_u64(s, off) + 1u64)
+}
+
+// One ringbuf record per finished syscall (per-event mode); layout in README.md.
+@overflow(wrap)
+fn emit_event(tid: u64, nr: u64, start: u64, dur: u64, ret: i64, stack: i64) needs { Bpf } {
+    let rec = Bpf.ringbuf_reserve(Bpf.map_events(), 40u64, 0u64)
+    if rec != 0u64 {
+        Bpf.st_u32(rec, 0u64, tid.to_u32())
+        Bpf.st_u32(rec, 4u64, nr.to_u32())
+        Bpf.st_u64(rec, 8u64, start)
+        Bpf.st_u64(rec, 16u64, dur)
+        Bpf.st_u64(rec, 24u64, ret.to_u64())
+        Bpf.st_u64(rec, 32u64, stack.to_u64())
+        Bpf.ringbuf_submit(rec, 0u64)
+    }
+}
+
+// raw_tracepoint/sys_enter: args[1] is the syscall number. Only targets are traced.
+@overflow(wrap)
+@export("bh_raw_tp__sys_enter")
+pub fn bh_raw_tp__sys_enter(ctx: u64) -> u64 needs { Bpf } {
+    let tg = Bpf.pid_tgid()
+    let t = Bpf.lookup8(Bpf.map_targets(), K8 { k: tg >> 32u64 })
+    if t == 0u64 { return 0u64 }
+    let tid = tg & TID_MASK
+    let nr = Bpf.ld_u64(ctx, 8u64)
+    let start = Bpf.ktime_ns()
+    let stack: i64 = 0i64
+    if (config_flags() & CFG_PER_EVENT) != 0u64 {
+        stack = Bpf.stackid(ctx, Bpf.map_stacks(), STACK_USER)
+    }
+    let _ = Bpf.update8_inflight(Bpf.map_inflight(), K8 { k: tid }, Inflight { nr: nr, start: start, stack: stack }, 0u64)
+    0u64
+}
+
+// raw_tracepoint/sys_exit: args[1] is the return value. Follows the process tree: a successful
+// clone/clone3/fork/vfork of a traced process makes the child a target.
+@overflow(wrap)
+@export("bh_raw_tp__sys_exit")
+pub fn bh_raw_tp__sys_exit(ctx: u64) -> u64 needs { Bpf } {
+    let tg = Bpf.pid_tgid()
+    let t = Bpf.lookup8(Bpf.map_targets(), K8 { k: tg >> 32u64 })
+    if t == 0u64 { return 0u64 }
+    let tid = tg & TID_MASK
+    let inf = Bpf.lookup8(Bpf.map_inflight(), K8 { k: tid })
+    if inf == 0u64 { return 0u64 }
+    let ret = Bpf.ld_i64(ctx, 8u64)
+    let nr = Bpf.ld_u64(inf, 0u64)
+    let start = Bpf.ld_u64(inf, 8u64)
+    let stack = Bpf.ld_i64(inf, 16u64)
+    let _ = Bpf.delete8(Bpf.map_inflight(), K8 { k: tid })
+    if ret > 0i64 && (nr == 56u64 || nr == 57u64 || nr == 58u64 || nr == 435u64) {
+        let _ = Bpf.update8(Bpf.map_targets(), K8 { k: ret.to_u64() }, Word { v: 1u64 }, 0u64)
+    }
+    if nr >= 512u64 { return 0u64 }
+    let s = Bpf.lookup4(Bpf.map_stats(), K4 { k: nr.to_u32() })
+    if s == 0u64 { return 0u64 }
+    let dur = Bpf.ktime_ns() - start
+    record_stat(s, nr, ret, dur)
+    if (config_flags() & CFG_PER_EVENT) != 0u64 {
+        emit_event(tid, nr, start, dur, ret, stack)
+    }
+    0u64
+}

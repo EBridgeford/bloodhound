@@ -1,0 +1,8 @@
+Package {
+    name: "bh_probes"
+    version: "0.1.0"
+    entry: "bh_probes.main"
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bh_*", "bpf_*"] }
+}

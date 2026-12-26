@@ -1,0 +1,34 @@
+namespace bh_probes
+
+// A generic uprobe/uretprobe pair. The loader attaches both to the same function with a cookie
+// (the probed function's id, read by bpf_get_attach_cookie) and filters by pid. Layout: README.md.
+
+@overflow(wrap)
+@export("bh_uprobe__entry")
+pub fn bh_uprobe__entry(ctx: u64) -> u64 needs { Bpf } {
+    let tid = Bpf.pid_tgid() & TID_MASK
+    let _ = Bpf.update8(Bpf.map_uentry(), K8 { k: tid }, Word { v: Bpf.ktime_ns() }, 0u64)
+    0u64
+}
+
+@overflow(wrap)
+@export("bh_uretprobe__ret")
+pub fn bh_uretprobe__ret(ctx: u64) -> u64 needs { Bpf } {
+    let tid = Bpf.pid_tgid() & TID_MASK
+    let s = Bpf.lookup8(Bpf.map_uentry(), K8 { k: tid })
+    if s == 0u64 { return 0u64 }
+    let start = Bpf.ld_u64(s, 0u64)
+    let _ = Bpf.delete8(Bpf.map_uentry(), K8 { k: tid })
+    let id = Bpf.attach_cookie(ctx)
+    let st = Bpf.lookup4(Bpf.map_ustats(), K4 { k: id.to_u32() })
+    if st == 0u64 { return 0u64 }
+    let dur = Bpf.ktime_ns() - start
+    Bpf.st_u64(st, 0u64, Bpf.ld_u64(st, 0u64) + 1u64)
+    Bpf.st_u64(st, 8u64, Bpf.ld_u64(st, 8u64) + dur)
+    if dur > Bpf.ld_u64(st, 16u64) {
+        Bpf.st_u64(st, 16u64, dur)
+    }
+    let off = 24u64 + hist_bucket(dur) * 8u64
+    Bpf.st_u64(st, off, Bpf.ld_u64(st, off) + 1u64)
+    0u64
+}
