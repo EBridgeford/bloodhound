@@ -1,0 +1,17 @@
+namespace bh_capture
+
+test "the run metadata round-trips through its JSON" {
+    let m = plain_meta()
+    m.tier = "perf"
+    m.hz = 999u64
+    m.probes.push("libfoo:bar")
+    m.argv.push("rfx")
+    m.argv.push("hot")
+    let text = std.json.encode(m.clone())
+    let back = std.json.decode<RunMeta>(text) ?? plain_meta()
+    assert back.tier == "perf"
+    assert back.hz == 999u64
+    assert back.probes.len() == 1u64
+    assert back.argv[1u64] == "hot"
+    assert back.schema == META_SCHEMA
+}

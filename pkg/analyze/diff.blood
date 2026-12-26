@@ -98,6 +98,11 @@ pub struct FnDelta {
     name: str
     status: str
     verdict: str
+    // Why the verdict is inconclusive ("" otherwise): InsufficientSamples or OverlappingRange (see set_share_verdict).
+    reason: str
+    // What the verdict rests on: "band" (a single run against a single run: the noise band of diff) or "runs" (the
+    // per-run shares of two sets). "" for added and removed.
+    basis: str
     base_self_pct: f64
     cur_self_pct: f64
     delta_self_pct: f64
@@ -219,6 +224,8 @@ priv fn paired(b: FnRecord, c: FnRecord, bsum: u64, csum: u64) -> FnDelta {
         name: c.name.clone(),
         status: "paired",
         verdict: verdict,
+        reason: "",
+        basis: "band",
         base_self_pct: bs,
         cur_self_pct: cs,
         delta_self_pct: round3(delta),
@@ -241,6 +248,8 @@ priv fn lone(r: FnRecord, status: str, sum: u64) -> FnDelta {
         name: r.name.clone(),
         status: status.clone(),
         verdict: status.clone(),
+        reason: "",
+        basis: "",
         base_self_pct: if added { 0.0 } else { sp },
         cur_self_pct: if added { sp } else { 0.0 },
         delta_self_pct: sig * sp,

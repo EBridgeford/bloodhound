@@ -25,6 +25,12 @@ The capture and seal side of a run (docs/design.md "Physical layout"). Two phase
 - `write_file(path, bytes) -> bool`: create/truncate and write, no fsync.
 - `read_rss_kb(pid)`, `parse_u64(s)`, `batch_count(n)`, `ROWS_PER_BATCH`.
 
+## Run metadata
+
+`meta.blood`: `RunMeta`, the comparability block of manifest.json ("meta"): the tier and collectors, the observation
+settings, bloodhound's build-id, the target's path, build-id and size, argv and the host. `seal` takes it and writes it
+as the manifest's `meta` (docs/tables.md, "Run metadata"). `plain_meta()` is the block of a plain (unobserved) set.
+
 ## Limits
 
 - Sketches (KLL per syscall and function) are not written: `sketches/` is created empty; no spans source until the

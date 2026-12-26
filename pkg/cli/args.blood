@@ -175,3 +175,136 @@ pub fn basename(p: str) -> str {
     }
     p.clone()
 }
+
+// The options of `bloodhound diff`: two sets (or runs), the metric to name as primary (metric, "" for the default order),
+// and force (compare even when the observation settings differ).
+pub struct DiffArgs {
+    base: str
+    cur: str
+    metric: str
+    force: bool
+}
+
+// Parses the arguments of `diff`: BASE CURRENT, then --metric NAME and --force.
+pub fn parse_diff(args: [str]) -> DiffArgs fails { UsageError } {
+    let a = DiffArgs { base: "", cur: "", metric: "", force: false }
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < args.len() {
+        let x = args[i]
+        if x == "--metric" {
+            a.metric = value_after(args, i, x)?
+            i = i + 2u64
+        } else if x == "--force" {
+            a.force = true
+            i = i + 1u64
+        } else if x.starts_with("-") {
+            fail UsageError { msg: "unknown option for diff: $x" }
+        } else {
+            if n == 0u64 {
+                a.base = x.clone()
+            } else if n == 1u64 {
+                a.cur = x.clone()
+            } else {
+                fail UsageError { msg: "diff takes two runs or sets: BASE and CURRENT" }
+            }
+            n = n + 1u64
+            i = i + 1u64
+        }
+    }
+    if n != 2u64 { fail UsageError { msg: "diff takes two runs or sets: BASE and CURRENT" } }
+    a
+}
+
+// The value flags of run that bench passes through (their values are copied with them).
+priv fn is_run_value_flag(x: str) -> bool {
+    x == "--out" || x == "--label" || x == "--hz" || x == "--counter-ms" || x == "--unwind" || x == "--stack-bytes" || x == "--probe"
+}
+
+// Parses the arguments of `bench`: --runs, --warmup, --plain and --abba, the run options (parsed by parse_run), then --
+// and the command. With --abba, --vs CMD2 separates the second command.
+pub fn parse_bench(args: [str]) -> BenchArgs fails { UsageError } {
+    let runs: u64 = 10u64
+    let warmup: u64 = 1u64
+    let plain = false
+    let abba = false
+    let flags: Vec<str> = Vec.new<str>()
+    let i: u64 = 0u64
+    let found = false
+    while i < args.len() {
+        let x = args[i]
+        if x == "--" {
+            found = true
+            i = i + 1u64
+            break
+        }
+        if x == "--runs" {
+            let v = value_after(args, i, x)?
+            let n = std.num.parse_u64(v) ?? 0u64
+            if n == 0u64 || n > 10000u64 { fail UsageError { msg: "--runs needs a count from 1 to 10000, got $v" } }
+            runs = n
+            i = i + 2u64
+        } else if x == "--warmup" {
+            let v = value_after(args, i, x)?
+            let n = std.num.parse_u64(v) ?? 1000001u64
+            if n > 1000u64 { fail UsageError { msg: "--warmup needs a count from 0 to 1000, got $v" } }
+            warmup = n
+            i = i + 2u64
+        } else if x == "--plain" {
+            plain = true
+            i = i + 1u64
+        } else if x == "--abba" {
+            abba = true
+            i = i + 1u64
+        } else if x == "--baseline" {
+            fail UsageError { msg: "--baseline is not for bench: diff two sets instead" }
+        } else if is_run_value_flag(x) {
+            let v = value_after(args, i, x)?
+            flags.push(x.clone())
+            flags.push(v)
+            i = i + 2u64
+        } else if x.starts_with("--") {
+            flags.push(x.clone())
+            i = i + 1u64
+        } else {
+            fail UsageError { msg: "bench: unknown argument $x (the command goes after --)" }
+        }
+    }
+    if !found { fail UsageError { msg: "bench needs -- before the command to measure" } }
+    let rest: Vec<str> = Vec.new<str>()
+    while i < args.len() {
+        rest.push(args[i].clone())
+        i = i + 1u64
+    }
+    let vs_at: u64 = rest.len()
+    let k: u64 = 0u64
+    while k < rest.len() {
+        if rest[k] == "--vs" {
+            vs_at = k
+            break
+        }
+        k = k + 1u64
+    }
+    if abba && vs_at == rest.len() { fail UsageError { msg: "--abba needs --vs CMD2 ARGS... after the first command" } }
+    if !abba && vs_at < rest.len() { fail UsageError { msg: "--vs needs --abba" } }
+    let first: Vec<str> = Vec.new<str>()
+    let second: Vec<str> = Vec.new<str>()
+    for j in 0u64..rest.len() {
+        if j < vs_at {
+            first.push(rest[j].clone())
+        } else if j > vs_at {
+            second.push(rest[j].clone())
+        }
+    }
+    if abba && second.len() == 0u64 { fail UsageError { msg: "--vs needs a command after it" } }
+    let full: Vec<str> = Vec.new<str>()
+    for f in flags {
+        full.push(f.clone())
+    }
+    full.push("--")
+    for c in first {
+        full.push(c.clone())
+    }
+    let run = parse_run(full.view_of())?
+    BenchArgs { runs: runs, warmup: warmup, plain: plain, abba: abba, run: run, cmd_b: second }
+}

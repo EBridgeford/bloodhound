@@ -34,3 +34,27 @@ Blood 0.0.23. Entries are written as they were hit; the symbolize entries apply 
     `dispatch` and `run_target` was the only way the worker's call type-checked; `provide { ..., bh_bpf.Libc }` in
     `main` is the root. Repro: call `BpfSession.open` from a function without `bh_bpf.Libc` in its `needs`
     (`service_wiring`).
+
+## verdict (Blood 0.0.23)
+
+1. `fails { ... }` must follow `needs { ... }`: `fn f() -> str fails { BenchError } needs { std.sys.Fs } {` is a
+   `syntax_error` ("`fails { ... }` must follow `needs { ... }`"). Write `needs { ... } fails { ... }`.
+   Repro: `priv fn g() -> str fails { E } needs { std.sys.Fs } { "" }`.
+
+2. A `for` over a clone inside a function whose parameter is read gives a misleading location: the
+   `convention_mismatch` ("takes argument 2 by move, but this argument is a view") points at the `for` line of
+   `for p in a.probes.clone() { probes.push(p) }` inside `run_meta`, not at the caller. The fix was an
+   expression: `let probes: Vec<str> = if bpf_active { a.probes.clone() } else { Vec.new<str>() }`. Found in
+   `pkg/cli/provenance.blood`.
+
+3. A call that passes a read `str` parameter to a `move` parameter needs `.clone()`, and so does a `move` struct
+   field from a read parameter (`moved_read_param`): `plain_run_meta(command.clone(), exe.clone())` and
+   `SetFile { command: command.clone() }` in `pkg/cli/sets.blood`. The checker names the parameter, which is the
+   right place to change, but the same argument is refused at each call site.
+
+4. No build-time constant for a commit: `blood build` has no way to bake `git rev-parse HEAD` into the binary (checked
+   the guide: nothing under env, build info or build constants). bloodhound records its own GNU build-id in every
+   manifest instead (`bh_capture.RunMeta.bloodhound_build`). Repro: none; a feature request.
+
+5. `std.hash.xxh64(bytes.view_of(), 0u64)` on a whole ELF file works and is what identifies a target with no build-id.
+   Note only: `std.sys.Fs.read_regular_bounded` returns `Bytes`, and `Bytes.len()` is already a `u64` (no `.to_u64()`).

@@ -1,22 +1,26 @@
 # bloodhound (pkg/cli)
 
-The `bloodhound` program: `run`, `top`, `report`, `diff` and `doctor`. Build with `just build` (writes
+The `bloodhound` program: `run`, `bench`, `top`, `report`, `diff` and `doctor`. Build with `just build` (writes
 `out/bin/bloodhound`, release with symbols); `just bloodhound run -- out/fixtures/rfx hot` builds and runs.
 Package `bloodhound`, entry `bloodhound.main`. Depends on `bh_sys`, `bh_model`, `bh_capture`, `bh_perf`,
-`bh_symbolize` and `bh_analyze`. No SQLite: the run directory is the output.
+`bh_symbolize`, `bh_analyze` and `bh_elf` (the build-id of the target and of bloodhound). No SQLite: the run directory
+is the output.
 
 ## Commands
 
 ```
 bloodhound run [--out DIR] [--label NAME] [--baseline SUMMARY.json] [--hz N] [--counter-ms N]
                [--no-offcpu] [--fault-stacks] [--keep-raw] [--quiet] -- CMD ARGS...
+bloodhound bench [--runs N] [--warmup K] [--plain] [--abba] [--out DIR] [--label NAME] [run options]
+               -- CMD ARGS... [--vs CMD2 ARGS...]
 bloodhound top RUN [--kind function|off_cpu|syscall] [--by self|total|count|time] [-n N]
 bloodhound report RUN
-bloodhound diff RUN_A RUN_B
+bloodhound diff BASE CURRENT [--metric NAME] [--force]
 bloodhound doctor
 ```
 
-RUN is a run directory, or `last` (the newest one, from `runs/last` under the default root `runs/`).
+RUN is a run directory, or `last` (the newest one, from `runs/last` under the default root `runs/`). BASE and
+CURRENT of `diff` are run directories or set directories (a run is a set of one).
 
 ## `run`
 
@@ -25,10 +29,26 @@ RUN is a run directory, or `last` (the newest one, from `runs/last` under the de
   `summary.json`, `tables/*.arrow`, `sketches/`. `capture/` (the raw logs) is removed after a successful seal,
   unless `--keep-raw`. `DIR/last` is updated to the new id.
 - Prints the summary on stdout unless `--quiet`. `--label` defaults to CMD's basename.
+- The manifest's `meta` block (bh_capture.RunMeta, docs/tables.md "Run metadata") is collected after the target
+  exits, from `provenance.blood`: the tier and collectors, the settings, bloodhound's build-id, the target's path,
+  build-id and size, argv, and the host (CPU, count, kernel, `perf_event_paranoid`, governor).
 - The program is resolved once (PATH search in bloodhound, not in the child), and the child issues one `execve`.
   A program that is not found exits 127 without a child.
 - Signals sent to bloodhound are forwarded to the target while it runs; bloodhound then seals the run and exits
   with the target's status.
+
+## `bench` (sets.blood)
+
+- Measures CMD `--runs` times (default 10) after `--warmup` runs (default 1, kept under `warmup/`, not in the set).
+  Each run is observed as `run` does (the run options apply), or unobserved with `--plain` (rusage only: `wall_ns`
+  from before the spawn to the exit, `user_ns`, `sys_ns`, `maxrss_kb`, page faults, switches).
+- Writes `DIR/<set_id>/`: `set.json` (per-run metric vectors for every metric all runs have, the per-function shares,
+  the meta, the runs' exit statuses) and `runs/<run_id>/`. Prints `{set, set_id, kind, runs, warmup, command}`.
+- `--abba` with `--vs CMD2`: the two commands run in the order of `build_abba_schedule` (A B, B A, ...), each gets a
+  set, and the diff of A against B is printed and written to `DIR/<label>-<stamp>-abba.diff.json`.
+- `--baseline` is refused here (diff two sets instead). `--plain` ignores the observation options.
+- A run that does not write its run directory fails the bench (exit 1); a target that exits non-zero is recorded in
+  its run's `exit_code` and still counted.
 
 ## `top`
 
@@ -45,25 +65,55 @@ Compact JSON: `{run, kind, by, rows: [{rank, name, value, metric, user_location}
 ## `report`, `diff`, `doctor`
 
 - `report RUN` prints `summary.json`.
-- `diff RUN_A RUN_B` joins the two summaries on metric names (never on run-local ids) and prints one JSON object
-  with the deltas, each with a verdict.
+- `diff BASE CURRENT` (see docs/tables.md "Verdicts") prints one JSON object: `comparable`
+  (the warnings), `verdict` (the primary metric and its verdict, interval and why it was chosen), `deltas` (every
+  metric's verdict, worst first), and `functions` (joined on the stable key, with per-run verdicts for sets).
+  `--metric NAME` names the primary metric; `--force` compares settings that differ.
+- A refused diff exits 2 with `{error, base, current, fields, hint}`: the hard settings that differ (tier, unwind,
+  hz, counter period, off-CPU, fault stacks, events, syscall stacks, probes). Different hosts, kernels, argv, target
+  build-ids and bloodhound builds are warnings.
 - `doctor` probes perf sampling on a held child and reports the kernel and `perf_event_paranoid`.
+
+## Files
+
+- `commands.blood`: `top`, `report`, `diff` (the verdict JSON), `doctor`, `USAGE`.
+- `run.blood`: `observe` (one observed run, returns its status, run directory and id) and `run_target` over it.
+- `provenance.blood`: the meta of a run (target and bloodhound build-ids, host facts).
+- `sets.blood`: `bench` (observed, plain and ABBA), set files (`SetFile`), set views of runs and sets (`load_view`),
+  the function series and the comparability fields (`meta_fields`).
+- `args.blood`: `run`, `top`, `bench` and `diff` option parsers (`parse_bench` hands the run options to `parse_run`).
 
 ## Tests
 
 `scripts/test.d/cli.sh` (run by `just test-scripts`) builds the fixtures and bloodhound, then checks: the rfx and bfx
 hot order and shares (through `top` and the summary), user locations, by_physical, sleepy's blocked time and
 switches, faults, threads (manifest row count), the run layout (no `capture/`, `--keep-raw` keeps it), `last`,
-report, doctor, the baseline diff, `small-writes` against `buffered-writes` (sys_ns, the perf tier's stand-in for
-write count: less system time on the buffered run), signals 130 and 143, one execve, exit 127 and exit passthrough,
-query latency under 1 s, and the overhead gate (under 5 %, re-measured once).
+report, doctor, the baseline diff of two single runs (no noisy metric better or worse), small-writes against
+buffered-writes as single runs (sys_ns inconclusive, InsufficientSamples), signals 130 and 143, one execve, exit 127
+and exit passthrough, query latency under 1 s, and the overhead gate (under 5 %, re-measured once).
 
-`blood test` covers the argument parsers, the UTC stamp and run ids, and the summary round trip.
+`scripts/test.d/verdict.sh` checks the bench and diff behaviour: rfx hot against itself (no better, worse, up or down);
+small-writes 5000 against buffered-writes 5000 over 40 runs each (counter.task_clock_ns better with its interval below
+1, sys_ns not worse, `--metric` naming the primary); a refused diff across `--hz` (exit 2, the field named) and
+`--force`; a warning for a different target build; `--abba` (two sets of four runs and their diff); `--plain`
+(rusage-only, refused against an observed set without `--force`); single runs (noisy metrics never better or worse).
+
+`blood test` covers the argument parsers (`args_tests.blood`), the UTC stamp and run ids, the summary round trip, and
+the verdict judge (`pkg/analyze/verdict_tests.blood`: clear improvement, overlap, bimodal, zero-variance counts, too few
+samples, comparability, function shares).
 
 ## Limits
 
+- bloodhound's commit is not embedded: Blood has no build-time constant, so the build-id stands for the binary. A
+  target with no build-id (rustc's default binaries) is identified by an xxh64 of its file.
+- `wall_ns` includes bloodhound's setup (from before the spawn to after the seal's collector stops), not only the
+  target's time: a short target's wall is dominated by setup. `user_ns` and `sys_ns` are rusage, which the kernel
+  reports in coarse steps for short runs; a zero in a paired metric is `InvalidSamples` (no ratio).
+- Counter reads in runs of tens of milliseconds are often zero (the counter period is 100 ms by default), so their
+  verdicts are `InvalidSamples`. Use `--counter-ms` or longer targets for instructions.
+- The set's `last` is not updated by `bench` (`top last` names runs, not sets).
 - No events table, no latency sketches, no `explain`, `hist` or `hot-path` yet: the design's query set is partly
-  built (`top`, `report`, `diff`, `doctor`).
+  built (`top`, `report`, `diff`, `doctor`, `bench`).
 - The summary is about 11 KB on a typical run; the 4.5 KB target needs the analysis rewrite (findings and the hot
   rows moved behind drill-down).
 - `bh_analyze` still builds the legacy `bh_model.Report` for the summary; the in-memory aggregates are the source.

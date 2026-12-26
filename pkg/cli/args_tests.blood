@@ -77,3 +77,62 @@ test "top rejects a bad kind, measure, count, or a second run" {
     assert d.is_err()
     assert e.is_err()
 }
+
+test "diff takes two runs or sets, --metric and --force" {
+    let a = parse_diff(["out/a", "--metric", "sys_ns", "out/b", "--force"])?
+    assert a.base == "out/a"
+    assert a.cur == "out/b"
+    assert a.metric == "sys_ns"
+    assert a.force
+    let b = parse_diff(["out/a", "out/b"])?
+    assert b.metric == ""
+    assert !b.force
+}
+
+test "diff with one run, or an unknown option, is a usage error" {
+    let r = try parse_diff(["out/a"])
+    assert r.is_err()
+    let s = try parse_diff(["out/a", "out/b", "--nope"])
+    assert s.is_err()
+}
+
+test "bench takes --runs, --warmup and the run options, then the command after --" {
+    let a = parse_bench(["--runs", "8", "--warmup", "2", "--hz", "499", "--out", "x", "--", "out/fixtures/rfx", "hot"])?
+    assert a.runs == 8u64
+    assert a.warmup == 2u64
+    assert !a.plain
+    assert !a.abba
+    assert a.run.hz == 499u64
+    assert a.run.out == "x"
+    assert a.run.cmd.len() == 2u64
+    assert a.run.label == "rfx"
+    assert a.cmd_b.len() == 0u64
+}
+
+test "bench defaults to 10 runs and one warmup run" {
+    let a = parse_bench(["--", "true"])?
+    assert a.runs == 10u64
+    assert a.warmup == 1u64
+    assert a.run.out == "runs"
+}
+
+test "bench --abba takes the second command after --vs" {
+    let a = parse_bench(["--abba", "--runs", "4", "--", "out/fixtures/rfx", "small-writes", "5000", "--vs", "out/fixtures/rfx", "buffered-writes", "5000"])?
+    assert a.abba
+    assert a.run.cmd.len() == 3u64
+    assert a.cmd_b.len() == 3u64
+    assert a.cmd_b[1u64] == "buffered-writes"
+}
+
+test "bench usage errors: --vs without --abba, --abba without --vs, --baseline, a missing --" {
+    let v = try parse_bench(["--", "true", "--vs", "false"])
+    assert v.is_err()
+    let w = try parse_bench(["--abba", "--", "true"])
+    assert w.is_err()
+    let x = try parse_bench(["--baseline", "s.json", "--", "true"])
+    assert x.is_err()
+    let y = try parse_bench(["--runs", "3", "true"])
+    assert y.is_err()
+    let z = try parse_bench(["--runs", "0", "--", "true"])
+    assert z.is_err()
+}
