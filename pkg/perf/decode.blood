@@ -1,0 +1,361 @@
+namespace bh_perf
+
+// Record decoding: a pure function from the bytes one ring drain copied out to what the collector writes
+// into bh_model.Aggregates. Every perf record is an 8-byte header (type u32, misc u16, size u16) and a body.
+// Except SAMPLE, each record ends in a 32-byte trailer (sample_id_all with TID|TIME|CPU|IDENTIFIER):
+// pid u32, tid u32, time u64, cpu u32, res u32, id u64. A SAMPLE body is, in kernel order: id, ip,
+// pid, tid, time, cpu, period, callchain (nr, then nr u64s).
+
+pub const REC_MMAP: u64 = 1u64
+pub const REC_LOST: u64 = 2u64
+pub const REC_COMM: u64 = 3u64
+pub const REC_EXIT: u64 = 4u64
+pub const REC_THROTTLE: u64 = 5u64
+pub const REC_UNTHROTTLE: u64 = 6u64
+pub const REC_FORK: u64 = 7u64
+pub const REC_SAMPLE: u64 = 9u64
+pub const REC_MMAP2: u64 = 10u64
+pub const REC_LOST_SAMPLES: u64 = 13u64
+pub const REC_SWITCH: u64 = 14u64
+pub const REC_SWITCH_CPU_WIDE: u64 = 15u64
+
+pub const MISC_SWITCH_OUT: u64 = 8192u64
+pub const MISC_SWITCH_OUT_PREEMPT: u64 = 16384u64
+pub const PROT_EXEC: u64 = 4u64
+pub const TRAILER: u64 = 32u64
+// Callchain entries at or above this are PERF_CONTEXT_* markers (or kernel addresses), not user addresses.
+pub const CONTEXT_MARK_MIN: u64 = 18446744073709547520u64
+// Weights and lost counts above this are treated as corrupt and skipped (2^48: about three days in ns).
+pub const WEIGHT_MAX: u64 = 281474976710656u64
+
+// Which samples are which: the ids of the page-fault events (their output is redirected into the sampling
+// ring, and IDENTIFIER in each sample says which event produced it).
+pub struct SampleLayout {
+    fault_ids: Vec<u64> = []
+}
+
+// Running totals of what was decoded. Counts only; the data itself lands in Aggregates.
+@derive(Copy, Show, Eq)
+pub struct DecodeStats {
+    records: u64 = 0u64
+    unknown: u64 = 0u64
+    truncated: u64 = 0u64
+    samples_on_cpu: u64 = 0u64
+    samples_fault: u64 = 0u64
+    off_cpu_spans: u64 = 0u64
+    off_cpu_without_stack: u64 = 0u64
+    switch_out: u64 = 0u64
+    switch_in: u64 = 0u64
+    mappings: u64 = 0u64
+    comms: u64 = 0u64
+    threads_started: u64 = 0u64
+    threads_exited: u64 = 0u64
+    lost: u64 = 0u64
+    throttles: u64 = 0u64
+}
+
+pub fn DecodeStats.new() -> DecodeStats {
+    DecodeStats { records: 0u64 }
+}
+
+// A switch-out waiting for its in record. The stack is the thread's last on-CPU stack, as interned in
+// Aggregates (has_stack is false when it had none yet).
+pub struct OffPend {
+    pid: u32
+    out_ns: u64 = 0u64
+    preempted: bool = false
+    has_stack: bool = false
+    stack: u64 = 0u64
+}
+
+pub fn OffPend.empty(pid: u32) -> OffPend {
+    OffPend { pid }
+}
+
+// What survives between drains: pending switch-outs, each thread's last on-CPU stack (interned id),
+// mappings already added (every CPU's ring sees the same MMAP2), the decoder's stack scratch and the
+// running stats.
+pub struct DecodeState {
+    pend: Map<u32, OffPend>
+    last: Map<u32, u64>
+    seen_maps: Set<str>
+    scratch: Vec<u64>
+    stats: DecodeStats
+}
+
+pub fn DecodeState.new() -> DecodeState {
+    DecodeState {
+        pend: Map.new<u32, OffPend>(),
+        last: Map.new<u32, u64>(),
+        seen_maps: Set.new<str>(),
+        scratch: Vec.with_capacity<u64>(128u64),
+        stats: DecodeStats.new(),
+    }
+}
+
+// Little-endian reads; out of range reads give 0 (callers check the length first).
+pub fn le16(d: [u8], at: u64) -> u64 {
+    if at + 2u64 > d.len() { return 0u64 }
+    d[at].to_u64() | (d[at + 1u64].to_u64() << 8u64)
+}
+
+pub fn le32(d: [u8], at: u64) -> u64 {
+    if at + 4u64 > d.len() { return 0u64 }
+    le16(d, at) | (le16(d, at + 2u64) << 16u64)
+}
+
+pub fn le64(d: [u8], at: u64) -> u64 {
+    if at + 8u64 > d.len() { return 0u64 }
+    le32(d, at) | (le32(d, at + 4u64) << 32u64)
+}
+
+pub fn has_id(ids: [u64], id: u64) -> bool {
+    for x in ids {
+        if x == id { return true }
+    }
+    false
+}
+
+// Decodes every whole record in `bytes` (one drain's output), oldest first, and returns the totals so
+// far. A record whose size is below 8 or runs past the end ends the walk (counted as truncated): the
+// rest of the buffer is unusable without a boundary. Unknown types are skipped by their size.
+pub fn decode(bytes: [u8], layout: SampleLayout, mut agg: bh_model.Aggregates, mut state: DecodeState) -> DecodeStats {
+    let n = bytes.len()
+    let at: u64 = 0u64
+    while at + 8u64 <= n {
+        let kind = le32(bytes, at)
+        let misc = le16(bytes, at + 4u64)
+        let size = le16(bytes, at + 6u64)
+        if size < 8u64 || at + size > n {
+            state.stats.truncated = state.stats.truncated + 1u64
+            break
+        }
+        state.stats.records = state.stats.records + 1u64
+        let rec = bytes[at..at + size]
+        dispatch(rec, kind, misc, layout, mut agg, mut state)
+        at = at + size
+    }
+    state.stats
+}
+
+priv fn dispatch(rec: [u8], kind: u64, misc: u64, layout: SampleLayout, mut agg: bh_model.Aggregates, mut state: DecodeState) {
+    if kind == REC_SAMPLE {
+        on_sample(rec, layout, mut agg, mut state)
+    } else if kind == REC_MMAP2 {
+        on_mmap2(rec, mut agg, mut state)
+    } else if kind == REC_MMAP {
+        on_mmap(rec, mut agg, mut state)
+    } else if kind == REC_COMM {
+        on_comm(rec, mut agg, mut state)
+    } else if kind == REC_FORK {
+        on_thread(rec, false, mut agg, mut state)
+    } else if kind == REC_EXIT {
+        on_thread(rec, true, mut agg, mut state)
+    } else if kind == REC_SWITCH || kind == REC_SWITCH_CPU_WIDE {
+        on_switch(rec, misc, mut agg, mut state)
+    } else if kind == REC_LOST {
+        on_lost(rec, 16u64, mut agg, mut state)
+    } else if kind == REC_LOST_SAMPLES {
+        on_lost(rec, 8u64, mut agg, mut state)
+    } else if kind == REC_THROTTLE {
+        state.stats.throttles = state.stats.throttles + 1u64
+    } else if kind == REC_UNTHROTTLE {
+        // Counted with THROTTLE; nothing else to do.
+    } else {
+        state.stats.unknown = state.stats.unknown + 1u64
+    }
+}
+
+// The sample's user stack into state.scratch, leaf first: the IP, then the callchain with context markers
+// dropped. The callchain starts with PERF_CONTEXT_USER and then the leaf, which repeats the IP: that copy
+// is not added twice.
+priv fn fill_stack(rec: [u8], ip: u64, nr: u64, mut state: DecodeState) {
+    state.scratch.clear()
+    let user_ip = ip < CONTEXT_MARK_MIN && ip != 0u64
+    if user_ip { state.scratch.push(ip) }
+    let first = true
+    let i: u64 = 0u64
+    while i < nr {
+        let v = le64(rec, 64u64 + i * 8u64)
+        if v != 0u64 && v < CONTEXT_MARK_MIN {
+            let dup_leaf = first && user_ip && v == ip
+            if !dup_leaf { state.scratch.push(v) }
+            first = false
+        }
+        i = i + 1u64
+    }
+}
+
+priv fn on_sample(rec: [u8], layout: SampleLayout, mut agg: bh_model.Aggregates, mut state: DecodeState) {
+    let size = rec.len()
+    if size < 64u64 {
+        state.stats.truncated = state.stats.truncated + 1u64
+        return
+    }
+    let id = le64(rec, 8u64)
+    let ip = le64(rec, 16u64)
+    let pid = le32(rec, 24u64).to_u32()
+    let tid = le32(rec, 28u64).to_u32()
+    let time = le64(rec, 32u64)
+    let period = le64(rec, 48u64)
+    let nr = le64(rec, 56u64)
+    if nr > (size - 64u64) / 8u64 {
+        state.stats.truncated = state.stats.truncated + 1u64
+        return
+    }
+    fill_stack(rec, ip, nr, mut state)
+    if has_id(layout.fault_ids, id) {
+        state.stats.samples_fault = state.stats.samples_fault + 1u64
+        agg.add_sample(pid, tid, time, bh_model.SampleKind.PageFault, 1u64, state.scratch.view_of())
+    } else {
+        if period > WEIGHT_MAX {
+            state.stats.truncated = state.stats.truncated + 1u64
+            return
+        }
+        state.stats.samples_on_cpu = state.stats.samples_on_cpu + 1u64
+        let sid = agg.intern_stack(state.scratch.view_of())
+        state.last.insert(tid, sid)
+        agg.add_sample(pid, tid, time, bh_model.SampleKind.OnCpu, period, state.scratch.view_of())
+    }
+}
+
+// Emits the off-CPU span of a thread once its out and in records are both known.
+priv fn settle(tid: u32, move p: OffPend, mut agg: bh_model.Aggregates, mut state: DecodeState, in_ns: u64, has_in: bool) {
+    if has_in {
+        let w: u64 = if in_ns > p.out_ns { in_ns - p.out_ns } else { 0u64 }
+        let weight = if w > WEIGHT_MAX { WEIGHT_MAX } else { w }
+        let ips = if p.has_stack { agg.stacks[p.stack].clone() } else { Vec.new<u64>() }
+        if !p.has_stack { state.stats.off_cpu_without_stack = state.stats.off_cpu_without_stack + 1u64 }
+        agg.add_sample(p.pid, tid, in_ns, bh_model.SampleKind.OffCpu, weight, ips.view_of())
+        let _ = state.pend.remove(tid)
+        state.stats.off_cpu_spans = state.stats.off_cpu_spans + 1u64
+    } else {
+        state.pend.insert(tid, move p)
+    }
+}
+
+// SWITCH and SWITCH_CPU_WIDE: the trailer's tid is the thread that was switched; misc says in or out.
+// A second switch-out for a thread that is already off CPU (the same switch seen from two rings) is ignored.
+priv fn on_switch(rec: [u8], misc: u64, mut agg: bh_model.Aggregates, mut state: DecodeState) {
+    let size = rec.len()
+    if size < 8u64 + TRAILER {
+        state.stats.truncated = state.stats.truncated + 1u64
+        return
+    }
+    let t = size - TRAILER
+    let pid = le32(rec, t).to_u32()
+    let tid = le32(rec, t + 4u64).to_u32()
+    let time = le64(rec, t + 8u64)
+    let out = (misc & MISC_SWITCH_OUT) != 0u64
+    let pre = (misc & MISC_SWITCH_OUT_PREEMPT) != 0u64
+    let p0 = state.pend.get(tid) ?? OffPend.empty(pid)
+    if out {
+        if state.pend.contains(tid) { return }
+        state.stats.switch_out = state.stats.switch_out + 1u64
+        agg.add_switch_out(pid, tid, time, pre)
+        let has_stack = state.last.contains(tid)
+        let stack = state.last.get(tid) ?? 0u64
+        let p = OffPend { pid, out_ns: time, preempted: pre, has_stack, stack }
+        settle(tid, move p, mut agg, mut state, 0u64, false)
+    } else {
+        if !state.pend.contains(tid) { return }
+        state.stats.switch_in = state.stats.switch_in + 1u64
+        settle(tid, move p0, mut agg, mut state, time, true)
+    }
+}
+
+// The NUL-terminated name starting at `from`, up to the trailer. Empty when there is none.
+priv fn name_at(rec: [u8], from: u64) -> str {
+    let size = rec.len()
+    if size < from + TRAILER { return "" }
+    let end = size - TRAILER
+    let e: u64 = from
+    while e < end && rec[e] != 0u8 { e = e + 1u64 }
+    if e <= from { return "" }
+    std.text.from_utf8_lossy(rec[from..e])
+}
+
+// MMAP2: body pid, tid, addr, len, pgoff, maj, min, ino, ino_gen, prot (@64), flags, filename (@72).
+// Only executable mappings matter for symbolization.
+priv fn on_mmap2(rec: [u8], mut agg: bh_model.Aggregates, mut state: DecodeState) {
+    if rec.len() < 72u64 + TRAILER {
+        state.stats.truncated = state.stats.truncated + 1u64
+        return
+    }
+    if (le32(rec, 64u64) & PROT_EXEC) == 0u64 { return }
+    let pid = le32(rec, 8u64).to_u32()
+    let start = le64(rec, 16u64)
+    let len = le64(rec, 24u64)
+    if len > std.u64.MAX - start {
+        state.stats.truncated = state.stats.truncated + 1u64
+        return
+    }
+    let pgoff = le64(rec, 32u64)
+    add_map(pid, start, start + len, pgoff, name_at(rec, 72u64), mut agg, mut state)
+}
+
+// MMAP (no prot field): only file-backed mappings are kept.
+priv fn on_mmap(rec: [u8], mut agg: bh_model.Aggregates, mut state: DecodeState) {
+    if rec.len() < 40u64 + TRAILER {
+        state.stats.truncated = state.stats.truncated + 1u64
+        return
+    }
+    let path = name_at(rec, 40u64)
+    if !path.starts_with("/") { return }
+    let pid = le32(rec, 8u64).to_u32()
+    let start = le64(rec, 16u64)
+    let len = le64(rec, 24u64)
+    if len > std.u64.MAX - start { return }
+    let pgoff = le64(rec, 32u64)
+    add_map(pid, start, start + len, pgoff, move path, mut agg, mut state)
+}
+
+priv fn add_map(pid: u32, start: u64, end: u64, pgoff: u64, move path: str, mut agg: bh_model.Aggregates, mut state: DecodeState) {
+    if path.is_empty() { return }
+    let key = "${pid}:${start}:${end}"
+    if state.seen_maps.contains(key) { return }
+    let _ = state.seen_maps.insert(move key)
+    state.stats.mappings = state.stats.mappings + 1u64
+    agg.add_mapping(bh_model.Mapping { pid, start, end, pgoff, path })
+}
+
+// COMM: body pid, tid, then the name.
+priv fn on_comm(rec: [u8], mut agg: bh_model.Aggregates, mut state: DecodeState) {
+    if rec.len() < 16u64 + TRAILER {
+        state.stats.truncated = state.stats.truncated + 1u64
+        return
+    }
+    let pid = le32(rec, 8u64).to_u32()
+    let tid = le32(rec, 12u64).to_u32()
+    state.stats.comms = state.stats.comms + 1u64
+    agg.set_comm(pid, tid, name_at(rec, 16u64))
+}
+
+// FORK (exited = false) and EXIT: body pid, ppid, tid, ptid, time.
+priv fn on_thread(rec: [u8], exited: bool, mut agg: bh_model.Aggregates, mut state: DecodeState) {
+    if rec.len() < 8u64 + 24u64 + TRAILER {
+        state.stats.truncated = state.stats.truncated + 1u64
+        return
+    }
+    let pid = le32(rec, 8u64).to_u32()
+    let tid = le32(rec, 16u64).to_u32()
+    let time = le64(rec, 24u64)
+    if exited {
+        state.stats.threads_exited = state.stats.threads_exited + 1u64
+    } else {
+        state.stats.threads_started = state.stats.threads_started + 1u64
+    }
+    agg.add_thread_span(pid, tid, time, exited)
+}
+
+// LOST (count at 16) and LOST_SAMPLES (count at 8).
+priv fn on_lost(rec: [u8], at: u64, mut agg: bh_model.Aggregates, mut state: DecodeState) {
+    if rec.len() < at + 8u64 + TRAILER {
+        state.stats.truncated = state.stats.truncated + 1u64
+        return
+    }
+    let n = le64(rec, at)
+    if n > WEIGHT_MAX { return }
+    state.stats.lost = state.stats.lost + n
+    agg.add_lost(n)
+}
