@@ -119,9 +119,12 @@ pub struct Aggregates {
     recs: Vec<SampleRec> = []
     // Switch-outs, forks, exits and execs, in arrival order (the events table, sorted at seal).
     events: Vec<EventRec> = []
-    // Interned user stacks: runtime instruction addresses, leaf first.
+    // Interned user stacks: runtime instruction addresses, leaf first. A stack belongs to one process (stack_pids,
+    // pid 0 when the kernel did not say): the same addresses in two processes are two stacks, since they may name
+    // code in different images (see Aggregates.intern_stack).
     priv stack_ids: Map<Vec<u64>, u64>
     stacks: Vec<Vec<u64>>
+    stack_pids: Vec<u32>
     // Keyed by stack * SAMPLE_KINDS + kind.index().
     cells: Map<u64, StackCell>
     threads: Map<u32, ThreadAgg>
@@ -139,6 +142,7 @@ pub fn Aggregates.new() -> Aggregates {
     Aggregates {
         stack_ids: Map.new<Vec<u64>, u64>(),
         stacks: [],
+        stack_pids: [],
         cells: Map.new<u64, StackCell>(),
         threads: Map.new<u32, ThreadAgg>(),
         recs: [],
@@ -154,12 +158,19 @@ priv fn Aggregates.seen(mut a: Aggregates, time_ns: u64) {
     if time_ns > a.last_ns { a.last_ns = time_ns }
 }
 
-// The id of a stack (leaf first), interning it on first sight. Ids are dense from 0.
-pub fn Aggregates.intern_stack(mut a: Aggregates, ips: [u64]) -> u64 {
-    let key = ips.to_vec()
+// The id of a stack (leaf first) of one process, interning it on first sight. Ids are dense from 0. The pid is
+// part of the key: symbolization resolves a stack's addresses in that process's mappings, and two processes can map
+// different images at the same address. The trie still dedupes stacks of different pids that resolve to the same
+// frames (same image, same offsets). pid 0 means the kernel did not attribute the stack (eBPF user stacks are keyed
+// by kernel stack id only); symbolization resolves those against any process's mappings.
+pub fn Aggregates.intern_stack(mut a: Aggregates, pid: u32, ips: [u64]) -> u64 {
+    let key: Vec<u64> = Vec.new<u64>()
+    key.push(pid.to_u64())
+    for x in ips { key.push(x) }
     if a.stack_ids.get_view(key) is .Some(id) { return id.to_owned() }
     let id = a.stacks.len()
-    a.stacks.push(key.clone())
+    a.stacks.push(ips.to_vec())
+    a.stack_pids.push(pid)
     a.stack_ids.insert(move key, id)
     id
 }
@@ -175,7 +186,7 @@ pub fn Aggregates.add_sample(mut a: Aggregates, pid: u32, tid: u32, time_ns: u64
     a.seen(time_ns)
     a.thread(pid, tid)
     if ips.is_empty() { a.empty_stacks = a.empty_stacks + 1u64 }
-    let stack = a.intern_stack(ips)
+    let stack = a.intern_stack(pid, ips)
     a.recs.push(SampleRec { ts: time_ns, tid, stack, kind, weight })
     let key = stack * SAMPLE_KINDS + kind.index()
     if !a.cells.contains(key) {

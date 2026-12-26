@@ -23,6 +23,10 @@ pub struct Gathered {
     probes: Vec<bh_bpf.ProbeRow>
 }
 
+// Off-CPU stack loss above this share of the walks makes the ebpf.stacks collector inactive (below it, it is active with
+// the counts in its note).
+pub const STACK_LOSS_PCT: f64 = 5.0
+
 // The eBPF sessions opened on the held child, with their collectors (active, or why not) and whether off-CPU is on.
 pub struct EbpfOpen {
     sessions: Vec<bh_bpf.BpfSession>
@@ -73,7 +77,9 @@ priv fn finish_ebpf(move agg0: bh_model.Aggregates, move sessions: Vec<bh_bpf.Bp
     let probes = Vec.new<bh_bpf.ProbeRow>()
     let collectors = Vec.new<bh_model.Collector>()
     let stack_reads: u64 = 0u64
+    let off_total: u64 = 0u64
     let off_eexist: u64 = 0u64
+    let off_efault: u64 = 0u64
     let off_other: u64 = 0u64
     let off_first: i64 = 0i64
     for s in move sessions {
@@ -93,7 +99,8 @@ priv fn finish_ebpf(move agg0: bh_model.Aggregates, move sessions: Vec<bh_bpf.Bp
         for id in ids {
             match try bh_bpf.BpfSession.user_stack(s.clone(), id) {
                 .Ok(ips) => {
-                    let sid = bh_model.Aggregates.intern_stack(mut agg, ips.view_of())
+                    // Kernel stack ids carry no pid, so these are unattributed (pid 0, see Aggregates.intern_stack).
+                    let sid = bh_model.Aggregates.intern_stack(mut agg, 0u32, ips.view_of())
                     bcap.stacks.insert(id, sid)
                 },
                 .Err(_) => { stack_reads = stack_reads + 1u64 },
@@ -102,9 +109,16 @@ priv fn finish_ebpf(move agg0: bh_model.Aggregates, move sessions: Vec<bh_bpf.Bp
         match try bh_bpf.BpfSession.offcpu_lost(s.clone()) {
             .Ok(ids) => {
                 for st in ids {
-                    if st == bh_bpf.STACK_EEXIST { off_eexist = off_eexist + 1u64 } else {
-                        off_other = off_other + 1u64
-                        if off_first == 0i64 { off_first = st }
+                    off_total = off_total + 1u64
+                    if st < 0i64 {
+                        if st == bh_bpf.STACK_EEXIST {
+                            off_eexist = off_eexist + 1u64
+                        } else if st == bh_bpf.STACK_EFAULT {
+                            off_efault = off_efault + 1u64
+                        } else {
+                            off_other = off_other + 1u64
+                            if off_first == 0i64 { off_first = st }
+                        }
                     }
                 }
             },
@@ -113,18 +127,25 @@ priv fn finish_ebpf(move agg0: bh_model.Aggregates, move sessions: Vec<bh_bpf.Bp
         bh_bpf.BpfSession.close(move s)
     }
     // The stacks the kernel refused (a negative id in a span) are counted by reason, from the spool: a run with
-    // no stack walk has none. Any loss is a collector entry, so the manifest's inactive list says what was lost.
+    // no stack walk has none. EFAULT off-CPU walks are expected (not losses); the rest are losses, and the collector
+    // is inactive only when they exceed STACK_LOSS_PCT of all the walks.
+    let spans_total: u64 = 0u64
     let eexist: u64 = 0u64
     let other: u64 = 0u64
     if bcap.spans {
         for sp in bcap.read_spans() {
+            spans_total = spans_total + 1u64
             if sp.stack_id < 0i64 {
                 if sp.stack_id == bh_bpf.STACK_EEXIST { eexist = eexist + 1u64 } else { other = other + 1u64 }
             }
         }
     }
-    if eexist + other + off_eexist + off_other + stack_reads > 0u64 {
-        collectors.push(bh_model.Collector { name: "ebpf.stacks", active: false, detail: "stacks lost: ${eexist + other} syscall spans without a stack (${eexist} refused with EEXIST, another stack held the bucket, ${other} other errors), ${off_eexist + off_other} off-CPU samples without one (${off_eexist} EEXIST, ${off_other} other errors, first ${off_first}), ${stack_reads} stack reads failed" })
+    let unexpected = eexist + other + off_eexist + off_other + stack_reads
+    bcap.stack_losses = unexpected
+    let attempts = spans_total + off_total
+    if unexpected + off_efault > 0u64 {
+        let pct = if attempts == 0u64 { 100.0 } else { unexpected.to_f64() * 100.0 / attempts.to_f64() }
+        collectors.push(bh_model.Collector { name: "ebpf.stacks", active: pct <= STACK_LOSS_PCT, detail: "stacks lost ${unexpected} of ${attempts} walks (${bh_analyze.round1(pct)}%): ${eexist + other} syscall spans without a stack (${eexist} refused with EEXIST, another stack held the bucket, ${other} other errors), ${off_eexist + off_other} off-CPU samples without one (${off_eexist} EEXIST, ${off_other} other errors, first ${off_first}), ${stack_reads} stack reads failed. ${off_efault} off-CPU walks failed with EFAULT: expected for a task's first switch before it has user pages, or a kernel thread, and not counted as lost. Inactive above ${STACK_LOSS_PCT}%." })
     }
     for p in probes.clone() {
         bcap.probes.push(bh_model.ProbeStat { function: p.function, module: p.binary, calls: p.calls, total_ns: p.total_ns, max_ns: p.max_ns, hist: p.hist })
@@ -165,6 +186,16 @@ pub fn gather(pid: i32, options: bh_perf.Options, state: std.sync.Atomic<u64>, s
                 (done, rep)
             }
             let collectors = done.collectors
+            // The counters that did not count (absent from the report, not 0): a collector note says which.
+            let absent: Vec<str> = []
+            for spec in bh_perf.counter_specs() {
+                let seen = false
+                for k in done.counters.clone() { if k.name == spec.name { seen = true } }
+                if !seen { absent.push(spec.name.clone()) }
+            }
+            if absent.len() > 0u64 {
+                collectors.push(bh_model.Collector { name: "perf.counters", active: true, detail: "not counted, so absent from the report (never 0): ${std.text.join(absent, ", ")}. Hardware counters are multiplexed on the PMU: a target of a few ms may get no turn for some events; a run without them has no value for them." })
+            }
             for c in move eb.collectors { collectors.push(c) }
             let fin = finish_ebpf(rep.agg, done.bpf, done.bcap)
             for c in move fin.collectors { collectors.push(c) }

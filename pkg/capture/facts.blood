@@ -15,6 +15,9 @@ pub struct RunFacts {
     exe: str
     hz: u64
     wall_ns: u64
+    target_wall_ns: u64 = 0u64
+    bpf_drops: u64 = 0u64
+    stack_losses: u64 = 0u64
     exit_code: u64
     signalled: bool
     usage: bh_model.Usage

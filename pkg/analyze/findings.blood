@@ -258,6 +258,10 @@ fn add_thread_finding(r: bh_model.Report, mut out: Vec<bh_model.Finding>) {
 }
 
 fn add_data_findings(r: bh_model.Report, mut out: Vec<bh_model.Finding>) {
+    let drops = r.lost + r.bpf_drops + r.stack_losses
+    if drops > 0u64 {
+        out.push(finding("data.dropped", .Medium, "drops", "the run dropped records", "${drops} records were dropped: ${r.lost} by perf (ring full), ${r.bpf_drops} by eBPF (ring full), ${r.stack_losses} stacks the eBPF tier could not read. syscall totals (calls, errors, total_ns) stay exact; spans are incomplete, so the syscall histograms and their quantiles are biased, and function counts are lower bounds.", "drops", drops.to_f64(), 0.0))
+    }
     if r.lost > 0u64 {
         out.push(finding("data.lost", .Low, "lost", "kernel dropped records", "${r.lost} records were lost (ring full). Every count is a lower bound: lower confidence.", "lost", r.lost.to_f64(), 0.0))
     }

@@ -59,11 +59,14 @@ pub fn put_text(path: str, text: str) -> bool needs { std.sys.Fs } {
 // capture.
 pub fn write_run(rd: str, move facts: bh_capture.RunFacts, agg: bh_model.Aggregates, move sym: bh_symbolize.Symbolized, move probes: Vec<bh_model.ProbeStat>, baseline: Option<bh_analyze.Summary>) -> RunFiles needs { std.sys.Fs } {
     let syscalls = syscall_rows(agg)
+    let target_ns = facts.target_wall_ns
+    let bpf_drops = facts.bpf_drops
+    let stack_losses = facts.stack_losses
     let threads = thread_rows(agg)
     let report = bh_model.Report {
         run: bh_model.RunInfo {
             schema: bh_model.REPORT_SCHEMA, id: facts.run_id.clone(), label: facts.label.clone(), argv: facts.argv.clone(),
-            cwd: facts.cwd.clone(), exe: facts.exe.clone(), wall_ns: facts.wall_ns, exit_code: facts.exit_code,
+            cwd: facts.cwd.clone(), exe: facts.exe.clone(), wall_ns: facts.wall_ns, target_wall_ns: target_ns, exit_code: facts.exit_code,
             signalled: facts.signalled, sample_hz: facts.hz, collectors: facts.collectors, bloodhound_version: VERSION,
             kernel: facts.kernel.clone(),
         },
@@ -78,6 +81,8 @@ pub fn write_run(rd: str, move facts: bh_capture.RunFacts, agg: bh_model.Aggrega
         probes,
         lost: agg.lost,
         empty_stacks: agg.empty_stacks,
+        bpf_drops,
+        stack_losses,
     }
     bh_analyze.derive(mut report)
     let summary = bh_analyze.summarize(report, rd.clone(), baseline)
@@ -127,9 +132,12 @@ priv fn reseal(a: SealArgs) -> Resealed needs { bh_sys.Sys, std.sys.Fs, std.sys.
     let meta = bh_capture.RunMeta { resealed_from: facts.run_id.clone(), ..facts.meta }
     let sealed = bh_capture.seal(cap, rd.clone(), agg, sym, phases, bh_capture.BpfCapture.new("", false, false, false), unwind, meta)
     if !sealed.ok { fail bh_capture.SealError.Unsupported("sealing ${rd} failed for ${sealed.failed} table(s)") }
+    let target_wall_ns = facts.target_wall_ns
+    let bpf_drops = facts.bpf_drops
+    let stack_losses = facts.stack_losses
     let fresh = bh_capture.RunFacts {
         run_id: id.clone(), label: label, argv: facts.argv, cwd: facts.cwd, exe: facts.exe, hz: facts.hz,
-        wall_ns: facts.wall_ns, exit_code: facts.exit_code, signalled: facts.signalled, usage: facts.usage,
+        wall_ns: facts.wall_ns, target_wall_ns, bpf_drops, stack_losses, exit_code: facts.exit_code, signalled: facts.signalled, usage: facts.usage,
         kernel: facts.kernel, counters: facts.counters, collectors: facts.collectors, meta: meta,
     }
     let files = write_run(rd.clone(), fresh, agg, sym, Vec.new<bh_model.ProbeStat>(), .None)

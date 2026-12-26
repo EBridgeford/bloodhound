@@ -234,6 +234,22 @@ built with `-C force-frame-pointers=no`, unwinds every sample with CFI and its d
 (`scripts/test.d/e2e/check.py`). The frame-pointer walk on that build also reaches `main` for some samples (printed as
 INFO), so the walk is not useless there; CFI is what makes the deep stacks complete.
 
+## Stack losses (`ebpf.stacks`)
+
+The eBPF tier reads the user stack of each off-CPU switch and of each traced syscall. A walk can fail, and each failure has a
+reason:
+
+- **-EFAULT on an off-CPU switch** is expected, and it was seen on every eBPF run in the VM. A task's first switch can come before
+  it has user pages (it was just created), and a kernel thread has none. The kernel cannot copy the stack, so the time is
+  counted without one. These walks are counted in the collector note (`EFAULT`) and are not losses.
+- **-EEXIST** is a bucket collision: another stack held the map's bucket. It is a loss.
+- **Other errors** on a walk, and reads of a stack id that fail, are losses.
+
+`ebpf.stacks` is **active** while the losses are at most `STACK_LOSS_PCT` (5%) of all walks, and its note has the counts.
+It is **inactive** above that share, and then the run's `drops` (see `data.dropped` in `docs/findings.md`) counts the
+losses. The expected EFAULT walks are never in `drops`. The syscall totals are not affected by stack losses; only the
+stacks of the spans and samples that lost them are.
+
 ## Limits
 
 - x86_64 only: the arguments come from the pt_regs layout of that ABI.

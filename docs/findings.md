@@ -18,7 +18,7 @@ summary.json shows the top rows only. Each row carries the ids that open the res
   `functions` table (the same ids `bloodhound top` uses).
 - `top_syscalls[].nr`, and `findings[].nr` on `syscall.*`: the syscall number.
 - `findings[].function_id` on `cpu.*`: the function the finding is about.
-- `findings[].next`: the command to run next. CPU findings: `bloodhound top DIR --kind function --by self`;
+- `findings[].next`: the command to run next. CPU findings: `bloodhound explain DIR STACK_ID` when `stack_id` is set (the finding's hottest stack), else `bloodhound top DIR --kind function --by self`;
   syscall findings: `bloodhound hist DIR NAME` (the syscall's histogram); data quality: `bloodhound report DIR`.
 - `findings` holds the first 5 findings, most severe first, without the `data.collector_missing` notes (those are in
   `run.inactive`); `findings_total` counts all of them.
@@ -27,8 +27,10 @@ summary.json shows the top rows only. Each row carries the ids that open the res
 - `metrics.json` beside `summary.json` holds the flat metric table (the names in `pkg/analyze/README.md`).
 - `dir` is the run directory the summary describes; `next` lists the query commands for it.
 
-Stack ids (for `bloodhound explain`) are not in the summary yet. The trie's node ids are assigned at seal, and the
-report does not carry them.
+Stack ids (for `bloodhound explain`) are in the summary: `hot_functions[].stack_id` is the trie node of the function's hottest
+on-CPU stack, and `findings[].stack_id` is the hottest stack a finding is about (a `cpu.*` finding's function as the leaf, the
+hottest syscall or off-CPU stack for `syscall.*` and `offcpu.blocking`). 0 means the row is about no stack. The ids are the
+nodes of the run's `stacks` table, the same ones `bloodhound explain RUN STACK_ID` takes.
 
 ## Syscalls
 
@@ -154,7 +156,31 @@ Records were dropped (`subject` `lost`), or samples had no user stack (`subject`
 Every count may under-report, so treat the function numbers as lower bounds. Rerun with a larger ring
 or a lower sample rate, or build the target with frame pointers or debug info.
 
+### `data.dropped`
+The run kept fewer records than the target produced. Three sources add up to `drops` (the headline and the metric):
+perf's ring (`lost`), the eBPF ring (`bpf.drops`), and stacks the eBPF tier could not read beyond the expected EFAULT walks
+(`ebpf.stacks`). What it means for each table:
+- `syscall_totals`: exact. Calls, errors and total time are summed in the kernel, so a dropped span does not change them.
+- `spans` (the timed syscall calls) and the syscall histograms (`bloodhound hist`): incomplete. Their quantiles are biased
+  toward the calls that were kept.
+- `samples` and the function tables (`functions`, `by_physical`, `top`): perf's lost records are missing samples, so the
+  numbers are lower bounds. Treat the function shares as a ranking, not as totals.
+Confirm a change with `bloodhound bench` and `bloodhound diff`; `diff` warns when either side dropped records.
+Rerun with a larger ring or a lower sample rate to get the full picture.
+
 ### `data.collector_missing`
 A collector did not run. The detail says why (for example, `EPERM` for eBPF without CAP_BPF). Its
 metrics are absent, not zero. Rerun with the privileges it needs, or accept that the numbers are
 missing.
+## Unsymbolized functions
+
+A frame with no function name and no symbol is named `<module>+0x<offset>` (the module's base name and its offset in the
+file), or `[unknown]` when no module is known. Such a function has no cross-build key, so `diff` never pairs it: it is left
+out of the pairing and the verdicts, and its count is in the diff's `unsymbolized_base` and `unsymbolized_current`.
+Symbolize it (debug info, or the symbol table of the module) to get a name that pairs.
+
+## Collector notes that are not losses
+
+- `ebpf.stacks` is active with a note when the only walks that failed are off-CPU EFAULT walks (see `docs/ebpf.md`).
+- `perf.counters` is active with a note when some hardware counters did not count during the run. Their metrics are absent
+  from the report: a counter that never ran is never 0.
