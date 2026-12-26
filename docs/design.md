@@ -1,97 +1,143 @@
 # bloodhound design
 
-bloodhound observes a compiled program (Rust or Blood, built with debug symbols) from the outside and
-writes everything it saw to one SQLite file plus a short JSON summary, so an agent can find bottlenecks,
+bloodhound observes a compiled program (Rust or Blood, built with debug symbols) from the outside. Each run
+becomes a directory of Arrow IPC tables plus a compact JSON summary, so an agent can find bottlenecks,
 excessive syscalls and unexpected behaviour, change the code, and rerun to compare.
 
 ## Principles
 
-1. **Stay out of the target's way.** No ptrace, no injected code, no LD_PRELOAD, no signals. The target
-   only ever pays for what the kernel does on its behalf (perf sampling interrupts, eBPF programs that run
-   at syscall/scheduler hooks and aggregate in kernel maps). All decoding, aggregation, symbolization and
-   analysis happens in bloodhound's own threads, after or alongside the run.
-2. **Own the stack.** Everything is Blood except a thin stateless C syscall shim (`pkg/sys/bh_sys.c`) and
-   LLVM's `llc` as the BPF backend. No Blood package dependencies (no binfmt, no bsqlite): our own ELF,
-   DWARF, demangler, SQLite writer and BPF loader. No libbpf, no libelf, no libsqlite.
-3. **Degrade, never fail.** Each collector reports whether it ran and why not (`Collector.detail`). Without
-   privileges the perf tier still runs; with CAP_BPF + CAP_PERFMON the eBPF tier adds syscall and
-   scheduler detail.
-4. **Agent-first output.** Stable snake_case names; one SQLite DB per run; a JSON summary on stdout with
-   headline metrics, top syscalls, hot functions and findings with stable `code`s; `--baseline` diffs
-   against an earlier summary.
+1. **Stay out of the target's way.** No ptrace, no injected code, no LD_PRELOAD. The target only pays for
+   what the kernel does on its behalf: perf sampling interrupts, and eBPF programs at syscall and scheduler
+   hooks. Decoding, sorting, symbolization, unwinding and analysis run on bloodhound's own threads, after the
+   run or alongside it, never in the target.
+2. **Zero non-Blood dependencies at runtime; Blood packages are welcome.** Reuse Blood std and first-party
+   packages (`arrow`, `sketch`, `binfmt` where adequate, `std.compress`, `std.sys.Signals`, ...).
+   Reimplement only what is feasible and high value, and what nothing in Blood covers:
+   - the capture path and the perf/BPF readers and loader;
+   - DWARF `.debug_info`/inline ranges and DWARF 5 line tables;
+   - `.eh_frame` CFI unwinding;
+   - demangling;
+   - the trace data model, and analysis and agent commands.
+
+   We don't reimplement the universe. No C (the old `bh_sys.c` shim goes: syscalls are std-style libc
+   extern declarations, `= "syscall"`), no libbpf/libelf/libsqlite, and no LLVM at runtime: BPF programs
+   come from a Blood BPF assembler. LLVM and other tools stay as *test oracles* only (`llvm-symbolizer`,
+   `llvm-cxxfilt`, `strace`, `sqlite3`, pyarrow/polars).
+3. **Degrade, never fail.** Each collector reports whether it ran and why not. Without privileges the perf
+   tier still runs; with CAP_BPF + CAP_PERFMON the eBPF tier adds syscall spans, true off-CPU stacks and uprobes.
+4. **Agent-first output.** Stable names and finding codes, a compact summary, drill-down IDs, and bloodhound's
+   own query commands that return compact JSON. The tables stay readable by polars/pyarrow for ad hoc work.
 
 ## Tiers
 
 | Tier | Needs | Gives |
 |---|---|---|
 | rusage | nothing | wall, user/sys CPU, maxrss, faults, context switches, block I/O (wait4) |
-| perf | perf_event_paranoid <= 2 (default) | counters (task-clock, ctx switches, migrations, page faults, cycles/instructions/cache/branch misses where the PMU allows), on-CPU stack sampling with user callchains, mmap/comm/fork/exit records, context-switch records |
-| eBPF | CAP_BPF + CAP_PERFMON (or root) | per-syscall counts, errors, latency histograms and bytes (raw_tracepoint sys_enter/sys_exit, aggregated in kernel), off-CPU time by stack (sched_switch), process tree following (sched_process_fork), uprobes on named functions |
+| perf | perf_event_paranoid <= 2 (default) | counters, on-CPU stack samples (frame pointers, or user regs+stack snapshots unwound with .eh_frame), mmap/comm/fork/exit, context switches (off-CPU durations) |
+| eBPF | CAP_BPF + CAP_PERFMON (or root) | syscall spans (per event via ringbuf) plus exact in-kernel totals, true off-CPU stacks (sched_switch + BTF offsets), process-tree following (real_parent lineage), uprobe-timed functions |
 
-Privileges on this NixOS host: `kernel.unprivileged_bpf_disabled=1`, `perf_event_paranoid=2`,
-`ptrace_scope=1`, tracefs not readable. The eBPF tier therefore attaches by name with
-BPF_RAW_TRACEPOINT_OPEN (no tracefs) and is tested as root inside a KVM VM (`just vm-run`).
+Default eBPF mode records every syscall as a span (ringbuf) **and** keeps the in-kernel per-CPU totals, so
+counts stay exact even when the ring drops events. Drops are reported in the manifest. `--aggregate-only`
+skips per-event capture for the lowest overhead. Per-syscall costs are measured in docs/ebpf.md.
 
 Notes from building the tiers:
 - Perf tier off-CPU: exact blocked durations come from PERF_RECORD_SWITCH pairs, but the stack is the
-  thread's last on-CPU sample stack (an approximation). Context-switch software events fire in kernel
-  mode, which `exclude_kernel` (mandatory at paranoid 2) filters out, so the true blocked stack comes
-  only from the eBPF `sched` probe. Samples carry PERF_SAMPLE_IDENTIFIER so several events share a ring.
-- NixOS has no `/bin/true`; fixtures exec `true` from PATH, so PATH-search `openat` counts vary.
-- The Nix clang wrapper adds x86 hardening flags that break `clang -target bpf`: use the unwrapped clang
-  (`nix/vm.nix` exposes it as `clang-bpf`) or `NIX_HARDENING_ENABLE=`. bloodhound's own probes go
-  through bpfc and `llc`, which are unaffected.
-- eBPF tests run as root in a KVM VM: `scripts/vm-run -- CMD` (docs/vm.md).
+  thread's last on-CPU sample stack (an approximation). Context-switch software events fire in kernel mode,
+  which `exclude_kernel` (mandatory at paranoid 2) filters out, so the true blocked stack comes only from eBPF.
+- NixOS has no `/bin/true`. bloodhound resolves the executable itself and execs it exactly once, keeping argv[0].
+- eBPF tests run as root in a KVM VM: `scripts/vm-run -- CMD` (docs/vm.md). Host privileges are never needed
+  for tests.
 
-## Data flow
+## Data model: a columnar star schema
+
+**One clock.** CLOCK_MONOTONIC everywhere, stored as ns from run start (`runs.clock_base_ns` holds the
+absolute base).
+
+**Fact tables**, each sorted by (tid, ts):
+- `spans`: anything with a duration (syscalls, uprobe-timed functions, test cases, run phases).
+  Columns: span_id, tid, start_ns, dur_ns, kind, name_id, parent_span_id, depth, stack_id, plus args (a0..a3, ret).
+  Spans nest per thread, so "events in span" is a merge of two sorted lists.
+- `samples`: perf on-CPU and off-CPU samples. Columns: ts_ns, tid, cpu, stack_id, weight, event.
+- `events`: instants (page faults, context switches, signals, allocations). Columns: ts_ns, tid, kind,
+  stack_id, a0..a3.
+- `counters`: true time series (RSS, hardware counters, /proc polls). Columns: ts_ns, counter_id, value.
+
+**Dimension tables**, interned once per run:
+- `strings`.
+- `modules`: build_id, path, load_bias.
+- `functions`: mangled and demangled name, and Blood's content hash where it has one.
+- `frames`: frame_id → function_id, module_id, file, line, inline_depth.
+- `stacks`: a prefix trie of (stack_id, parent_id, frame_id), so a stack is one integer and "all samples
+  under F" is a filter on one integer column.
+- `threads`.
+- `runs`: commit, build_id, argv, environment, kernel, clock base.
+
+**Cross-run diffs** join on stable keys (function name or content hash, syscall number), never on per-run IDs.
+
+## Physical layout: one directory per run
 
 ```
-bloodhound run -- prog args
-  main thread:     spawn prog held before execve (bh_sys.spawn_held) -> open perf events on its pid
-                   (enable_on_exec, inherit) -> load+attach eBPF probes filtered to its tgid tree ->
-                   release -> wait4 (blocks; gets rusage)
-  collector thread: poll perf/BPF ring fds -> drain (bh_sys.*_ring_drain) -> decode records ->
-                   bh_model.Aggregates (interned stacks, per-thread, per-syscall)
-  after exit:      final drain + read BPF maps -> symbolize unique addresses (bh_elf + bh_dwarf +
-                   bh_demangle) -> bh_model.Report -> bh_analyze (functions, metrics, findings)
-                   -> bh_store (SQLite) + summary JSON (stdout or --json PATH)
+runs/<run_id>/
+  manifest.json   tables, row counts, per-batch min/max ts (the Arrow footer has no stats, so
+                  time-range queries skip batches with this)
+  summary.json    headline metrics and findings with stable codes and drill-down IDs
+  tables/*.arrow  facts and dimensions: ~64K-row record batches, zstd-compressed, dictionary-encoded kinds
+                  and names (Blood `arrow` package, IPC file format)
+  sketches/       serialized KLL latency sketches per syscall and function (Blood `sketch` package)
+  capture/        raw per-CPU append logs; deleted after sealing unless --keep-raw
 ```
 
-## Packages (`pkg/<dir>`, package and namespace `bh_<dir>` unless noted)
+**Two phases.**
+1. **Capture** writes raw append-only logs with no indexes, so the collector thread never falls behind:
+   perf ring records, BPF ringbuf records and periodic counter reads, appended per source.
+2. **Seal** runs after the run, or in the background during it. It sorts, interns, symbolizes and unwinds,
+   encodes the Arrow tables, computes sketches, the manifest and the summary, and runs analysis (findings).
 
-| Dir | Package | Role |
-|---|---|---|
-| sys | bh_sys | C syscall shim + `shareable extern service Sys`: perf_event_open, bpf, mmap, ring drains, held spawn, wait4, poll, clocks |
-| model | bh_model | Shared types: `Aggregates` (what collectors write), `Report` and its rows (what everything downstream reads), syscall table |
-| elf | bh_elf | ELF64 reader: headers, sections (incl. SHF_COMPRESSED), symbols with address lookup, program headers, vaddr/offset, notes (build-id), relocations |
-| dwarf | bh_dwarf | DWARF 4/5 from raw section bytes: line tables (address -> file:line), subprograms and inlined subroutines (address -> inline chain), CU language |
-| demangle | bh_demangle | Rust legacy and v0, Blood (`blood$pkg_ns.fn$hash`), plain C; language guess |
-| perf | bh_perf | perf_event attr builder, per-CPU sampling + counter sessions on a pid, ring record decoding into Aggregates |
-| sqlite | bh_sqlite | Write-only SQLite 3 file writer (tables, views, indexes) in pure Blood |
-| store | bh_store | Report -> SQLite schema (one table per Report row type, plus views for agents) |
-| analyze | bh_analyze | Derives functions, metrics, findings; builds the summary JSON; diffs against a baseline summary |
-| bpfc | bpfc | Blood-to-eBPF compiler driver: `blood build --emit ir` -> extract probe functions -> rewrite helpers, maps, sections, traps -> `llc -march=bpf` -> BPF ELF object; embeds objects as Blood source |
-| probes | bh_probes | The eBPF programs, written in the restricted Blood subset bpfc accepts |
-| bpf | bh_bpf | BPF loader in Blood: parse BPF ELF (bh_elf), create maps, relocate, load, attach (raw tracepoints, uprobes), read maps and ring buffers |
-| symbolize | bh_symbolize | Address -> Frame: mappings + ELF + DWARF + demangle, with per-module caches |
-| cli | bloodhound | The `bloodhound` program: run, report, diff, doctor |
+## Querying
 
-Fixtures: `fixtures/rust` (cargo crate, debug symbols, scenario binaries) and `fixtures/blood/*`
-(Blood packages with the same scenarios). The agent skill lives in `skill/bloodhound/SKILL.md`.
+Agents query through bloodhound's commands, each returning compact JSON:
+- `top`: hot functions, syscalls and off-CPU, with filters;
+- `diff`: two runs, joined on stable keys, with noise-aware verdicts;
+- `explain <stack_id>`: a stack as frames, with file:line and user-code location;
+- `hist`: a latency distribution from the KLL sketches;
+- `hot-path`: the dominant subtree;
+- `report`: the summary.
+
+These use `arrow`'s readers and filter kernels where they fit. For ad hoc work, polars and pyarrow read the
+tables natively (DuckDB through its Arrow extension). A bsqlite export (dimensions, summaries, a cross-run
+catalog) is optional and later.
+
+## Packages (`pkg/<dir>`; package and namespace `bh_<dir>` unless noted)
+
+| Dir | Package | Role | Status |
+|---|---|---|---|
+| sys | bh_sys | std-style libc extern declarations (syscall, mmap, fork/execve, wait4, ...), ring drains, held spawn (exec path separate from argv), resolve_exe, signal forwarding via std.sys.Signals | C shim being removed |
+| model | bh_model | Capture records, star-schema row types, stack trie, interning, summary types | being reworked to the star schema |
+| elf | bh_elf | ELF symbols (address lookup), build-id, debuglink, compressed sections; header, section and phdr layer from `binfmt` | to rebase on binfmt |
+| dwarf | bh_dwarf | DWARF 4/5 `.debug_info` (subprograms, inline chains) and DWARF 5 line tables (binfmt only reads lines up to v4) | kept |
+| unwind | bh_unwind | `.eh_frame`/`.eh_frame_hdr` CFI unwinding of user register and stack snapshots | new |
+| demangle | bh_demangle | Rust legacy and v0, Blood, Itanium subset | kept |
+| perf | bh_perf | perf_event attrs and sessions, ring record decoding | kept |
+| bpfasm | bh_bpfasm | BPF instruction builder/assembler (typed insns, labels, map refs, helpers) | new; replaces bpfc + llc |
+| bpf | bh_bpf | Probes written with bh_bpfasm, maps, BTF offsets, attach, ringbuf and map readers | moving to bpfasm |
+| capture | bh_capture | Raw append logs per source, and the seal pipeline to the Arrow tables, manifest and sketches | new; replaces sqlite + store |
+| symbolize | bh_symbolize | Address → frames with elf + dwarf + demangle, per-module caches | kept |
+| analyze | bh_analyze | Metrics, findings (stable codes), summary, diff | adapting to the star schema |
+| cli | bloodhound | `run`, `report`, `top`, `diff`, `explain`, `hist`, `hot-path`, `doctor` | extending |
+
+Fixtures: `fixtures/rust` (rfx) and `fixtures/blood/bfx` share scenario names and have strace-measured
+expectations. The agent skill lives in `skill/bloodhound/SKILL.md`.
 
 ## Conventions
 
-- Blood 0.0.23 via the flake devshell: `nix develop -c <cmd>` (or direnv). `blood check` and `blood test`
-  from the repo root cover every member. Read `blood guide <topic>` before guessing syntax.
-- Every package sets `caps` (least authority); tests get `test_caps`. Packages using `bh_sys` depend on
-  it with `Dep { name: "bh_sys", source: .Path { path: "../sys" }, allow_ffi: true }`.
-- Pure logic (parsers, encoders, analysis) takes `[u8]`/values and is tested with synthetic inputs;
-  only thin edges touch the system.
-- Typed failures (`fails { ... }`), no panics/traps on bad input: a corrupt ELF or a short ring record is
-  a failure or a skip, never a trap.
-- Tests: `*_tests.blood` next to the code. Shell-level checks a package needs go in
-  `scripts/test.d/<package>.sh` (run by `just test`), never edits to the justfile.
-- Friction with Blood (missing features, workarounds, compiler bugs): `pkg/<dir>/FRICTION.md`, one entry
-  each with the Blood version and a minimal repro.
-- Rust builds use `forge` (cargo's command line). Install nothing; use the devshell or
-  `nix shell nixpkgs#<pkg> -c ...`.
+- Blood 0.0.23 via the flake devshell (`nix develop -c <cmd>`). `blood check` and `blood test` from the repo
+  root cover every member; `just test` is the full gate. Read `blood guide <topic>` before guessing syntax.
+- First-party Blood packages via `blood pkg add`, pinned in `package.lock` at the 0.0.23 tag. Record any
+  inadequacy found in a package in `docs/blood-packages.md` with specifics.
+- Every package sets `caps` (least authority); tests get `test_caps`.
+- Pure logic takes `[u8]`/values and is tested with synthetic inputs; only thin edges touch the system.
+- Typed failures, never traps on bad input.
+- Tests in `*_tests.blood`; shell-level checks in `scripts/test.d/<name>.sh`.
+- Blood friction in `pkg/<dir>/FRICTION.md`.
+- Rust builds use `forge`. Install nothing; use the devshell or `nix shell nixpkgs#<pkg> -c ...`
+  (Python only through `uv` inline script metadata).

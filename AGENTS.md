@@ -8,8 +8,9 @@ data flow, package map and conventions.
 
 - Enter the toolchain with `nix develop` (Blood 0.0.23, clang/lld/LLVM 21 incl. llc for BPF, cargo,
   just, strace, sqlite3, jq, qemu). Install nothing; one-off tools via `nix shell nixpkgs#<pkg> -c ...`.
-- Own the stack: no Blood package dependencies, no new C beyond `pkg/sys/bh_sys.c` (stateless syscall
-  wrappers only). Reimplement in Blood instead.
+- Zero non-Blood runtime dependencies: no C, no libbpf/libelf/libsqlite, no LLVM at runtime. Blood std and
+  first-party packages (arrow, sketch, binfmt where adequate, std.compress, ...) are welcome; reimplement only
+  what nothing in Blood covers (see docs/design.md principle 2). LLVM/strace/pyarrow are test oracles only.
 - Stay out of the target's way: no ptrace, no code injection, nothing that makes the target do work.
 - `blood check && blood test` must pass from the repo root; `just test` is the full gate.
 - Rust (fixtures) builds with `forge`, cargo's command line (`forge build --release`).
