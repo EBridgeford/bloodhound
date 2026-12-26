@@ -1,0 +1,56 @@
+# bh_perf: Blood friction
+
+Blood 0.0.23 (#304e45c1). Each entry has a minimal repro.
+
+## 1. A fork cannot capture a linear or non-Copy outer local
+
+```blood
+test "t" { provide { std.tasks.PoolTasks } {
+    let s = make_linear()            // linear: Session
+    scope { let t = fork { consume(move s) }; std.tasks.Task.join_ok(move t) }
+} }
+```
+refused: `worker_violation: cannot move a non-copy or linear outer local into a fork job`. Workaround used:
+the worker creates the linear value itself (`observe` in session.blood) and communicates through
+`std.sync.Atomic`s (`state`, `stop`), which are Shareable. Copy values (pid, options) are captured fine.
+
+## 2. dbg of a field of a linear value is refused
+
+`dbg(s.layout.ctx_ids)` where `s` is linear: "the element holds a value that is move-only, and an element
+cannot be disassembled". Workaround: `let ids = s.layout.ctx_ids.clone()` then `dbg(ids)`.
+
+## 3. Asserting on a linear Result needs a match
+
+`let r = try Session.open(...); assert r.is_err()` is refused: "linear value `r` must be consumed before scope
+exit". Only `match r { .Ok(s) => Session.close(move s), .Err(_) => {} }` consumes it.
+
+## 4. `try f() catch { ... }` on one line is refused with a misleading message
+
+`try overhead(5u64) catch { e => ... }` gives "try without catch makes a std.Result", even though a catch
+is written. The accepted form is `try { overhead(5u64)? } catch { e => ... }`.
+
+## 5. `.view_of()` on an array literal
+
+`all.push_bytes([9u8, 0u8].view_of())`: "no method .view_of on [u8; 8]". Arrays auto-borrow to `[u8]`
+parameters, so `all.push_bytes([9u8, 0u8])` works.
+
+## 6. `$` in a plain string starts an interpolation
+
+`"i=0; while [ $i -lt 9 ]; do ..."` is rejected: "`$i` in a string interpolates `i`". Write `$$i`. Shell
+scripts passed to `sh -c` need this everywhere.
+
+## 7. `mut` argument for a temporary
+
+`decode(bytes, layout, mut agg, DecodeState.new())`: the callee takes `mut state`, so the temporary needs
+`mut DecodeState.new()` at the call. The error is clear ("write mut at the call"), noting it for the next
+reader.
+
+## 8. Sinks take `move` for stored values
+
+`state.pend.insert(tid, p)` for a non-Copy `p`: "value is moved into an owned result here; write move on that
+parameter". Fixed by declaring `move p: OffPend` in the helper and calling `settle(tid, move p, ...)`.
+
+## 9. `let mut` is removed
+
+The loader rejects `let mut x` ("locals are mutable until borrowed"). The guide says so; the habit is hard to
+lose when writing Rust. No change requested.

@@ -1,0 +1,61 @@
+namespace bh_perf
+
+test "the VER8 bytes put each field at the kernel's offset" {
+    let a = Attr {
+        kind: TYPE_SOFTWARE,
+        config: 4660u64,
+        sample: 999u64,
+        sample_type: sampling_sample_type(),
+        read_format: 3u64,
+        disabled: true,
+        inherit: true,
+        exclude_kernel: true,
+        mmap2: true,
+        use_clockid: true,
+        clockid: 1i32,
+        sample_max_stack: 127u16,
+        precise_ip: 2u64,
+    }
+    let b = Attr.encode(a)
+    let d = b.view_of()
+    assert b.len() == 136u64
+    assert le32(d, 0u64) == 1u64
+    assert le32(d, 4u64) == 136u64
+    assert le64(d, 8u64) == 4660u64
+    assert le64(d, 16u64) == 999u64
+    assert le64(d, 24u64) == 65959u64
+    assert le64(d, 32u64) == 3u64
+    let flags: u64 = 1u64 + 2u64 + 32u64 + 8388608u64 + 33554432u64 + 65536u64
+    assert le64(d, 40u64) == flags
+    assert le32(d, 92u64) == 1u64
+    assert le16(d, 108u64) == 127u64
+}
+
+test "each flag sits on its kernel bit" {
+    let base = Attr { kind: TYPE_SOFTWARE }
+    assert Attr.flag_bits(Attr { disabled: true, ..base }) == 1u64
+    assert Attr.flag_bits(Attr { inherit: true, ..base }) == 2u64
+    assert Attr.flag_bits(Attr { freq: true, ..base }) == 1024u64
+    assert Attr.flag_bits(Attr { enable_on_exec: true, ..base }) == 4096u64
+    assert Attr.flag_bits(Attr { task: true, ..base }) == 8192u64
+    assert Attr.flag_bits(Attr { sample_id_all: true, ..base }) == 262144u64
+    assert Attr.flag_bits(Attr { exclude_callchain_kernel: true, ..base }) == 2097152u64
+    assert Attr.flag_bits(Attr { mmap2: true, ..base }) == 8388608u64
+    assert Attr.flag_bits(Attr { use_clockid: true, ..base }) == 33554432u64
+    assert Attr.flag_bits(Attr { context_switch: true, ..base }) == 67108864u64
+    assert Attr.flag_bits(Attr { sigtrap: true, ..base }) == 137438953472u64
+}
+
+test "the sampling attr asks for what the decoder needs" {
+    let a = sampling_attr(Options.default())
+    assert a.kind == TYPE_SOFTWARE
+    assert a.config == SW_CPU_CLOCK
+    assert a.sample == 999u64
+    assert a.freq
+    assert a.sample_max_stack == 127u16
+    let f = Attr.flag_bits(a)
+    assert a.watermark && f != 0u64
+    assert a.context_switch && a.mmap2 && a.comm && a.task && a.use_clockid && a.sample_id_all
+    assert a.exclude_kernel && a.exclude_hv && a.exclude_callchain_kernel && a.enable_on_exec && a.inherit
+    assert a.clockid == 1i32
+}

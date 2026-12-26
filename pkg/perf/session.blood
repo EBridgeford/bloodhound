@@ -1,0 +1,529 @@
+namespace bh_perf
+
+// A perf session on one pid, sampling and counting. Concurrency: a Session is owned by one thread at a
+// time. collect_until moves it (and the Aggregates) into a pool worker, which polls the ring fds and
+// drains them until `stop` is set, then drains once more; the main thread blocks in wait_child and sets
+// `stop` after the child exits. Rings are only touched by the owner, so no locks are needed.
+
+pub const PERF_FLAG_FD_CLOEXEC: u64 = 8u64
+pub const IOC_SET_OUTPUT: u64 = 9221u64
+pub const RING_BUF_BYTES: u64 = 1048576u64
+pub const POLL_MAX_FDS: u64 = 64u64
+pub const ENODEV: i64 = 19i64
+pub const EINVAL: i64 = 22i64
+
+// What to observe and how. Defaults match the design: 999 Hz, 64 data pages per CPU, 127-frame stacks.
+@derive(Copy, Show, Eq)
+pub struct Options {
+    hz: u64 = 999u64
+    ring_pages: u64 = 64u64
+    max_stack: u64 = 127u64
+    off_cpu: bool = true
+    fault_stacks: bool = false
+    counters: bool = true
+}
+
+pub fn Options.default() -> Options {
+    Options { hz: 999u64, ring_pages: 64u64, max_stack: 127u64, off_cpu: true, fault_stacks: false, counters: true }
+}
+
+@derive(Show, Eq)
+pub enum PerfError {
+    // A perf_event_open, mmap or ioctl call the kernel refused.
+    Kernel { err: bh_sys.SysError }
+    BadOption { what: str }
+    // No CPU accepted a sampling event.
+    NoCpus { ncpus: u64 }
+}
+
+// One CPU's sampling ring, with the page-fault event redirected into it (-1 when not opened).
+pub struct Ring {
+    cpu: i32
+    fd: i32
+    base: u64
+    map_len: u64
+    fault_fd: i32
+}
+
+pub struct CounterFd {
+    name: str
+    fd: i32
+}
+
+pub struct CounterSpec {
+    name: str
+    kind: u32
+    config: u64
+    cache: bool = false
+}
+
+// The counting events, in the order they are reported. Each may be refused; collectors() says which.
+pub fn counter_specs() -> Vec<CounterSpec> {
+    let v = Vec.new<CounterSpec>()
+    v.push(CounterSpec { name: "task_clock_ns", kind: TYPE_SOFTWARE, config: SW_TASK_CLOCK })
+    v.push(CounterSpec { name: "context_switches", kind: TYPE_SOFTWARE, config: SW_CONTEXT_SWITCHES })
+    v.push(CounterSpec { name: "cpu_migrations", kind: TYPE_SOFTWARE, config: SW_CPU_MIGRATIONS })
+    v.push(CounterSpec { name: "page_faults", kind: TYPE_SOFTWARE, config: SW_PAGE_FAULTS })
+    v.push(CounterSpec { name: "minor_faults", kind: TYPE_SOFTWARE, config: SW_PAGE_FAULTS_MIN })
+    v.push(CounterSpec { name: "major_faults", kind: TYPE_SOFTWARE, config: SW_PAGE_FAULTS_MAJ })
+    v.push(CounterSpec { name: "alignment_faults", kind: TYPE_SOFTWARE, config: SW_ALIGNMENT_FAULTS })
+    v.push(CounterSpec { name: "cycles", kind: TYPE_HARDWARE, config: HW_CPU_CYCLES })
+    v.push(CounterSpec { name: "instructions", kind: TYPE_HARDWARE, config: HW_INSTRUCTIONS })
+    v.push(CounterSpec { name: "cache_references", kind: TYPE_HARDWARE, config: HW_CACHE_REFERENCES })
+    v.push(CounterSpec { name: "cache_misses", kind: TYPE_HARDWARE, config: HW_CACHE_MISSES })
+    v.push(CounterSpec { name: "branch_instructions", kind: TYPE_HARDWARE, config: HW_BRANCH_INSTRUCTIONS })
+    v.push(CounterSpec { name: "branch_misses", kind: TYPE_HARDWARE, config: HW_BRANCH_MISSES })
+    v.push(CounterSpec { name: "stalled_cycles_frontend", kind: TYPE_HARDWARE, config: HW_STALLED_CYCLES_FRONTEND })
+    v.push(CounterSpec { name: "stalled_cycles_backend", kind: TYPE_HARDWARE, config: HW_STALLED_CYCLES_BACKEND })
+    v.push(CounterSpec { name: "l1d_read_misses", kind: TYPE_HW_CACHE, config: HW_CACHE_L1D_READ_MISS })
+    v.push(CounterSpec { name: "llc_read_misses", kind: TYPE_HW_CACHE, config: HW_CACHE_LL_READ_MISS })
+    v
+}
+
+// The sampling event for one CPU: cpu-clock at hz, with callchains, mmap/comm/task/switch records, on
+// CLOCK_MONOTONIC, user stacks only.
+pub fn sampling_attr(options: Options) -> Attr {
+    Attr {
+        kind: TYPE_SOFTWARE,
+        config: SW_CPU_CLOCK,
+        sample: options.hz,
+        freq: true,
+        sample_type: sampling_sample_type(),
+        sample_id_all: true,
+        disabled: true,
+        inherit: true,
+        enable_on_exec: true,
+        exclude_kernel: true,
+        exclude_hv: true,
+        exclude_callchain_kernel: true,
+        mmap: true,
+        mmap2: true,
+        comm: true,
+        task: true,
+        context_switch: options.off_cpu,
+        use_clockid: true,
+        clockid: bh_sys.CLOCK_MONOTONIC,
+        sample_max_stack: options.max_stack.to_u16(),
+        watermark: true,
+        wakeup: 65536u32,
+    }
+}
+
+// A page-fault sample event (period 1, callchain), output redirected into the sampling ring. READ_ID lets us
+// learn its id with read().
+pub fn redirected_attr(config: u64, options: Options) -> Attr {
+    Attr {
+        kind: TYPE_SOFTWARE,
+        config,
+        sample: 1u64,
+        sample_type: sampling_sample_type(),
+        read_format: READ_ID,
+        sample_id_all: true,
+        disabled: true,
+        inherit: true,
+        enable_on_exec: true,
+        exclude_kernel: true,
+        exclude_hv: true,
+        exclude_callchain_kernel: true,
+        use_clockid: true,
+        clockid: bh_sys.CLOCK_MONOTONIC,
+        sample_max_stack: options.max_stack.to_u16(),
+    }
+}
+
+pub fn counter_attr(kind: u32, config: u64) -> Attr {
+    Attr {
+        kind,
+        config,
+        read_format: READ_TOTAL_TIME_ENABLED + READ_TOTAL_TIME_RUNNING,
+        disabled: true,
+        inherit: true,
+        enable_on_exec: true,
+        exclude_kernel: true,
+        exclude_hv: true,
+    }
+}
+
+// The errno as "NAME (n)", for collector details.
+pub fn errno_name(e: i64) -> str {
+    if e == 1i64 { "EPERM (1)" }
+    else if e == 2i64 { "ENOENT (2)" }
+    else if e == 13i64 { "EACCES (13)" }
+    else if e == 16i64 { "EBUSY (16)" }
+    else if e == 19i64 { "ENODEV (19)" }
+    else if e == 22i64 { "EINVAL (22)" }
+    else if e == 38i64 { "ENOSYS (38)" }
+    else if e == 95i64 { "EOPNOTSUPP (95)" }
+    else { "errno ${e}" }
+}
+
+// Everything open_all accumulates; a Builder is dropped with Builder.abort when opening fails.
+pub struct Builder {
+    rings: Vec<Ring>
+    counters: Vec<CounterFd>
+    fault_ids: Vec<u64>
+    collectors: Vec<bh_model.Collector>
+    fault_errno: i64
+}
+
+pub fn Builder.new() -> Builder {
+    Builder {
+        rings: Vec.new<Ring>(),
+        counters: Vec.new<CounterFd>(),
+        fault_ids: Vec.new<u64>(),
+        collectors: Vec.new<bh_model.Collector>(),
+        fault_errno: 0i64,
+    }
+}
+
+// Unmaps the rings and closes every fd (used on failure and by Session.close).
+priv fn release(rings: [Ring], counters: [CounterFd]) needs { bh_sys.Sys } {
+    for r in rings {
+        let _ = bh_sys.Sys.munmap(r.base, r.map_len)
+        if r.fault_fd >= 0i32 { let _ = bh_sys.Sys.close(r.fault_fd) }
+        let _ = bh_sys.Sys.close(r.fd)
+    }
+    for c in counters {
+        let _ = bh_sys.Sys.close(c.fd)
+    }
+}
+
+pub fn Builder.abort(b: Builder) needs { bh_sys.Sys } {
+    release(b.rings, b.counters)
+}
+
+// The id of a redirected event, read as { value, id } (READ_ID). 0 when the read fails.
+priv fn read_id(fd: i32) -> u64 needs { bh_sys.Sys } {
+    let buf = std.bytes.Bytes.zeroed(16u64)
+    let n = bh_sys.Sys.read(fd, mut buf.slice_mut(0u64, 16u64))
+    if n != 16i64 { return 0u64 }
+    le64(buf.view_of(), 8u64)
+}
+
+// Opens an event on `cpu` that writes into the ring owned by `ring_fd`. Returns (fd, errno): fd is -1
+// when refused, with the errno in the second field.
+priv fn open_redirect(attr: Attr, pid: i32, cpu: i32, ring_fd: i32) -> (i32, i64) needs { bh_sys.Sys } {
+    let bytes = Attr.encode(attr)
+    let r = bh_sys.Sys.perf_event_open(bytes, pid, cpu, -1i32, PERF_FLAG_FD_CLOEXEC)
+    if r < 0i64 { return (-1i32, 0i64 - r) }
+    let fd = r.to_i32()
+    let so = bh_sys.Sys.ioctl(fd, IOC_SET_OUTPUT, ring_fd.to_u64())
+    if so < 0i64 {
+        let _ = bh_sys.Sys.close(fd)
+        return (-1i32, 0i64 - so)
+    }
+    (fd, 0i64)
+}
+
+priv fn open_all(mut b: Builder, pid: i32, options: Options) -> () needs { bh_sys.Sys } fails { PerfError } {
+    let ncpu = bh_sys.Sys.ncpus()
+    if ncpu <= 0i64 { fail PerfError.NoCpus { ncpus: 0u64 } }
+    let page = bh_sys.Sys.page_size().to_u64()
+    let map_len = (1u64 + options.ring_pages) * page
+    let skipped: u64 = 0u64
+    let last_skip: i64 = 0i64
+    let i: u64 = 0u64
+    while i < ncpu.to_u64() {
+        let cpu = i.to_i32()
+        i = i + 1u64
+        let bytes = Attr.encode(sampling_attr(options))
+        let r = bh_sys.Sys.perf_event_open(bytes, pid, cpu, -1i32, PERF_FLAG_FD_CLOEXEC)
+        if r < 0i64 && (0i64 - r == ENODEV || 0i64 - r == EINVAL) {
+            skipped = skipped + 1u64
+            last_skip = 0i64 - r
+        } else if r < 0i64 {
+            fail PerfError.Kernel { err: bh_sys.SysError { call: bh_sys.SysCall.PerfEventOpen, errno: 0i64 - r } }
+        } else {
+            let fd = r.to_i32()
+            let m = bh_sys.Sys.mmap(fd, map_len, bh_sys.PROT_READ + bh_sys.PROT_WRITE, bh_sys.MAP_SHARED, 0u64)
+            if m < 0i64 {
+                let _ = bh_sys.Sys.close(fd)
+                fail PerfError.Kernel { err: bh_sys.SysError { call: bh_sys.SysCall.Mmap, errno: 0i64 - m } }
+            }
+            let ring = Ring { cpu, fd, base: m.to_u64(), map_len, fault_fd: -1i32 }
+            if options.fault_stacks {
+                let (ffd, ferr) = open_redirect(redirected_attr(SW_PAGE_FAULTS_MIN, options), pid, cpu, fd)
+                if ffd >= 0i32 {
+                    ring.fault_fd = ffd
+                    b.fault_ids.push(read_id(ffd))
+                } else {
+                    b.fault_errno = ferr
+                }
+            }
+            b.rings.push(ring)
+        }
+    }
+    let rings = b.rings.len()
+    if rings == 0u64 {
+        if skipped > 0u64 {
+            fail PerfError.Kernel { err: bh_sys.SysError { call: bh_sys.SysCall.PerfEventOpen, errno: last_skip } }
+        }
+        fail PerfError.NoCpus { ncpus: ncpu.to_u64() }
+    }
+    b.collectors.push(bh_model.Collector {
+        name: "perf.on_cpu",
+        active: true,
+        detail: "cpu-clock at ${options.hz} Hz on ${rings} of ${ncpu} cpus, skipped ${skipped} (ENODEV/EINVAL)",
+    })
+    if options.off_cpu {
+        b.collectors.push(bh_model.Collector {
+            name: "perf.off_cpu",
+            active: true,
+            detail: "durations from PERF_RECORD_SWITCH on all cpus; stack = the thread's last on-cpu stack (the context-switch sampling event fires no samples here)",
+        })
+    } else {
+        b.collectors.push(bh_model.Collector { name: "perf.off_cpu", active: false, detail: "disabled by options" })
+    }
+    let fault_n = b.fault_ids.len()
+    if !options.fault_stacks {
+        b.collectors.push(bh_model.Collector { name: "perf.page_faults", active: false, detail: "off (fault_stacks is false)" })
+    } else if fault_n > 0u64 {
+        b.collectors.push(bh_model.Collector { name: "perf.page_faults", active: true, detail: "fault stacks on ${fault_n} of ${rings} cpus" })
+    } else {
+        b.collectors.push(bh_model.Collector { name: "perf.page_faults", active: false, detail: "refused: ${errno_name(b.fault_errno)}" })
+    }
+    if options.counters {
+        for spec in counter_specs() {
+            let bytes = Attr.encode(counter_attr(spec.kind, spec.config))
+            let r = bh_sys.Sys.perf_event_open(bytes, pid, -1i32, -1i32, PERF_FLAG_FD_CLOEXEC)
+            let cname = "perf.counter.${spec.name}"
+            if r < 0i64 {
+                b.collectors.push(bh_model.Collector { name: cname, active: false, detail: "refused: ${errno_name(0i64 - r)}" })
+            } else {
+                b.counters.push(CounterFd { name: spec.name.clone(), fd: r.to_i32() })
+                b.collectors.push(bh_model.Collector { name: cname, active: true, detail: "counting" })
+            }
+        }
+    }
+}
+
+// The live perf session: owns the rings, counter fds, decoder state and the drain buffer. Linear: close it
+// with Session.close.
+pub linear struct Session {
+    pid: i32
+    rings: Vec<Ring>
+    counters: Vec<CounterFd>
+    collectors: Vec<bh_model.Collector>
+    layout: SampleLayout
+    state: DecodeState
+    buf: std.bytes.Bytes
+}
+
+// Attaches to `pid`, which must be held before exec (bh_sys.spawn_held) so that every event is in place
+// when it execs. All events start disabled and enable on exec, and follow threads and children (inherit).
+pub fn Session.open(pid: i32, options: Options) -> Session needs { bh_sys.Sys } fails { PerfError } {
+    if options.ring_pages == 0u64 || (options.ring_pages & (options.ring_pages - 1u64)) != 0u64 {
+        fail PerfError.BadOption { what: "ring_pages must be a power of two" }
+    }
+    if options.hz == 0u64 || options.hz > 100000u64 {
+        fail PerfError.BadOption { what: "hz must be 1..100000" }
+    }
+    if options.max_stack == 0u64 || options.max_stack > 65535u64 {
+        fail PerfError.BadOption { what: "max_stack must be 1..65535" }
+    }
+    let b = Builder.new()
+    let r = try open_all(mut b, pid, options)
+    match r {
+        .Ok(_) => finish(move b, pid),
+        .Err(e) => {
+            Builder.abort(b)
+            fail e
+        },
+    }
+}
+
+priv fn finish(move b: Builder, pid: i32) -> Session {
+    let Builder { rings, counters, fault_ids, collectors, .. } = move b
+    Session {
+        pid,
+        rings,
+        counters,
+        collectors,
+        layout: SampleLayout { fault_ids },
+        state: DecodeState.new(),
+        buf: std.bytes.Bytes.zeroed(RING_BUF_BYTES),
+    }
+}
+
+// Unmaps every ring and closes every fd. Counts are read first with read_counters.
+pub fn Session.close(move s: Session) needs { bh_sys.Sys } {
+    let Session { rings, counters, .. } = move s
+    release(rings, counters)
+}
+
+// The sampling fds (one per CPU ring): for bh_sys.Sys.poll. At most POLL_MAX_FDS of them.
+pub fn Session.fds(s: Session) -> Vec<i32> {
+    let out = Vec.new<i32>()
+    for r in s.rings {
+        out.push(r.fd)
+    }
+    out
+}
+
+// The collectors: what opened, what did not, and why (errno names).
+pub fn Session.collectors(s: Session) -> Vec<bh_model.Collector> {
+    s.collectors.clone()
+}
+
+// Waits up to poll_ms for any ring to have data (or for the timeout). Errors are ignored: the next drain
+// reads whatever is there.
+pub fn Session.wait(s: Session, poll_ms: i32) needs { bh_sys.Sys } {
+    let n = s.rings.len()
+    if n == 0u64 { return }
+    let fds = std.bytes.Bytes.with_capacity(4u64 * n)
+    let i: u64 = 0u64
+    while i < n && i < POLL_MAX_FDS {
+        fds.push_u32_le(s.rings[i].fd.to_u32())
+        i = i + 1u64
+    }
+    let nfds = fds.len() / 4u64
+    let revents = std.bytes.Bytes.zeroed(2u64 * nfds)
+    let _ = bh_sys.Sys.poll(fds.view_of(), poll_ms, mut revents.slice_mut(0u64, revents.len()))
+}
+
+@derive(Copy, Show, Eq)
+pub struct DrainStats {
+    bytes: u64
+    decode: DecodeStats
+    pending_offcpu: u64
+}
+
+pub fn DrainStats.zero() -> DrainStats {
+    DrainStats { bytes: 0u64, decode: DecodeStats.new(), pending_offcpu: 0u64 }
+}
+
+// Drains every ring (whole records only) and decodes them into `agg`. Returns the totals so far.
+pub fn Session.drain(mut s: Session, mut agg: bh_model.Aggregates) -> DrainStats needs { bh_sys.Sys } {
+    let bytes: u64 = 0u64
+    let n = s.rings.len()
+    let i: u64 = 0u64
+    while i < n {
+        let base = s.rings[i].base
+        loop {
+            let got = bh_sys.Sys.perf_ring_drain(base, mut s.buf.slice_mut(0u64, s.buf.len()))
+            if got <= 0i64 { break }
+            let len = got.to_u64()
+            bytes = bytes + len
+            let _ = decode(s.buf.view_range(0u64, len), s.layout, mut agg, mut s.state)
+        }
+        i = i + 1u64
+    }
+    DrainStats { bytes, decode: s.state.stats, pending_offcpu: s.state.pend.len() }
+}
+
+// Counter values, scaled by enabled/running when the kernel multiplexed them. Unreadable counters are
+// left out (collectors() says why they were not opened).
+pub fn Session.read_counters(s: Session) -> Vec<bh_model.Counter> needs { bh_sys.Sys } {
+    let out = Vec.new<bh_model.Counter>()
+    for c in s.counters {
+        let buf = std.bytes.Bytes.zeroed(24u64)
+        let n = bh_sys.Sys.read(c.fd, mut buf.slice_mut(0u64, 24u64))
+        if n == 24i64 {
+            let v = le64(buf.view_of(), 0u64)
+            let en = le64(buf.view_of(), 8u64)
+            let run = le64(buf.view_of(), 16u64)
+            let value: u64 = if run == 0u64 {
+                0u64
+            } else if run >= en {
+                v
+            } else {
+                (v.to_f64() * (en.to_f64() / run.to_f64())).to_u64()
+            }
+            out.push(bh_model.Counter { name: c.name.clone(), value, enabled_ns: en, running_ns: run })
+        }
+    }
+    out
+}
+
+// The result of collect_until: the session still open (read counters, then close it), the aggregates,
+// and the final drain totals.
+pub linear struct Collected {
+    session: Session
+    agg: bh_model.Aggregates
+    stats: DrainStats
+}
+
+// The collector loop. Run it on a pool worker: it polls and drains until `stop` is set, then drains
+// once more so nothing the target produced before exiting is lost. Never fails: a failed poll just
+// means the next drain finds what is there.
+pub fn collect_until(move s: Session, move agg: bh_model.Aggregates, stop: std.sync.Atomic<bool>, poll_ms: i32) -> Collected needs { bh_sys.Sys } {
+    let sess = s
+    let a = agg
+    while !stop.load(std.sync.Ordering.Acquire) {
+        Session.wait(sess, poll_ms)
+        let _ = sess.drain(mut a)
+    }
+    let stats = sess.drain(mut a)
+    Collected { session: sess, agg: a, stats }
+}
+
+// Sleeps for ms (poll on no fds: the shim's poll(2) with a timeout).
+pub fn sleep_ms(ms: i32) needs { bh_sys.Sys } {
+    let empty = std.bytes.Bytes.new()
+    let none = std.bytes.Bytes.new()
+    let _ = bh_sys.Sys.poll(empty.view_of(), ms, mut none.slice_mut(0u64, 0u64))
+}
+
+// What a whole observation produced. ok is false when the session could not be opened (`error` says why).
+pub struct Outcome {
+    ok: bool
+    error: str
+    agg: bh_model.Aggregates
+    stats: DrainStats
+    counters: Vec<bh_model.Counter>
+    collectors: Vec<bh_model.Collector>
+}
+
+// The worker's whole job: open the session on the held pid, publish state (1 opened, 2 failed), collect
+// until stop, read the counters, close. Everything it owns is created here, so nothing linear crosses
+// the fork.
+pub fn observe(pid: i32, options: Options, state: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>, poll_ms: i32) -> Outcome needs { bh_sys.Sys } {
+    let r = try Session.open(pid, options)
+    match r {
+        .Ok(s) => {
+            state.store(1u64, std.sync.Ordering.Release)
+            let done = collect_until(move s, bh_model.Aggregates.new(), stop, poll_ms)
+            let Collected { session, agg, stats } = move done
+            let counters = session.read_counters()
+            let collectors = session.collectors()
+            Session.close(move session)
+            Outcome { ok: true, error: "", agg, stats, counters, collectors }
+        },
+        .Err(e) => {
+            state.store(2u64, std.sync.Ordering.Release)
+            Outcome {
+                ok: false,
+                error: "${e}",
+                agg: bh_model.Aggregates.new(),
+                stats: DrainStats.zero(),
+                counters: Vec.new<bh_model.Counter>(),
+                collectors: Vec.new<bh_model.Collector>(),
+            }
+        },
+    }
+}
+
+// Observes a child that was spawned held (bh_sys.spawn_held) and returns once it has exited. The
+// concurrency shape: a pool worker runs observe (open, collect_until, close); this thread waits until the
+// worker has opened the session (or failed), releases the child so it execs under observation, blocks in
+// wait_child, then sets stop and joins. If the open failed, the child is killed and reaped instead.
+pub fn observe_held(move c: bh_sys.HeldChild, options: Options) -> Outcome needs { bh_sys.Sys, std.tasks.Tasks } {
+    let pid = c.pid
+    let state = std.sync.Atomic.new(0u64)
+    let stop = std.sync.Atomic.new(false)
+    scope {
+        let t = fork { observe(pid, options, state, stop, 20i32) }
+        while state.load(std.sync.Ordering.Acquire) == 0u64 {
+            sleep_ms(1i32)
+        }
+        if state.load(std.sync.Ordering.Acquire) == 2u64 {
+            bh_sys.HeldChild.abandon(move c)
+        } else {
+            // Failures here are defaulted, not returned: stop must still be set so the worker ends.
+            let _ = bh_sys.HeldChild.release(move c) ?? 0i32
+            let _ = bh_sys.wait_child(pid, false) ?? .None
+        }
+        stop.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move t)
+    }
+}
