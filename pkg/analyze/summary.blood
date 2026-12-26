@@ -8,6 +8,8 @@ pub const TOP_FUNCTIONS: u64 = 5u64
 pub const TOP_OFF_CPU: u64 = 3u64
 pub const TOP_PHYSICAL: u64 = 3u64
 pub const TOP_FINDINGS: u64 = 5u64
+// The most bytes summary.json may take (Summary.encode trims to it).
+pub const SUMMARY_BUDGET: u64 = 4500u64
 
 @derive(Show, Eq, std.Json)
 pub struct CollectorNote {
@@ -365,9 +367,25 @@ fn metric_rows(r: bh_model.Report) -> Map<str, f64> {
     out
 }
 
-// Compact JSON for summary.json (metrics left out: see Summary.encode_metrics).
+// Compact JSON for summary.json (metrics left out: see Summary.encode_metrics). The result stays within
+// SUMMARY_BUDGET bytes: while it is over, the least severe listed finding goes first (findings_total still counts it
+// and findings.json keeps it), then the last physical and off-CPU rows. At least one of each is kept.
 pub fn Summary.encode(s: Summary) -> str {
-    std.json.encode(Summary { metrics: Map.new<str, f64>(), all_findings: [], ..s.clone() })
+    let t = Summary { metrics: Map.new<str, f64>(), all_findings: [], ..s.clone() }
+    let out = std.json.encode(t.clone())
+    while out.len() > SUMMARY_BUDGET && t.findings.len() > 1u64 {
+        let _: Option<FindingRow> = try t.findings.pop()
+        out = std.json.encode(t.clone())
+    }
+    while out.len() > SUMMARY_BUDGET && t.by_physical.len() > 1u64 {
+        let _: Option<PhysicalRow> = try t.by_physical.pop()
+        out = std.json.encode(t.clone())
+    }
+    while out.len() > SUMMARY_BUDGET && t.off_cpu.len() > 1u64 {
+        let _: Option<OffRow> = try t.off_cpu.pop()
+        out = std.json.encode(t.clone())
+    }
+    out
 }
 
 // Every finding with its drill-down fields, compact JSON (findings.json in the run directory).

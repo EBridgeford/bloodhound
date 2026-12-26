@@ -47,3 +47,30 @@ test "a typical perf-tier summary stays within the 4.5 KB budget" {
     let j = summarize(r, "runs/run-1", .None).encode()
     assert j.len() <= 4500u64
 }
+test "an oversized summary is trimmed to the budget, least severe findings first, and still counts them all" {
+    let frames: Vec<bh_model.Frame> = []
+    let stacks: Vec<bh_model.StackRow> = []
+    let samples: Vec<bh_model.SampleRow> = []
+    for i in 1u64..13u64 {
+        frames.push(fr(i, "app.a_rather_long_module_path_for_stage_number_${i}_of_the_pipeline", "src/a/very/deep/source/tree/for/the/app/stage_${i}.blood", 10u64 * i))
+        stacks.push(st(i, [i, 100u64]))
+        samples.push(sm(i, "on_cpu", i * 30u64, i * 30000000u64))
+    }
+    frames.push(fr(100u64, "app.main", "src/main.blood", 3u64))
+    let base = rep(2000000000u64, frames, stacks, samples)
+    let r = bh_model.Report {
+        syscalls: [sc(0u64, "read", 20000u64, 0u64, 100000000u64, 81920000u64), sc(1u64, "write", 30000u64, 500u64, 200000000u64, 30000u64)],
+        threads: [th(1u32, "main", 900000000u64), th(2u32, "worker", 400000000u64)],
+        usage: usage_of(3000u64, 0u64, 52000u64, 300u64, 40u64),
+        ..base
+    }
+    derive(mut r)
+    let dir = "runs/a-deliberately-long-run-directory-name-so-every-drill-down-hint-costs-many-bytes-in-the-summary-json-file"
+    let s = summarize(r, dir, .None)
+    let raw = std.json.encode(Summary { metrics: Map.new<str, f64>(), all_findings: [], ..s.clone() })
+    let j = s.encode()
+    let total = s.findings_total
+    assert raw.len() > SUMMARY_BUDGET
+    assert j.len() <= SUMMARY_BUDGET
+    assert j.contains("\"findings_total\":${total}")
+}
