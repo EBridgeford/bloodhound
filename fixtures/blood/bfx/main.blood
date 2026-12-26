@@ -1,0 +1,90 @@
+namespace bfx
+
+// bfx: the Blood twin of rfx (fixtures/rust). `bfx.main <scenario> [args]`, with the same
+// scenario names, argument order and defaults. Writes go to /dev/null, so stdout stays silent.
+
+// Iterations of `hot` for the default run (about 1 s). Calibrated by scripts/fixtures-expected.
+pub const DEFAULT_HOT: u64 = 120u64
+// Iterations of `hot` inside `mixed`.
+pub const MIXED_HOT: u64 = 100u64
+
+// A usage error: the scenario is missing or unknown.
+@derive(Show)
+pub enum Usage {
+    Missing
+    Unknown { name: str }
+}
+
+// The numeric argument at i, or the default when absent.
+fn num_arg(args: [str], i: u64, default: u64) -> u64 fails { std.Malformed, std.Overflow } {
+    if i < args.len() {
+        std.num.parse_u64(args[i])?
+    } else {
+        default
+    }
+}
+
+// Runs one scenario by name; the same names as rfx.
+pub fn run(args: [str]) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails {
+    std.sys.IoError, std.sys.Nonzero, std.Malformed, std.Overflow, Usage
+} {
+    if args.len() == 0u64 {
+        fail Usage.Missing
+    }
+    let name = args[0u64]
+    if name == "small-writes" {
+        small_writes(num_arg(args, 1u64, 200000u64)?)?
+    } else if name == "buffered-writes" {
+        buffered_writes(num_arg(args, 1u64, 20000000u64)?)?
+    } else if name == "hot" {
+        let _ = hot(num_arg(args, 1u64, DEFAULT_HOT)?)
+    } else if name == "sleepy" {
+        sleepy(num_arg(args, 1u64, 10u64)?, num_arg(args, 2u64, 20u64)?)
+    } else if name == "threads" {
+        threads(num_arg(args, 1u64, 4u64)?, num_arg(args, 2u64, 50000u64)?)
+    } else if name == "faults" {
+        faults(num_arg(args, 1u64, 256u64)?)
+    } else if name == "enoent" {
+        let _ = enoent(num_arg(args, 1u64, 100000u64)?)
+    } else if name == "fork" {
+        fork(num_arg(args, 1u64, 200u64)?)?
+    } else if name == "mixed" {
+        mixed()?
+    } else if name == "noop" {
+        ()
+    } else {
+        fail Usage.Unknown { name: name.clone() }
+    }
+}
+
+// About 1 s of everything, the same mix as rfx's mixed.
+pub fn mixed() needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails {
+    std.sys.IoError, std.sys.Nonzero
+} {
+    small_writes(20000u64)?
+    buffered_writes(20000000u64)?
+    let _ = hot(MIXED_HOT)
+    sleepy(5u64, 10u64)
+    threads(2u64, 5000u64)
+    faults(16u64)
+    let _ = enoent(500u64)
+    fork(5u64)?
+}
+
+// The program. Usage errors print to stderr and exit 2 (as rfx does); other failures are uncaught
+// and exit 1.
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails {
+    std.sys.IoError, std.sys.Nonzero, std.Malformed, std.Overflow
+} {
+    provide { std.tasks.PoolTasks } {
+        let argv = std.os.args()
+        try {
+            run(argv.view_of())?
+            0u8
+        } catch {
+            Usage.Missing => { std.sys.Stdio.eprintln("bfx: usage: bfx.main <scenario> [args]"); 2u8 }
+            Usage.Unknown { name } => { std.sys.Stdio.eprintln("bfx: unknown scenario \"$name\""); 2u8 }
+            _ => ?
+        }
+    }
+}

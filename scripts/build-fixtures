@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Builds the fixture programs into out/fixtures/{rfx,bfx}, incrementally. Works from any worktree:
+# the paths are relative to this script. Run in the devshell (forge, blood).
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+WARN="$HOME/.local/state/btrfs-space-warning"
+if [[ -e "$WARN" ]]; then
+    echo "build-fixtures: $WARN exists, so the disk is about to fail writes; not compiling. Its text:" >&2
+    cat "$WARN" >&2
+    exit 1
+fi
+
+mkdir -p out/fixtures
+
+# rfx: a cargo crate, built with forge (cargo's command line). forge keeps its own incremental state.
+(cd fixtures/rust && forge build --release)
+install -m 0755 fixtures/rust/target/release/rfx out/fixtures/rfx.new
+mv -f out/fixtures/rfx.new out/fixtures/rfx
+
+# bfx: a Blood program with symbols (DWARF line info, frame pointers in non-leaf functions).
+blood build bfx.main --release --symbols -o out/fixtures/bfx.new
+mv -f out/fixtures/bfx.new out/fixtures/bfx
+
+echo "built out/fixtures/rfx and out/fixtures/bfx"

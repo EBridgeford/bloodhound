@@ -1,0 +1,904 @@
+{
+  "program": "rfx",
+  "generated_by": "scripts/fixtures-expected",
+  "baseline": "noop",
+  "bounds": "counts are deltas over noop; min/max are inclusive",
+  "symbols": [
+    "hot_spin",
+    "warm_spin",
+    "cold_spin",
+    "hot_path_parent",
+    "sleepy_wait",
+    "small_writes",
+    "buffered_writes",
+    "threads",
+    "faults",
+    "enoent",
+    "fork"
+  ],
+  "hot_profile": {
+    "scenario": "hot",
+    "self_pct": {
+      "hot_spin": 70,
+      "warm_spin": 20,
+      "cold_spin": 10
+    },
+    "tolerance_pct": 5,
+    "measured": false,
+    "note": "by construction: 7, 2 and 1 work units per iteration; no profiler runs in the devshell"
+  },
+  "scenarios": {
+    "small-writes": {
+      "default": {
+        "args": [
+          "200000"
+        ],
+        "syscalls": {
+          "write": {
+            "calls": {
+              "min": 200000,
+              "max": 200000
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "openat": {
+            "calls": {
+              "min": 1,
+              "max": 1
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "clone": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "sleep": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          }
+        }
+      },
+      "small": {
+        "args": [
+          "5000"
+        ],
+        "syscalls": {
+          "write": {
+            "calls": {
+              "min": 5000,
+              "max": 5000
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "openat": {
+            "calls": {
+              "min": 1,
+              "max": 1
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "clone": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "sleep": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          }
+        }
+      }
+    },
+    "buffered-writes": {
+      "default": {
+        "args": [
+          "20000000"
+        ],
+        "syscalls": {
+          "write": {
+            "calls": {
+              "min": 2442,
+              "max": 2442
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "openat": {
+            "calls": {
+              "min": 1,
+              "max": 1
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "clone": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "sleep": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          }
+        }
+      },
+      "small": {
+        "args": [
+          "200000"
+        ],
+        "syscalls": {
+          "write": {
+            "calls": {
+              "min": 25,
+              "max": 25
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "openat": {
+            "calls": {
+              "min": 1,
+              "max": 1
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "clone": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "sleep": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          }
+        }
+      }
+    },
+    "hot": {
+      "default": {
+        "args": [
+          "120"
+        ],
+        "syscalls": {
+          "write": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "openat": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "clone": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "sleep": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          }
+        }
+      },
+      "small": {
+        "args": [
+          "2"
+        ],
+        "syscalls": {
+          "write": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "openat": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "clone": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "sleep": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          }
+        }
+      }
+    },
+    "sleepy": {
+      "default": {
+        "args": [
+          "10",
+          "20"
+        ],
+        "syscalls": {
+          "write": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "openat": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "clone": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "sleep": {
+            "calls": {
+              "min": 10,
+              "max": 10
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          }
+        }
+      },
+      "small": {
+        "args": [
+          "3",
+          "5"
+        ],
+        "syscalls": {
+          "write": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "openat": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "clone": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "sleep": {
+            "calls": {
+              "min": 3,
+              "max": 3
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          }
+        }
+      }
+    },
+    "threads": {
+      "default": {
+        "args": [
+          "4",
+          "50000"
+        ],
+        "syscalls": {
+          "write": {
+            "calls": {
+              "min": 200000,
+              "max": 200000
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "openat": {
+            "calls": {
+              "min": 0,
+              "max": 4
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "clone": {
+            "calls": {
+              "min": 1,
+              "max": 4
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "sleep": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          }
+        }
+      },
+      "small": {
+        "args": [
+          "2",
+          "1000"
+        ],
+        "syscalls": {
+          "write": {
+            "calls": {
+              "min": 2000,
+              "max": 2000
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "openat": {
+            "calls": {
+              "min": 0,
+              "max": 2
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "clone": {
+            "calls": {
+              "min": 1,
+              "max": 2
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "sleep": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          }
+        }
+      }
+    },
+    "faults": {
+      "default": {
+        "args": [
+          "256"
+        ],
+        "syscalls": {
+          "write": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "openat": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "clone": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "sleep": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "minor_faults": {
+            "min": 65536,
+            "max": 66048
+          }
+        }
+      },
+      "small": {
+        "args": [
+          "16"
+        ],
+        "syscalls": {
+          "write": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "openat": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "clone": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "sleep": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "minor_faults": {
+            "min": 4096,
+            "max": 4608
+          }
+        }
+      }
+    },
+    "enoent": {
+      "default": {
+        "args": [
+          "100000"
+        ],
+        "syscalls": {
+          "write": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "openat": {
+            "calls": {
+              "min": 100000,
+              "max": 100000
+            },
+            "errors": {
+              "min": 100000,
+              "max": 100000
+            }
+          },
+          "clone": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "sleep": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          }
+        }
+      },
+      "small": {
+        "args": [
+          "200"
+        ],
+        "syscalls": {
+          "write": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "openat": {
+            "calls": {
+              "min": 200,
+              "max": 200
+            },
+            "errors": {
+              "min": 200,
+              "max": 200
+            }
+          },
+          "clone": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "sleep": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          }
+        }
+      }
+    },
+    "fork": {
+      "default": {
+        "args": [
+          "200"
+        ],
+        "syscalls": {
+          "write": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "openat": {
+            "calls": {
+              "min": 7200,
+              "max": 7200
+            },
+            "errors": {
+              "min": 6400,
+              "max": 6400
+            }
+          },
+          "clone": {
+            "calls": {
+              "min": 200,
+              "max": 200
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "sleep": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          }
+        }
+      },
+      "small": {
+        "args": [
+          "3"
+        ],
+        "syscalls": {
+          "write": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "openat": {
+            "calls": {
+              "min": 108,
+              "max": 108
+            },
+            "errors": {
+              "min": 96,
+              "max": 96
+            }
+          },
+          "clone": {
+            "calls": {
+              "min": 3,
+              "max": 3
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "sleep": {
+            "calls": {
+              "min": 0,
+              "max": 0
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          }
+        }
+      }
+    },
+    "mixed": {
+      "default": {
+        "args": [],
+        "syscalls": {
+          "write": {
+            "calls": {
+              "min": 32442,
+              "max": 32442
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "openat": {
+            "calls": {
+              "min": 684,
+              "max": 684
+            },
+            "errors": {
+              "min": 660,
+              "max": 660
+            }
+          },
+          "clone": {
+            "calls": {
+              "min": 7,
+              "max": 7
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "sleep": {
+            "calls": {
+              "min": 5,
+              "max": 5
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          }
+        }
+      },
+      "small": {
+        "args": [],
+        "syscalls": {
+          "write": {
+            "calls": {
+              "min": 32442,
+              "max": 32442
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "openat": {
+            "calls": {
+              "min": 684,
+              "max": 684
+            },
+            "errors": {
+              "min": 660,
+              "max": 660
+            }
+          },
+          "clone": {
+            "calls": {
+              "min": 7,
+              "max": 7
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          },
+          "sleep": {
+            "calls": {
+              "min": 5,
+              "max": 5
+            },
+            "errors": {
+              "min": 0,
+              "max": 0
+            }
+          }
+        }
+      }
+    }
+  }
+}

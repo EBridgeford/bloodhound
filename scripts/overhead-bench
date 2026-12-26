@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Wall-time overhead bench: runs a command N times (default 5) and prints JSON with the median,
+# min and max wall time in ms. With --under PREFIX..., it also runs the same command with PREFIX in
+# front (for example a bloodhound invocation) and reports the overhead of the prefix.
+#
+#   scripts/overhead-bench [-n N] -- COMMAND [ARGS...]
+#   scripts/overhead-bench [-n N] --under PREFIX... -- COMMAND [ARGS...]
+#
+# Example: scripts/overhead-bench -n 5 --under bloodhound run -- out/fixtures/rfx hot
+# The command's stdout and stderr go to /dev/null; a non-zero exit fails the bench (exit 1).
+# Needs only bash, date and jq (the devshell provides them).
+set -euo pipefail
+
+RUNS=5
+UNDER=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -n) RUNS=$2; shift 2 ;;
+        --under)
+            shift
+            while [[ $# -gt 0 && $1 != -- ]]; do UNDER+=("$1"); shift; done
+            ;;
+        --) shift; break ;;
+        -h|--help) sed -n '2,12p' "$0"; exit 0 ;;
+        *) break ;;
+    esac
+done
+
+if [[ $# -eq 0 ]]; then
+    echo "overhead-bench: no command given (usage: scripts/overhead-bench [-n N] [--under PREFIX...] -- COMMAND [ARGS...])" >&2
+    exit 2
+fi
+if ! [[ $RUNS =~ ^[1-9][0-9]*$ ]]; then
+    echo "overhead-bench: -n needs a positive integer, got $RUNS" >&2
+    exit 2
+fi
+CMD=("$@")
+
+# time_runs LABEL WORDS... : runs the words RUNS times, printing one JSON object for them.
+time_runs() {
+    local label=$1; shift
+    local -a times=()
+    local i t0 t1 rc=0 bad=0
+    for (( i = 0; i < RUNS; i++ )); do
+        t0=$(date +%s%N)
+        "$@" >/dev/null || rc=$?
+        t1=$(date +%s%N)
+        if (( rc != 0 )); then bad=1; fi
+        times+=("$(( t1 - t0 ))")
+    done
+    printf '%s\n' "${times[@]}" | jq -s --arg label "$label" --arg cmd "$(printf '%q ' "$@")" --argjson bad "$bad" '
+        def med: sort | if length % 2 == 1 then .[length / 2 | floor]
+                        else (.[length / 2 - 1] + .[length / 2]) / 2 end;
+        map(. / 1000000) as $ms
+        | { label: $label, command: $cmd, runs: length, median_ms: ($ms | med),
+            min_ms: ($ms | min), max_ms: ($ms | max), times_ms: $ms, failed_runs: $bad }'
+}
+
+PLAIN_JSON=$(time_runs plain "${CMD[@]}")
+if (( $(jq -r '.failed_runs' <<< "$PLAIN_JSON") != 0 )); then
+    echo "overhead-bench: the command exited non-zero" >&2
+    jq . <<< "$PLAIN_JSON" >&2
+    exit 1
+fi
+
+if (( ${#UNDER[@]} == 0 )); then
+    jq . <<< "$PLAIN_JSON"
+    exit 0
+fi
+
+UNDER_JSON=$(time_runs under "${UNDER[@]}" "${CMD[@]}")
+if (( $(jq -r '.failed_runs' <<< "$UNDER_JSON") != 0 )); then
+    echo "overhead-bench: the run under the prefix exited non-zero" >&2
+    jq . <<< "$UNDER_JSON" >&2
+    exit 1
+fi
+
+jq -n --argjson plain "$PLAIN_JSON" --argjson under "$UNDER_JSON" '{
+    runs: $plain.runs,
+    plain: $plain,
+    under: $under,
+    overhead_pct: (100 * ($under.median_ms - $plain.median_ms) / $plain.median_ms)
+}'
