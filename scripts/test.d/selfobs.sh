@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Self-observation (docs/self-observation.md): bloodhound observes bloodhound.
+# Host (unprivileged, fast): the pinned observer builds and is reused; the perf tier nests (a pinned outer run around
+# the working tree's bloodhound around rfx); exit codes pass through; the inner's counts are rfx's shares; the
+# outer's threads and off-CPU include the inner's collector and replay threads; the target's overhead is measured.
+# VM (root, eBPF tier, skipped without /dev/kvm like e2e.sh): nested eBPF, and two unrelated instances side by side.
+# Outputs under out/selfobs/. Run in the devshell: just test-scripts.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+ROOT_DIR=$(pwd -P)
+S=out/selfobs
+WARN="$HOME/.local/state/btrfs-space-warning"
+if [[ -e "$WARN" ]]; then
+    echo "selfobs: $WARN exists, so the disk is about to fail writes; not compiling. Its text:" >&2
+    cat "$WARN" >&2
+    exit 1
+fi
+mkdir -p "$S"
+fails=0
+ok() { echo "PASS $*"; }
+bad() { echo "FAIL $*" >&2; fails=1; }
+
+# The working tree's bloodhound and the fixtures (the same builds the other gates use).
+mkdir -p out/bin
+blood build bloodhound.main --release --symbols -o out/bin/bloodhound > "$S/build.log" 2>&1 || { cat "$S/build.log"; exit 1; }
+scripts/build-fixtures > "$S/fixtures.log" 2>&1 || { cat "$S/fixtures.log"; exit 1; }
+B="$ROOT_DIR/out/bin/bloodhound"
+
+# The pinned observer: built once per commit, then reused (the second call must not rebuild).
+P=$(scripts/pinned-bloodhound)
+P2=$(scripts/pinned-bloodhound)
+mtime() { stat -c %Y "$1"; }
+if [[ "$P" == "$P2" && -x "$P" && "$(mtime "$P")" == "$(mtime "$P2")" ]]; then
+    ok "pinned: $(basename "$(dirname "$P")") built and reused"
+else
+    bad "pinned: second call did not reuse $P"
+fi
+
+# Host: exit codes through the nesting, then the nested run and the timing medians.
+H="$S/host"
+rm -rf "$H"
+mkdir -p "$H"
+rc=0; $P run --out "$H/exit-ok" --quiet -- "$B" run --out "$H/exit-ok-in" --quiet -- out/fixtures/rfx noop > /dev/null 2>&1 || rc=$?
+ec_ok=$rc
+rc=0; $P run --out "$H/exit-fail" --quiet -- "$B" run --out "$H/exit-fail-in" --quiet -- out/fixtures/rfx nosuch > /dev/null 2>&1 || rc=$?
+ec_fail=$rc
+echo "{\"ok\": $ec_ok, \"fail\": $ec_fail}" > "$H/exit.json"
+
+$B run --out "$H/alone" --quiet -- out/fixtures/rfx hot 300 > /dev/null 2> "$H/alone.err"
+$P run --out "$H/outer" --quiet -- "$B" run --out "$H/inner" --quiet -- out/fixtures/rfx hot 300 > /dev/null 2> "$H/outer.err"
+
+# Target phase (BLOODHOUND_TIMING): rfx under the inner alone and under the outer too, 3 runs each, median.
+med() { sort -n | awk '{ a[NR] = $1 } END { print a[int((NR + 1) / 2)] }'; }
+tgt() { sed -n 's/.*target \([0-9]*\) ms.*/\1/p' | tail -1; }
+for i in 1 2 3; do
+    BLOODHOUND_TIMING=1 $B run --out "$H/t-alone-$i" --quiet -- out/fixtures/rfx hot 300 2>&1 > /dev/null | tgt >> "$H/alone.ms"
+    BLOODHOUND_TIMING=1 $P run --out "$H/t-outer-$i" --quiet -- "$B" run --out "$H/t-inner-$i" --quiet -- out/fixtures/rfx hot 300 2>&1 > /dev/null | tgt >> "$H/nested.ms"
+done
+printf '{"alone": %s, "nested": %s}\n' "$(med < "$H/alone.ms")" "$(med < "$H/nested.ms")" > "$H/timing.json"
+
+if uv run --quiet --script scripts/test.d/selfobs/check.py host "$H"; then :; else bad "host checks (see the FAIL lines above)"; fi
+
+# VM: the eBPF tier nested, and two unrelated instances (scripts/test.d/selfobs/job.sh, checked by check.py vm).
+if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
+    echo "selfobs: /dev/kvm is not usable here; skipping the VM part (the eBPF checks need the KVM test VM)"
+else
+    scripts/vm-run --timeout 900 -- bash "$ROOT_DIR/scripts/test.d/selfobs/job.sh" "$P" "$ROOT_DIR/$S/vm" > "$S/vm.log" 2>&1 || true
+    grep -E '^(strace|case) ' "$S/vm.log" || true
+    if ! uv run --quiet --script scripts/test.d/selfobs/check.py vm "$S/vm"; then
+        bad "VM checks (see the FAIL lines above)"
+    fi
+fi
+[[ $fails -eq 0 ]] && echo "selfobs: all checks passed" || { echo "selfobs: FAILED" >&2; exit 1; }

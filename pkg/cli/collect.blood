@@ -59,7 +59,9 @@ priv fn open_ebpf(pid: i32, on: bool, opts: bh_bpf.BpfOptions) -> EbpfOpen needs
             collectors.push(bh_model.Collector { name: "ebpf", active: false, detail: why })
         },
     }
-    EbpfOpen { sessions, collectors, offcpu }
+    // eBPF's off-CPU only when a session is open: a failed open must not relabel the perf tier's samples.
+    let offcpu_ebpf = offcpu && sessions.len() > 0u64
+    EbpfOpen { sessions, collectors, offcpu: offcpu_ebpf }
 }
 
 // After the target exited (its maps are still there): the eBPF totals and off-CPU samples go into the aggregates
