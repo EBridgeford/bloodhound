@@ -274,7 +274,7 @@ pub fn rewrite_module(lines: [str], exports: [str], sections: [str], maps: [MapD
 // The map global for one map: five u32 fields (type, key size, value size, max entries, flags) in
 // section .maps, named bhmap_NAME (README.md).
 pub fn map_def(m: MapDef) -> str {
-    "@bhmap_${m.name} = global { i32, i32, i32, i32, i32 } { i32 ${m.map_type}, i32 ${m.key_size}, i32 ${m.value_size}, i32 ${m.max_entries}, i32 ${m.flags} }, section \".maps\", align 4"
+    "@bhmap_${m.name} = constant { i32, i32, i32, i32, i32 } { i32 ${m.map_type}, i32 ${m.key_size}, i32 ${m.value_size}, i32 ${m.max_entries}, i32 ${m.flags} }, section \".maps\", align 4"
 }
 
 // The ELF section of a probe export: bh_raw_tp__X is raw_tracepoint/X, bh_uprobe__X is uprobe/X,

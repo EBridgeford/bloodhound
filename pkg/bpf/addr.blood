@@ -1,0 +1,14 @@
+namespace bh_bpf
+
+// The kernel reads and writes user memory through the addresses in bpf_attr and perf_event_attr, so
+// every buffer the loader hands it needs its address. Blood does not expose one, so this calls libc's
+// memset with n = 0: it writes nothing and returns its destination pointer. No C is written here.
+pub extern service Libc {
+    fn memset_ret(@ptr mut dst: [u8], c: i32, n: u64) -> u64 = "memset"
+}
+
+// The address of the first byte of b (b must be non-empty; the address stays valid while b is alive
+// and is not resized).
+pub fn addr_of(mut b: std.bytes.Bytes) -> u64 needs { Libc } {
+    Libc.memset_ret(mut b.slice_mut(0u64, 1u64), 0i32, 0u64)
+}

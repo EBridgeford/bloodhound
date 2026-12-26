@@ -1,0 +1,95 @@
+namespace bh_bpf
+
+// Attach paths. A raw tracepoint is a BPF_RAW_TRACEPOINT_OPEN by name. A uprobe is a perf event
+// of the uprobe PMU (type from sysfs), with the binary's path in config1 and the function's file
+// offset in config2; the retprobe bit is config bit 0 (from format/retprobe). Each perf event gets a
+// BPF_LINK_CREATE (BPF_PERF_EVENT) of its program with a cookie, which bpf_get_attach_cookie reads,
+// and is enabled with PERF_EVENT_IOC_ENABLE once linked.
+
+pub const PERF_EVENT_IOC_ENABLE_REQ: u64 = 9216u64
+pub const PERF_FLAG_CLOEXEC_BITS: u64 = 8u64
+
+// Keeps a buffer alive to the end of the block: its address is in the kernel's view until then.
+priv fn keep_buf<T>(_v: T) {}
+
+// Unwraps a bh_sys result into a BpfError.Sys.
+pub fn sys_ok(r: i64) -> u64 fails { BpfError } {
+    match try bh_sys.ok(bh_sys.SysCall.PerfEventOpen, r) {
+        .Ok(v) => v,
+        .Err(e) => fail BpfError.Sys { err: e },
+    }
+}
+
+// Reads a small sysfs or procfs file whole, bounded to max bytes.
+pub fn read_file(path: str, max: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { BpfError } {
+    match try std.sys.Fs.read_regular_bounded(path, max) {
+        .Ok(b) => b,
+        .Err(_) => fail BpfError.Io { what: path.clone() },
+    }
+}
+
+// A small text file (sysfs and procfs files, which report no size) as bytes.
+pub fn read_text_file(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { BpfError } {
+    let text = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail BpfError.Io { what: path.clone() },
+        std.Malformed { .. } => fail BpfError.Io { what: path.clone() },
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_str(text)
+    b
+}
+
+// The first unsigned number in the text, or 0 when there is none.
+pub fn first_number(b: std.bytes.Bytes) -> u64 {
+    let n = b.len()
+    let k: u64 = 0u64
+    while k < n && (b.byte(k) < 48u8 || b.byte(k) > 57u8) { k = k + 1u64 }
+    let v: u64 = 0u64
+    while k < n && b.byte(k) >= 48u8 && b.byte(k) <= 57u8 {
+        v = v * 10u64 + (b.byte(k) - 48u8).to_u64()
+        k = k + 1u64
+    }
+    v
+}
+
+// The last unsigned number in the text: "0-15" gives 15 (the highest CPU in /sys/devices/system/cpu/possible).
+pub fn last_number(b: std.bytes.Bytes) -> u64 {
+    let n = b.len()
+    let k: u64 = 0u64
+    let last: u64 = 0u64
+    while k < n {
+        if b.byte(k) >= 48u8 && b.byte(k) <= 57u8 {
+            let v: u64 = 0u64
+            while k < n && b.byte(k) >= 48u8 && b.byte(k) <= 57u8 {
+                v = v * 10u64 + (b.byte(k) - 48u8).to_u64()
+                k = k + 1u64
+            }
+            last = v
+        } else {
+            k = k + 1u64
+        }
+    }
+    last
+}
+
+// A perf event of the uprobe PMU at offset in binary, for one task (inherited by its children).
+// retprobe is 0 for entry, the format's retprobe bit for a return probe. Enabled before it returns.
+pub fn uprobe_event(uprobe_type: u64, retprobe: u64, binary: str, offset: u64, pid: i32) -> u64 needs { bh_sys.Sys, Libc } fails { BpfError } {
+    let p = cstring(binary)
+    let a = attr(136u64)
+    a.put_u32_le(0u64, uprobe_type.to_u32())
+    a.put_u64_le(8u64, retprobe)
+    a.put_u64_le(40u64, 3u64)
+    a.put_u64_le(56u64, addr_of(mut p))
+    a.put_u64_le(64u64, offset)
+    let fd = sys_ok(bh_sys.Sys.perf_event_open(a.view_of(), pid, -1i32, -1i32, PERF_FLAG_CLOEXEC_BITS))?
+    keep_buf(p)
+    fd
+}
+
+// Enables a perf event.
+pub fn perf_enable(fd: u64) needs { bh_sys.Sys } fails { BpfError } {
+    let _ = sys_ok(bh_sys.Sys.ioctl(fd.to_i32(), PERF_EVENT_IOC_ENABLE_REQ, 0u64))?
+}
