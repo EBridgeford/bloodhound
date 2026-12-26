@@ -256,5 +256,32 @@ def hist_write_checks():
 
 hist_write_checks()
 
+
+# drops (docs/findings.md, data.dropped): a run that dropped eBPF records says so in its headline and in findings.json,
+# keeps the exact syscall totals, and has fewer write spans than calls. The 200000-write scenario drops in the VM; when
+# e2e.sh has not written that run, this case says SKIP (it does not pass silently).
+def drops_checks():
+    import os
+    if not os.path.exists(f"{V}/small_writes_big/last"):
+        print("SKIP drops: no small_writes_big run (e2e.sh must run 200000 small writes under bloodhound)")
+        return
+    run, man = load("small_writes_big")
+    summ = json.load(open(f"{run}/summary.json"))
+    finds = json.load(open(f"{run}/findings.json"))
+    dropped = man["bpf"]["drops"]
+    check("drops: the 200000-write run dropped eBPF records", dropped > 0, f"bpf.drops {dropped}")
+    check("drops: the headline counts them", summ["headline"]["drops"] >= dropped, str(summ["headline"]["drops"]))
+    fd = [f for f in finds if f["code"] == "data.dropped"]
+    check("drops: data.dropped is a finding with the headline's total",
+          len(fd) == 1 and fd[0]["value"] == summ["headline"]["drops"], str(fd))
+    calls, errs, _ = totals(run).get("write", (0, 0, 0))
+    check("drops: syscall totals stay exact (200000 writes, 0 errors)", calls == 200000 and errs == 0,
+          f"{calls} calls, {errs} errors")
+    spans = [r for r in rows(run, "spans") if r["kind"] == "syscall" and r["name"] == "write"]
+    check("drops: the write spans are incomplete", len(spans) < calls, f"{len(spans)} spans for {calls} calls")
+
+
+drops_checks()
+
 print(f"{len(fails)} failed")
 sys.exit(1 if fails else 0)

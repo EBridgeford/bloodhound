@@ -263,4 +263,31 @@ for pair in "rfx:$RFX" "bfx:$BFX" "sleepy:$SLEEPY" "faults:$FAULTS" "threads:$TH
     ok "summary $n: $size bytes"
 done
 
+# Findings carry the trie stack_id: the first cpu finding's id explains to the same function (its leaf).
+SID=$(jq -r '[.findings[] | select(.code | startswith("cpu."))][0].stack_id // 0' "$RFX/summary.json")
+FN=$(jq -r '[.findings[] | select(.code | startswith("cpu."))][0].subject // ""' "$RFX/summary.json")
+[ -n "$FN" ] && [ "$SID" -gt 0 ] || fail "rfx: the first cpu finding has no stack_id (subject '$FN', stack_id $SID)"
+LEAF=$("$BH" explain "$RFX" "$SID" | jq -r '.frames[-1].function')
+[ "$LEAF" = "$FN" ] || fail "rfx: stack_id $SID explains to '$LEAF', not the finding's '$FN'"
+ok "rfx: finding stack_id $SID explains to $LEAF"
+
+# Counters: a counter that did not run is absent, never 0. A short target (a few ms) may get no PMU turn for cycles; the
+# run then says so in the perf.counters collector. Its drops and target time are in the headline.
+"$BH" run --quiet --label sw --out "$T/sw" -- out/fixtures/rfx small-writes 50 || fail "sw: run failed"
+SW=$(rundir "$T/sw")
+# A hardware counter that reads 0 is absent instead (software counters may be 0: no migrations, no major faults).
+jq -e '[with_entries(select(.key | startswith("counter.") and (test("task_clock|context_switches|migrations|faults") | not)))[] | . > 0] | all' "$SW/metrics.json" >/dev/null \
+    || fail "sw: a hardware counter reads 0 (it must be absent instead): $(jq -c 'with_entries(select(.key|startswith("counter.")))' "$SW/metrics.json")"
+jq -e 'has("counter.task_clock_ns") and has("counter.instructions")' "$SW/metrics.json" >/dev/null \
+    || fail "sw: task_clock or instructions is missing"
+if jq -e 'has("counter.cycles")' "$SW/metrics.json" >/dev/null; then
+    ok "sw: cycles, instructions and task_clock counted"
+else
+    jq -e '.run.collectors | index("perf.counters")' "$SW/summary.json" >/dev/null || fail "sw: cycles is absent with no perf.counters note"
+    ok "sw: cycles absent (PMU turn missed), noted in perf.counters"
+fi
+jq -e '.headline.target_wall_ms > 0 and .headline.target_wall_ms < .headline.wall_ms' "$SW/summary.json" >/dev/null \
+    || fail "sw: target_wall_ms is not below wall_ms"
+ok "sw: target $(jq -r .headline.target_wall_ms "$SW/summary.json") ms of wall $(jq -r .headline.wall_ms "$SW/summary.json") ms"
+
 echo "cli: all checks passed"
