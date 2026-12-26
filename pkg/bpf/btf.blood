@@ -1,13 +1,14 @@
 namespace bh_bpf
 
-// The member offsets the sched probe needs, read from the kernel's BTF (/sys/kernel/btf/vmlinux): the
-// byte offsets of task_struct.pid and task_struct.tgid. The BTF blob is a 24-byte header (magic 0xeb9f,
+// The member offsets the probes need, read from the kernel's BTF (/sys/kernel/btf/vmlinux): the byte
+// offsets of task_struct.pid, .tgid and .real_parent. The BTF blob is a 24-byte header (magic 0xeb9f,
 // then the header length, type section offset and length, string section offset and length), then
 // the sections. Each type is a 12-byte header and a kind-dependent tail.
 
 pub struct TaskOffsets {
     pid: u64
     tgid: u64
+    real_parent: u64
 }
 
 // Bytes after the 12-byte type header, by kind (vlen = info & 0xffff).
@@ -25,7 +26,7 @@ priv fn cstr_text(d: [u8], at: u64) -> str {
     let n = d.len()
     let k = at
     while k < n && d[k] != 0u8 { k = k + 1u64 }
-    let out = std.bytes.Bytes.zeroed(k - at + 1u64)
+    let out = std.bytes.Bytes.zeroed(k - at)
     out.copy_from_slice(0u64, d, at, k - at)
     std.bytes.Bytes.into_str_lossy(move out)
 }
@@ -56,8 +57,10 @@ pub fn task_offsets(move btf: std.bytes.Bytes) -> TaskOffsets fails { BpfError }
             if name == "task_struct" {
                 let pid_off: u64 = 0u64
                 let tgid_off: u64 = 0u64
+                let parent_off: u64 = 0u64
                 let have_pid = false
                 let have_tgid = false
+                let have_parent = false
                 let m: u64 = 0u64
                 while m < vlen {
                     let mo = at + 12u64 + m * 12u64
@@ -71,12 +74,16 @@ pub fn task_offsets(move btf: std.bytes.Bytes) -> TaskOffsets fails { BpfError }
                         tgid_off = bits / 8u64
                         have_tgid = true
                     }
+                    if mname == "real_parent" {
+                        parent_off = bits / 8u64
+                        have_parent = true
+                    }
                     m = m + 1u64
                 }
-                if have_pid && have_tgid {
-                    return TaskOffsets { pid: pid_off, tgid: tgid_off }
+                if have_pid && have_tgid && have_parent {
+                    return TaskOffsets { pid: pid_off, tgid: tgid_off, real_parent: parent_off }
                 }
-                fail BpfError.Btf { what: "task_struct has no pid or tgid member" }
+                fail BpfError.Btf { what: "task_struct has no pid, tgid or real_parent member" }
             }
         }
         pos = pos + 12u64 + kind_tail(kind, vlen)

@@ -114,9 +114,48 @@ fn report(exit_code: u64, collectors: Vec<str>, syscalls: Vec<str>, offcpu: Vec<
     cat(["{\"exit_code\":${exit_code},\"collectors\":[", c, "],\"syscalls\":[", s, "],\"offcpu\":[", o, "],\"probes\":[", p, "]}"])
 }
 
+// An executable regular file (or a symlink, which execve follows) at path: the candidates execvp tries.
+fn executable(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => st.kind == std.sys.FileKind.Symlink || (st.kind == std.sys.FileKind.File && (st.mode & 73u16) != 0u16),
+        .Err(_) => false,
+    }
+}
+
+// argv[0] as execvp finds it: a name with a slash is used as given; otherwise the first executable on
+// PATH, in PATH order. Resolving it here means the held child execs once, not once per PATH entry
+// (execvp's failed execve attempts would be counted as the target's syscalls). Not found: the name as given.
+fn resolve_exe(name: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    if std.text.contains(name, "/") { return name.clone() }
+    let path = match std.os.env_bytes("PATH") {
+        .Some(b) => std.bytes.Bytes.into_str_lossy(b),
+        .None => "/usr/bin:/bin",
+    }
+    let n = std.text.len(path)
+    let start: u64 = 0u64
+    let k: u64 = 0u64
+    while k <= n {
+        if k == n || std.text.byte(path, k) == 58u8 {
+            let dir = if k == start { "." } else { substr(path, start, k - start) }
+            let cand = cat([dir, "/", name.clone()])
+            if executable(cand.clone()) { return cand }
+            start = k + 1u64
+        }
+        k = k + 1u64
+    }
+    name.clone()
+}
+
 // Runs argv under the eBPF tier and returns the report. Errors are the process's (spawn), not the tier's.
-fn run(argv: Vec<str>, offcpu: bool, probes: Vec<bh_bpf.ProbeSpec>) -> str needs { bh_sys.Sys, bh_bpf.Libc, std.sys.Fs } fails { bh_sys.SysError } {
-    let held = bh_sys.spawn_held(argv)?
+fn run(argv: Vec<str>, offcpu: bool, probes: Vec<bh_bpf.ProbeSpec>) -> str needs { bh_sys.Sys, bh_bpf.Libc, std.sys.Fs, std.sys.Env } fails { bh_sys.SysError } {
+    let spawn_argv = Vec.new<str>()
+    spawn_argv.push(resolve_exe(argv[0].clone()))
+    let a: u64 = 1u64
+    while a < argv.len() {
+        spawn_argv.push(argv[a].clone())
+        a = a + 1u64
+    }
+    let held = bh_sys.spawn_held(spawn_argv)?
     let pid = held.pid
     let opts = bh_bpf.BpfOptions { syscalls: true, off_cpu: offcpu, events: false, probes: probes.clone() }
     let open = try bh_bpf.BpfSession.open(pid, opts)

@@ -40,6 +40,7 @@ pub extern service Bpf {
     fn map_offcpu() -> u64 = "bh_map_offcpu"
     fn map_uentry() -> u64 = "bh_map_uentry"
     fn map_ustats() -> u64 = "bh_map_ustats"
+    fn map_negcache() -> u64 = "bh_map_negcache"
 
     fn lookup8(map: u64, key: K8) -> u64 = "bpf_map_lookup_elem"
     fn lookup4(map: u64, key: K4) -> u64 = "bpf_map_lookup_elem"
@@ -51,11 +52,13 @@ pub extern service Bpf {
     fn delete8(map: u64, key: K8) -> i64 = "bpf_map_delete_elem"
     fn ktime_ns() -> u64 = "bpf_ktime_get_ns"
     fn pid_tgid() -> u64 = "bpf_get_current_pid_tgid"
+    fn current_task() -> u64 = "bpf_get_current_task"
     fn stackid(ctx: u64, map: u64, flags: u64) -> i64 = "bpf_get_stackid"
     fn ringbuf_reserve(map: u64, size: u64, flags: u64) -> u64 = "bpf_ringbuf_reserve"
     fn ringbuf_submit(data: u64, flags: u64) = "bpf_ringbuf_submit"
     fn attach_cookie(ctx: u64) -> u64 = "bpf_get_attach_cookie"
     fn read_kernel4(mut dst: K4, size: u64, src: u64) -> i64 = "bpf_probe_read_kernel"
+    fn read_kernel8(mut dst: K8, size: u64, src: u64) -> i64 = "bpf_probe_read_kernel"
 
     fn ld_u64(p: u64, off: u64) -> u64 = "bh_ld_u64"
     fn ld_i64(p: u64, off: u64) -> i64 = "bh_ld_u64"

@@ -192,6 +192,16 @@ priv fn open_elf(binary: str) -> bh_elf.Elf needs { std.sys.Fs } fails { BpfErro
     }
 }
 
+// True when name is the Rust mangling of symbol: legacy _ZN...<len>symbol17h<hash>E, or v0 _R... ending
+// in <len>symbol.
+priv fn is_legacy_mangled(name: str, symbol: str) -> bool {
+    if !name.starts_with("_ZN") && !name.starts_with("_R") { return false }
+    let n = std.text.len(symbol)
+    let ident = "${n}${symbol}"
+    let legacy = "${ident}17h"
+    std.text.contains(name, legacy) || std.text.ends_with(name, ident)
+}
+
 // The file offset of a function in an ELF file (its symbol's address mapped through the PT_LOAD segments).
 pub fn probe_offset(binary: str, symbol: str) -> u64 needs { std.sys.Fs } fails { BpfError } {
     let e = open_elf(binary)?
@@ -204,7 +214,7 @@ pub fn probe_offset(binary: str, symbol: str) -> u64 needs { std.sys.Fs } fails 
     let addr: u64 = 0u64
     let found = false
     while k < funcs.len() {
-        if !found && funcs[k].name == symbol {
+        if !found && (funcs[k].name == symbol || is_legacy_mangled(funcs[k].name, symbol)) {
             addr = funcs[k].addr
             found = true
         }
@@ -249,13 +259,15 @@ priv fn attach_probe(loaded: Vec<Loaded>, utype: u64, ret_bit: u64, spec: ProbeS
     }
 }
 
-// Writes the bh_probes config map: the per-event flag, and the task_struct offsets for the sched probe.
-priv fn write_config(m: Maps, flags: u64, pid_off: u64, tgid_off: u64) needs { bh_sys.Sys, Libc } fails { BpfError } {
+// Writes the bh_probes config map: the per-event flag, and the task_struct offsets the probes read
+// (pid @8, tgid @16, real_parent @24).
+priv fn write_config(m: Maps, flags: u64, offs: TaskOffsets) needs { bh_sys.Sys, Libc } fails { BpfError } {
     let key = std.bytes.Bytes.zeroed(4u64)
     let v = attr(CFG_STRIDE)
     v.put_u64_le(0u64, flags)
-    v.put_u64_le(8u64, pid_off)
-    v.put_u64_le(16u64, tgid_off)
+    v.put_u64_le(8u64, offs.pid)
+    v.put_u64_le(16u64, offs.tgid)
+    v.put_u64_le(24u64, offs.real_parent)
     map_update(Maps.fd(m, "bhmap_config")?, mut key, mut v)?
 }
 
@@ -303,18 +315,18 @@ pub fn BpfSession.open(target_pid: i32, options: BpfOptions) -> BpfSession needs
         loaded = load_object(maps, objs[oi].clone(), move loaded)?
         oi = oi + 1u64
     }
-    let tg = if want_sched {
+    let tg = if want_sched || want_sys || options.events {
         task_offsets(read_file(BTF_PATH, 67108864u64)?)?
     } else {
-        TaskOffsets { pid: 0u64, tgid: 0u64 }
+        TaskOffsets { pid: 0u64, tgid: 0u64, real_parent: 0u64 }
     }
     let flags = if options.events { CFG_PER_EVENT } else { 0u64 }
-    write_config(maps, flags, tg.pid, tg.tgid)?
+    write_config(maps, flags, tg)?
     track_pid(maps, target_pid)?
     let collect = Vec.new<bh_model.Collector>()
     let fds = Vec.new<u64>()
     if want_sys {
-        let a = attach_raw(loaded.clone(), "ebpf.syscalls", [("bh_raw_tp__sys_enter", "sys_enter"), ("bh_raw_tp__sys_exit", "sys_exit")])
+        let a = attach_raw(loaded.clone(), "ebpf.syscalls", [("bh_raw_tp__sys_enter", "sys_enter"), ("bh_raw_tp__sys_exit", "sys_exit"), ("bh_raw_tp__task_newtask", "task_newtask")])
         collect.push(a.report)
         extend_fds(mut fds, a.fds)
     }

@@ -13,6 +13,7 @@ pub fn helper_id(name: str) -> u64 {
         "bpf_map_delete_elem" => 3u64,
         "bpf_ktime_get_ns" => 5u64,
         "bpf_get_current_pid_tgid" => 14u64,
+        "bpf_get_current_task" => 35u64,
         "bpf_get_current_comm" => 16u64,
         "bpf_perf_event_output" => 25u64,
         "bpf_get_stackid" => 27u64,
@@ -34,6 +35,7 @@ pub fn helper_names() -> Vec<str> {
     v.push("bpf_map_delete_elem")
     v.push("bpf_ktime_get_ns")
     v.push("bpf_get_current_pid_tgid")
+    v.push("bpf_get_current_task")
     v.push("bpf_get_current_comm")
     v.push("bpf_perf_event_output")
     v.push("bpf_get_stackid")
