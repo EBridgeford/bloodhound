@@ -14,7 +14,7 @@ runs/<run_id>/                 run_id = <label>-<UTC yyyymmddThhmmss>-<4 hex>; -
   manifest.json                table row counts and per-batch min/max ts (time-range skips)
   summary.json                 headline metrics, hot functions, findings (bloodhound.summary.v1)
   tables/*.arrow               the sealed facts and dimensions (this file)
-  sketches/                    KLL latency sketches (empty until the eBPF tier adds spans)
+  sketches/                    KLL latency sketches per span name (`sketches` below)
   capture/                     raw logs; deleted after a successful seal unless run --keep-raw
 ```
 
@@ -29,7 +29,26 @@ Fact tables are sorted by `(tid, ts)` (samples, spans) or `(counter_id, ts)` (co
 
 ### events
 
-Not written yet (the next piece: context switches, page faults with `--fault-stacks`, signals, forks and exits).
+Instants, one row each, sorted by (tid, ts). Built at seal from the perf tier's records and the page-fault samples.
+
+| column | type | meaning |
+|---|---|---|
+| `ts_ns` | uint64 | CLOCK_MONOTONIC ns (raw, as in samples) |
+| `tid` | uint32 | thread |
+| `kind` | dictionary<utf8> | `switch_out`, `fork`, `exit`, `exec` or `page_fault` |
+| `stack_id` | uint64 | the trie node of the faulting stack (`page_fault` with `--fault-stacks`); 0 otherwise |
+| `a0` | uint64 | `switch_out`: 1 when the thread was preempted (still runnable), 0 when it blocked; `fork` and `exit`: the pid; else 0 |
+| `a1`..`a3` | uint64 | zero (reserved for the eBPF events) |
+
+- `switch_out` is perf's context-switch record for a thread leaving a CPU (the preempt flag is the kernel's MISC bit). Off-CPU
+  time is in samples (`off_cpu`); this table says when and why a thread left.
+- `fork` and `exit` are thread or process starts and ends (perf FORK and EXIT records; a clone that makes a thread is a fork).
+- `exec` is a COMM record with the exec flag: the thread's program was replaced.
+- `page_fault` rows are the fault samples, present only when the run kept them (`run --fault-stacks`).
+- Signals are not in this table: bloodhound forwards the signals it receives to the target but keeps no record of them.
+- The eBPF tier's syscalls are spans, not events; its sched_switch is in samples (`off_cpu_bpf`).
+
+Checked by `scripts/test.d/trace.sh` (sorted by (tid, ts), kinds, the thread count against forks).
 
 ### samples
 
@@ -41,7 +60,7 @@ On-CPU samples (perf cpu-clock), one row per sample. Off-CPU and fault samples a
 | `tid` | uint32 | thread id |
 | `stack_id` | uint64 | node of the stack trie (`stacks`); 0 is the empty stack |
 | `weight` | uint64 | ns for on-CPU samples (the sample period), ns off CPU, 1 per fault |
-| `event` | dictionary<utf8> | `on_cpu`, `off_cpu`, `page_fault` (syscall next piece) |
+| `event` | dictionary<utf8> | `on_cpu`, `off_cpu` (`off_cpu_bpf` with the eBPF tier), `page_fault` (with `--fault-stacks`) |
 
 ### counters
 
@@ -57,9 +76,10 @@ target's RSS from `/proc/PID/statm` (read by bloodhound, not the target), named 
 
 ### spans
 
-Run phases (`kind` = `phase`, tid 0: `setup`, `target`) and one span per thread lifetime (`kind` = `thread`,
-first to last event, named by the thread's comm). The span columns for nesting and arguments are present and zero
-until the eBPF tier (syscall spans) lands.
+Run phases (`kind` = `phase`, tid 0: `setup`, `target`), one span per thread lifetime (`kind` = `thread`, first to
+last event, named by the thread's comm), and the eBPF tier's spans: `syscall` (one per call, named by the syscall;
+`a0`..`a3` and `ret` are its arguments and return value) and `function` (uprobe-timed calls, named by the probed
+function). `stack_id` is the call's trie node (0 without a stack). `parent_span_id` and `depth` nest the spans per thread.
 
 | column | type | meaning |
 |---|---|---|
@@ -148,7 +168,9 @@ id, so one forward pass sees parents first; depth follows the parent. A stack's 
   },
   "lost": 0,
   "empty_stacks": 0,
+  "origin_ns": 10089295206000,
   "spool": {"files": 10, "bytes": 159496, "write_errors": 0},
+  "sketches": {"files": 2, "failed": 0},
   "failed_tables": 0
 }
 ```
@@ -158,10 +180,31 @@ id, so one forward pass sees parents first; depth follows the parent. A stack's 
   `start_ns` for spans, `first_ns` for threads). Dimension tables have zero bounds. A time-range query skips
   batches whose range does not overlap it: the Arrow file footer has no statistics.
 - `lost`: perf records the kernel dropped (ring full); `empty_stacks`: samples whose callchain was empty.
+- `origin_ns`: the run's time origin, the start of the `target` phase (else the first phase, else 0). The query commands'
+  `--from-ms` and `--to-ms` count milliseconds from it.
+- `sketches`: sketch files written, and groups that failed to write (see `sketches` below).
 - `spool`: capture files, bytes, and failed writes during capture (a failed write means the run is incomplete).
 - `failed_tables`: tables that did not write (their entry is absent); the run is not complete if this is not 0.
 
-Sketches (`sketches/`, KLL latency summaries) and the events table are not written yet.
+## sketches
+
+KLL latency sketches (the `sketch` package, Blood) of the span durations, one per `(kind, name)`: kind `phase`
+(run phases), `syscall` (eBPF syscall spans) and `function` (uprobe-timed calls). Written at seal, with no
+sums (the sketch package keeps none), so each file carries its exact total in a header:
+
+```
+sketches/<kind>.<escaped name>.kll
+  bytes 0..8    "BHKLL001"
+  bytes 8..16   total duration ns, u64 little endian (exact)
+  bytes 16..    the sketch package's Kll.to_bytes() (k and seed inside; count, min, max and quantiles from it)
+```
+
+The escaped name writes every byte outside `[A-Za-z0-9_-]` as `%XX`: `rfx::hot_spin` is `function.rfx%3A%3Ahot_spin.kll`.
+Durations are ns, k = 200. Read them with `bloodhound hist RUN NAME [--kind K] [--from-ms MS] [--to-ms MS]`, which
+prints count, min, p50, p90, p99, p999, max and total (ns) from the sketch (a window rebuilds the sketch from the
+spans of that window; the total stays exact). `sketch` is Blood's own format, so pyarrow and polars do not read it.
+The total is checked against the spans table by `scripts/test.d/trace.sh`; the quantiles are checked against exact
+quantiles of the spans by `scripts/test.d/drill.sh` (host) and `scripts/test.d/e2e/check.py` (eBPF, 5000 writes).
 
 ## Reading the tables
 
@@ -245,4 +288,4 @@ shape: (3, 3)
 └────────────────┴─────┴──────────┘
 ```
 
-`bloodhound top` (next piece) gives the same self and total numbers from the same tables.
+`bloodhound top` gives the same self and total numbers from the same tables.

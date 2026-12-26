@@ -212,5 +212,49 @@ def cfi_checks():
 
 cfi_checks()
 
+
+# hist (drill-down, docs/tables.md "sketches"): the write syscalls of the small-writes run (eBPF spans), from the
+# run's KLL sketch through the hist command, against the exact spans: count, total, min and max exact, the quantiles
+# within 2 rank points, and a window over the whole run rebuilds the same count and total.
+def hist_write_checks():
+    import math
+    import subprocess
+    run, man = load("small_writes")
+
+    def hist(*extra):
+        p = subprocess.run(["out/bin/bloodhound-e2e", "hist", run, "write", "--kind", "syscall", *extra],
+                           capture_output=True, text=True)
+        return json.loads(p.stdout) if p.returncode == 0 else None
+
+    spans = [r for r in rows(run, "spans") if r["kind"] == "syscall" and r["name"] == "write"]
+    durs = sorted(r["dur_ns"] for r in spans)
+    h = hist()
+    check("hist write: the sketch answers for the write spans (eBPF tier)", man["bpf"]["active"] and h is not None and len(durs) > 0,
+          str(h))
+    if h is None or not durs:
+        return
+    check("hist write: count and total are exact", h["count"] == len(durs) and h["total_ns"] == sum(durs),
+          f"{h['count']} vs {len(durs)}, {h['total_ns']} vs {sum(durs)}")
+    check("hist write: min and max are exact", h["min_ns"] == durs[0] and h["max_ns"] == durs[-1],
+          f"{h['min_ns']}/{h['max_ns']} vs {durs[0]}/{durs[-1]}")
+
+    def exact(q):
+        return durs[min(len(durs) - 1, max(0, math.ceil(q * len(durs)) - 1))]
+
+    off = []
+    for key, q in (("p50_ns", 0.5), ("p90_ns", 0.9), ("p99_ns", 0.99), ("p999_ns", 0.999)):
+        lo, hi = exact(max(0.0, q - 0.02)), exact(min(1.0, q + 0.02))
+        if not lo <= h[key] <= hi:
+            off.append(f"{key} {h[key]} not in [{lo}, {hi}]")
+    check("hist write: quantiles within 2 rank points of the exact spans", not off, "; ".join(off))
+    inside = [r["dur_ns"] for r in spans if r["start_ns"] >= man["origin_ns"]]
+    w = hist("--from-ms", "0", "--to-ms", "100000000")
+    check("hist write: a window over the whole run rebuilds the same count and total",
+          w is not None and w["count"] == len(inside) and w["total_ns"] == sum(inside),
+          str(w and (w["count"], w["total_ns"])) + f" vs {len(inside)}, {sum(inside)}")
+
+
+hist_write_checks()
+
 print(f"{len(fails)} failed")
 sys.exit(1 if fails else 0)
