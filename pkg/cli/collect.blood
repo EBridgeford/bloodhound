@@ -99,7 +99,8 @@ priv fn finish_ebpf(move agg0: bh_model.Aggregates, move sessions: Vec<bh_bpf.Bp
         for id in ids {
             match try bh_bpf.BpfSession.user_stack(s.clone(), id) {
                 .Ok(ips) => {
-                    let sid = bh_model.Aggregates.intern_stack(mut agg, ips.view_of())
+                    // Kernel stack ids carry no pid, so these are unattributed (pid 0, see Aggregates.intern_stack).
+                    let sid = bh_model.Aggregates.intern_stack(mut agg, 0u32, ips.view_of())
                     bcap.stacks.insert(id, sid)
                 },
                 .Err(_) => { stack_reads = stack_reads + 1u64 },

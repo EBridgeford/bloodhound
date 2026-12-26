@@ -3,10 +3,12 @@ namespace bh_symbolize
 // Turns the raw addresses of an Aggregates into bh_model rows: frames (with inline chains), stacks,
 // samples and mappings. Runs after the target exits, never while it runs.
 //
-// Each distinct program counter (pc) is resolved once. A stack's leaf keeps its address; every other
-// position (a return address) resolves addr - 1, so the call site gets the line of the call
-// (llvm-symbolizer semantics). A frame is identified by (addr, pc, inline depth). Each module file is
-// opened and its DWARF is looked up in one batch per call.
+// Each distinct (mapping, pc) is resolved once, where the mapping is the one of the stack's own process
+// (Aggregates.stack_pids): two processes that map different images at one address name their own code. A stack's
+// leaf keeps its address; every other position (a return address) resolves addr - 1, so the call site gets the line
+// of the call (llvm-symbolizer semantics). A frame is identified by (addr, pc, image path, inline depth), so the
+// same image at the same addresses in two processes gives the same frames (the trie dedupes them). Each module file
+// is opened and its DWARF is looked up in one batch per call.
 
 pub struct Symbolized {
     frames: Vec<bh_model.Frame>
@@ -17,34 +19,41 @@ pub struct Symbolized {
 
 pub const NO_MAPPING: u64 = 18446744073709551615u64
 
-// The index of the mapping holding addr: the latest one that contains it. Stacks carry no pid, so when
-// two processes map the same address the latest mapping wins; a pid-aware caller would prefer its own.
-priv fn mapping_of(maps: [bh_model.Mapping], addr: u64) -> u64 {
+// The index of the mapping of process pid that holds addr: its latest one that contains it. Only that
+// process's mappings count, so an exec's new image (a later mapping of the same pid) replaces its old one, and a
+// sibling or parent that maps the same address is never used. pid 0 (unattributed, see Aggregates.intern_stack)
+// falls back to every process's mappings, latest first.
+priv fn mapping_of(maps: [bh_model.Mapping], pid: u32, addr: u64) -> u64 {
     let i = maps.len()
     while i > 0u64 {
         i = i - 1u64
-        if maps[i].contains(addr) { return i }
+        if maps[i].contains(addr) && (pid == 0u32 || maps[i].pid == pid) { return i }
     }
     NO_MAPPING
 }
 
-// The distinct pcs of the run, with the mapping each falls in. A pc's slot is its index here.
+// The distinct (mapping, pc) pairs of the run, with the mapping each falls in. A slot's index is its position here.
 priv struct PcTable {
-    slot: Map<u64, u64>
+    slot: Map<Vec<u64>, u64>
     pcs: Vec<u64>
     mapping: Vec<u64>
 }
 
 priv fn PcTable.new() -> PcTable {
-    PcTable { slot: Map.new<u64, u64>(), pcs: Vec.new<u64>(), mapping: Vec.new<u64>() }
+    PcTable { slot: Map.new<Vec<u64>, u64>(), pcs: Vec.new<u64>(), mapping: Vec.new<u64>() }
 }
 
-priv fn PcTable.slot_for(mut t: PcTable, pc: u64, maps: [bh_model.Mapping]) -> u64 {
-    if t.slot.contains(pc) { return t.slot.get(pc) ?? 0u64 }
+// The slot of pc as seen by process pid (its mapping of pc, NO_MAPPING when it has none).
+priv fn PcTable.slot_for(mut t: PcTable, pid: u32, pc: u64, maps: [bh_model.Mapping]) -> u64 {
+    let mi = mapping_of(maps, pid, pc)
+    let key: Vec<u64> = Vec.new<u64>()
+    key.push(mi)
+    key.push(pc)
+    if t.slot.contains(key) { return t.slot.get(key) ?? 0u64 }
     let s = t.pcs.len()
     t.pcs.push(pc)
-    t.mapping.push(mapping_of(maps, pc))
-    t.slot.insert(pc, s)
+    t.mapping.push(mi)
+    t.slot.insert(key.clone(), s)
     s
 }
 
@@ -201,11 +210,12 @@ pub fn symbolize_warm(agg: bh_model.Aggregates, move ws: Vec<Warm>) -> Symbolize
     let nst = agg.stacks.len()
     for sid in 0u64..nst {
         let ips = agg.stacks[sid]
+        let pid = agg.stack_pids[sid]
         let row: Vec<u64> = Vec.new<u64>()
         for i in 0u64..ips.len() {
             let ip = ips[i]
             let pc = if i == 0u64 || ip == 0u64 { ip } else { ip - 1u64 }
-            row.push(PcTable.slot_for(mut table, pc, maps))
+            row.push(PcTable.slot_for(mut table, pid, pc, maps))
         }
         slots_of.push(row)
     }
@@ -227,7 +237,17 @@ pub fn symbolize_warm(agg: bh_model.Aggregates, move ws: Vec<Warm>) -> Symbolize
         resolve_module(path, maps, table, mut templates, move pre)
     }
 
-    // Number frames: one id per (addr, pc, inline depth), dense from 0.
+    // The image path of each slot, interned: a frame's identity includes its image, so one address in two images
+    // gives two frames.
+    let paths = bh_model.Interner.new()
+    let slot_path: Vec<u64> = Vec.new<u64>()
+    for s in 0u64..table.pcs.len() {
+        let mi = table.mapping[s]
+        let path: str = if mi == NO_MAPPING { "" } else { maps[mi].path.clone() }
+        slot_path.push(paths.id(path))
+    }
+
+    // Number frames: one id per (addr, pc, image, inline depth), dense from 0.
     let frames: Vec<bh_model.Frame> = Vec.new<bh_model.Frame>()
     let ids = Map.new<Vec<u64>, u64>()
     let stacks: Vec<bh_model.StackRow> = Vec.new<bh_model.StackRow>()
@@ -243,6 +263,7 @@ pub fn symbolize_warm(agg: bh_model.Aggregates, move ws: Vec<Warm>) -> Symbolize
                 let key: Vec<u64> = Vec.new<u64>()
                 key.push(ip)
                 key.push(pc)
+                key.push(slot_path[s])
                 key.push(d)
                 if !ids.contains(key) {
                     let id = frames.len()

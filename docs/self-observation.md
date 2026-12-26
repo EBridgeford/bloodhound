@@ -13,7 +13,6 @@ runs with, and what `run` does with child processes. Everything here is reproduc
 | `scripts/test.d/selfobs.sh` | the gate: host checks (perf tier, unprivileged) and VM checks (eBPF tier, skipped without `/dev/kvm`, same rule as `e2e.sh`). About 35 s here, the VM part included. |
 | `scripts/test.d/selfobs/check.py` | the checks (`host DIR`, `vm DIR`), reading the run directories with pyarrow through `uv run`. |
 | `scripts/test.d/selfobs/job.sh` | the VM job (root, in the KVM VM): the nested eBPF run, two unrelated instances, and the compiler-like tree. |
-| `scripts/test.d/selfobs/aslr.py` | runs a command with address randomization on (see "Address collisions"). |
 
 Commands:
 
@@ -21,7 +20,7 @@ Commands:
 nix develop -c scripts/pinned-bloodhound            # out/pinned/e0bac3ea.../bloodhound (built once)
 nix develop -c bash scripts/test.d/selfobs.sh       # the whole gate
 P=$(nix develop -c scripts/pinned-bloodhound)
-python3 -I scripts/test.d/selfobs/aslr.py "$P" run --out out/selfobs/outer -- \
+"$P" run --out out/selfobs/outer -- \
     out/bin/bloodhound run --out out/selfobs/inner --quiet -- out/fixtures/rfx hot 300
 ```
 
@@ -104,15 +103,14 @@ What is missing, and what it would take:
 2. **A process dimension in the tables and `top`.** Samples have no pid, only tid. Adding `pid` (or a `process_id`
    through `threads`) to samples and spans, and `top --by process` (or `--pid`) for per-process rollups, would give
    "which child is the bottleneck" without a query over threads.
-3. **Address collisions across processes (a correctness gap, not fixed here).** `pkg/symbolize` keys a mapping by
-   address alone: "Stacks carry no pid, so when two processes map the same address the latest mapping wins". With
-   address randomization off, every PIE program maps at `0x555555554000`, so one process's samples are named from
-   another's image. Reproduced: `bloodhound run -- sh -c 'rfx hot 100; bfx small-writes 2000'` run in the devshell
-   (which sets `ADDR_NO_RANDOMIZE`: `/proc/self/personality` is `0x40000`) names rfx's 888 samples `bfx+0x1b088`;
-   the same command outside the devshell names them `rfx::hot_spin` (12 of 12 runs). The gate therefore starts its
-   observed runs through `aslr.py`, which clears the personality bit. The fix in bloodhound is a pid-aware stacks
-   trie (the stack ids carry the pid) or per-process mapping lookup at seal, which changes the stacks table. That is
-   bigger than a small fix, so it is reported, not done.
+3. **Address collisions across processes (fixed).** The symbolizer used to key mappings by address alone, so with
+   address randomization off (the devshell) one process's samples could be named from another's image: rfx's
+   samples came out as `bfx+0x1b088`. Symbolization is now per process: a stack belongs to its pid
+   (`Aggregates.intern_stack(pid, ips)`), each pc resolves in that pid's mappings, and a frame's identity includes its
+   image path. The gate's `scripts/test.d/symaslr.sh` checks it under `setarch -R`: a flat `sh` run of rfx and bfx, and
+   a nested run of bloodhound observing rfx. One gap stays: eBPF user stacks are keyed by kernel stack id, which carries
+   no pid, so they resolve against any process's mappings (pid 0, the old behaviour). The fix there belongs in the eBPF
+   programs (key the stack by tgid).
 4. **Stripped toolchain.** `/nix/store/…-blood-0.0.23/libexec/blood/blood` has no `.symtab` and no `.debug_info`
    (checked with readelf): 864 of the 1315 frames of a `blood build` are unnamed, and they are 54 % of its on-CPU
    samples. That is toolchain packaging (keep the symbol table in the Nix package), not bloodhound. Until then, a
@@ -132,9 +130,10 @@ What is missing, and what it would take:
 
 ## Address collisions and the devshell
 
-`nix develop` runs with `ADDR_NO_RANDOMIZE`, so all PIE binaries of one tree map at the same addresses. `aslr.py`
-clears the bit for the observed command (it is inherited). Only the observed runs of `selfobs.sh` use it. A user who runs
-`bloodhound run -- sh -c ...` inside the devshell gets the misnaming above until the symbolizer is pid-aware.
+`nix develop` runs with `ADDR_NO_RANDOMIZE`, so all PIE binaries of one tree map at the same addresses. Symbolization
+is per process (item 3 above), so the observed runs need no wrapper: `bloodhound run -- sh -c 'rfx hot 200; bfx hot 200'`
+names each program from its own image in the devshell too. The remaining gap is eBPF user stacks (pid 0, resolved
+against any process's mappings), which only matters when the eBPF tier runs with randomization off.
 
 ## Numbers in one place
 
