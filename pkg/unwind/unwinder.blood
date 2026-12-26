@@ -2,6 +2,7 @@ namespace bh_unwind
 
 // The DWARF registers the sampler captured, and which of them are valid. `known` has bit n set for DWARF
 // register n (3 rbx, 6 rbp, 7 rsp, 12-15 r12-r15). rip is the sampled pc.
+@derive(Copy, Show, Eq)
 pub struct UserRegs {
     rip: u64
     rsp: u64
@@ -62,6 +63,11 @@ pub fn Unwinder.new(move maps: Vec<Mapping>) -> Unwinder {
     Unwinder { maps: maps, max_frames: 256u64 }
 }
 
+// Adds a module. Later modules are searched after earlier ones.
+pub fn Unwinder.add_map(mut u: Unwinder, move m: Mapping) {
+    u.maps.push(m)
+}
+
 // One caller: its return address, its stack pointer (the CFA), and its registers.
 pub struct Step {
     ret: u64
@@ -100,6 +106,15 @@ pub fn add_signed(a: u64, off: i64) -> Option<u64> {
     .Some(a - m)
 }
 
+// The 8-byte value saved at cfa + n, or None when that slot is not in the snapshot (for example a callee-saved
+// register that a leaf function keeps in the red zone, below rsp).
+fn slot_value(stack: [u8], base: u64, cfa: u64, n: i64) -> Option<u64> {
+    match add_signed(cfa, n) {
+        .Some(a) => read_u64(stack, base, a),
+        .None => .None,
+    }
+}
+
 // The 8-byte little-endian value at address addr of the stack snapshot (which starts at base).
 fn read_u64(mem: [u8], base: u64, addr: u64) -> Option<u64> {
     match try mem_read(mem, base, addr, 8u64) {
@@ -111,8 +126,7 @@ fn read_u64(mem: [u8], base: u64, addr: u64) -> Option<u64> {
 // The index of the module that contains runtime pc, and whose load bias applies to it.
 fn find_map(maps: [Mapping], pc: u64) -> Option<u64> {
     for i in 0u64..maps.len() {
-        let m = maps[i]
-        if pc >= m.start && pc < m.end && pc >= m.bias {
+        if pc >= maps[i].start && pc < maps[i].end && pc >= maps[i].bias {
             return .Some(i)
         }
     }
@@ -166,15 +180,15 @@ fn cfi_step(d: [u8], row: Row, regs: [u64], known: u64, stack: [u8], base: u64, 
                 nk = with_known(nk, r, false)
             },
             .Offset { n } => {
-                let v = match add_signed(cfa, n) {
-                    .Some(a) => match read_u64(stack, base, a) {
-                        .Some(x) => x,
-                        .None => return .None,
+                match slot_value(stack, base, cfa, n) {
+                    .Some(v) => {
+                        nv[r] = v
+                        nk = with_known(nk, r, true)
                     },
-                    .None => return .None,
+                    .None => {
+                        nk = with_known(nk, r, false)
+                    },
                 }
-                nv[r] = v
-                nk = with_known(nk, r, true)
             },
             .ValOffset { n } => {
                 match add_signed(cfa, n) {
@@ -182,7 +196,9 @@ fn cfi_step(d: [u8], row: Row, regs: [u64], known: u64, stack: [u8], base: u64, 
                         nv[r] = v
                         nk = with_known(nk, r, true)
                     },
-                    .None => return .None,
+                    .None => {
+                        nk = with_known(nk, r, false)
+                    },
                 }
             },
             .Register { r: src } => {
@@ -194,24 +210,34 @@ fn cfi_step(d: [u8], row: Row, regs: [u64], known: u64, stack: [u8], base: u64, 
                 }
             },
             .Expr { at, end } => {
-                let a = match try eval_expr(d, at, end, regs, known, stack, base, cfa) {
-                    .Ok(x) => x,
-                    .Err(_) => return .None,
+                let got: Option<u64> = match try eval_expr(d, at, end, regs, known, stack, base, cfa) {
+                    .Ok(a) => read_u64(stack, base, a),
+                    .Err(_) => .None,
                 }
-                let v = match read_u64(stack, base, a) {
-                    .Some(x) => x,
-                    .None => return .None,
+                match got {
+                    .Some(v) => {
+                        nv[r] = v
+                        nk = with_known(nk, r, true)
+                    },
+                    .None => {
+                        nk = with_known(nk, r, false)
+                    },
                 }
-                nv[r] = v
-                nk = with_known(nk, r, true)
             },
             .ValExpr { at, end } => {
-                let v = match try eval_expr(d, at, end, regs, known, stack, base, cfa) {
-                    .Ok(x) => x,
-                    .Err(_) => return .None,
+                let got: Option<u64> = match try eval_expr(d, at, end, regs, known, stack, base, cfa) {
+                    .Ok(v) => .Some(v),
+                    .Err(_) => .None,
                 }
-                nv[r] = v
-                nk = with_known(nk, r, true)
+                match got {
+                    .Some(v) => {
+                        nv[r] = v
+                        nk = with_known(nk, r, true)
+                    },
+                    .None => {
+                        nk = with_known(nk, r, false)
+                    },
+                }
             },
         }
     }
@@ -249,7 +275,7 @@ fn fp_step(regs: [u64], known: u64, stack: [u8], base: u64) -> Option<Step> {
 
 // One unwinding step from runtime pc. The caller's pc is looked up at pc - 1 (inside the call), the sampled pc
 // itself is not.
-fn step(u: Unwinder, pc: u64, top: bool, regs: [u64], known: u64, stack: [u8], base: u64) -> Option<Step> {
+fn step(mut u: Unwinder, pc: u64, top: bool, regs: [u64], known: u64, stack: [u8], base: u64) -> Option<Step> {
     if pc == 0u64 {
         return .None
     }
@@ -257,10 +283,9 @@ fn step(u: Unwinder, pc: u64, top: bool, regs: [u64], known: u64, stack: [u8], b
     match find_map(u.maps, lookup) {
         .Some(i) => {
             let bias = u.maps[i].bias
-            let row = UnwindTable.row_at(u.maps[i].table, lookup - bias)
-            match row {
-                .Some(r) => {
-                    let st = cfi_step(u.maps[i].table.eh, r, regs, known, stack, base, u.maps[i].table.text_addr, u.maps[i].table.hdr_addr, u.maps[i].table.eh_addr)
+            match UnwindTable.row_index(mut u.maps[i].table, lookup - bias) {
+                .Some(idx) => {
+                    let st = cfi_step(u.maps[i].table.eh, u.maps[i].table.rowstore[idx], regs, known, stack, base, u.maps[i].table.text_addr, u.maps[i].table.hdr_addr, u.maps[i].table.eh_addr)
                     if st.is_some() {
                         st
                     } else {
@@ -277,7 +302,7 @@ fn step(u: Unwinder, pc: u64, top: bool, regs: [u64], known: u64, stack: [u8], b
 // The frames of one sample, innermost first. `stack` holds the user stack snapshot starting at `stack_base`
 // (the sampled rsp). Unwinding stops at a zero return address, at a frame that does not move the stack up, at
 // unreadable memory, or at max_frames.
-pub fn Unwinder.frames(u: Unwinder, regs: UserRegs, stack: [u8], stack_base: u64) -> Vec<Frame> {
+pub fn Unwinder.frames(mut u: Unwinder, regs: UserRegs, stack: [u8], stack_base: u64) -> Vec<Frame> {
     let out: Vec<Frame> = Vec.new()
     if regs.rip == 0u64 {
         return out
@@ -289,7 +314,7 @@ pub fn Unwinder.frames(u: Unwinder, regs: UserRegs, stack: [u8], stack_base: u64
     let rsp = regs.rsp
     let top = true
     while (out.len()) < u.max_frames {
-        match step(u, pc, top, vals, known, stack, stack_base) {
+        match step(mut u, pc, top, vals, known, stack, stack_base) {
             .Some(s) => {
                 if s.ret == 0u64 || s.rsp <= rsp {
                     return out
@@ -308,8 +333,8 @@ pub fn Unwinder.frames(u: Unwinder, regs: UserRegs, stack: [u8], stack_base: u64
 }
 
 // The return addresses of one sample, innermost first (the sampled pc, then each caller).
-pub fn Unwinder.unwind(u: Unwinder, regs: UserRegs, stack: [u8], stack_base: u64) -> Vec<u64> {
-    let fs = Unwinder.frames(u, regs, stack, stack_base)
+pub fn Unwinder.unwind(mut u: Unwinder, regs: UserRegs, stack: [u8], stack_base: u64) -> Vec<u64> {
+    let fs = Unwinder.frames(mut u, regs, stack, stack_base)
     let out: Vec<u64> = Vec.new()
     for f in fs {
         out.push(f.pc)

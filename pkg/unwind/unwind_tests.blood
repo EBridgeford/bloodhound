@@ -157,7 +157,7 @@ test "the unwinder follows CFI from F into G" {
     let e = eh_frame_fixture()
     let u = one_module(UnwindTable.from_sections(e, 0x1000u64, [], 0u64, 0u64))
     let s = stack_fixture()
-    let got = Unwinder.frames(u, frame_regs(0x1002u64), s, 0x7000u64)
+    let got = Unwinder.frames(mut u, frame_regs(0x1002u64), s, 0x7000u64)
     assert got.len() == 2u64
     assert got[0u64] == Frame { pc: 0x1002u64, how: .Top }
     assert got[1u64] == Frame { pc: 0x1110u64, how: .Cfi }
@@ -168,14 +168,14 @@ test "with the header table the unwind is the same" {
     let h = hdr_fixture()
     let u = one_module(UnwindTable.from_sections(e, 0x1000u64, h, 0x3000u64, 0u64))
     let s = stack_fixture()
-    assert Unwinder.unwind(u, frame_regs(0x1002u64), s, 0x7000u64) == [0x1002u64, 0x1110u64]
+    assert Unwinder.unwind(mut u, frame_regs(0x1002u64), s, 0x7000u64) == [0x1002u64, 0x1110u64]
 }
 
 test "without an FDE the frame pointer chain takes over" {
     let e = eh_frame_fixture()
     let u = one_module(UnwindTable.from_sections(e, 0x1000u64, [], 0u64, 0u64))
     let s = stack_fixture()
-    let got = Unwinder.frames(u, frame_regs(0x9000u64), s, 0x7000u64)
+    let got = Unwinder.frames(mut u, frame_regs(0x9000u64), s, 0x7000u64)
     assert got.len() == 2u64
     assert got[1u64] == Frame { pc: 0x1110u64, how: .Fp }
 }
@@ -225,12 +225,12 @@ test "corrupted input never traps" {
         bad[i] = 0xffu8
         let t = UnwindTable.from_sections(bad, 0x1000u64, h, 0x3000u64, 0u64)
         let u = one_module(move t)
-        let _ = Unwinder.unwind(u, frame_regs(0x1002u64), s, 0x7000u64)
+        let _ = Unwinder.unwind(mut u, frame_regs(0x1002u64), s, 0x7000u64)
     }
     for n in 0u64..e.len() {
         let cut = e[0u64..n].to_vec()
         let t = UnwindTable.from_sections(cut, 0x1000u64, [], 0u64, 0u64)
         let u = one_module(move t)
-        let _ = Unwinder.unwind(u, frame_regs(0x1002u64), s, 0x7000u64)
+        let _ = Unwinder.unwind(mut u, frame_regs(0x1002u64), s, 0x7000u64)
     }
 }

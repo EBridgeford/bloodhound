@@ -18,7 +18,13 @@ pub struct UnwindTable {
     cies: Vec<Cie>
     rows: Vec<Fde>
     bad: u64
+    // Rows computed on demand, by link pc: rowmap gives an index into rowstore (NO_ROW for no row).
+    rowstore: Vec<Row>
+    rowmap: Map<u64, u64>
 }
+
+// The rowmap value for a pc that no FDE covers.
+pub const NO_ROW: u64 = 0xffffffffffffffffu64
 
 // The parts of a parsed walk.
 pub struct Walk {
@@ -134,6 +140,8 @@ pub fn UnwindTable.from_sections(eh_frame: [u8], eh_frame_addr: u64, eh_frame_hd
         cies: cies,
         rows: rows,
         bad: bad,
+        rowstore: Vec.new(),
+        rowmap: Map.new(),
     }
 }
 
@@ -156,6 +164,8 @@ pub fn UnwindTable.from_debug_frame(debug_frame: [u8], text_addr: u64) -> Unwind
         cies: cies,
         rows: rows,
         bad: bad,
+        rowstore: Vec.new(),
+        rowmap: Map.new(),
     }
 }
 
@@ -168,8 +178,13 @@ pub fn UnwindTable.bad_count(t: UnwindTable) -> u64 {
     t.bad
 }
 
-// The FDE covering link address pc, by the .eh_frame_hdr table when it is valid, else by the index.
+// The FDE covering link address pc: from the cached index of rows (a binary search), else from the
+// .eh_frame_hdr table when it is valid.
 pub fn UnwindTable.find_fde(t: UnwindTable, pc: u64) -> Option<Fde> {
+    match index_find(t.rows, pc) {
+        .Some(f) => return .Some(f),
+        .None => {},
+    }
     if t.hdr_ok && t.hdr_count > 0u64 {
         match try hdr_find(t, pc) {
             .Ok(f) => {
@@ -180,7 +195,7 @@ pub fn UnwindTable.find_fde(t: UnwindTable, pc: u64) -> Option<Fde> {
             .Err(_) => {},
         }
     }
-    index_find(t.rows, pc)
+    .None
 }
 
 // The last FDE row whose start is <= pc, if pc is inside it.
@@ -247,5 +262,31 @@ pub fn UnwindTable.row_at(t: UnwindTable, pc: u64) -> Option<Row> {
             }
         },
         .None => .None,
+    }
+}
+
+// The index of the CFI row in force at link address pc in the table's row store, computing it on the first use
+// of pc (later uses are a map lookup). None when no FDE covers pc or its rules do not parse.
+pub fn UnwindTable.row_index(mut t: UnwindTable, pc: u64) -> Option<u64> {
+    match t.rowmap.lookup(pc) {
+        .Some(idx) => {
+            if idx == NO_ROW {
+                return .None
+            }
+            return .Some(idx)
+        },
+        .None => {},
+    }
+    match UnwindTable.row_at(t, pc) {
+        .Some(r) => {
+            let idx = t.rowstore.len()
+            t.rowstore.push(r)
+            t.rowmap.insert(pc, idx)
+            .Some(idx)
+        },
+        .None => {
+            t.rowmap.insert(pc, NO_ROW)
+            .None
+        },
     }
 }
