@@ -1,0 +1,17 @@
+namespace dwarf_fixture
+
+// Small functions the optimiser will inline into main, so the DWARF has inlined subroutines.
+fn square(x: u64) -> u64 { x * x }
+
+fn sum_squares(n: u64) -> u64 {
+    let total: u64 = 0u64
+    for i in 0u64..n { total = total + square(i) }
+    total
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let s = sum_squares(10u64)
+        std.sys.Stdio.write_out(std.bytes.of_str(std.text.show(s)))?
+    }
+}

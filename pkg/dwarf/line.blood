@@ -1,0 +1,198 @@
+namespace bh_dwarf
+
+// One row of the line-number matrix. `seq` keeps the emission order for rows at one address.
+@derive(Copy) pub struct LineRow {
+    pub addr: u64, pub file: u64, pub line: u64, pub col: u64, pub end: bool, pub seq: u64,
+}
+
+// Sort key: by address; at one address the end-of-sequence row first; then emission order.
+pub fn row_cmp(a: LineRow, b: LineRow) -> std.Ordering {
+    if a.addr != b.addr { return a.addr.cmp(b.addr) }
+    let ea: u64 = if a.end { 0u64 } else { 1u64 }
+    let eb: u64 = if b.end { 0u64 } else { 1u64 }
+    if ea != eb { return ea.cmp(eb) }
+    a.seq.cmp(b.seq)
+}
+
+// The full path of a file: its name, joined with its directory, which is joined with comp_dir when
+// relative. Absolute names are returned unchanged.
+pub fn join_path(dir: str, name: str, comp: str) -> str {
+    if name.starts_with("/") { return name.clone() }
+    let base = if dir.len() == 0u64 {
+        comp
+    } else if dir.starts_with("/") {
+        dir
+    } else if comp.len() == 0u64 {
+        dir
+    } else {
+        "${comp}/${dir}"
+    }
+    if base.len() == 0u64 { return name.clone() }
+    "${base}/${name}"
+}
+
+pub fn clamp_line(line: i64) -> u64 {
+    if line < 0i64 { return 0u64 }
+    line.to_u64()
+}
+
+// A directory or file entry (DWARF 5 format list) as (path, directory index).
+@overflow(wrap) fn read_entry(s: DwarfSections, mut c: Cur, fmts: [(u64, u64)], cx: Ctx) -> (str, u64) fails { DwarfError } {
+    let path = ""
+    let dir: u64 = 0u64
+    for f in fmts {
+        let v = read_form(s.line, mut c, f.1, 0u64, cx)?
+        if f.0 == 1u64 { path = str_of(s, default_bases(cx.addr_size), v) ?? "" }
+        else if f.0 == 2u64 { dir = num_of(v) }
+    }
+    (path, dir)
+}
+
+// Reads a DWARF 5 entry-format list and its entries; returns (paths, directory indexes).
+@overflow(wrap) fn read_v5_table(s: DwarfSections, mut c: Cur, cx: Ctx, mut names: Vec<str>, mut dirs_out: Vec<u64>) fails { DwarfError } {
+    let fc = fixed(s.line, mut c, 1u64)?
+    let fmts = Vec.new<(u64, u64)>()
+    for i in 0u64..fc {
+        let ct = uleb(s.line, mut c)?
+        let fm = uleb(s.line, mut c)?
+        fmts.push((ct, fm))
+    }
+    let count = uleb(s.line, mut c)?
+    if count > 0u64 && fc == 0u64 { fail .Malformed { what: "line table entries without a format" } }
+    if count > c.end - c.at { fail .Malformed { what: "line table entry count past end" } }
+    for i in 0u64..count {
+        let e = read_entry(s, mut c, fmts, cx)?
+        names.push(e.0)
+        dirs_out.push(e.1)
+    }
+}
+
+// Parses the line program at `off` in .debug_line. Returns the file table (full paths, indexed by
+// file register: index 0 is the placeholder before DWARF 5) and the rows sorted for lookup.
+@overflow(wrap) pub fn parse_lines(s: DwarfSections, off: u64, comp_dir: str) -> (Vec<str>, Vec<LineRow>) fails { DwarfError } {
+    let h = cur(s.line, off, s.line.len())?
+    let len = fixed(s.line, mut h, 4u64)?
+    if len == 0xffffffffu64 { fail .Unsupported { what: "64-bit DWARF line program" } }
+    if len > h.end - h.at { fail .Malformed { what: "line program length past section" } }
+    let c = cur(s.line, h.at, h.at + len)?
+    let version = fixed(s.line, mut c, 2u64)?
+    if version < 2u64 || version > 5u64 { fail .Unsupported { what: "line program version" } }
+    let addr_size: u64 = 8u64
+    if version >= 5u64 {
+        addr_size = fixed(s.line, mut c, 1u64)?
+        skip(mut c, 1u64)?
+    }
+    let hlen = fixed(s.line, mut c, 4u64)?
+    if hlen > c.end - c.at { fail .Malformed { what: "line header length past end" } }
+    let prog = c.at + hlen
+    let min_inst = fixed(s.line, mut c, 1u64)?
+    if version >= 4u64 { skip(mut c, 1u64)? }
+    skip(mut c, 1u64)?
+    let lb = fixed(s.line, mut c, 1u64)?
+    let line_base: i64 = if lb >= 128u64 { lb.to_i64() - 256i64 } else { lb.to_i64() }
+    let line_range = fixed(s.line, mut c, 1u64)?
+    let opcode_base = fixed(s.line, mut c, 1u64)?
+    if line_range == 0u64 || opcode_base == 0u64 { fail .Malformed { what: "line header range or opcode base" } }
+    let std_lens = Vec.new<u64>()
+    for i in 1u64..opcode_base { std_lens.push(fixed(s.line, mut c, 1u64)?) }
+    let cx = Ctx { version: version, addr_size: addr_size, cu_off: 0u64 }
+    let dirs = Vec.new<str>()
+    let fnames = Vec.new<str>()
+    let fdirs = Vec.new<u64>()
+    if version >= 5u64 {
+        let dir_scratch = Vec.new<u64>()
+        read_v5_table(s, mut c, cx, mut dirs, mut dir_scratch)?
+        read_v5_table(s, mut c, cx, mut fnames, mut fdirs)?
+    } else {
+        dirs.push("")
+        while true {
+            let name = read_cstr(s.line, mut c)?
+            if name.len() == 0u64 { break }
+            dirs.push(name)
+        }
+        fnames.push("")
+        fdirs.push(0u64)
+        while true {
+            let name = read_cstr(s.line, mut c)?
+            if name.len() == 0u64 { break }
+            let dir = uleb(s.line, mut c)?
+            let mtime = uleb(s.line, mut c)?
+            let size = uleb(s.line, mut c)?
+            fnames.push(name)
+            fdirs.push(dir)
+        }
+    }
+    if prog > c.end { fail .Malformed { what: "line program starts past its unit" } }
+    c.at = prog
+    let rows = Vec.new<LineRow>()
+    let addr: u64 = 0u64
+    let file: u64 = 1u64
+    let line: i64 = 1i64
+    let col: u64 = 0u64
+    while c.at < c.end {
+        let op = fixed(s.line, mut c, 1u64)?
+        if op >= opcode_base {
+            let adj = op - opcode_base
+            addr = addr + (adj / line_range) * min_inst
+            line = line + line_base + (adj % line_range).to_i64()
+            let sq = rows.len()
+            rows.push(LineRow { addr: addr, file: file, line: clamp_line(line), col: col, end: false, seq: sq })
+        } else if op == 0u64 {
+            let n = uleb(s.line, mut c)?
+            if n > 0u64 {
+                need(c, n)?
+                let stop = c.at + n
+                let sub = fixed(s.line, mut c, 1u64)?
+                if sub == 1u64 {
+                    let sq = rows.len()
+                    rows.push(LineRow { addr: addr, file: file, line: clamp_line(line), col: col, end: true, seq: sq })
+                    addr = 0u64
+                    file = 1u64
+                    line = 1i64
+                    col = 0u64
+                } else if sub == 2u64 {
+                    addr = fixed(s.line, mut c, n - 1u64)?
+                } else if sub == 3u64 {
+                    let name = read_cstr(s.line, mut c)?
+                    let dir = uleb(s.line, mut c)?
+                    let mtime = uleb(s.line, mut c)?
+                    let size = uleb(s.line, mut c)?
+                    fnames.push(name)
+                    fdirs.push(dir)
+                }
+                c.at = stop
+            }
+        } else if op == 1u64 {
+            let sq = rows.len()
+            rows.push(LineRow { addr: addr, file: file, line: clamp_line(line), col: col, end: false, seq: sq })
+        } else if op == 2u64 {
+            addr = addr + uleb(s.line, mut c)? * min_inst
+        } else if op == 3u64 {
+            line = line + sleb(s.line, mut c)?
+        } else if op == 4u64 {
+            file = uleb(s.line, mut c)?
+        } else if op == 5u64 {
+            col = uleb(s.line, mut c)?
+        } else if op == 8u64 {
+            addr = addr + ((255u64 - opcode_base) / line_range) * min_inst
+        } else if op == 9u64 {
+            addr = addr + fixed(s.line, mut c, 2u64)?
+        } else if op == 12u64 {
+            uleb(s.line, mut c)?
+        } else if op == 6u64 || op == 7u64 || op == 10u64 || op == 11u64 {
+            // negate_stmt, set_basic_block, set_prologue_end, set_epilogue_begin: no effect on lookup
+        } else {
+            // An unknown standard opcode: skip its declared operands.
+            let k = std_lens[op - 1u64]
+            for j in 0u64..k { uleb(s.line, mut c)? }
+        }
+    }
+    let files = Vec.new<str>()
+    for i in 0u64..fnames.len() {
+        let d = fdirs[i]
+        let dname = if d < dirs.len() { dirs[d].clone() } else { "" }
+        files.push(join_path(dname, fnames[i].clone(), comp_dir))
+    }
+    rows.sort_by({ (a: LineRow, b: LineRow) -> std.Ordering => row_cmp(a, b) })
+    (files, rows)
+}

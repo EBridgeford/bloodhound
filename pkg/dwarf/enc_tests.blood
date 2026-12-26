@@ -1,0 +1,421 @@
+namespace bh_dwarf
+
+// Test helpers: an encoder for hand-built DWARF bytes, and the two sample units the tests decode
+// (DWARF 4 and DWARF 5, each with a function and an inlined call inside it).
+
+// A growing byte buffer with the DWARF primitives.
+pub struct Enc { pub b: Vec<u8> }
+
+pub fn Enc.new() -> Enc {
+    Enc { b: Vec.new<u8>() }
+}
+
+pub fn Enc.b1(mut e: Enc, x: u64) {
+    e.b.push(x.to_u8())
+}
+
+// `n` bytes of `x`, little-endian.
+pub fn Enc.le(mut e: Enc, x: u64, n: u64) {
+    for i in 0u64..n { e.b.push(((x >> (i * 8u64)) & 255u64).to_u8()) }
+}
+
+// Unsigned LEB128.
+pub fn Enc.ul(mut e: Enc, x: u64) {
+    let v = x
+    while true {
+        let low = v & 127u64
+        v = v >> 7u64
+        if v == 0u64 {
+            e.b.push(low.to_u8())
+            break
+        }
+        e.b.push((low | 128u64).to_u8())
+    }
+}
+
+// Signed LEB128.
+pub fn Enc.sl(mut e: Enc, x: i64) {
+    let v = x
+    while true {
+        let low = v & 127i64
+        v = v >> 7i64
+        let sign_clear = (low & 64i64) == 0i64
+        if (v == 0i64 && sign_clear) || (v == -1i64 && !sign_clear) {
+            e.b.push(low.to_u64().to_u8())
+            break
+        }
+        e.b.push((low | 128i64).to_u64().to_u8())
+    }
+}
+
+// A NUL-terminated string.
+pub fn Enc.z(mut e: Enc, s: str) {
+    for x in std.bytes.of_str(s) { e.b.push(x) }
+    e.b.push(0u8)
+}
+
+// Overwrites `n` bytes at `at` with `x`, little-endian.
+pub fn Enc.patch(mut e: Enc, at: u64, x: u64, n: u64) {
+    for i in 0u64..n { e.b[at + i] = ((x >> (i * 8u64)) & 255u64).to_u8() }
+}
+
+// An abbreviation: code, tag, children flag and flat (name, form) pairs.
+pub fn Enc.abbrev(mut e: Enc, code: u64, tag: u64, children: bool, pairs: [u64]) {
+    e.ul(code)
+    e.ul(tag)
+    if children { e.b1(1u64) } else { e.b1(0u64) }
+    let i: u64 = 0u64
+    while i < pairs.len() {
+        e.ul(pairs[i])
+        e.ul(pairs[i + 1u64])
+        i = i + 2u64
+    }
+    e.b1(0u64)
+    e.b1(0u64)
+}
+
+// Section bytes as a set of DwarfSections (the sections a test does not use are empty).
+pub fn sections(move info: Vec<u8>, move abbrev: Vec<u8>, move line: Vec<u8>, move str: Vec<u8>, move line_str: Vec<u8>, move str_offsets: Vec<u8>, move addr: Vec<u8>) -> DwarfSections {
+    DwarfSections {
+        info: info,
+        abbrev: abbrev,
+        line: line,
+        str: str,
+        line_str: line_str,
+        str_offsets: str_offsets,
+        addr: addr,
+        ranges: Vec.new<u8>(),
+        rnglists: Vec.new<u8>(),
+        aranges: Vec.new<u8>(),
+        loclists: Vec.new<u8>(),
+    }
+}
+
+// A DWARF 4 unit at offset 0. Root: producer "blood-test", language 0x1c, name main.rs, comp_dir
+// /work, [0x1000, 0x1040). Children: the abstract instance of inl (declared first), then outer
+// [0x1000, 0x1030) with a lexical block holding a variable, and inl inlined at [0x1010, 0x1020)
+// from main.rs line 7 column 3.
+pub fn info4() -> Vec<u8> {
+    let e = Enc.new()
+    e.le(0u64, 4u64)
+    e.le(4u64, 2u64)
+    e.le(0u64, 4u64)
+    e.b1(8u64)
+    e.ul(1u64)
+    e.z("blood-test")
+    e.b1(28u64)
+    e.z("main.rs")
+    e.z("/work")
+    e.le(0u64, 4u64)
+    e.le(0x1000u64, 8u64)
+    e.le(0x40u64, 8u64)
+    let abs_off = e.b.len()
+    e.ul(4u64)
+    e.z("inl")
+    e.z("_ZN3inl")
+    e.ul(2u64)
+    e.z("outer")
+    e.z("_ZN5outer")
+    e.le(0x1000u64, 8u64)
+    e.le(0x30u64, 4u64)
+    e.ul(5u64)
+    e.le(0x1000u64, 8u64)
+    e.le(0x30u64, 4u64)
+    e.ul(6u64)
+    e.z("x")
+    e.ul(1u64)
+    e.b1(0x9cu64)
+    e.b1(0u64)
+    e.ul(3u64)
+    e.le(abs_off, 4u64)
+    e.le(0x1010u64, 8u64)
+    e.le(0x10u64, 4u64)
+    e.b1(1u64)
+    e.le(7u64, 2u64)
+    e.b1(3u64)
+    e.b1(0u64)
+    e.b1(0u64)
+    e.b1(0u64)
+    e.patch(0u64, e.b.len() - 4u64, 4u64)
+    e.b
+}
+
+// The abbreviation table for info4.
+pub fn abbrev4() -> Vec<u8> {
+    let e = Enc.new()
+    e.abbrev(1u64, 0x11u64, true, [0x25u64, 0x08u64, 0x13u64, 0x0bu64, 0x03u64, 0x08u64, 0x1bu64, 0x08u64, 0x10u64, 0x17u64, 0x11u64, 0x01u64, 0x12u64, 0x07u64])
+    e.abbrev(2u64, 0x2eu64, true, [0x03u64, 0x08u64, 0x6eu64, 0x08u64, 0x11u64, 0x01u64, 0x12u64, 0x06u64, 0x3fu64, 0x19u64])
+    e.abbrev(3u64, 0x1du64, true, [0x31u64, 0x13u64, 0x11u64, 0x01u64, 0x12u64, 0x06u64, 0x58u64, 0x0bu64, 0x59u64, 0x05u64, 0x57u64, 0x0bu64])
+    e.abbrev(4u64, 0x2eu64, false, [0x03u64, 0x08u64, 0x6eu64, 0x08u64])
+    e.abbrev(5u64, 0x0bu64, true, [0x11u64, 0x01u64, 0x12u64, 0x06u64])
+    e.abbrev(6u64, 0x34u64, false, [0x03u64, 0x08u64, 0x02u64, 0x18u64])
+    e.b1(0u64)
+    e.b
+}
+
+// The DWARF 4 line program for the unit: /work/src with main.rs and inl.rs. Rows: 0x1000
+// main.rs:3, 0x1010 inl.rs:40, 0x1020 main.rs:9, end of sequence at 0x1040.
+pub fn line4() -> Vec<u8> {
+    let e = Enc.new()
+    e.le(0u64, 4u64)
+    e.le(4u64, 2u64)
+    e.le(0u64, 4u64)
+    let hl_end = e.b.len()
+    e.b1(1u64)
+    e.b1(1u64)
+    e.b1(1u64)
+    e.b1(0xfbu64)
+    e.b1(14u64)
+    e.b1(13u64)
+    for l in [0u64, 1u64, 1u64, 1u64, 1u64, 0u64, 0u64, 0u64, 1u64, 0u64, 0u64, 1u64] { e.b1(l) }
+    e.z("/work/src")
+    e.b1(0u64)
+    e.z("main.rs")
+    e.ul(1u64)
+    e.ul(0u64)
+    e.ul(0u64)
+    e.z("inl.rs")
+    e.ul(1u64)
+    e.ul(0u64)
+    e.ul(0u64)
+    e.b1(0u64)
+    let prog = e.b.len()
+    e.patch(hl_end - 4u64, prog - hl_end, 4u64)
+    e.b1(0u64)
+    e.ul(9u64)
+    e.b1(2u64)
+    e.le(0x1000u64, 8u64)
+    e.b1(3u64)
+    e.sl(2i64)
+    e.b1(1u64)
+    e.b1(4u64)
+    e.ul(2u64)
+    e.b1(2u64)
+    e.ul(0x10u64)
+    e.b1(3u64)
+    e.sl(37i64)
+    e.b1(1u64)
+    e.b1(4u64)
+    e.ul(1u64)
+    e.b1(2u64)
+    e.ul(0x10u64)
+    e.b1(3u64)
+    e.sl(-31i64)
+    e.b1(1u64)
+    e.b1(2u64)
+    e.ul(0x20u64)
+    e.b1(0u64)
+    e.ul(1u64)
+    e.b1(1u64)
+    e.patch(0u64, e.b.len() - 4u64, 4u64)
+    e.b
+}
+
+// The DWARF 5 version of the unit: header v5, strx1/addrx1/line_strp forms, str_offsets_base and
+// addr_base on the root, implicit_const for call_file, and a v5 line table with entry formats.
+// Its string and address tables are built alongside (see strtab5 and addr5).
+pub struct StrTab { pub bytes: Vec<u8>, pub p_bt: u64, pub p_outer: u64, pub p_lo: u64, pub p_inl: u64, pub p_li: u64 }
+
+// .debug_str for the v5 unit, with the offset of each string (the order of .debug_str_offsets).
+pub fn strtab5() -> StrTab {
+    let s = Enc.new()
+    let p_bt = s.b.len()
+    s.z("blood-test")
+    let p_outer = s.b.len()
+    s.z("outer")
+    let p_lo = s.b.len()
+    s.z("_ZN5outer")
+    let p_inl = s.b.len()
+    s.z("inl")
+    let p_li = s.b.len()
+    s.z("_ZN3inl")
+    StrTab { bytes: s.b, p_bt: p_bt, p_outer: p_outer, p_lo: p_lo, p_inl: p_inl, p_li: p_li }
+}
+
+// .debug_str_offsets: index 0 blood-test, 1 outer, 2 _ZN5outer, 3 inl, 4 _ZN3inl.
+pub fn str_offsets5() -> Vec<u8> {
+    let t = strtab5()
+    let s = Enc.new()
+    s.le(0u64, 4u64)
+    s.le(5u64, 2u64)
+    s.le(0u64, 2u64)
+    s.le(t.p_bt, 4u64)
+    s.le(t.p_outer, 4u64)
+    s.le(t.p_lo, 4u64)
+    s.le(t.p_inl, 4u64)
+    s.le(t.p_li, 4u64)
+    s.b
+}
+
+pub fn info5() -> Vec<u8> {
+    let e = Enc.new()
+    let line_str = line_str5()
+    e.le(0u64, 4u64)
+    e.le(5u64, 2u64)
+    e.b1(1u64)
+    e.b1(8u64)
+    e.le(0u64, 4u64)
+    e.ul(1u64)
+    e.b1(0u64)
+    e.b1(28u64)
+    e.le(line_str.p_main, 4u64)
+    e.le(line_str.p_work, 4u64)
+    e.le(0u64, 4u64)
+    e.b1(0u64)
+    e.le(0x40u64, 8u64)
+    e.le(8u64, 4u64)
+    e.le(8u64, 4u64)
+    let abs_off = e.b.len()
+    e.ul(4u64)
+    e.b1(3u64)
+    e.b1(4u64)
+    e.ul(2u64)
+    e.b1(1u64)
+    e.b1(2u64)
+    e.b1(0u64)
+    e.le(0x30u64, 4u64)
+    e.ul(3u64)
+    e.le(abs_off, 4u64)
+    e.b1(1u64)
+    e.le(0x10u64, 4u64)
+    e.le(7u64, 2u64)
+    e.b1(3u64)
+    e.b1(0u64)
+    e.b1(0u64)
+    e.b1(0u64)
+    e.patch(0u64, e.b.len() - 4u64, 4u64)
+    e.b
+}
+
+pub fn abbrev5() -> Vec<u8> {
+    let e = Enc.new()
+    e.abbrev(1u64, 0x11u64, true, [0x25u64, 0x25u64, 0x13u64, 0x0bu64, 0x03u64, 0x1fu64, 0x1bu64, 0x1fu64, 0x10u64, 0x17u64, 0x11u64, 0x29u64, 0x12u64, 0x07u64, 0x72u64, 0x17u64, 0x73u64, 0x17u64])
+    e.abbrev(2u64, 0x2eu64, true, [0x03u64, 0x25u64, 0x6eu64, 0x25u64, 0x11u64, 0x29u64, 0x12u64, 0x06u64, 0x3fu64, 0x19u64])
+    e.ul(3u64)
+    e.ul(0x1du64)
+    e.b1(1u64)
+    e.ul(0x31u64)
+    e.ul(0x13u64)
+    e.ul(0x11u64)
+    e.ul(0x29u64)
+    e.ul(0x12u64)
+    e.ul(0x06u64)
+    e.ul(0x58u64)
+    e.ul(0x21u64)
+    e.sl(0i64)
+    e.ul(0x59u64)
+    e.ul(0x05u64)
+    e.ul(0x57u64)
+    e.ul(0x0bu64)
+    e.b1(0u64)
+    e.b1(0u64)
+    e.abbrev(4u64, 0x2eu64, false, [0x03u64, 0x25u64, 0x6eu64, 0x25u64])
+    e.b1(0u64)
+    e.b
+}
+
+// .debug_line_str for the v5 unit: "/work", "src", "main.rs", "inl.rs" (p_* are their offsets).
+pub fn line_str5() -> LineStr {
+    let s = Enc.new()
+    let p_work = s.b.len()
+    s.z("/work")
+    let p_src = s.b.len()
+    s.z("src")
+    let p_main = s.b.len()
+    s.z("main.rs")
+    let p_inl = s.b.len()
+    s.z("inl.rs")
+    LineStr { bytes: s.b, p_work: p_work, p_src: p_src, p_main: p_main, p_inl: p_inl }
+}
+
+pub struct LineStr { pub bytes: Vec<u8>, pub p_work: u64, pub p_src: u64, pub p_main: u64, pub p_inl: u64 }
+
+// .debug_addr: the header, then 0x1000 (index 0) and 0x1010 (index 1).
+pub fn addr5() -> Vec<u8> {
+    let s = Enc.new()
+    s.le(0u64, 4u64)
+    s.le(5u64, 2u64)
+    s.b1(8u64)
+    s.b1(0u64)
+    s.le(0x1000u64, 8u64)
+    s.le(0x1010u64, 8u64)
+    s.b
+}
+
+pub fn line5() -> Vec<u8> {
+    let line_str = line_str5()
+    let e = Enc.new()
+    e.le(0u64, 4u64)
+    e.le(5u64, 2u64)
+    e.b1(8u64)
+    e.b1(0u64)
+    e.le(0u64, 4u64)
+    let hl_end = e.b.len()
+    e.b1(1u64)
+    e.b1(1u64)
+    e.b1(1u64)
+    e.b1(0xfbu64)
+    e.b1(14u64)
+    e.b1(13u64)
+    for l in [0u64, 1u64, 1u64, 1u64, 1u64, 0u64, 0u64, 0u64, 1u64, 0u64, 0u64, 1u64] { e.b1(l) }
+    e.b1(1u64)
+    e.ul(1u64)
+    e.ul(0x1fu64)
+    e.ul(2u64)
+    e.le(line_str.p_work, 4u64)
+    e.le(line_str.p_src, 4u64)
+    e.b1(2u64)
+    e.ul(1u64)
+    e.ul(0x1fu64)
+    e.ul(2u64)
+    e.ul(0x0bu64)
+    e.ul(2u64)
+    e.le(line_str.p_main, 4u64)
+    e.b1(1u64)
+    e.le(line_str.p_inl, 4u64)
+    e.b1(1u64)
+    let prog = e.b.len()
+    e.patch(hl_end - 4u64, prog - hl_end, 4u64)
+    e.b1(4u64)
+    e.ul(0u64)
+    e.b1(0u64)
+    e.ul(9u64)
+    e.b1(2u64)
+    e.le(0x1000u64, 8u64)
+    e.b1(3u64)
+    e.sl(2i64)
+    e.b1(1u64)
+    e.b1(4u64)
+    e.ul(1u64)
+    e.b1(2u64)
+    e.ul(0x10u64)
+    e.b1(3u64)
+    e.sl(37i64)
+    e.b1(1u64)
+    e.b1(4u64)
+    e.ul(0u64)
+    e.b1(2u64)
+    e.ul(0x10u64)
+    e.b1(3u64)
+    e.sl(-31i64)
+    e.b1(1u64)
+    e.b1(2u64)
+    e.ul(0x20u64)
+    e.b1(0u64)
+    e.ul(1u64)
+    e.b1(1u64)
+    e.patch(0u64, e.b.len() - 4u64, 4u64)
+    e.b
+}
+
+// The sample sections of each version (the strings and addresses only the v5 unit needs are
+// included in both, empty where unused).
+pub fn sections4() -> DwarfSections {
+    sections(info4(), abbrev4(), line4(), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>())
+}
+
+pub fn sections5() -> DwarfSections {
+    let ls = line_str5()
+    let t = strtab5()
+    sections(info5(), abbrev5(), line5(), t.bytes, ls.bytes, str_offsets5(), addr5())
+}

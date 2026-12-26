@@ -1,0 +1,71 @@
+# bh_dwarf
+
+A pure-Blood DWARF reader. It symbolizes addresses to function, file, line, column and inline
+frames. It reads DWARF 4 and DWARF 5 from the `.debug_*` sections of an ELF file, which the caller
+extracts. The package has no Blood package dependencies and no ELF dependency, and declares
+`caps: []`.
+
+## API
+
+```
+Dwarf.load(move s: DwarfSections) fails { DwarfError }   // index the units, lazily parsed
+d.lookup(vaddr: u64) -> [Location]                       // innermost frame first; empty if unknown
+d.lookup_many(addrs: [u64]) -> [[Location]]              // answers in input order
+d.language(vaddr: u64) -> Option<u64>                    // DW_AT_language of the covering unit
+```
+
+`Location { function, name, file, line, column, inline_depth }`:
+
+- `function` is `DW_AT_linkage_name` if present, else the plain name.
+- `name` is the plain name.
+- `file` is the joined path (comp_dir / directory / file) from the line table.
+- `inline_depth` is 0 for an out-of-line function. Deeper inlining gives a larger value, so the
+  innermost frame has the deepest value.
+
+`DwarfSections` holds the raw bytes of `info`, `abbrev`, `line`, `str`, `line_str`,
+`str_offsets`, `addr`, `ranges`, `rnglists`, `aranges` and `loclists`. Sections a unit does
+not need may be empty.
+
+## Behaviour
+
+- Every DWARF 4 and DWARF 5 form is decoded. Line programs are read for versions 2 to 5.
+- Ranges come from `.debug_ranges`, `.debug_rnglists` or the unit's `low_pc`/`high_pc`.
+  `.debug_aranges` is used when present to find units.
+- Each compilation unit is parsed on first use. `Dwarf.load` only indexes the units.
+- Cross-unit `DW_FORM_ref_addr` abstract origins are resolved by parsing the referenced unit.
+- Units with no root ranges (rustc code-generation units) are indexed on the first address miss.
+- Corrupt or truncated input returns a `DwarfError` or yields no frames. It never traps.
+
+## Limits
+
+- 64-bit DWARF (initial length `0xffffffff`) is refused with an error.
+- Blood's DWARF has no `DW_AT_linkage_name`. Outer Blood frames therefore get their function name
+  from the ELF symbol table, not from DWARF. The package does not read the symbol table.
+- `dwz` and references into unseen supplementary files are not followed.
+- Location lists (`.debug_loclists`) are not read.
+- VLIW `op_index` in line programs is ignored.
+- Partial and skeleton units are indexed as ordinary units.
+
+## Verification and performance
+
+Checked by `scripts/test.d/dwarf.sh` against `llvm-symbolizer`. Addresses come from each
+binary's `.text`.
+
+| binary | addresses | frames with line info | function agreement | file:line agreement |
+|---|---|---|---|---|
+| C, `-gdwarf-4` | 598 | 721 | 100.00% (721/721) | 100.00% (721/721) |
+| C, `-gdwarf-5` | 598 | 721 | 100.00% (721/721) | 100.00% (721/721) |
+| Rust | 10296 | 1265 | 100.00% (1265/1265) | 100.00% (1265/1265) |
+| Blood | 2964 | 3187 | 100.00% (3187/3187) | 100.00% (3187/3187) |
+
+Function agreement counts exact matches (1203 on Rust, 1158 on Blood). It also counts two accepted
+spellings: LLVM's `.llvm.N` suffix (62 on Rust) and Blood's `blood$` symbol form (2029 on Blood).
+Frames where llvm reports line 0 count as "no DWARF" and the tool also reports unknown.
+
+Performance: 10,000 lookups on the Rust binary (addresses at stride 28 bytes) take about 8 ms in
+`dwarf_tool`, including load, well under the 1 s target.
+
+Unit tests (`pkg/dwarf/dwarf_tests.blood`, helpers in `enc_tests.blood`) build DWARF 4 and DWARF 5
+sections byte by byte. They cover LEB128, fixed reads, forms, abbreviations, range lists, DWARF 4 and
+5 units with inlining, `lookup_many` order, 64-bit refusal, and every truncation and every
+single-byte corruption of the sample sections.

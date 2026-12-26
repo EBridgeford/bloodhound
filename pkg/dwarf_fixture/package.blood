@@ -1,0 +1,6 @@
+Package {
+    name: "bh_dwarf_fixture"
+    version: "0.1.0"
+    caps: [.Stdio]
+    test_caps: []
+}

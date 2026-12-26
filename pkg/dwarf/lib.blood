@@ -1,0 +1,267 @@
+namespace bh_dwarf
+
+// The raw sections of one binary's DWARF, each the bytes of one .debug_* section (empty when the
+// binary has none). Names follow the section names without the leading dot.
+pub struct DwarfSections {
+    pub info: Vec<u8>,
+    pub abbrev: Vec<u8>,
+    pub line: Vec<u8>,
+    pub str: Vec<u8>,
+    pub line_str: Vec<u8>,
+    pub str_offsets: Vec<u8>,
+    pub addr: Vec<u8>,
+    pub ranges: Vec<u8>,
+    pub rnglists: Vec<u8>,
+    pub aranges: Vec<u8>,
+    pub loclists: Vec<u8>,
+}
+
+// One frame of a symbolized address. `function` is the linkage (mangled) name when the DWARF has
+// one, else the plain name; `name` is always the plain name. `inline_depth` is 0 for the
+// out-of-line function and grows by one per level of inlining (the innermost frame has the deepest).
+@derive(Show, Eq) pub struct Location {
+    pub function: str,
+    pub name: str,
+    pub file: str,
+    pub line: u64,
+    pub column: u64,
+    pub inline_depth: u64,
+}
+
+// A compilation unit as indexed at load time: header, root DIE facts and its code ranges.
+pub struct UnitIndex {
+    pub hdr: Hdr,
+    pub name: str,
+    pub comp_dir: str,
+    pub producer: str,
+    pub language: u64,
+    pub ranges: Vec<PcRange>,
+}
+
+pub fn UnitIndex.invalid(h: Hdr) -> UnitIndex {
+    UnitIndex { hdr: h, name: "", comp_dir: "", producer: "", language: NONE, ranges: Vec.new<PcRange>() }
+}
+
+// Indexes one unit's root DIE (abbrevs, name, language, ranges). Fails when the root is unreadable.
+pub fn index_unit(s: DwarfSections, h: Hdr) -> UnitIndex fails { DwarfError } {
+    let t = parse_abbrevs(s.abbrev, h.abbrev_off)?
+    let root = read_root(s, h, t)?
+    let base = if root.has_low { root.low } else { 0u64 }
+    let ranges = read_ranges(s, root.bases, h.version, root.ranges.clone(), base) ?? Vec.new<PcRange>()
+    if ranges.len() == 0u64 && root.has_low && root.has_high {
+        push_pc(mut ranges, root.low, root.high)
+    }
+    UnitIndex { hdr: h, name: root.name.clone(), comp_dir: root.comp_dir.clone(), producer: root.producer.clone(), language: root.language, ranges: ranges }
+}
+
+// The unit containing .debug_info offset `off` (units are sorted by offset), or NONE.
+pub fn find_unit(units: [UnitIndex], off: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = units.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if units[mid].hdr.off < off { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo < units.len() && units[lo].hdr.off == off { return lo }
+    NONE
+}
+
+// .debug_aranges sets as ranges whose `idx` is the unit's .debug_info offset.
+@overflow(wrap) pub fn read_aranges(d: [u8]) -> Vec<PcRange> fails { DwarfError } {
+    let out = Vec.new<PcRange>()
+    let at: u64 = 0u64
+    while at < d.len() {
+        let c = cur(d, at, d.len())?
+        let len = fixed(d, mut c, 4u64)?
+        if len == 0xffffffffu64 { fail .Unsupported { what: "64-bit DWARF aranges" } }
+        if len > d.len() - c.at { fail .Malformed { what: "aranges set past section" } }
+        let end = c.at + len
+        let h = cur(d, c.at, end)?
+        let version = fixed(d, mut h, 2u64)?
+        let cu = fixed(d, mut h, 4u64)?
+        let addr_size = fixed(d, mut h, 1u64)?
+        skip(mut h, 1u64)?
+        if addr_size != 4u64 && addr_size != 8u64 { fail .Unsupported { what: "aranges address size" } }
+        // The tuples start on a multiple of twice the address size, counted from the set's start.
+        let align = 2u64 * addr_size
+        let pad = (align - (h.at - at) % align) % align
+        skip(mut h, pad)?
+        while true {
+            let lo = fixed(d, mut h, addr_size)?
+            let n = fixed(d, mut h, addr_size)?
+            if lo == 0u64 && n == 0u64 { break }
+            push_pc(mut out, lo, lo + n)
+            if out.len() > 0u64 { out[out.len() - 1u64].idx = cu }
+        }
+        at = end
+    }
+    out
+}
+
+// A binary's DWARF, indexed by compilation unit. Units are parsed on first use and kept.
+pub struct Dwarf {
+    pub secs: DwarfSections,
+    pub units: Vec<UnitIndex>,
+    pub cache: Vec<UnitCode>,
+    pub parsed: Vec<bool>,
+    pub spans: Vec<PcRange>,
+    pub span_max: Vec<u64>,
+    pub indexed_all: bool,
+}
+
+// Indexes every compilation unit of `s` (cheap: root DIEs only). Fails on a corrupt unit header
+// or a 64-bit DWARF unit; a unit whose root DIE is unreadable is indexed with no ranges.
+pub fn Dwarf.load(move s: DwarfSections) -> Dwarf fails { DwarfError } {
+    let units = Vec.new<UnitIndex>()
+    let pos: u64 = 0u64
+    while pos < s.info.len() {
+        let h = read_header(s.info, pos)?
+        pos = h.end
+        if h.unit_type != 2u64 && h.unit_type != 6u64 {
+            units.push(index_unit(s, h) ?? UnitIndex.invalid(h))
+        }
+    }
+    let spans = Vec.new<PcRange>()
+    for u in 0u64..units.len() {
+        for r in units[u].ranges {
+            spans.push(PcRange { lo: r.lo, hi: r.hi, idx: u })
+        }
+    }
+    let ar = read_aranges(s.aranges) ?? Vec.new<PcRange>()
+    for r in ar {
+        let u = find_unit(units, r.idx)
+        if u != NONE { spans.push(PcRange { lo: r.lo, hi: r.hi, idx: u }) }
+    }
+    spans.sort_by({ (a: PcRange, b: PcRange) -> std.Ordering => a.lo.cmp(b.lo) })
+    let span_max = Vec.new<u64>()
+    let run: u64 = 0u64
+    for p in spans {
+        if p.hi > run { run = p.hi }
+        span_max.push(run)
+    }
+    let cache = Vec.new<UnitCode>()
+    let parsed = Vec.new<bool>()
+    for u in 0u64..units.len() {
+        cache.push(UnitCode.empty())
+        parsed.push(false)
+    }
+    Dwarf { secs: s, units: units, cache: cache, parsed: parsed, spans: spans, span_max: span_max, indexed_all: false }
+}
+
+// The unit whose range holds .debug_info offset `off` (units are sorted), or NONE.
+pub fn unit_containing(units: [UnitIndex], off: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = units.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if units[mid].hdr.off <= off { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 { return NONE }
+    let u = lo - 1u64
+    if off < units[u].hdr.end { return u }
+    NONE
+}
+
+// Parses unit `u` on first use. A unit that fails to parse stays empty. Abstract origins and
+// specifications may point into another unit (DW_FORM_ref_addr); their names are copied in here.
+pub fn Dwarf.ensure(mut d: Dwarf, u: u64) {
+    if d.parsed[u] { return }
+    d.parsed[u] = true
+    d.cache[u] = parse_unit(d.secs, d.units[u].hdr) ?? UnitCode.empty()
+    let n = d.cache[u].fns.len()
+    for i in 0u64..n {
+        let origin = d.cache[u].fns[i].origin
+        let spec = d.cache[u].fns[i].spec
+        let target = if origin != NONE { origin } else { spec }
+        if target == NONE { continue }
+        if UnitCode.find_fn(d.cache[u], target) != NONE { continue }
+        if d.cache[u].fns[i].name.len() > 0u64 && d.cache[u].fns[i].linkage.len() > 0u64 { continue }
+        let t = unit_containing(d.units, target)
+        if t == NONE || t == u { continue }
+        Dwarf.ensure(mut d, t)
+        let ti = UnitCode.find_fn(d.cache[t], target)
+        if ti == NONE { continue }
+        if d.cache[u].fns[i].name.len() == 0u64 { d.cache[u].fns[i].name = UnitCode.name_walk(d.cache[t], ti, false, 0u64) }
+        if d.cache[u].fns[i].linkage.len() == 0u64 { d.cache[u].fns[i].linkage = UnitCode.name_walk(d.cache[t], ti, true, 0u64) }
+    }
+}
+
+// Symbolizes `vaddr`: its frames innermost first, or empty when no unit covers it.
+pub fn Dwarf.locate_addr(mut d: Dwarf, vaddr: u64) -> Vec<Location> {
+    let locs = d.locate_indexed(vaddr)
+    if locs.len() > 0u64 || d.indexed_all { return locs }
+    Dwarf.index_rangeless(mut d)
+    d.locate_indexed(vaddr)
+}
+
+// Frames of `vaddr` from the units whose ranges are indexed.
+pub fn Dwarf.locate_indexed(mut d: Dwarf, vaddr: u64) -> Vec<Location> {
+    for j in stab(d.spans, d.span_max, vaddr) {
+        let u = d.spans[j].idx
+        Dwarf.ensure(mut d, u)
+        let locs = d.cache[u].locate(vaddr)
+        if locs.len() > 0u64 { return locs }
+    }
+    Vec.new<Location>()
+}
+
+// Units with no root ranges (rustc's codegen units, for one) are covered by their functions' pc
+// ranges: parse them once, on the first address the index misses, and add those ranges.
+pub fn Dwarf.index_rangeless(mut d: Dwarf) {
+    if d.indexed_all { return }
+    d.indexed_all = true
+    let added = false
+    for u in 0u64..d.units.len() {
+        if d.units[u].ranges.len() > 0u64 { continue }
+        Dwarf.ensure(mut d, u)
+        for p in d.cache[u].pcs {
+            d.spans.push(PcRange { lo: p.lo, hi: p.hi, idx: u })
+            added = true
+        }
+    }
+    if !added { return }
+    d.spans.sort_by({ (a: PcRange, b: PcRange) -> std.Ordering => a.lo.cmp(b.lo) })
+    let span_max = Vec.new<u64>()
+    let run: u64 = 0u64
+    for p in d.spans {
+        if p.hi > run { run = p.hi }
+        span_max.push(run)
+    }
+    d.span_max = span_max
+}
+
+// Frames of `vaddr`, innermost first. Empty when unknown.
+pub fn Dwarf.lookup(mut d: Dwarf, vaddr: u64) -> Vec<Location> {
+    d.locate_addr(vaddr)
+}
+
+// Frames for each address, in input order. Addresses are visited in sorted order so each unit is
+// parsed once and its tables stay hot.
+pub fn Dwarf.lookup_many(mut d: Dwarf, addrs: [u64]) -> Vec<Vec<Location>> {
+    let order = Vec.new<u64>()
+    for i in 0u64..addrs.len() { order.push(i) }
+    order.sort_by({ (a: u64, b: u64) -> std.Ordering => addrs[a].cmp(addrs[b]) })
+    let out = Vec.new<Vec<Location>>()
+    for i in 0u64..addrs.len() { out.push(Vec.new<Location>()) }
+    for k in 0u64..order.len() {
+        let i = order[k]
+        out[i] = d.locate_addr(addrs[i])
+    }
+    out
+}
+
+// DW_AT_language of the unit covering `vaddr` (DW_LANG_* code), or None.
+pub fn Dwarf.language(mut d: Dwarf, vaddr: u64) -> Option<u64> {
+    let found = d.language_indexed(vaddr)
+    if found is .Some(_) || d.indexed_all { return found }
+    Dwarf.index_rangeless(mut d)
+    d.language_indexed(vaddr)
+}
+
+pub fn Dwarf.language_indexed(d: Dwarf, vaddr: u64) -> Option<u64> {
+    for j in stab(d.spans, d.span_max, vaddr) {
+        let lang = d.units[d.spans[j].idx].language
+        if lang != NONE { return .Some(lang) }
+    }
+    .None
+}

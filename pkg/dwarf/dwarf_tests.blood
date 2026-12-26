@@ -1,0 +1,257 @@
+namespace bh_dwarf
+
+// One line per frame: "function file:line:column dDEPTH", frames joined with " | ".
+pub fn describe_locs(v: Vec<Location>) -> str {
+    let out = ""
+    for l in v {
+        if out.len() > 0u64 { out.push(" | ") }
+        let piece = "${l.function} ${l.file}:${l.line}:${l.column} d${l.inline_depth}"
+        out.push(piece)
+    }
+    out
+}
+
+// Loads `s` and symbolizes three addresses of the sample unit. Returns the frames found; a load
+// failure counts as none. Used to check that damaged input never traps.
+pub fn probe(move s: DwarfSections) -> u64 {
+    let r = try Dwarf.load(move s)
+    match r.ok() {
+        .Some(d) => {
+            let n: u64 = 0u64
+            for a in [0x1005u64, 0x1015u64, 0x1025u64] {
+                n = n + d.lookup(a).len()
+            }
+            n
+        },
+        .None => 0u64,
+    }
+}
+
+// The sample sections, with one of the four sections replaced by `v`.
+pub fn with_info(move v: Vec<u8>) -> DwarfSections {
+    sections(v, abbrev4(), line4(), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>())
+}
+
+pub fn prefix_of(v: [u8], n: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for i in 0u64..n { out.push(v[i]) }
+    out
+}
+
+pub fn flipped(v: [u8], at: u64) -> Vec<u8> {
+    let out = prefix_of(v, v.len())
+    out[at] = out[at] ^ 0xffu8
+    out
+}
+
+test "leb128 values round trip, including the spec examples" {
+    let e = Enc.new()
+    e.ul(624485u64)
+    e.sl(-123456i64)
+    e.ul(127u64)
+    e.sl(63i64)
+    let d = e.b
+    let c = cur(d, 0u64, d.len())?
+    assert uleb(d, mut c)? == 624485u64
+    assert sleb(d, mut c)? == -123456i64
+    assert uleb(d, mut c)? == 127u64
+    assert sleb(d, mut c)? == 63i64
+    assert c.at == d.len()
+}
+
+test "a LEB128 that runs off the section fails instead of trapping" {
+    let d = [0x80u8, 0x80u8]
+    let c = cur(d, 0u64, d.len())?
+    let r = try uleb(d, mut c)
+    assert r.is_err()
+    let c2 = cur(d, 0u64, d.len())?
+    let r2 = try sleb(d, mut c2)
+    assert r2.is_err()
+}
+
+test "fixed-width reads are little-endian and bounded by the cursor" {
+    let d = [0x34u8, 0x12u8, 0x78u8, 0x56u8, 0x34u8, 0x12u8]
+    let c = cur(d, 0u64, 4u64)?
+    assert fixed(d, mut c, 2u64)? == 0x1234u64
+    assert fixed(d, mut c, 2u64)? == 0x5678u64
+    let r = try fixed(d, mut c, 1u64)
+    assert r.is_err()
+    let c2 = cur(d, 4u64, 6u64)?
+    assert fixed(d, mut c2, 2u64)? == 0x1234u64
+    let r2 = try cur(d, 5u64, 4u64)
+    assert r2.is_err()
+}
+
+test "abbreviation tables decode codes, tags, children and attribute specs" {
+    let t = parse_abbrevs(abbrev4(), 0u64)?
+    assert t.len() == 6u64
+    assert t[0].code == 1u64
+    assert t[0].tag == 0x11u64
+    assert t[0].children
+    assert t[0].attrs.len() == 7u64
+    assert t[0].attrs[0].name == 0x25u64
+    assert t[3].children == false
+    assert abbrev_index(t, 5u64)? == 4u64
+    let r = try abbrev_index(t, 9u64)
+    assert r.is_err()
+}
+
+test "forms decode to their values, references and strings" {
+    let e = Enc.new()
+    e.b1(7u64)
+    e.le(0x0102u64, 2u64)
+    e.z("ab")
+    e.le(8u64, 4u64)
+    e.sl(-2i64)
+    e.b1(2u64)
+    e.b1(0xaau64)
+    e.b1(0xbbu64)
+    let d = e.b
+    let cx = Ctx { version: 4u64, addr_size: 8u64, cu_off: 100u64 }
+    let c = cur(d, 0u64, d.len())?
+    assert num_of(read_form(d, mut c, 0x0bu64, 0u64, cx)?) == 7u64
+    assert num_of(read_form(d, mut c, 0x05u64, 0u64, cx)?) == 0x0102u64
+    assert str_of(sections(Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>()), default_bases(8u64), read_form(d, mut c, 0x08u64, 0u64, cx)?)? == "ab"
+    assert ref_of(read_form(d, mut c, 0x13u64, 0u64, cx)?) == 108u64
+    assert num_of(read_form(d, mut c, 0x0du64, 0u64, cx)?) == NONE - 1u64
+    assert num_of(read_form(d, mut c, 0x21u64, 5u64, cx)?) == 5u64
+    assert num_of(read_form(d, mut c, 0x19u64, 0u64, cx)?) == 1u64
+    let bad = try read_form(d, mut c, 0x7fu64, 0u64, cx)
+    assert bad.is_err()
+}
+
+test "DWARF 4 range lists honour base-address selection" {
+    let e = Enc.new()
+    e.le(0x10u64, 8u64)
+    e.le(0x20u64, 8u64)
+    e.le(NONE, 8u64)
+    e.le(0x5000u64, 8u64)
+    e.le(1u64, 8u64)
+    e.le(2u64, 8u64)
+    e.le(0u64, 8u64)
+    e.le(0u64, 8u64)
+    let s = DwarfSections { info: Vec.new<u8>(), abbrev: Vec.new<u8>(), line: Vec.new<u8>(), str: Vec.new<u8>(), line_str: Vec.new<u8>(), str_offsets: Vec.new<u8>(), addr: Vec.new<u8>(), ranges: e.b, rnglists: Vec.new<u8>(), aranges: Vec.new<u8>(), loclists: Vec.new<u8>() }
+    let rs = read_ranges(s, default_bases(8u64), 4u64, .Num(0u64), 0x1000u64)?
+    assert rs.len() == 2u64
+    assert rs[0].lo == 0x1010u64
+    assert rs[0].hi == 0x1020u64
+    assert rs[1].lo == 0x5001u64
+    assert rs[1].hi == 0x5002u64
+}
+
+test "DWARF 5 range lists: base address, offset pairs and start-length entries" {
+    let e = Enc.new()
+    e.b1(5u64)
+    e.le(0x2000u64, 8u64)
+    e.b1(4u64)
+    e.ul(0x10u64)
+    e.ul(0x20u64)
+    e.b1(7u64)
+    e.le(0x3000u64, 8u64)
+    e.ul(8u64)
+    e.b1(0u64)
+    let s = DwarfSections { info: Vec.new<u8>(), abbrev: Vec.new<u8>(), line: Vec.new<u8>(), str: Vec.new<u8>(), line_str: Vec.new<u8>(), str_offsets: Vec.new<u8>(), addr: Vec.new<u8>(), ranges: Vec.new<u8>(), rnglists: e.b, aranges: Vec.new<u8>(), loclists: Vec.new<u8>() }
+    let rs = read_ranges(s, default_bases(8u64), 5u64, .Num(0u64), 0x1000u64)?
+    assert rs.len() == 2u64
+    assert rs[0].lo == 0x2010u64
+    assert rs[0].hi == 0x2020u64
+    assert rs[1].lo == 0x3000u64
+    assert rs[1].hi == 0x3008u64
+}
+
+test "join_path puts a relative name under its directory and comp_dir" {
+    assert join_path("", "a.c", "/w") == "/w/a.c"
+    assert join_path("src", "a.c", "/w") == "/w/src/a.c"
+    assert join_path("/abs", "a.c", "/w") == "/abs/a.c"
+    assert join_path("x", "/abs.c", "/w") == "/abs.c"
+}
+
+test "a DWARF 4 unit: inlined frames innermost first, file and line from the line table" {
+    let d = Dwarf.load(sections4())?
+    assert describe_locs(d.lookup(0x1015u64)) == "_ZN3inl /work/src/inl.rs:40:0 d1 | _ZN5outer /work/src/main.rs:7:3 d0"
+    assert describe_locs(d.lookup(0x1005u64)) == "_ZN5outer /work/src/main.rs:3:0 d0"
+    assert describe_locs(d.lookup(0x1025u64)) == "_ZN5outer /work/src/main.rs:9:0 d0"
+    assert describe_locs(d.lookup(0x1040u64)) == ""
+    assert describe_locs(d.lookup(0x0fffu64)) == ""
+    assert d.language(0x1015u64) == .Some(0x1cu64)
+    assert d.language(0x2000u64) == .None
+    let frames = d.lookup(0x1015u64)
+    assert frames[0].name == "inl"
+    assert frames[0].function == "_ZN3inl"
+    assert frames[1].name == "outer"
+    assert frames[1].inline_depth == 0u64
+}
+
+test "a DWARF 5 unit: strx, addrx, line_strp and implicit_const give the same frames" {
+    let d = Dwarf.load(sections5())?
+    assert describe_locs(d.lookup(0x1015u64)) == "_ZN3inl /work/src/inl.rs:40:0 d1 | _ZN5outer /work/src/main.rs:7:3 d0"
+    assert describe_locs(d.lookup(0x1005u64)) == "_ZN5outer /work/src/main.rs:3:0 d0"
+    assert describe_locs(d.lookup(0x1025u64)) == "_ZN5outer /work/src/main.rs:9:0 d0"
+    assert d.language(0x1005u64) == .Some(0x1cu64)
+}
+
+test "lookup_many answers in input order and matches single lookups" {
+    let d = Dwarf.load(sections4())?
+    let many = d.lookup_many([0x1025u64, 0x1005u64, 0x1015u64, 0x0fffu64])
+    assert many.len() == 4u64
+    assert describe_locs(many[0].clone()) == "_ZN5outer /work/src/main.rs:9:0 d0"
+    assert describe_locs(many[1].clone()) == "_ZN5outer /work/src/main.rs:3:0 d0"
+    assert describe_locs(many[2].clone()) == "_ZN3inl /work/src/inl.rs:40:0 d1 | _ZN5outer /work/src/main.rs:7:3 d0"
+    assert many[3].len() == 0u64
+}
+
+test "a 64-bit DWARF unit is refused cleanly" {
+    let v = Vec.new<u8>()
+    for i in 0u64..16u64 { v.push(0xffu8) }
+    let r = try Dwarf.load(sections(v, Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>()))
+    assert r.is_err()
+}
+
+test "an empty binary has no units and no frames" {
+    let d = Dwarf.load(sections(Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>()))?
+    assert d.lookup(0x1000u64).len() == 0u64
+    assert d.units.len() == 0u64
+}
+
+test "every truncation of the sample sections loads or fails without trapping" {
+    let info = info4()
+    let n: u64 = 0u64
+    while n < info.len() {
+        let p = prefix_of(info, n)
+        assert probe(with_info(p)) <= 8u64
+        n = n + 1u64
+    }
+    let ab = abbrev4()
+    let m: u64 = 0u64
+    while m < ab.len() {
+        assert probe(sections(info4(), prefix_of(ab, m), line4(), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>())) <= 8u64
+        m = m + 1u64
+    }
+    let ln = line4()
+    let k: u64 = 0u64
+    while k < ln.len() {
+        assert probe(sections(info4(), abbrev4(), prefix_of(ln, k), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>())) <= 8u64
+        k = k + 1u64
+    }
+}
+
+test "every single-byte corruption of the sample sections loads or fails without trapping" {
+    let info = info4()
+    let i: u64 = 0u64
+    while i < info.len() {
+        assert probe(with_info(flipped(info, i))) <= 8u64
+        i = i + 1u64
+    }
+    let ab = abbrev4()
+    let j: u64 = 0u64
+    while j < ab.len() {
+        assert probe(sections(info4(), flipped(ab, j), line4(), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>())) <= 8u64
+        j = j + 1u64
+    }
+    let ln = line4()
+    let q: u64 = 0u64
+    while q < ln.len() {
+        assert probe(sections(info4(), abbrev4(), flipped(ln, q), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>(), Vec.new<u8>())) <= 8u64
+        q = q + 1u64
+    }
+}

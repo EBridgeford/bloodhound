@@ -1,0 +1,7 @@
+Package {
+    name: "bh_dwarf_tool"
+    version: "0.1.0"
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: []
+    deps: [Dep { name: "bh_dwarf", source: .Path { path: "../dwarf" } }]
+}
