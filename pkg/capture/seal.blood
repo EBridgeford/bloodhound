@@ -1,0 +1,454 @@
+namespace bh_capture
+
+// Seal: turns the run into its star-schema tables (docs/design.md "Physical layout"). It runs after the target
+// exits, on the decoded aggregates and their symbolization: sorts the facts by (tid, ts), interns the
+// dimensions, builds the stack prefix trie, and writes tables/*.arrow and manifest.json into the run directory.
+//
+// Tables written here: samples, counters, spans, threads, frames, functions, stacks. Sketches and the events
+// table wait for the next piece (eBPF spans, syscall latencies).
+
+pub const TABLES_SCHEMA: str = "bloodhound.tables.v1"
+
+// Per batch: its row count and the min and max ts_ns it holds (manifest fields, for time-range skips).
+pub struct BatchStat {
+    rows: u64
+    min_ts: u64
+    max_ts: u64
+}
+
+// One table's manifest entry.
+pub struct TableStat {
+    name: str
+    rows: u64
+    batches: Vec<BatchStat>
+}
+
+priv fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+priv fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
+
+// The bounds of batch b of n rows.
+priv fn batch_from(b: u64) -> u64 { b * ROWS_PER_BATCH }
+priv fn batch_to(b: u64, n: u64) -> u64 { min_u64(n, (b + 1u64) * ROWS_PER_BATCH) }
+
+// The min and max of ts over rows [from, to).
+priv fn ts_range(ts: [u64], from: u64, to: u64) -> BatchStat {
+    let lo = std.u64.MAX
+    let hi: u64 = 0u64
+    for i in from..to {
+        lo = min_u64(lo, ts[i])
+        hi = max_u64(hi, ts[i])
+    }
+    BatchStat { rows: to - from, min_ts: if to > from { lo } else { 0u64 }, max_ts: hi }
+}
+
+// The manifest's entry for a table, rendered as JSON.
+priv fn table_json(t: TableStat) -> str {
+    let out = "\"${t.name}\": {\"rows\": ${t.rows}, \"batches\": ["
+    let first = true
+    for b in t.batches {
+        if !first { out = "${out}, " }
+        first = false
+        out = "${out}{\"rows\": ${b.rows}, \"min_ts_ns\": ${b.min_ts}, \"max_ts_ns\": ${b.max_ts}}"
+    }
+    "${out}]}"
+}
+
+// Writes the batches of one table and returns its manifest entry. A write failure is reported in the entry's
+// name-less rows = 0 with batches empty (the caller counts it).
+priv fn finish_table(run_dir: str, name: str, schema: arrow.Schema, batches: Vec<arrow.RecordBatch>, move stats: Vec<BatchStat>, rows: u64) -> TableStat needs { std.sys.Fs } {
+    let ok = write_table("${run_dir}/tables/${name}.arrow", schema, batches.view_of())
+    if ok { TableStat { name: name.clone(), rows, batches: stats } } else { TableStat { name: name.clone(), rows: 0u64, batches: Vec.new<BatchStat>() } }
+}
+
+// Samples: one row per sample, sorted by (tid, ts). stack_id is the trie node (see write_stacks).
+priv fn write_samples(run_dir: str, move recs: Vec<bh_model.SampleRec>, trie_of: Map<u64, u64>) -> TableStat needs { std.sys.Fs } fails { arrow.Error } {
+    let n = recs.len()
+    let ts = Vec.with_capacity<u64>(n)
+    let tid = Vec.with_capacity<u32>(n)
+    let stack = Vec.with_capacity<u64>(n)
+    let weight = Vec.with_capacity<u64>(n)
+    let kind = Vec.with_capacity<u64>(n)
+    let kinds = bh_model.Interner.new()
+    for r in recs {
+        ts.push(r.ts)
+        tid.push(r.tid)
+        stack.push(trie_of.get(r.stack) ?? 0u64)
+        weight.push(r.weight)
+        kind.push(kinds.id(bh_model.SampleKind.name(r.kind)))
+    }
+    let fs = Vec.new<arrow.Field>()
+    fs.push(field_u64("ts_ns"))
+    fs.push(field_u32("tid"))
+    fs.push(field_u64("stack_id"))
+    fs.push(field_u64("weight"))
+    fs.push(field_dict("event"))
+    let schema = arrow.Schema.new(fs)
+    let batches = Vec.new<arrow.RecordBatch>()
+    let stats = Vec.new<BatchStat>()
+    for b in 0u64..batch_count(n) {
+        let from = batch_from(b)
+        let to = batch_to(b, n)
+        let cols = Vec.new<arrow.Array>()
+        cols.push(col_u64(ts.view_of(), from, to))
+        cols.push(col_u32(tid.view_of(), from, to))
+        cols.push(col_u64(stack.view_of(), from, to))
+        cols.push(col_u64(weight.view_of(), from, to))
+        cols.push(col_dict(kind.view_of(), from, to, kinds.clone())?)
+        batches.push(arrow.RecordBatch.new(schema.clone(), cols)?)
+        stats.push(ts_range(ts.view_of(), from, to))
+    }
+    finish_table(run_dir, "samples", schema, batches, stats, n)
+}
+
+// Counters: the time series of the counter log (perf reads and RSS polls), sorted by (counter, ts).
+priv fn write_counters(run_dir: str, move reads: Vec<bh_model.CounterRead>, names: Vec<str>) -> TableStat needs { std.sys.Fs } fails { arrow.Error } {
+    let sorted = reads
+    std.Vec.sort_by_key(mut sorted, |r| (r.counter_id, r.ts_ns))
+    let n = sorted.len()
+    let ts = Vec.with_capacity<u64>(n)
+    let cid = Vec.with_capacity<u64>(n)
+    let val = Vec.with_capacity<u64>(n)
+    let cname = Vec.with_capacity<u64>(n)
+    let dict = bh_model.Interner.new()
+    for name in names { let _ = dict.id(name) }
+    for r in sorted {
+        ts.push(r.ts_ns)
+        cid.push(r.counter_id)
+        val.push(r.value)
+        cname.push(r.counter_id)
+    }
+    let fs = Vec.new<arrow.Field>()
+    fs.push(field_u64("ts_ns"))
+    fs.push(field_u64("counter_id"))
+    fs.push(field_dict("name"))
+    fs.push(field_u64("value"))
+    let schema = arrow.Schema.new(fs)
+    let batches = Vec.new<arrow.RecordBatch>()
+    let stats = Vec.new<BatchStat>()
+    for b in 0u64..batch_count(n) {
+        let from = batch_from(b)
+        let to = batch_to(b, n)
+        let cols = Vec.new<arrow.Array>()
+        cols.push(col_u64(ts.view_of(), from, to))
+        cols.push(col_u64(cid.view_of(), from, to))
+        cols.push(col_dict(cname.view_of(), from, to, dict.clone())?)
+        cols.push(col_u64(val.view_of(), from, to))
+        batches.push(arrow.RecordBatch.new(schema.clone(), cols)?)
+        stats.push(ts_range(ts.view_of(), from, to))
+    }
+    finish_table(run_dir, "counters", schema, batches, stats, n)
+}
+
+// Threads: one row per thread seen, with its comm (dictionary) and first and last event times.
+priv fn write_threads(run_dir: str, agg: bh_model.Aggregates) -> TableStat needs { std.sys.Fs } fails { arrow.Error } {
+    let tids = Vec.new<u32>()
+    let pids = Vec.new<u32>()
+    let comms = Vec.new<u64>()
+    let first = Vec.new<u64>()
+    let last = Vec.new<u64>()
+    let dict = bh_model.Interner.new()
+    for tid in agg.threads.keys() {
+        match agg.threads.get_view(tid) {
+            .Some(t) => {
+                tids.push(t.tid)
+                pids.push(t.pid)
+                comms.push(dict.id(t.comm.clone()))
+                first.push(t.first_ns)
+                last.push(t.last_ns)
+            },
+            .None => {},
+        }
+    }
+    let n = tids.len()
+    let fs = Vec.new<arrow.Field>()
+    fs.push(field_u32("tid"))
+    fs.push(field_u32("pid"))
+    fs.push(field_dict("comm"))
+    fs.push(field_u64("first_ns"))
+    fs.push(field_u64("last_ns"))
+    let schema = arrow.Schema.new(fs)
+    let batches = Vec.new<arrow.RecordBatch>()
+    let stats = Vec.new<BatchStat>()
+    let from: u64 = 0u64
+    let to = n
+    let cols = Vec.new<arrow.Array>()
+    cols.push(col_u32(tids.view_of(), from, to))
+    cols.push(col_u32(pids.view_of(), from, to))
+    cols.push(col_dict(comms.view_of(), from, to, dict.clone())?)
+    cols.push(col_u64(first.view_of(), from, to))
+    cols.push(col_u64(last.view_of(), from, to))
+    if n > 0u64 {
+        batches.push(arrow.RecordBatch.new(schema.clone(), cols)?)
+        stats.push(ts_range(first.view_of(), from, to))
+    }
+    finish_table(run_dir, "threads", schema, batches, stats, n)
+}
+
+// Spans: run phases and one span per thread lifetime (first to last event), sorted by (tid, start). The thread
+// spans carry the thread's comm as the name. Phases are on tid 0.
+pub struct SpanRow {
+    tid: u32
+    start: u64
+    dur: u64
+    kind: str
+    name: str
+}
+
+priv fn write_spans(run_dir: str, phases: [Phase], agg: bh_model.Aggregates) -> TableStat needs { std.sys.Fs } fails { arrow.Error } {
+    let rows = Vec.new<SpanRow>()
+    for p in phases {
+        rows.push(SpanRow { tid: 0u32, start: p.begin_ns, dur: if p.end_ns > p.begin_ns { p.end_ns - p.begin_ns } else { 0u64 }, kind: "phase", name: p.name.clone() })
+    }
+    for tid in agg.threads.keys() {
+        match agg.threads.get_view(tid) {
+            .Some(t) => {
+                if t.first_ns > 0u64 && t.last_ns >= t.first_ns {
+                    rows.push(SpanRow { tid: t.tid, start: t.first_ns, dur: t.last_ns - t.first_ns, kind: "thread", name: t.comm.clone() })
+                }
+            },
+            .None => {},
+        }
+    }
+    std.Vec.sort_by_key(mut rows, |r| (r.tid.to_u64(), r.start))
+    let n = rows.len()
+    let kinds = bh_model.Interner.new()
+    let names = bh_model.Interner.new()
+    let ids = Vec.with_capacity<u64>(n)
+    let kind = Vec.with_capacity<u64>(n)
+    let name = Vec.with_capacity<u64>(n)
+    let tid = Vec.with_capacity<u32>(n)
+    let start = Vec.with_capacity<u64>(n)
+    let dur = Vec.with_capacity<u64>(n)
+    let zero = Vec.with_capacity<u64>(n)
+    let zi = zero_i64(n)
+    let next: u64 = 0u64
+    for r in rows {
+        next = next + 1u64
+        ids.push(next)
+        tid.push(r.tid)
+        start.push(r.start)
+        dur.push(r.dur)
+        kind.push(kinds.id(r.kind))
+        name.push(names.id(r.name))
+        zero.push(0u64)
+    }
+    let fs = Vec.new<arrow.Field>()
+    fs.push(field_u64("span_id"))
+    fs.push(field_u32("tid"))
+    fs.push(field_u64("start_ns"))
+    fs.push(field_u64("dur_ns"))
+    fs.push(field_dict("kind"))
+    fs.push(field_dict("name"))
+    fs.push(field_u64("parent_span_id"))
+    fs.push(field_u64("depth"))
+    fs.push(field_u64("stack_id"))
+    fs.push(field_u64("a0"))
+    fs.push(field_u64("a1"))
+    fs.push(field_u64("a2"))
+    fs.push(field_u64("a3"))
+    fs.push(field_i64("ret"))
+    let schema = arrow.Schema.new(fs)
+    let batches = Vec.new<arrow.RecordBatch>()
+    let stats = Vec.new<BatchStat>()
+    for b in 0u64..batch_count(n) {
+        let from = batch_from(b)
+        let to = batch_to(b, n)
+        let cols = Vec.new<arrow.Array>()
+        cols.push(col_u64(ids.view_of(), from, to))
+        cols.push(col_u32(tid.view_of(), from, to))
+        cols.push(col_u64(start.view_of(), from, to))
+        cols.push(col_u64(dur.view_of(), from, to))
+        cols.push(col_dict(kind.view_of(), from, to, kinds.clone())?)
+        cols.push(col_dict(name.view_of(), from, to, names.clone())?)
+        cols.push(col_u64(zero.view_of(), from, to))
+        cols.push(col_u64(zero.view_of(), from, to))
+        cols.push(col_u64(zero.view_of(), from, to))
+        cols.push(col_u64(zero.view_of(), from, to))
+        cols.push(col_u64(zero.view_of(), from, to))
+        cols.push(col_u64(zero.view_of(), from, to))
+        cols.push(col_u64(zero.view_of(), from, to))
+        cols.push(col_i64(zi.view_of(), from, to))
+        batches.push(arrow.RecordBatch.new(schema.clone(), cols)?)
+        stats.push(ts_range(start.view_of(), from, to))
+    }
+    finish_table(run_dir, "spans", schema, batches, stats, n)
+}
+
+// Dimension tables have no time column: their one batch is listed with its row count and zero bounds.
+priv fn no_ts_batches(n: u64) -> Vec<BatchStat> {
+    let v = Vec.new<BatchStat>()
+    if n > 0u64 { v.push(BatchStat { rows: n, min_ts: 0u64, max_ts: 0u64 }) }
+    v
+}
+
+priv fn zero_i64(n: u64) -> Vec<i64> {
+    let v = Vec.with_capacity<i64>(n)
+    for i in 0u64..n { v.push(0i64) }
+    v
+}
+
+// Functions, frames and stacks: the symbolized code locations and the stack prefix trie built from them.
+// Frames keep their frame id (the trie's frame_id); functions are interned by demangled name.
+priv fn write_code(run_dir: str, frames: Vec<bh_model.Frame>, trie: bh_model.StackTrie) -> Vec<TableStat> needs { std.sys.Fs } fails { arrow.Error } {
+    let fns = bh_model.Interner.new()
+    let mods = bh_model.Interner.new()
+    let files = bh_model.Interner.new()
+    let fn_of = Vec.new<u64>()
+    let mod_of = Vec.new<u64>()
+    let file_of = Vec.new<u64>()
+    let fid = Vec.new<u64>()
+    let line = Vec.new<u64>()
+    let depth = Vec.new<u64>()
+    let addr = Vec.new<u64>()
+    let off = Vec.new<u64>()
+    for f in frames {
+        fid.push(f.id)
+        fn_of.push(fns.id(f.function.clone()))
+        mod_of.push(mods.id(f.module.clone()))
+        file_of.push(files.id(f.file.clone()))
+        line.push(f.line)
+        depth.push(f.inline_depth)
+        addr.push(f.addr)
+        off.push(f.offset)
+    }
+    let out = Vec.new<TableStat>()
+    // functions
+    let nf = fns.len()
+    let ids = Vec.new<u64>()
+    for i in 0u64..nf { ids.push(i) }
+    let fs = Vec.new<arrow.Field>()
+    fs.push(field_u64("function_id"))
+    fs.push(field_dict("name"))
+    let schema = arrow.Schema.new(fs)
+    let cols = Vec.new<arrow.Array>()
+    cols.push(col_u64(ids.view_of(), 0u64, nf))
+    cols.push(col_dict(ids.view_of(), 0u64, nf, fns.clone())?)
+    let batches = Vec.new<arrow.RecordBatch>()
+    if nf > 0u64 { batches.push(arrow.RecordBatch.new(schema.clone(), cols)?) }
+    out.push(finish_table(run_dir, "functions", schema, batches, no_ts_batches(nf), nf))
+    // frames
+    let nfr = fid.len()
+    let fs2 = Vec.new<arrow.Field>()
+    fs2.push(field_u64("frame_id"))
+    fs2.push(field_u64("function_id"))
+    fs2.push(field_dict("module"))
+    fs2.push(field_dict("file"))
+    fs2.push(field_u64("line"))
+    fs2.push(field_u64("inline_depth"))
+    fs2.push(field_u64("addr"))
+    fs2.push(field_u64("offset"))
+    let schema2 = arrow.Schema.new(fs2)
+    let b2 = Vec.new<arrow.RecordBatch>()
+    let c2 = Vec.new<arrow.Array>()
+    c2.push(col_u64(fid.view_of(), 0u64, nfr))
+    c2.push(col_u64(fn_of.view_of(), 0u64, nfr))
+    c2.push(col_dict(mod_of.view_of(), 0u64, nfr, mods.clone())?)
+    c2.push(col_dict(file_of.view_of(), 0u64, nfr, files.clone())?)
+    c2.push(col_u64(line.view_of(), 0u64, nfr))
+    c2.push(col_u64(depth.view_of(), 0u64, nfr))
+    c2.push(col_u64(addr.view_of(), 0u64, nfr))
+    c2.push(col_u64(off.view_of(), 0u64, nfr))
+    if nfr > 0u64 { b2.push(arrow.RecordBatch.new(schema2.clone(), c2)?) }
+    out.push(finish_table(run_dir, "frames", schema2, b2, no_ts_batches(nfr), nfr))
+    // stacks: one row per trie node; node 0 is the empty stack
+    let nn = trie.nodes.len()
+    let sid = Vec.new<u64>()
+    let par = Vec.new<u64>()
+    let frm = Vec.new<u64>()
+    let dep = Vec.new<u64>()
+    for i in 0u64..nn {
+        sid.push(i)
+        par.push(trie.nodes[i].parent_id)
+        frm.push(trie.nodes[i].frame_id)
+        dep.push(trie.nodes[i].depth)
+    }
+    let fs3 = Vec.new<arrow.Field>()
+    fs3.push(field_u64("stack_id"))
+    fs3.push(field_u64("parent_id"))
+    fs3.push(field_u64("frame_id"))
+    fs3.push(field_u64("depth"))
+    let schema3 = arrow.Schema.new(fs3)
+    let b3 = Vec.new<arrow.RecordBatch>()
+    let c3 = Vec.new<arrow.Array>()
+    c3.push(col_u64(sid.view_of(), 0u64, nn))
+    c3.push(col_u64(par.view_of(), 0u64, nn))
+    c3.push(col_u64(frm.view_of(), 0u64, nn))
+    c3.push(col_u64(dep.view_of(), 0u64, nn))
+    b3.push(arrow.RecordBatch.new(schema3.clone(), c3)?)
+    out.push(finish_table(run_dir, "stacks", schema3, b3, no_ts_batches(nn), nn))
+    out
+}
+
+// What seal wrote: whether every table and the manifest went out, and the table and row counts.
+pub struct Sealed {
+    ok: bool
+    tables: u64
+    rows: u64
+    failed: u64
+}
+
+// Seals the run into run_dir: tables/*.arrow and manifest.json. The aggregates are the decoded run, the
+// symbolization its frames and stacks, phases its run phases, and the capture supplies the counter log, the
+// counter names and the spool totals. Writes are best effort per table: a failed table is counted in failed and
+// absent from the manifest, and ok is false.
+pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_symbolize.Symbolized, phases: [Phase]) -> Sealed needs { std.sys.Fs } {
+    let _ = std.sys.Fs.make_dir_all("${run_dir}/tables") ?? ()
+    // The stack trie: every symbolized stack, interned leaf first, so shared prefixes share nodes. trie_of maps
+    // an aggregate stack id (the symbolization's StackRow id) to its trie node.
+    let trie = bh_model.StackTrie.new()
+    let trie_of = Map.new<u64, u64>()
+    for row in sym.stacks {
+        let node = bh_model.StackTrie.intern_leaf_first(mut trie, row.frames.view_of())
+        trie_of.insert(row.id, node)
+    }
+    let recs = agg.recs.clone()
+    std.Vec.sort_by_key(mut recs, |r| (r.tid.to_u64(), r.ts))
+    let tables = Vec.new<TableStat>()
+    let failed: u64 = 0u64
+    let rows: u64 = 0u64
+    match try write_samples(run_dir.clone(), move recs, trie_of) {
+        .Ok(t) => { rows = rows + t.rows; tables.push(t) },
+        .Err(_) => { failed = failed + 1u64 },
+    }
+    // The counter log, written by the collector during the run.
+    let raw = std.sys.Fs.read_regular_bounded("${capture.dir}/counters.bin", MAX_SPOOL_FILE) ?? std.bytes.Bytes.new()
+    let xs = raw.view_of()
+    let reads = Vec.new<bh_model.CounterRead>()
+    let at: u64 = 0u64
+    while at + 24u64 <= xs.len() {
+        reads.push(bh_model.CounterRead.decode(xs, at))
+        at = at + 24u64
+    }
+    match try write_counters(run_dir.clone(), move reads, capture.counter_names.clone()) {
+        .Ok(t) => { rows = rows + t.rows; tables.push(t) },
+        .Err(_) => { failed = failed + 1u64 },
+    }
+    match try write_spans(run_dir.clone(), phases, agg.clone()) {
+        .Ok(t) => { rows = rows + t.rows; tables.push(t) },
+        .Err(_) => { failed = failed + 1u64 },
+    }
+    match try write_threads(run_dir.clone(), agg.clone()) {
+        .Ok(t) => { rows = rows + t.rows; tables.push(t) },
+        .Err(_) => { failed = failed + 1u64 },
+    }
+    match try write_code(run_dir.clone(), sym.frames.clone(), trie) {
+        .Ok(ts) => {
+            for t in move ts { rows = rows + t.rows; tables.push(move t) }
+        },
+        .Err(_) => { failed = failed + 1u64 },
+    }
+    let ntables = tables.len()
+    let body = "{\n  \"schema\": \"${TABLES_SCHEMA}\",\n  \"tables\": {\n"
+    let i: u64 = 0u64
+    for t in tables {
+        body = "${body}    ${table_json(t)}${if i + 1u64 < ntables { "," } else { "" }}\n"
+        i = i + 1u64
+    }
+    body = "${body}  },\n  \"lost\": ${agg.lost},\n  \"empty_stacks\": ${agg.empty_stacks},\n"
+    body = "${body}  \"spool\": {\"files\": ${capture.spool_files}, \"bytes\": ${capture.spool_bytes}, \"write_errors\": ${capture.write_errors}},\n"
+    body = "${body}  \"failed_tables\": ${failed}\n}\n"
+    let out = std.bytes.Bytes.new()
+    out.push_str(body)
+    let wrote = write_file("${run_dir}/manifest.json", out.view_of())
+    Sealed { ok: wrote && failed == 0u64, tables: ntables, rows, failed }
+}

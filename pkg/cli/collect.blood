@@ -1,27 +1,24 @@
 namespace bloodhound
 
-// The collector: one pool thread that owns every session and drains them all into one Aggregates.
-// The main thread starts the child held, runs gather on a pool worker, releases the child once the worker
-// publishes its state, and blocks in wait_child. Sessions are opened inside the worker (a linear session
+// The collector's place in a run: one pool thread that owns every perf session and spools what they produce
+// into the capture directory (bh_capture). Nothing is decoded here; replay decodes the spool after the target
+// exits. The main thread starts the child held, runs gather on a pool worker, releases the child once the
+// worker publishes its state, and blocks in wait_child. Sessions are opened inside the worker (a linear session
 // cannot cross the fork), so the only shared state is two atomics: `state` (0 pending, 1 sessions open,
 // 2 open failed) and `stop`.
 //
-// The loop polls the fds of all sessions in one call and drains each of them. The eBPF tier adds a
-// session of the same shape (fds, drain, read counters, collectors, close): open it in gather_sources and
-// it joins the same poll list. Until then the seam reports ebpf as not integrated.
+// The eBPF tier adds a session of the same shape (fds, take, read counters, collectors, close): open it in
+// gather and it joins the same poll list. Until then the seam reports ebpf as not integrated.
 
-// Poll batch: bh_sys.poll takes at most this many fds per call (the kernel's limit is larger, but one
-// call with 64 covers the rings of a 64-CPU machine).
-pub const POLL_FDS: u64 = 64u64
-
-// What the collector hands back: the aggregates, the counters read after the final drain, the collectors
-// and whether the perf tier opened at all (error says why when not).
+// What the collector hands back: the capture (spooled), the counters read after the final take, the
+// collectors and whether the perf tier opened at all (error says why when not). agg is filled by replay.
 pub struct Gathered {
     ok: bool
     error: str
     agg: bh_model.Aggregates
     counters: Vec<bh_model.Counter>
     collectors: Vec<bh_model.Collector>
+    capture: bh_capture.Capture
 }
 
 // The eBPF tier's place in the collector list, until bh_bpf is integrated.
@@ -29,17 +26,33 @@ pub fn ebpf_seam() -> bh_model.Collector {
     bh_model.Collector { name: "ebpf", active: false, detail: "not integrated" }
 }
 
-// Runs on a pool worker: opens the perf session on the held pid, publishes state, collects until stop,
-// reads the counters, closes. sig_fd is the signal forwarder's descriptor (bh_sys.SignalForwarder): it joins
-// the poll set, and a readable one forwards the signals sent to bloodhound to pid. Never fails: an open failure
-// comes back as ok = false (and still forwards signals until stop).
-pub fn gather(pid: i32, options: bh_perf.Options, state: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>, poll_ms: i32, sig_fd: i32) -> Gathered needs { bh_sys.Sys } {
+// Runs on a pool worker: opens the perf session on the held pid, publishes state, collects into the capture
+// until stop, and decodes the spool on a second worker as it is written. Closes the sessions. sig_fd is the
+// signal forwarder's descriptor (bh_sys.SignalForwarder): the collector polls it with the sessions, and a
+// readable one forwards the signals sent to bloodhound to pid. Never fails: an open failure comes back as
+// ok = false (and still forwards signals until stop).
+pub fn gather(pid: i32, options: bh_perf.Options, state: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>, poll_ms: i32, sig_fd: i32, move dir: str, counter_ms: u64) -> Gathered needs { bh_sys.Sys, std.sys.Fs, std.tasks.Tasks } {
     match try bh_perf.Session.open(pid, options) {
         .Ok(s) => {
             state.store(1u64, std.sync.Ordering.Release)
+            bh_capture.write_faults(dir.clone(), bh_perf.Session.fault_ids(s).view_of())
+            let flushed = std.sync.Atomic.new(0u64)
+            let finished = std.sync.Atomic.new(false)
             let sources = Vec.new_linear<bh_perf.Session>()
             sources.push_linear(move s)
-            collect_all(move sources, bh_model.Aggregates.new(), stop, poll_ms, sig_fd, pid)
+            let (done, rep) = scope {
+                let rt = fork { bh_capture.replay_live(dir.clone(), flushed, finished) }
+                let done = bh_capture.collect(move sources, bh_capture.Capture.new(dir.clone(), pid), stop, flushed, poll_ms, counter_ms, sig_fd, pid)
+                finished.store(true, std.sync.Ordering.Release)
+                let rep = std.tasks.Task.join_ok(move rt)
+                (done, rep)
+            }
+            let collectors = done.collectors
+            collectors.push(ebpf_seam())
+            Gathered {
+                ok: true, error: "", agg: rep.agg, counters: done.counters,
+                collectors, capture: done.cap,
+            }
         },
         .Err(e) => {
             state.store(2u64, std.sync.Ordering.Release)
@@ -48,13 +61,12 @@ pub fn gather(pid: i32, options: bh_perf.Options, state: std.sync.Atomic<u64>, s
                 idle = forward_wait(sig_fd, pid, poll_ms)
             }
             Gathered {
-                ok: false, error: "$e", agg: bh_model.Aggregates.new(), counters: Vec.new<bh_model.Counter>(),
-                collectors: [ebpf_seam()],
+                ok: false, error: "${e}", agg: bh_model.Aggregates.new(), counters: Vec.new<bh_model.Counter>(),
+                collectors: [ebpf_seam()], capture: bh_capture.Capture.new(move dir, pid),
             }
         },
     }
 }
-
 // Waits up to poll_ms for the signal forwarder's descriptor alone (no sessions), forwarding what arrived. Returns
 // false only if the poll itself failed, so the caller does not spin on a broken descriptor.
 priv fn forward_wait(sig_fd: i32, pid: i32, poll_ms: i32) -> bool needs { bh_sys.Sys } {
@@ -67,54 +79,4 @@ priv fn forward_wait(sig_fd: i32, pid: i32, poll_ms: i32) -> bool needs { bh_sys
         let _ = bh_sys.forward_pending(sig_fd, pid)
     }
     true
-}
-
-// Polls the fds of every session and the signal forwarder (one call), then drains each. The signal descriptor
-// is the last entry: when it is readable, the signals that arrived are forwarded to pid.
-priv fn poll_all(sessions: Vec<bh_perf.Session>, poll_ms: i32, sig_fd: i32, pid: i32) needs { bh_sys.Sys } {
-    let fds = std.bytes.Bytes.with_capacity(4u64 * POLL_FDS)
-    let n: u64 = 0u64
-    for s in sessions {
-        for fd in bh_perf.Session.fds(s) {
-            if n + 1u64 < POLL_FDS {
-                fds.push_u32_le(fd.to_u32())
-                n = n + 1u64
-            }
-        }
-    }
-    let sig_at = n
-    fds.push_u32_le(sig_fd.to_u32())
-    n = n + 1u64
-    let revents = std.bytes.Bytes.zeroed(2u64 * n)
-    let r = bh_sys.Sys.poll(fds.view_of(), poll_ms, mut revents.slice_mut(0u64, revents.len()))
-    if r > 0i64 && (revents.byte(2u64 * sig_at) & 1u8) != 0u8 {
-        let _ = bh_sys.forward_pending(sig_fd, pid)
-    }
-}
-
-// Drains every session into agg. Each drain copies whole records only; a short ring is read next time.
-priv fn drain_all(mut sessions: Vec<bh_perf.Session>, mut agg: bh_model.Aggregates) needs { bh_sys.Sys } {
-    for s in mut sessions {
-        let _ = bh_perf.Session.drain(mut s, mut agg)
-    }
-}
-
-// The loop: poll and drain until stop, then one final drain so nothing the target produced is lost. Then
-// the counters and collectors, and every session closed.
-priv fn collect_all(move sessions: Vec<bh_perf.Session>, move agg: bh_model.Aggregates, stop: std.sync.Atomic<bool>, poll_ms: i32, sig_fd: i32, pid: i32) -> Gathered needs { bh_sys.Sys } {
-    let a = agg
-    while !stop.load(std.sync.Ordering.Acquire) {
-        poll_all(sessions, poll_ms, sig_fd, pid)
-        drain_all(mut sessions, mut a)
-    }
-    drain_all(mut sessions, mut a)
-    let counters = Vec.new<bh_model.Counter>()
-    let collectors = Vec.new<bh_model.Collector>()
-    for s in sessions {
-        for c in move bh_perf.Session.read_counters(s) { counters.push(move c) }
-        for c in move bh_perf.Session.collectors(s) { collectors.push(move c) }
-    }
-    collectors.push(ebpf_seam())
-    Vec.drain_with(move sessions) { move x => bh_perf.Session.close(move x) }
-    Gathered { ok: true, error: "", agg: a, counters, collectors }
 }

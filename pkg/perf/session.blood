@@ -411,6 +411,34 @@ pub fn Session.drain(mut s: Session, mut agg: bh_model.Aggregates) -> DrainStats
     DrainStats { bytes, decode: s.state.stats, pending_offcpu: s.state.pend.len() }
 }
 
+// Drains every ring's whole records into `out` without decoding them. Each chunk is framed as a u32 ring
+// index, a u32 length and the record bytes. The capture spools `out` to disk and replay decodes it after the
+// run, in the same order, so the collector thread never parses a record.
+pub fn Session.take(mut s: Session, mut out: std.bytes.Bytes) -> u64 needs { bh_sys.Sys } {
+    let bytes: u64 = 0u64
+    let n = s.rings.len()
+    let i: u64 = 0u64
+    while i < n {
+        let base = s.rings[i].base
+        loop {
+            let got = bh_sys.Sys.perf_ring_drain(base, mut s.buf)
+            if got <= 0i64 { break }
+            let len = got.to_u64()
+            bytes = bytes + len
+            out.push_u32_le(i.to_u32())
+            out.push_u32_le(len.to_u32())
+            out.push_bytes(s.buf.view_range(0u64, len))
+        }
+        i = i + 1u64
+    }
+    bytes
+}
+
+// The fault event ids this session decodes as page faults (replay needs them to classify samples).
+pub fn Session.fault_ids(s: Session) -> Vec<u64> {
+    s.layout.fault_ids.clone()
+}
+
 // Counter values, scaled by enabled/running when the kernel multiplexed them. Unreadable counters are
 // left out (collectors() says why they were not opened).
 pub fn Session.read_counters(s: Session) -> Vec<bh_model.Counter> needs { bh_sys.Sys } {
