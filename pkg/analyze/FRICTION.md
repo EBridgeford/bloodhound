@@ -52,3 +52,10 @@ update, so the error is easy to miss in a short function. Found in summary.blood
 9. `for x in move xs` is needed to push a loop's items into an owned `Vec` from a read parameter (`set_share_verdict` and
    `function_verdicts`): `for f in move fns` with `let fns = fd.functions.clone()`. Iterating `fd.functions` directly and
    pushing `f` is refused with `convention_mismatch`.
+
+10. A view argument that a callee only reads is refused at the call site in two different ways, depending on the
+   call's shape (blood 0.0.23). `drop_warnings(b.metrics.view_of(), c.metrics.view_of())` was refused with
+   "takes argument 2 by `move`, but this argument is `view`; the callee keeps this argument", and with `move` or
+   `.clone()` on the second argument it was refused as "takes argument 2 by `view`". What compiled: the caller computes
+   one scalar per side (`max_drops(b.metrics.view_of())`, a single view argument) and passes the two f64s. Pushing a
+   borrowed `for w in <call>` item into a `Vec` needs `warnings.push(w.clone())`; `push(w)` is refused.
