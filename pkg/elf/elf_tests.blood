@@ -305,3 +305,79 @@ test "this test binary's own sections, symbols and address mapping" {
         assert e.offset_to_vaddr(off) == .Some(entry)
     }
 }
+
+// Every refusal name the reader can give, plus "ok": the sweep below accepts none other.
+priv fn known_outcome(k: str) -> bool {
+    k == "ok" || k == "NotElf" || k == "Unsupported" || k == "Truncated" || k == "Corrupt"
+        || k == "BadIndex" || k == "Decompress"
+}
+
+// Parses, and when that works also builds the function table, so corrupt symbol tables are walked too.
+priv fn walk(move bytes: Vec<u8>) -> str {
+    let r = try Elf.parse(move bytes)
+    match r {
+        .Err(e) => err_kind(e),
+        .Ok(e) => {
+            let s = try SymbolTable.functions(e)
+            match s {
+                .Ok(_) => "ok",
+                .Err(er) => err_kind(er),
+            }
+        }
+    }
+}
+
+test "every truncation and every byte overwrite of an image is a typed outcome, never a trap" {
+    let secs: Vec<TSec> = Vec.new()
+    secs.push(sec(".text", 1u32, 6u64, 0u32, 0u32, 0u64, Vec.filled(32u64, 0u8)))
+    let strs = std.bytes.Bytes.new()
+    strs.push_byte(0u8)
+    let n_f = add_str(mut strs, "f")
+    let syms = std.bytes.Bytes.new()
+    put_sym(mut syms, 0u64, 0u8, 0u8, 0u16, 0u64, 0u64)
+    put_sym(mut syms, n_f, STT_FUNC, STB_GLOBAL, 1u16, 4096u64, 16u64)
+    secs.push(sec(".symtab", 2u32, 0u64, 3u32, 1u32, 24u64, syms.into_vec()))
+    secs.push(sec(".strtab", 3u32, 0u64, 0u32, 0u32, 0u64, strs.into_vec()))
+    let base = image(2u16, 62u16, secs)
+    let n = base.len()
+    for k in 0u64..n {
+        assert known_outcome(walk(base.slice(0u64, k)))
+    }
+    let vals: Vec<u8> = Vec.new()
+    vals.push(0u8)
+    vals.push(1u8)
+    vals.push(127u8)
+    vals.push(255u8)
+    for p in 0u64..n {
+        for v in 0u64..4u64 {
+            let img = base.clone()
+            img[p] = vals[v]
+            assert known_outcome(walk(move img))
+        }
+    }
+}
+
+test "a .shstrtab name with no NUL is Corrupt (binfmt's section_name would accept it)" {
+    let secs: Vec<TSec> = Vec.new()
+    secs.push(sec(".note", 1u32, 2u64, 0u32, 0u32, 0u64, std.bytes.Bytes.zeroed(8u64).into_vec()))
+    let img = image(2u16, 62u16, secs)
+    let last = img.len() - 64u64
+    let off = std.bytes.load_u64_le(img.view_of(), last + 24u64)
+    let size = std.bytes.load_u64_le(img.view_of(), last + 32u64)
+    let stomped = img.clone()
+    stomped[off + size - 1u64] = 88u8
+    assert parse_err(move stomped) == "Corrupt"
+}
+
+test "binfmt.section_name accepts the unterminated name that read_sections refuses" {
+    let secs: Vec<TSec> = Vec.new()
+    secs.push(sec(".note", 1u32, 2u64, 0u32, 0u32, 0u64, std.bytes.Bytes.zeroed(8u64).into_vec()))
+    let img = image(2u16, 62u16, secs)
+    let last = img.len() - 64u64
+    let off = std.bytes.load_u64_le(img.view_of(), last + 24u64)
+    let size = std.bytes.load_u64_le(img.view_of(), last + 32u64)
+    let stomped = img.clone()
+    stomped[off + size - 1u64] = 88u8
+    let .Some(file) = binfmt.parse_elf64(stomped.view_of()) else { assert false; return }
+    assert binfmt.section_name(stomped.view_of(), file, 2u64) == .Some(".shstrtabX")
+}
