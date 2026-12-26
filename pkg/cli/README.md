@@ -137,3 +137,11 @@ samples, comparability, function shares).
 - The summary is about 11 KB on a typical run; the 4.5 KB target needs the analysis rewrite (findings and the hot
   rows moved behind drill-down).
 - `bh_analyze` still builds the legacy `bh_model.Report` for the summary; the in-memory aggregates are the source.
+
+## seal
+
+`bloodhound seal CAPTURE [--out DIR] [--label NAME]` (seal.blood): re-seals a capture kept with `run --keep-raw` into
+DIR/<run_id>/ (DIR defaults to runs/), prints its summary, and returns 0; a refusal is named on stderr, exit 1. The
+shared tail of `run` is `write_run` (seal.blood): the report from the run facts, the aggregates and the symbolization,
+then summary.json, metrics.json and findings.json. `run` and `seal` both end there, so a re-seal rebuilds the run's
+summary. `build_report` and the run's facts are gone from run.blood; observe writes capture/run.json and calls write_run.

@@ -152,37 +152,6 @@ pub fn absolute(p: str) -> str needs { std.sys.Env } {
     if cwd.is_empty() { p.clone() } else { "${cwd}/${p}" }
 }
 
-// Everything the target did, as the report. bh_analyze.derive fills the derived parts afterwards.
-priv fn build_report(move label: str, move id: str, move argv: Vec<str>, move exe: str, wall_ns: u64, ce: bh_sys.ChildExit, hz: u64, move kernel: str, move g: Gathered, move sym: bh_symbolize.Symbolized) -> bh_model.Report needs { std.sys.Env } {
-    let cwd: str = std.sys.Env.var("PWD") ?? ""
-    let syscalls = syscall_rows(g.agg)
-    let probes = probe_rows(g.probes.clone())
-    let threads = thread_rows(g.agg)
-    let lost = g.agg.lost
-    let empty_stacks = g.agg.empty_stacks
-    bh_model.Report {
-        run: bh_model.RunInfo {
-            schema: bh_model.REPORT_SCHEMA, id, label, argv, cwd, exe, wall_ns,
-            exit_code: ce.exit_code, signalled: ce.signalled, sample_hz: hz,
-            collectors: g.collectors, bloodhound_version: VERSION, kernel,
-        },
-        usage: bh_model.Usage {
-            user_ns: ce.utime_ns, sys_ns: ce.stime_ns, maxrss_kb: ce.maxrss_kb, minflt: ce.minflt, majflt: ce.majflt,
-            nvcsw: ce.nvcsw, nivcsw: ce.nivcsw, blockio: ce.blockio,
-        },
-        counters: g.counters,
-        syscalls,
-        threads,
-        mappings: sym.mappings,
-        frames: sym.frames,
-        stacks: sym.stacks,
-        samples: sym.samples,
-        probes,
-        lost,
-        empty_stacks,
-    }
-}
-
 // The metrics.json beside a baseline summary.json ("{}" when it is missing or the path is not a summary).
 priv fn baseline_metrics(path: str) -> str needs { std.sys.Fs } {
     if !path.ends_with("summary.json") { return "{}" }
@@ -347,36 +316,35 @@ pub fn observe(a: RunArgs) -> Observed needs { bh_sys.Sys, bh_bpf.Libc, std.task
     let kernel = kernel_release()
     let t_sym0 = bh_sys.mono_ns()
     let sym = bh_symbolize.symbolize_warm(g.agg, move warmed)
-    // Seal: the tables and manifest into the run directory (replay and symbolize are done).
+    // Seal: the tables and manifest into the run directory (replay and symbolize are done). The meta is the run's
+    // comparability block; the capture also keeps the run's facts (run.json) so `bloodhound seal` can rebuild the run.
     let meta = run_meta(a.clone(), exe.clone(), g.ok, g.bpf.active, g.collectors.clone())
     let sealed = bh_capture.seal(g.capture, rd.clone(), g.agg, sym, phases, g.bpf, g.unwind, meta)
     if !sealed.ok { note(a.quiet, "sealing ${rd}: ${sealed.failed} table(s) failed") }
+    let cwd = std.sys.Env.var("PWD") ?? ""
+    let facts = bh_capture.RunFacts {
+        run_id: id.clone(), label: label.clone(), argv: a.cmd.clone(), cwd: cwd, exe: exe.clone(), hz: a.hz,
+        wall_ns: wall_ns, exit_code: ce.exit_code, signalled: ce.signalled,
+        usage: bh_model.Usage { user_ns: ce.utime_ns, sys_ns: ce.stime_ns, maxrss_kb: ce.maxrss_kb, minflt: ce.minflt, majflt: ce.majflt, nvcsw: ce.nvcsw, nivcsw: ce.nivcsw, blockio: ce.blockio },
+        kernel: kernel.clone(), counters: g.counters, collectors: g.collectors, meta: meta,
+    }
+    let _ = bh_capture.write_facts(capdir.clone(), facts)
     // The raw logs are only needed to seal: remove them once the run is sealed, unless --keep-raw.
-    if sealed.ok && !a.keep_raw { let _ = bh_capture.remove_raw(g.capture) }
+    if sealed.ok && !a.keep_raw { let _ = bh_capture.remove_raw(g.capture, g.bpf.files) }
     let t_sym1 = bh_sys.mono_ns()
-    let report = build_report(move label, id.clone(), a.cmd.clone(), exe, wall_ns, ce, a.hz, move kernel, move g, move sym)
-    bh_analyze.derive(mut report)
-    let baseline = load_baseline(a)
-    let summary = bh_analyze.summarize(report, rd.clone(), baseline)
-    let text = bh_analyze.Summary.encode(summary.clone())
-    let metrics_text = bh_analyze.Summary.encode_metrics(summary.clone())
-    let findings_text = bh_analyze.Summary.encode_findings(summary.clone())
-    let t_an = bh_sys.mono_ns()
-    let status = status_of(ce.exit_code)
-    let side = "${rd}/summary.json"
-    if !write_text(side.clone(), text.clone()) {
-        note(a.quiet, "cannot write ${side}")
+    let files = write_run(rd.clone(), facts, g.agg, sym, probe_rows(g.probes.clone()), load_baseline(a.clone()))
+    if !files.ok {
+        note(a.quiet, "cannot write ${rd}/summary.json")
         return Observed { status: 70u8, dir: "", id: "" }
     }
-    if !write_text("${rd}/metrics.json", metrics_text.clone()) { note(a.quiet, "cannot write ${rd}/metrics.json") }
-    if !write_text("${rd}/findings.json", findings_text.clone()) { note(a.quiet, "cannot write ${rd}/findings.json") }
     // runs/last names the newest run, for `last` in the query commands.
     let _ = write_text("${a.out}/last", id.clone())
-    if !a.quiet { emit(text) }
+    if !a.quiet { emit(files.text.clone()) }
     note(a.quiet, "wrote ${rd}")
+    let t_an = bh_sys.mono_ns()
     if (std.sys.Env.var("BLOODHOUND_TIMING") ?? "").len() > 0u64 {
         let ms = 1000000u64
         std.sys.Stdio.eprintln("bloodhound: timing setup ${(t_rel - t_start) / 1000u64} us, target ${(t_exit - t_rel) / ms} ms, collector tail ${(t_wait_done - t_exit) / 1000u64} us, symbolize ${(t_sym1 - t_sym0) / ms} ms, analyze ${(t_an - t_sym1) / 1000u64} us")
     }
-    Observed { status: status, dir: rd.clone(), id: id.clone() }
+    Observed { status: status_of(ce.exit_code), dir: rd.clone(), id: id.clone() }
 }
