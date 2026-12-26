@@ -192,13 +192,20 @@ ok "missing program: exit 127"
 # catches real regressions: fail above 5 %, re-measuring once before failing. The number is always printed;
 # driving it down is tracked by the dogfood passes, not by this gate.
 overhead_once() {
-    scripts/overhead-bench -n 7 --under out/bin/bh-quiet -- out/fixtures/rfx hot > "$T/overhead.json"
+    # A failed run under bloodhound must fail the gate, not hide behind stale numbers.
+    if ! scripts/overhead-bench -n 7 --under out/bin/bh-quiet -- out/fixtures/rfx hot > "$T/overhead.json" 2> "$T/overhead.err"; then
+        cat "$T/overhead.err" >&2
+        echo "FAILED"
+        return 0
+    fi
     jq -r '.overhead_pct' "$T/overhead.json"
 }
 pct=$(overhead_once)
+[ "$pct" = FAILED ] && fail "a run under bloodhound exited non-zero during the overhead bench (stderr above)"
 echo "cli: overhead of observation (rfx hot, median of 7): $pct %"
 if ! awk -v p="$pct" 'BEGIN { exit !(p < 5) }'; then
     pct=$(overhead_once)
+    [ "$pct" = FAILED ] && fail "a run under bloodhound exited non-zero during the overhead bench (stderr above)"
     echo "cli: overhead re-measured: $pct %"
     awk -v p="$pct" 'BEGIN { exit !(p < 5) }' || fail "overhead $pct % is not under 5 % (twice)"
 fi

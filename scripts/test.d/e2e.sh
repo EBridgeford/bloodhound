@@ -15,7 +15,7 @@ if [[ -e "$WARN" ]]; then
     exit 1
 fi
 mkdir -p "$E/host"
-blood build bloodhound.main --release -o out/bloodhound
+blood build bloodhound.main --release -o out/bin/bloodhound-e2e
 scripts/build-fixtures > "$E/fixtures.log" 2>&1 || { cat "$E/fixtures.log"; exit 1; }
 if [[ ! -x out/fixtures/rfx-nofp ]]; then
     # The same rfx crate without frame pointers (the CFI proof needs one), in its own target directory.
@@ -31,14 +31,14 @@ if [[ "$(id -u)" -eq 0 ]]; then
     echo "e2e: host check skipped (running as root; the VM checks cover the privileged path)"
 else
     rc=0
-    out/bloodhound run --db "$E/host/noop.db" --json "$E/host/noop.json" --quiet -- out/fixtures/rfx noop > /dev/null || rc=$?
+    out/bin/bloodhound-e2e run --db "$E/host/noop.db" --json "$E/host/noop.json" --quiet -- out/fixtures/rfx noop > /dev/null || rc=$?
     if [[ $rc -eq 0 ]] && jq -e '.run.inactive[] | select(.name == "ebpf") | .reason | test("EPERM")' "$E/host/noop.json" > /dev/null \
         && jq -e '.run.collectors | index("perf.on_cpu")' "$E/host/noop.json" > /dev/null; then
         ok "host: perf tier ran, ebpf inactive with EPERM, the command ran (exit 0)"
     else
         bad "host: unprivileged run (exit $rc): $(jq -c '.run.inactive' "$E/host/noop.json" 2>/dev/null)"
     fi
-    out/bloodhound doctor > "$E/host/doctor.json" || true
+    out/bin/bloodhound-e2e doctor > "$E/host/doctor.json" || true
 fi
 
 if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
