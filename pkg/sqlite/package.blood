@@ -1,0 +1,6 @@
+Package {
+    name: "bh_sqlite"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: [.Process, .Fs]
+}

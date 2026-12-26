@@ -1,0 +1,11 @@
+Package {
+    name: "bh_store_tool"
+    version: "0.1.0"
+    caps: [.Fs, .Env, .Stdio]
+    test_caps: [.Fs]
+    deps: [
+        Dep { name: "bh_sqlite", source: .Path { path: "../sqlite" }, caps: [.Fs] }
+        Dep { name: "bh_model", source: .Path { path: "../model" } }
+        Dep { name: "bh_store", source: .Path { path: "../store" }, caps: [.Fs] }
+    ]
+}

@@ -1,0 +1,59 @@
+namespace bh_store
+
+// bloodhound's DB schema: the `meta` schema key, the tables and the views agents query. Table columns
+// are the field names of bh_model's types (see store.blood). Identifiers are bracket-quoted in CREATE
+// TABLE, so `end` and any other keyword works. docs/schema.md documents every table and view.
+
+pub const DB_SCHEMA: str = "bloodhound.db.v1"
+
+// Table positions in table_defs(); ids are handed out in this order.
+pub const T_RUN: u64 = 0u64
+pub const T_COLLECTORS: u64 = 1u64
+pub const T_USAGE: u64 = 2u64
+pub const T_COUNTERS: u64 = 3u64
+pub const T_SYSCALLS: u64 = 4u64
+pub const T_SYSCALL_HIST: u64 = 5u64
+pub const T_THREADS: u64 = 6u64
+pub const T_MAPPINGS: u64 = 7u64
+pub const T_FRAMES: u64 = 8u64
+pub const T_STACK_FRAMES: u64 = 9u64
+pub const T_SAMPLES: u64 = 10u64
+pub const T_FUNCTIONS: u64 = 11u64
+pub const T_PROBES: u64 = 12u64
+pub const T_METRICS: u64 = 13u64
+pub const T_FINDINGS: u64 = 14u64
+pub const T_META: u64 = 15u64
+
+// (table, columns as "name TYPE") for every table, in T_* order.
+pub fn table_defs() -> Vec<(str, Vec<str>)> {
+    [
+        ("run", ["schema TEXT", "id TEXT", "label TEXT", "argv TEXT", "cwd TEXT", "exe TEXT", "wall_ns INTEGER", "exit_code INTEGER", "signalled INTEGER", "sample_hz INTEGER", "bloodhound_version TEXT", "kernel TEXT", "lost INTEGER", "empty_stacks INTEGER"]),
+        ("collectors", ["name TEXT", "active INTEGER", "detail TEXT"]),
+        ("usage", ["user_ns INTEGER", "sys_ns INTEGER", "maxrss_kb INTEGER", "minflt INTEGER", "majflt INTEGER", "nvcsw INTEGER", "nivcsw INTEGER", "blockio INTEGER"]),
+        ("counters", ["name TEXT", "value INTEGER", "enabled_ns INTEGER", "running_ns INTEGER"]),
+        ("syscalls", ["nr INTEGER", "name TEXT", "calls INTEGER", "errors INTEGER", "total_ns INTEGER", "max_ns INTEGER", "min_ns INTEGER", "bytes INTEGER"]),
+        ("syscall_hist", ["nr INTEGER", "bucket INTEGER", "lo_ns INTEGER", "hi_ns INTEGER", "count INTEGER"]),
+        ("threads", ["pid INTEGER", "tid INTEGER", "comm TEXT", "samples INTEGER", "on_cpu_ns INTEGER", "off_cpu_ns INTEGER", "switches INTEGER", "preempted INTEGER"]),
+        ("mappings", ["pid INTEGER", "start INTEGER", "end INTEGER", "pgoff INTEGER", "path TEXT"]),
+        ("frames", ["id INTEGER", "addr INTEGER", "module TEXT", "offset INTEGER", "function TEXT", "symbol TEXT", "file TEXT", "line INTEGER", "lang TEXT", "inline_depth INTEGER"]),
+        ("stack_frames", ["stack INTEGER", "depth INTEGER", "frame INTEGER"]),
+        ("samples", ["stack INTEGER", "kind TEXT", "count INTEGER", "weight INTEGER"]),
+        ("functions", ["function TEXT", "module TEXT", "file TEXT", "line INTEGER", "lang TEXT", "kind TEXT", "self_count INTEGER", "total_count INTEGER", "self_weight INTEGER", "total_weight INTEGER", "self_pct REAL", "total_pct REAL"]),
+        ("probes", ["function TEXT", "module TEXT", "calls INTEGER", "total_ns INTEGER", "max_ns INTEGER", "hist TEXT"]),
+        ("metrics", ["name TEXT", "value REAL", "unit TEXT", "better TEXT"]),
+        ("findings", ["code TEXT", "severity TEXT", "subject TEXT", "title TEXT", "detail TEXT", "metric TEXT", "value REAL", "threshold REAL"]),
+        ("meta", ["key TEXT", "value TEXT"]),
+    ]
+}
+
+// (name, CREATE VIEW statement) for every view, in creation order.
+pub fn view_defs() -> Vec<(str, str)> {
+    [
+        ("hot_functions", "CREATE VIEW hot_functions AS SELECT function, module, file, line, CASE WHEN file = '' THEN '' ELSE file || ':' || line END AS location, lang, self_count, self_pct, total_count, total_pct FROM functions WHERE kind = 'on_cpu' ORDER BY self_pct DESC"),
+        ("top_syscalls", "CREATE VIEW top_syscalls AS SELECT nr, name, calls, errors, total_ns, max_ns, min_ns, CASE WHEN calls > 0 THEN total_ns / calls ELSE 0 END AS avg_ns, bytes, CASE WHEN calls > 0 THEN bytes / calls ELSE 0 END AS avg_bytes, RANK() OVER (ORDER BY calls DESC) AS calls_rank, RANK() OVER (ORDER BY total_ns DESC) AS time_rank FROM syscalls ORDER BY calls DESC"),
+        ("folded_stacks", "CREATE VIEW folded_stacks AS SELECT s.kind AS kind, s.stack AS stack, (SELECT group_concat(COALESCE(NULLIF(f.function, ''), NULLIF(f.symbol, ''), printf('0x%x', f.addr)), ';' ORDER BY sf.depth DESC) FROM stack_frames AS sf JOIN frames AS f ON f.id = sf.frame WHERE sf.stack = s.stack) AS folded, s.count AS count, s.weight AS weight FROM samples AS s"),
+        ("off_cpu_functions", "CREATE VIEW off_cpu_functions AS SELECT function, module, file, line, self_count, self_weight, total_count, total_weight, self_pct, total_pct FROM functions WHERE kind = 'off_cpu' ORDER BY self_weight DESC"),
+        ("thread_summary", "CREATE VIEW thread_summary AS SELECT pid, tid, comm, samples, on_cpu_ns, off_cpu_ns, switches, preempted, CASE WHEN (SELECT wall_ns FROM run) > 0 THEN 100.0 * on_cpu_ns / (SELECT wall_ns FROM run) ELSE 0.0 END AS on_cpu_pct FROM threads ORDER BY on_cpu_ns DESC"),
+        ("findings_by_severity", "CREATE VIEW findings_by_severity AS SELECT CASE severity WHEN 'high' THEN 0 WHEN 'medium' THEN 1 WHEN 'low' THEN 2 ELSE 3 END AS rank, severity, code, subject, title, metric, value, threshold, detail FROM findings ORDER BY rank, code, subject"),
+    ]
+}
