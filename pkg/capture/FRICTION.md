@@ -25,3 +25,17 @@ Blood 0.0.23, `arrow` 0.1.0 (f3fc22cb0bea), `sketch` 0.1.0 (not used yet).
    the Dep entry and in their own caps ceiling.
 9. **Partial moves out of a struct in a `fork` body.** Fine as long as the moved field is not used later; the
    run path passes `g.capture` by read borrow to seal instead.
+
+## ebpf-run (Blood 0.0.23)
+
+1. **`Map.get` and `Vec.pop` fail with `std.NotFound`, while `Map.remove` returns an `Option`.** The same
+   miss is a `Result` in one place and an `Option` in the other, so `match` on `get` needs `match try` and on
+   `remove` a plain `match`. Repro: `let v = m.get(k)` in a function without `fails` is refused with
+   `unhandled_failure`; `let v = m.remove(k)` is accepted. The working pattern for taking a value out of a map without
+   copying it is `let u = m.remove(k) ?? Unwinder.new(...)` and `m.insert(k, u)` after the use.
+2. **A call on a read parameter that the callee keeps is refused (`convention_mismatch`).** `for s in xs` over a
+   `Vec` hands out views, so `out.push(s)` fails. Repro: `fn f(xs: Vec<T>) { let out = Vec.new<T>(); for x in xs { out.push(x) } }`.
+   The fix is `for x in move xs` (or `move` on the parameter). `for x in move call()` needs an owned value.
+3. **Interpolation cannot contain escaped quotes.** `"${pj}${v.join(\", \")}"` is a syntax error; build the inner text
+   in a `let` and interpolate the name.
+

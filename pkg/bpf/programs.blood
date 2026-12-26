@@ -525,14 +525,18 @@ pub fn uprobe_entry_prog(f: Fds) -> Vec<u8> fails { BpfError } {
     finish(a)?
 }
 
-// uretprobe: the duration since entry, added to the probe's row (the cookie is the probe's index).
-pub fn uprobe_ret_prog(f: Fds) -> Vec<u8> fails { BpfError } {
+// uretprobe: the duration since entry, added to the probe's row (the cookie is the probe's index). With events, one
+// span per call too: nr = NR_LIMIT + the probe's index (a syscall number is below NR_LIMIT), ret 0, no stack.
+pub fn uprobe_ret_prog(f: Fds, events: bool) -> Vec<u8> fails { BpfError } {
     let a = bh_bpfasm.Asm.new()
     let s_key = a.slot(8u64)
     let s_dur = a.slot(8u64)
     let s_k4 = a.slot(8u64)
+    let s_start = a.slot(8u64)
+    let s_k0 = a.slot(8u64)
     let done = a.label()
     let nomax = a.label()
+    let dropped = a.label()
 
     a.mov64_reg(bh_bpfasm.r7(), bh_bpfasm.r1())
     pid_tgid_into(mut a, bh_bpfasm.r9())
@@ -542,6 +546,7 @@ pub fn uprobe_ret_prog(f: Fds) -> Vec<u8> fails { BpfError } {
     a.lookup_or_jump(f.uentry, s_key, done)
     a.mov64_reg(bh_bpfasm.r8(), bh_bpfasm.r0())
     a.ldx(.DW, bh_bpfasm.r9(), bh_bpfasm.r8(), 0i64)
+    a.stx(.DW, bh_bpfasm.r10(), s_start, bh_bpfasm.r9())
     a.delete(f.uentry, s_key)
     a.call_helper("ktime_get_ns")
     a.sub64_reg(bh_bpfasm.r0(), bh_bpfasm.r9())
@@ -565,6 +570,46 @@ pub fn uprobe_ret_prog(f: Fds) -> Vec<u8> fails { BpfError } {
     a.bind(nomax)
     a.ldx(.DW, bh_bpfasm.r2(), bh_bpfasm.r10(), s_dur)
     hist_add(mut a, bh_bpfasm.r6(), bh_bpfasm.r2(), bh_bpfasm.r3(), bh_bpfasm.r4(), 24i64)
+
+    if events {
+        a.ld_map_fd(bh_bpfasm.r1(), f.events)
+        a.mov64_imm(bh_bpfasm.r2(), SPAN_BYTES.to_i64())
+        a.mov64_imm(bh_bpfasm.r3(), 0i64)
+        a.call_helper("ringbuf_reserve")
+        a.jmp_imm(.Jeq, bh_bpfasm.r0(), 0i64, dropped)
+        a.mov64_reg(bh_bpfasm.r6(), bh_bpfasm.r0())
+        a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_key)
+        a.stx(.W, bh_bpfasm.r6(), 0i64, bh_bpfasm.r1())
+        pid_tgid_into(mut a, bh_bpfasm.r9())
+        a.rsh64_imm(bh_bpfasm.r9(), 32i64)
+        a.stx(.W, bh_bpfasm.r6(), 4i64, bh_bpfasm.r9())
+        a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_k4)
+        a.add64_imm(bh_bpfasm.r1(), NR_LIMIT)
+        a.stx(.W, bh_bpfasm.r6(), 8i64, bh_bpfasm.r1())
+        a.call_helper("get_smp_processor_id")
+        a.stx(.W, bh_bpfasm.r6(), 12i64, bh_bpfasm.r0())
+        a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_start)
+        a.stx(.DW, bh_bpfasm.r6(), 16i64, bh_bpfasm.r1())
+        a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_dur)
+        a.stx(.DW, bh_bpfasm.r6(), 24i64, bh_bpfasm.r1())
+        a.st_imm(.DW, bh_bpfasm.r6(), 32i64, 0i64)
+        a.st_imm(.DW, bh_bpfasm.r6(), 40i64, 0i64)
+        a.st_imm(.DW, bh_bpfasm.r6(), 48i64, 0i64)
+        a.st_imm(.DW, bh_bpfasm.r6(), 56i64, 0i64)
+        a.st_imm(.DW, bh_bpfasm.r6(), 64i64, 0i64)
+        a.st_imm(.DW, bh_bpfasm.r6(), 72i64, -1i64)
+        a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r6())
+        a.mov64_imm(bh_bpfasm.r2(), 1i64)
+        a.call_helper("ringbuf_submit")
+        a.ja(done)
+        a.bind(dropped)
+        a.st_imm(.DW, bh_bpfasm.r10(), s_k0, DROP_KEY_NONE)
+        a.lookup(f.drops, s_k0)
+        a.jmp_imm(.Jeq, bh_bpfasm.r0(), 0i64, done)
+        a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r0(), 0i64)
+        a.add64_imm(bh_bpfasm.r1(), 1i64)
+        a.stx(.DW, bh_bpfasm.r0(), 0i64, bh_bpfasm.r1())
+    }
 
     a.bind(done)
     a.mov64_imm(bh_bpfasm.r0(), 0i64)

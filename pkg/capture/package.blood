@@ -7,6 +7,9 @@ Package {
     deps: [
         Dep { name: "bh_sys", source: .Path { path: "../sys" }, allow_ffi: true }
         Dep { name: "bh_model", source: .Path { path: "../model" } }
+        Dep { name: "bh_bpf", source: .Path { path: "../bpf" }, allow_ffi: true, caps: [.Fs] }
+        Dep { name: "bh_elf", source: .Path { path: "../elf" }, caps: [.Fs] }
+        Dep { name: "bh_unwind", source: .Path { path: "../unwind" } }
         Dep { name: "bh_perf", source: .Path { path: "../perf" }, caps: [.Scheduler, .Stdio, .Env] }
         Dep { name: "bh_symbolize", source: .Path { path: "../symbolize" }, caps: [.Fs] }
         Dep { name: "arrow", source: .Blood }

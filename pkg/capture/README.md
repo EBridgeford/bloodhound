@@ -31,3 +31,17 @@ The capture and seal side of a run (docs/design.md "Physical layout"). Two phase
 - Replay is single-threaded: decoding one run's spool keeps pace with the collector at 999 Hz for the fixtures; it
   is not measured on a 16-CPU host under `threads 8` yet beyond the lost count (0 on rfx threads 8 20000).
 - Spans are phases and thread lifetimes only; events (context switches) are not tabled yet.
+
+## eBPF and CFI (ebpf-run)
+
+- **eBPF spool** (`bpf_spool.blood`): `collect` also drains each BpfSession's ringbuf during the run, raw
+  (`BpfSession.drain_raw`), into `bpf-<n>.bin` at 256 KiB. Nothing is decoded during the run. The session's drops,
+  the bpf stack id to aggregate stack map (`BpfCapture.stacks`) and the off-CPU source are read after the target exits,
+  before the session closes (`finish_ebpf` in pkg/cli/collect.blood). `supersede_offcpu` removes the perf tier's
+  off-CPU records before the eBPF ones are added.
+- **Seal** decodes the spool into the `spans` table (kind `syscall`, nested per thread: `parent_span_id`, `depth`),
+  writes `syscall_totals` (the in-kernel counters), labels eBPF off-CPU rows `off_cpu_bpf` and writes the manifest's
+  `bpf` and `probes` blocks.
+- **CFI** (`cfi.blood`): with `--unwind cfi` the replay thread handles the on-CPU samples itself: each one's registers
+  and stack snapshot go to bh_unwind, with the module tables from MMAP2 (one unwinder per pid). The manifest's `unwind`
+  block tallies the frames by how they were found. Samples without registers keep their callchain.
