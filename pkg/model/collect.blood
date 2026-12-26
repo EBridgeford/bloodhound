@@ -104,9 +104,21 @@ pub struct SampleRec {
     weight: u64
 }
 
+// One discrete event for the events table (docs/tables.md "events"): a switch-out, a fork or exit of a thread, or an
+// exec. kind is the event's name; a0 is kind-specific: the preempt flag for switch_out (1 when the thread was still
+// runnable), the pid for fork and exit, 0 for exec. Page faults are not kept here: they are PageFault samples in recs.
+pub struct EventRec {
+    ts: u64
+    tid: u32
+    kind: str
+    a0: u64
+}
+
 pub struct Aggregates {
     // Every sample, in arrival order (per-sample facts; sorted by (tid, ts) at seal).
     recs: Vec<SampleRec> = []
+    // Switch-outs, forks, exits and execs, in arrival order (the events table, sorted at seal).
+    events: Vec<EventRec> = []
     // Interned user stacks: runtime instruction addresses, leaf first.
     priv stack_ids: Map<Vec<u64>, u64>
     stacks: Vec<Vec<u64>>
@@ -130,6 +142,7 @@ pub fn Aggregates.new() -> Aggregates {
         cells: Map.new<u64, StackCell>(),
         threads: Map.new<u32, ThreadAgg>(),
         recs: [],
+        events: [],
         mappings: [],
         syscalls: Map.new<u64, SyscallAgg>(),
     }
@@ -197,6 +210,7 @@ pub fn Aggregates.add_switch_out(mut a: Aggregates, pid: u32, tid: u32, time_ns:
     let t = a.threads.get(tid) ?? ThreadAgg { pid, tid }
     let p: u64 = if preempted { 1u64 } else { 0u64 }
     a.threads.insert(tid, ThreadAgg { switches: t.switches + 1u64, preempted: t.preempted + p, ..t })
+    a.events.push(EventRec { ts: time_ns, tid, kind: "switch_out", a0: p })
 }
 
 // A thread started (fork/clone) or exited.
@@ -206,6 +220,15 @@ pub fn Aggregates.add_thread_span(mut a: Aggregates, pid: u32, tid: u32, time_ns
     let t = a.threads.get(tid) ?? ThreadAgg { pid, tid }
     let t2 = if exited { ThreadAgg { last_ns: time_ns, ..t } } else { ThreadAgg { first_ns: time_ns, ..t } }
     a.threads.insert(tid, t2)
+    let kind = if exited { "exit" } else { "fork" }
+    a.events.push(EventRec { ts: time_ns, tid, kind, a0: pid.to_u64() })
+}
+
+// An exec of a thread (its comm was replaced by a new program).
+pub fn Aggregates.add_exec(mut a: Aggregates, pid: u32, tid: u32, time_ns: u64) {
+    a.seen(time_ns)
+    a.thread(pid, tid)
+    a.events.push(EventRec { ts: time_ns, tid, kind: "exec", a0: 0u64 })
 }
 
 pub fn hist_bucket(d_ns: u64) -> u64 {

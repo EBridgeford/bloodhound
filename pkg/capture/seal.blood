@@ -4,8 +4,8 @@ namespace bh_capture
 // exits, on the decoded aggregates and their symbolization: sorts the facts by (tid, ts), interns the
 // dimensions, builds the stack prefix trie, and writes tables/*.arrow and manifest.json into the run directory.
 //
-// Tables written here: samples, counters, spans, threads, frames, functions, stacks. Sketches and the events
-// table wait for the next piece (eBPF spans, syscall latencies).
+// Tables written here: samples, events, counters, spans, syscall_totals, threads, functions, frames, stacks, and the
+// sketches/ KLL files (sketches.blood, events.blood).
 
 pub const TABLES_SCHEMA: str = "bloodhound.tables.v1"
 
@@ -27,11 +27,11 @@ priv fn min_u64(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
 priv fn max_u64(a: u64, b: u64) -> u64 { if a > b { a } else { b } }
 
 // The bounds of batch b of n rows.
-priv fn batch_from(b: u64) -> u64 { b * ROWS_PER_BATCH }
-priv fn batch_to(b: u64, n: u64) -> u64 { min_u64(n, (b + 1u64) * ROWS_PER_BATCH) }
+pub fn batch_from(b: u64) -> u64 { b * ROWS_PER_BATCH }
+pub fn batch_to(b: u64, n: u64) -> u64 { min_u64(n, (b + 1u64) * ROWS_PER_BATCH) }
 
 // The min and max of ts over rows [from, to).
-priv fn ts_range(ts: [u64], from: u64, to: u64) -> BatchStat {
+pub fn ts_range(ts: [u64], from: u64, to: u64) -> BatchStat {
     let lo = std.u64.MAX
     let hi: u64 = 0u64
     for i in from..to {
@@ -55,7 +55,7 @@ priv fn table_json(t: TableStat) -> str {
 
 // Writes the batches of one table and returns its manifest entry. A write failure is reported in the entry's
 // name-less rows = 0 with batches empty (the caller counts it).
-priv fn finish_table(run_dir: str, name: str, schema: arrow.Schema, batches: Vec<arrow.RecordBatch>, move stats: Vec<BatchStat>, rows: u64) -> TableStat needs { std.sys.Fs } {
+pub fn finish_table(run_dir: str, name: str, schema: arrow.Schema, batches: Vec<arrow.RecordBatch>, move stats: Vec<BatchStat>, rows: u64) -> TableStat needs { std.sys.Fs } {
     let ok = write_table("${run_dir}/tables/${name}.arrow", schema, batches.view_of())
     if ok { TableStat { name: name.clone(), rows, batches: stats } } else { TableStat { name: name.clone(), rows: 0u64, batches: Vec.new<BatchStat>() } }
 }
@@ -398,7 +398,7 @@ priv fn write_syscall_totals(run_dir: str, agg: bh_model.Aggregates) -> TableSta
 }
 
 // Dimension tables have no time column: their one batch is listed with its row count and zero bounds.
-priv fn no_ts_batches(n: u64) -> Vec<BatchStat> {
+pub fn no_ts_batches(n: u64) -> Vec<BatchStat> {
     let v = Vec.new<BatchStat>()
     if n > 0u64 { v.push(BatchStat { rows: n, min_ts: 0u64, max_ts: 0u64 }) }
     v
@@ -572,6 +572,42 @@ priv fn function_stats(nf: u64, frame_fn: Map<u64, u64>, trie: bh_model.StackTri
     FnStats { self_on, total_on, self_off_ns: self_off, total_off_ns: total_off }
 }
 
+// The run's time origin (manifest origin_ns): the start of the target phase, else the first phase, else 0. The
+// --from-ms and --to-ms window of the query commands counts from here.
+pub fn phase_origin(phases: [Phase]) -> u64 {
+    for p in phases {
+        if p.name == "target" { return p.begin_ns }
+    }
+    if phases.len() > 0u64 { phases[0u64].begin_ns } else { 0u64 }
+}
+
+// The sketch inputs: the run's phases and its syscall and function spans (thread spans have no sketch), as parallel
+// columns of kind, name and duration in ns.
+pub struct SketchInputs {
+    kinds: Vec<str>
+    names: Vec<str>
+    durs: Vec<u64>
+}
+
+pub fn sketch_inputs(phases: [Phase], calls: [SpanRow]) -> SketchInputs {
+    let kinds = Vec.new<str>()
+    let names = Vec.new<str>()
+    let durs = Vec.new<u64>()
+    for p in phases {
+        kinds.push("phase")
+        names.push(p.name.clone())
+        durs.push(if p.end_ns > p.begin_ns { p.end_ns - p.begin_ns } else { 0u64 })
+    }
+    for c in calls {
+        if c.kind == "syscall" || c.kind == "function" {
+            kinds.push(c.kind.clone())
+            names.push(c.name.clone())
+            durs.push(c.dur)
+        }
+    }
+    SketchInputs { kinds, names, durs }
+}
+
 // What seal wrote: whether every table and the manifest went out, and the table and row counts.
 pub struct Sealed {
     ok: bool
@@ -606,7 +642,14 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
     let rows: u64 = 0u64
     let calls = bpf_span_rows(bpf.clone(), trie_of.clone())
     let ncalls = calls.len()
+    let origin = phase_origin(phases)
+    let sk = sketch_inputs(phases, calls.view_of())
+    let sk_tally = write_sketches(run_dir.clone(), sk.kinds.view_of(), sk.names.view_of(), sk.durs.view_of())
     match try write_samples(run_dir.clone(), move recs, trie_of.clone(), bpf.offcpu) {
+        .Ok(t) => { rows = rows + t.rows; tables.push(t) },
+        .Err(_) => { failed = failed + 1u64 },
+    }
+    match try write_events(run_dir.clone(), agg.clone(), trie_of.clone()) {
         .Ok(t) => { rows = rows + t.rows; tables.push(t) },
         .Err(_) => { failed = failed + 1u64 },
     }
@@ -650,7 +693,7 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
         body = "${body}    ${table_json(t)}${if i + 1u64 < ntables { "," } else { "" }}\n"
         i = i + 1u64
     }
-    body = "${body}  },\n  \"lost\": ${agg.lost},\n  \"empty_stacks\": ${agg.empty_stacks},\n"
+    body = "${body}  },\n  \"lost\": ${agg.lost},\n  \"empty_stacks\": ${agg.empty_stacks},\n  \"origin_ns\": ${origin},\n"
     body = "${body}  \"spool\": {\"files\": ${capture.spool_files}, \"bytes\": ${capture.spool_bytes}, \"write_errors\": ${capture.write_errors}},\n"
     let on = if bpf.active { "true" } else { "false" }
     let src = if bpf.offcpu { "ebpf" } else { "perf" }
@@ -664,6 +707,7 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
         pj = "${pj}{\"function\": \"${p.function}\", \"module\": \"${p.module}\", \"calls\": ${p.calls}, \"total_ns\": ${p.total_ns}, \"max_ns\": ${p.max_ns}}"
         pn = pn + 1u64
     }
+    body = "${body}  \"sketches\": {\"files\": ${sk_tally.files}, \"failed\": ${sk_tally.failed}},\n"
     body = "${body}  \"probes\": [${pj}],\n"
     body = "${body}  \"failed_tables\": ${failed}\n}\n"
     let out = std.bytes.Bytes.new()

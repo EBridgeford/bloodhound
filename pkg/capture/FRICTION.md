@@ -39,3 +39,12 @@ Blood 0.0.23, `arrow` 0.1.0 (f3fc22cb0bea), `sketch` 0.1.0 (not used yet).
 3. **Interpolation cannot contain escaped quotes.** `"${pj}${v.join(\", \")}"` is a syntax error; build the inner text
    in a `let` and interpolate the name.
 
+
+## drill (Blood 0.0.23)
+
+- **The `sketch` package's `Kll` keeps no sum (inadequacy).** A latency sketch answers count, min, max and quantiles, not the
+  total. `Kll.*` in `blood map 'sketch.Kll.*' --sig` has no `sum`. Worked around: `sketches.blood` writes the exact total
+  in a 16-byte header before `Kll.to_bytes()`, documented in `docs/tables.md`. Repro: `blood map 'sketch.Kll.*' --sig`.
+- **`Kll.new`, `add`, `quantile` and `min`/`max` all fail `sketch.Error`.** They are wrapped in `match try` and
+  `try { ... } catch { _ => Option.None }`; a sketch with no samples is answered without a query (`Kll.is_empty`).
+- **`Kll.quantiles([0.5, ..])` takes an array literal of `f64`**, and `Kll.from_bytes` takes a `bytes[a..b]` slice; both work.
