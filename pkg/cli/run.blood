@@ -346,6 +346,7 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.T
     let summary = bh_analyze.summarize(report, rd.clone(), baseline)
     let text = bh_analyze.Summary.encode(summary.clone())
     let metrics_text = bh_analyze.Summary.encode_metrics(summary.clone())
+    let findings_text = bh_analyze.Summary.encode_findings(summary.clone())
     let t_an = bh_sys.mono_ns()
     let status = status_of(ce.exit_code)
     let side = "${rd}/summary.json"
@@ -354,6 +355,7 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.T
         return 70u8
     }
     if !write_text("${rd}/metrics.json", metrics_text.clone()) { note(a.quiet, "cannot write ${rd}/metrics.json") }
+    if !write_text("${rd}/findings.json", findings_text.clone()) { note(a.quiet, "cannot write ${rd}/findings.json") }
     // runs/last names the newest run, for `last` in the query commands.
     let _ = write_text("${a.out}/last", id.clone())
     if !a.quiet { emit(text) }

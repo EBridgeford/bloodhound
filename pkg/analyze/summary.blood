@@ -115,6 +115,8 @@ pub struct Summary {
     by_physical: Vec<PhysicalRow>
     off_cpu: Vec<OffRow>
     findings: Vec<FindingRow>
+    // Every finding, for findings.json (left out of summary.json: see Summary.encode_findings).
+    all_findings: Vec<FindingRow> = []
     // How many findings the run has in all (`findings` holds the first TOP_FINDINGS, most severe first).
     findings_total: u64
     diff: Option<Vec<MetricDelta>>
@@ -134,7 +136,8 @@ pub fn summarize(r: bh_model.Report, dir: str, baseline: Option<Summary>) -> Sum
         hot_functions: hot_rows(r.clone()),
         by_physical: physical_rows(r.clone()),
         off_cpu: off_rows(r.clone()),
-        findings: finding_rows(r.clone(), dir.clone()),
+        findings: finding_rows(r.clone(), dir.clone(), TOP_FINDINGS, false),
+        all_findings: finding_rows(r.clone(), dir.clone(), r.findings.len(), true),
         findings_total: r.findings.len(),
         diff: .None,
         dir: dir.clone(),
@@ -314,10 +317,13 @@ fn finding_next(code: str, subject: str, dir: str) -> str {
     "bloodhound top ${dir} --kind function --by self"
 }
 
-fn finding_rows(r: bh_model.Report, dir: str) -> Vec<FindingRow> {
+// The first `cap` findings of the run as rows, most severe first. Unless `all`, the collector notes are left out:
+// run.inactive already names each collector that did not run.
+fn finding_rows(r: bh_model.Report, dir: str, cap: u64, all: bool) -> Vec<FindingRow> {
     let out: Vec<FindingRow> = []
     for f in r.findings.clone() {
-        if out.len() < TOP_FINDINGS {
+        let listed = all || !f.code.starts_with("data.collector")
+        if listed && out.len() < cap {
             out.push(FindingRow {
                 code: f.code.clone(),
                 severity: f.severity.name(),
@@ -345,7 +351,12 @@ fn metric_rows(r: bh_model.Report) -> Map<str, f64> {
 
 // Compact JSON for summary.json (metrics left out: see Summary.encode_metrics).
 pub fn Summary.encode(s: Summary) -> str {
-    std.json.encode(Summary { metrics: Map.new<str, f64>(), ..s.clone() })
+    std.json.encode(Summary { metrics: Map.new<str, f64>(), all_findings: [], ..s.clone() })
+}
+
+// Every finding with its drill-down fields, compact JSON (findings.json in the run directory).
+pub fn Summary.encode_findings(s: Summary) -> str {
+    std.json.encode(s.all_findings.clone())
 }
 
 // The flat metric map, compact JSON (metrics.json in the run directory).

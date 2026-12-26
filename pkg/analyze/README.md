@@ -15,15 +15,18 @@ bh_analyze.build_metrics(r) -> Vec<Metric>
 bh_analyze.build_findings(r) -> Vec<Finding>   // unranked; derive ranks them
 bh_analyze.rank_findings(list) -> Vec<Finding> // severity, value/threshold, code, subject; cap per code
 
-summarize(r: Report, db_path: str, baseline: Option<Summary>) -> Summary   // call derive first
-Summary.encode(s) -> str                      // compact JSON
-Summary.encode_pretty(s) -> str fails { std.json.Bad }
-Summary.decode(text) -> Summary fails { std.json.Bad }   // accepts what encode writes
+summarize(r: Report, dir: str, baseline: Option<Summary>) -> Summary   // call derive first; dir is the run directory
+Summary.encode(s) -> str                      // compact JSON for summary.json (metrics left out)
+Summary.encode_metrics(s) -> str              // the metric map, for metrics.json
+Summary.load(text, metrics_text) -> Summary fails { std.json.Bad }   // accepts what encode and encode_metrics write
 diff(base: Summary, cur: Summary) -> Vec<MetricDelta>    // worst regression first
 ```
 
 `Summary` has `schema: "bloodhound.summary.v1"`, `run`, `headline`, `top_syscalls`, `hot_functions`,
-`off_cpu`, `findings`, `diff` (null without a baseline), `db`, `next` and `metrics`.
+`by_physical`, `off_cpu`, `findings`, `findings_total`, `diff` (null without a baseline), `dir`, `next`, and
+`metrics`. summary.json holds all of them but `metrics` (written as `{}`); the metric map is in `metrics.json`
+beside it, and `Summary.load` reads both. The row ids (`function_id`, `nr`, `next`) are documented in
+`docs/findings.md` (Drill-down).
 
 ## Functions
 
@@ -116,13 +119,14 @@ swings in `wall_ns`, `user_ns`, `sys_ns` and `off_cpu_ns` as noise.
 
 ## Size
 
-A typical perf-tier run (13 functions, 4 counters, 4 threads, no syscall data) encodes to 5855 bytes
-(measured) with the physical list. Before the user-location fields and `by_physical` it was 4378 bytes; the
-`by_physical` list (top 10, as requested) is most of the 1.5 KB added, the rest is `user_location` and
-`inlined_into` on the hot rows. That is above the former 2 to 4 KB target. The budget test
-(`summary_tests.blood`) now asserts 6144 bytes. To get back under 4.5 KB, cut `TOP_PHYSICAL` to 5 or drop
-`file_line` from the hot rows (the database keeps all of it). Findings in the summary omit `detail` (the
-database keeps it); their title already names the user location.
+summary.json must stay within 4500 bytes for every fixture run in `scripts/test.d/cli.sh` (rfx hot, bfx hot,
+sleepy, faults, threads); cli.sh asserts it. Measured (pretty-printed before the drill-down change, then
+compact): rfx 11245 -> 4059, bfx 9520 -> 3425, sleepy 4709 -> 3346, faults 9470 -> 3704, threads 4470 -> 1950 (the last
+cli.sh run; the largest of 12 sampled runs was 4089, rfx hot).
+What moved out: the metric map (metrics.json), `file_line`/`lang` and `avg_*` on the rows, `detail` and
+`metric` on findings, and every row past the top 5 (functions and syscalls), 3 (physical and off-CPU) or 5
+(findings, with `findings_total` for the rest; the `data.collector_missing` notes are left out of the list, since
+`run.inactive` names those collectors, and `findings.json` keeps every finding). The compact encoding carries no indentation.
 
 ## Limits
 

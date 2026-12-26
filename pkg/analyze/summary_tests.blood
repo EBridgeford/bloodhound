@@ -6,7 +6,7 @@ test "the summary JSON round-trips: summary.json and metrics.json load back to t
     let s = summarize(r, "runs/r1", .None)
     let text = s.encode()
     let back = Summary.load(text, s.encode_metrics())?
-    assert back == s
+    assert back == Summary { all_findings: [], ..s.clone() }
     assert text.contains("\"schema\":\"bloodhound.summary.v1\"")
     assert text.contains("bloodhound top runs/r1")
     assert s.diff.is_none()
