@@ -5,6 +5,11 @@ What each finding code means for an agent, and what to change. Codes are stable;
 names a `subject` (a syscall, a function, a thread) and a `metric`; `value` and `threshold` are in
 the metric's unit. Rust fixes assume the target is a Rust program; Blood fixes assume a Blood one.
 
+`syscall.*` codes come from the eBPF tier, so on the perf tier they never fire; `data.collector_missing` says why a
+collector did not run. `findings.json` beside `summary.json` holds every finding (the summary keeps the first five).
+In the optimization loop a finding is a lead, not a verdict: confirm it with `bloodhound bench` and `bloodhound diff`
+(`skill/bloodhound/SKILL.md`, sections 4 and 6).
+
 ## Drill-down
 
 summary.json shows the top rows only. Each row carries the ids that open the rest of the run:

@@ -7,10 +7,15 @@ command's stdout, stderr and exit status.
 
 ## Usage
 
-```sh
-nix develop -c scripts/vm-run -- id -u                          # prints 0
-nix develop -c scripts/vm-run --dir DIR --timeout 120 -- CMD ARGS...
-nix develop -c just vm-run -- sh -c 'echo hi; id -u'            # same, through just
+Run these in the devshell (`nix develop`).
+
+```sh kvm
+scripts/vm-run -- id -u                          # prints 0
+just vm-run -- sh -c 'echo hi; id -u'            # same, through just
+```
+
+```text
+scripts/vm-run --dir DIR --timeout 120 -- CMD ARGS...
 ```
 
 - `--dir DIR`: the directory shared read-write into the VM. Default: the git top level of the cwd,
@@ -26,10 +31,12 @@ nix develop -c just vm-run -- sh -c 'echo hi; id -u'            # same, through 
 
 Other test scripts call it like any command. A binary built on the host under `out/` runs unchanged:
 
-```sh
-blood build bloodhound.main --release --symbols -o out/bloodhound
-scripts/vm-run -- out/bloodhound run --db out/run.db -- out/fixture args
+```sh kvm
+blood build bloodhound.main --release --symbols -o out/bin/bloodhound
+scripts/vm-run -- out/bin/bloodhound run --out runs -- out/fixtures/rfx hot 100
 ```
+
+The run directory lands under `runs/` in the working directory, which the VM shares (the fixtures are built by `scripts/build-fixtures`).
 
 ## How it works
 

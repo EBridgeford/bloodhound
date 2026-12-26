@@ -19,7 +19,8 @@ runs/<run_id>/                 run_id = <label>-<UTC yyyymmddThhmmss>-<4 hex>; -
 ```
 
 runs/last holds the id of the newest run (the query commands accept `last` for it). The capture is removed by
-`bh_sys.remove_file` / `remove_dir` (unlink and rmdir), after the tables are written and checked.
+`bh_sys.remove_file` / `remove_dir` (unlink and rmdir), after the tables are written and checked. The eBPF tier currently
+leaves `capture/bpf-*.bin` behind (about 10 MB per run), so delete that directory after a run you do not keep.
 
 ## Tables
 
@@ -208,7 +209,7 @@ id, so one forward pass sees parents first; depth follows the parent. A stack's 
 ## sketches
 
 KLL latency sketches (the `sketch` package, Blood) of the span durations, one per `(kind, name)`: kind `phase`
-(run phases), `syscall` (eBPF syscall spans) and `function` (uprobe-timed calls). Written at seal, with no
+(run phases), `syscall` (eBPF syscall spans) and `function` (uprobe-timed calls). On the perf tier only the two phases have sketches (`phase.setup`, `phase.target`). Written at seal, with no
 sums (the sketch package keeps none), so each file carries its exact total in a header:
 
 ```
@@ -345,9 +346,10 @@ total_n = sum(1 for s in on_cpu if under[s])
 print(f"{func}: self {100 * self_n / len(on_cpu):.1f} %, total {100 * total_n / len(on_cpu):.1f} %")
 ```
 
-```sh
-uv run snip.py runs/<run_id> rfx::hot_spin
-# rfx::hot_spin: self 70.1 %, total 70.1 %
+Run it as `uv run snip.py runs/<run_id> rfx::hot_spin`; it prints:
+
+```text
+rfx::hot_spin: self 70.1 %, total 70.1 %
 ```
 
 ### polars
