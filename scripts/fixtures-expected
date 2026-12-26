@@ -111,6 +111,9 @@ bounds_json() {
             # threads: clone is bounded by [1, max(measured, T)] and openat by [0, measured].
             if (scen == "threads" && $1 == "clone") { lo = 1; hi = ($2 > t ? $2 : t) }
             if (scen == "threads" && $1 == "openat") { lo = 0; hi = $2 }
+            # fork/mixed exec `true` through PATH: execvp tries each PATH directory (an openat-style
+            # probe per entry), so those counts scale with the length of PATH. Bound them loosely.
+            if ((scen == "fork" || scen == "mixed") && $1 == "openat") { lo = 0; hi = $2 * 8; elo = 0; ehi = $3 * 8 }
             printf "%s\"%s\":{\"calls\":{\"min\":%d,\"max\":%d},\"errors\":{\"min\":%d,\"max\":%d}}", \
                 (first ? "" : ","), $1, lo, hi, elo, ehi
             first = 0

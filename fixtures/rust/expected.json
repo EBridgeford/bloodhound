@@ -730,12 +730,12 @@
           },
           "openat": {
             "calls": {
-              "min": 7200,
-              "max": 7200
+              "min": 0,
+              "max": 35200
             },
             "errors": {
-              "min": 6400,
-              "max": 6400
+              "min": 0,
+              "max": 28800
             }
           },
           "clone": {
@@ -777,12 +777,12 @@
           },
           "openat": {
             "calls": {
-              "min": 108,
-              "max": 108
+              "min": 0,
+              "max": 528
             },
             "errors": {
-              "min": 96,
-              "max": 96
+              "min": 0,
+              "max": 432
             }
           },
           "clone": {
@@ -824,12 +824,12 @@
           },
           "openat": {
             "calls": {
-              "min": 684,
-              "max": 684
+              "min": 0,
+              "max": 4912
             },
             "errors": {
-              "min": 660,
-              "max": 660
+              "min": 0,
+              "max": 4720
             }
           },
           "clone": {
@@ -869,12 +869,12 @@
           },
           "openat": {
             "calls": {
-              "min": 684,
-              "max": 684
+              "min": 0,
+              "max": 4912
             },
             "errors": {
-              "min": 660,
-              "max": 660
+              "min": 0,
+              "max": 4720
             }
           },
           "clone": {
