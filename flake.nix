@@ -15,10 +15,11 @@
       pkgs = nixpkgs.legacyPackages.${system};
       llvm = pkgs.llvmPackages_21;
       blood = pkgs.callPackage ./nix/blood.nix { inherit llvm; };
+      vm = import ./nix/vm.nix { inherit nixpkgs system; };
     in
     {
       packages.${system} = {
-        inherit blood;
+        inherit blood vm;
         default = blood;
       };
 
