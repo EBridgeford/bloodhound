@@ -1,0 +1,373 @@
+namespace bh_unwind
+
+// DWARF register numbers on x86-64 and the return-address column. Rules for columns >= NREGS are ignored.
+pub const NREGS: u64 = 17u64
+pub const REG_RBX: u64 = 3u64
+pub const REG_RBP: u64 = 6u64
+pub const REG_RSP: u64 = 7u64
+pub const RA_COLUMN: u64 = 16u64
+
+// Augmentation letters.
+const AUG_Z: u8 = 0x7au8
+const AUG_R: u8 = 0x52u8
+const AUG_P: u8 = 0x50u8
+const AUG_L: u8 = 0x4cu8
+const AUG_S: u8 = 0x53u8
+const AUG_E: u8 = 0x65u8
+const AUG_H: u8 = 0x68u8
+
+// A CIE, parsed once. `at` is the offset of its length field; `insn` is its initial instruction stream.
+@derive(Copy, Show, Eq)
+pub struct Cie {
+    at: u64
+    code_align: u64
+    data_align: i64
+    ra_reg: u64
+    fde_enc: u64
+    has_z: bool
+    signal: bool
+    insn_at: u64
+    insn_end: u64
+}
+
+// An FDE: the pc range [lo, hi), the index of its CIE, and its instruction stream. `rec` is the offset of its
+// length field.
+@derive(Copy, Show, Eq)
+pub struct Fde {
+    rec: u64
+    lo: u64
+    hi: u64
+    cie: u64
+    insn_at: u64
+    insn_end: u64
+}
+
+// The body (after the length field) and end of the length-prefixed entry at `rec`. A zero length
+// (body == end) marks the end of the section.
+pub fn entry_span(d: [u8], rec: u64) -> (u64, u64) fails { UnwindError } {
+    let len = le_at(d, rec, 4u64)?
+    let body = rec + 4u64
+    if len == 0xffffffffu64 {
+        fail .Unsupported { what: "64-bit DWARF entry" }
+    }
+    if len > d.len() - body {
+        fail .Truncated { at: rec }
+    }
+    (body, body + len)
+}
+
+// The index of the CIE whose length field is at `at`.
+pub fn cie_index(cies: [Cie], at: u64) -> u64 fails { UnwindError } {
+    let lo: u64 = 0u64
+    let hi: u64 = cies.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if cies[mid].at < at {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    if lo < cies.len() && cies[lo].at == at {
+        return lo
+    }
+    fail .Malformed { what: "FDE names no CIE" }
+}
+
+// Parses the CIE at `rec` (length field), whose body is [body, end). `debug` selects .debug_frame rules
+// (CIE id 0xffffffff, version 4 header fields).
+pub fn parse_cie(d: [u8], rec: u64, body: u64, end: u64, debug: bool, sec_addr: u64, text_addr: u64, data_addr: u64) -> Cie fails { UnwindError } {
+    let c = cur(d, body, end)?
+    let _id = le_of(d, mut c, 4u64)?
+    let version = u8_of(d, mut c)?
+    if version != 1u64 && version != 3u64 && version != 4u64 {
+        fail .Unsupported { what: "CIE version" }
+    }
+    let (aug, alen) = skip_cstr(d, mut c)?
+    if debug && version == 4u64 {
+        let _addr_size = u8_of(d, mut c)?
+        let _seg_size = u8_of(d, mut c)?
+    }
+    if alen >= 2u64 && d[aug] == AUG_E && d[aug + 1u64] == AUG_H {
+        need(c, 8u64)?
+        c.at = c.at + 8u64
+    }
+    let code_align = uleb_of(d, mut c)?
+    let data_align = sleb_of(d, mut c)?
+    let ra_reg = if version == 1u64 { u8_of(d, mut c)? } else { uleb_of(d, mut c)? }
+    let fde_enc: u64 = 0u64
+    let has_z = alen >= 1u64 && d[aug] == AUG_Z
+    let signal = false
+    if has_z {
+        let aug_len = uleb_of(d, mut c)?
+        need(c, aug_len)?
+        let aug_end = c.at + aug_len
+        let i: u64 = 1u64
+        while i < alen {
+            let ch = d[aug + i]
+            if ch == AUG_R {
+                fde_enc = u8_of(d, mut c)?
+            } else if ch == AUG_P {
+                let penc = u8_of(d, mut c)?
+                enc_skip(d, mut c, penc)?
+            } else if ch == AUG_L {
+                let _lenc = u8_of(d, mut c)?
+            } else if ch == AUG_S {
+                signal = true
+            }
+            i = i + 1u64
+        }
+        c.at = aug_end
+    }
+    Cie {
+        at: rec,
+        code_align: code_align,
+        data_align: data_align,
+        ra_reg: ra_reg,
+        fde_enc: fde_enc,
+        has_z: has_z,
+        signal: signal,
+        insn_at: c.at,
+        insn_end: end,
+    }
+}
+
+// Parses the FDE at `rec`. `cies` must already hold the CIE it names (CIEs come first in the section).
+// In .eh_frame the CIE pointer counts back from its own field; in .debug_frame it is a section offset.
+@overflow(wrap)
+pub fn parse_fde(d: [u8], rec: u64, cies: [Cie], debug: bool, sec_addr: u64, text_addr: u64, data_addr: u64) -> Fde fails { UnwindError } {
+    let span = entry_span(d, rec)?
+    let body = span.0
+    let end = span.1
+    let c = cur(d, body, end)?
+    let id = le_of(d, mut c, 4u64)?
+    let cie_at = if debug { id } else { body - id }
+    let ci = cie_index(cies, cie_at)?
+    let fde_enc = cies[ci].fde_enc
+    let has_z = cies[ci].has_z
+    let lo = enc_read(d, mut c, fde_enc, sec_addr, text_addr, data_addr)?
+    let range = enc_read(d, mut c, fde_enc & 0x0fu64, sec_addr, text_addr, data_addr)?
+    if has_z {
+        let n = uleb_of(d, mut c)?
+        need(c, n)?
+        c.at = c.at + n
+    }
+    Fde { rec: rec, lo: lo, hi: lo + range, cie: ci, insn_at: c.at, insn_end: end }
+}
+
+// What a CFA is: a register plus an offset, or a DWARF expression at [at, end) of the section.
+@derive(Copy, Show, Eq)
+pub enum CfaRule {
+    RegOff { reg: u64, off: i64 }
+    CfaExpr { at: u64, end: u64 }
+    NoCfa
+}
+
+// How a register's caller value is recovered.
+@derive(Copy, Show, Eq)
+pub enum RegRule {
+    Unset
+    Undefined
+    Same
+    Offset { n: i64 }
+    ValOffset { n: i64 }
+    Register { r: u64 }
+    Expr { at: u64, end: u64 }
+    ValExpr { at: u64, end: u64 }
+}
+
+// The rules in force at one pc: the CFA rule and one rule per DWARF register column.
+pub struct Row {
+    cfa: CfaRule
+    rules: Vec<RegRule>
+}
+
+pub struct Saved {
+    cfa: CfaRule
+    rules: Vec<RegRule>
+}
+
+// The state of the CFI machine while it runs one instruction stream.
+pub struct Machine {
+    loc: u64
+    cfa: CfaRule
+    rules: Vec<RegRule>
+    init: Vec<RegRule>
+    saved: Vec<Saved>
+}
+
+pub fn fresh_rules() -> Vec<RegRule> {
+    let v: Vec<RegRule> = Vec.new()
+    for i in 0u64..NREGS {
+        v.push(.Unset)
+    }
+    v
+}
+
+pub fn new_machine() -> Machine {
+    Machine { loc: 0u64, cfa: .NoCfa, rules: fresh_rules(), init: fresh_rules(), saved: Vec.new() }
+}
+
+fn set_rule(mut m: Machine, reg: u64, rule: RegRule) {
+    if reg < NREGS {
+        m.rules[reg] = rule
+    }
+}
+
+fn restore_rule(mut m: Machine, reg: u64) {
+    if reg < NREGS {
+        m.rules[reg] = m.init[reg]
+    }
+}
+
+fn cfa_off(cfa: CfaRule) -> i64 {
+    match cfa {
+        .RegOff { reg, off } => off,
+        _ => 0i64,
+    }
+}
+
+fn cfa_reg(cfa: CfaRule) -> u64 {
+    match cfa {
+        .RegOff { reg, off } => reg,
+        _ => 0u64,
+    }
+}
+
+// Advances the location by delta instructions. False when the new location passes `target`.
+@overflow(wrap)
+fn move_loc(mut m: Machine, delta: u64, code_align: u64, target: u64) -> bool {
+    let nl = m.loc + delta * code_align
+    if nl > target {
+        return false
+    }
+    m.loc = nl
+    true
+}
+
+// Runs the CFI instructions [at, end) on m. Stops once the location would pass `target`.
+@overflow(wrap)
+pub fn exec(d: [u8], at: u64, end: u64, cie: Cie, mut m: Machine, target: u64, sec_addr: u64, text_addr: u64, data_addr: u64) fails { UnwindError } {
+    let c = cur(d, at, end)?
+    while c.at < c.end {
+        let op = u8_of(d, mut c)?
+        let hi = op & 0xc0u64
+        let low = op & 0x3fu64
+        if hi == 0x40u64 {
+            if !move_loc(mut m, low, cie.code_align, target) {
+                return
+            }
+        } else if hi == 0x80u64 {
+            let off = uleb_of(d, mut c)?.to_i64() * cie.data_align
+            set_rule(mut m, low, .Offset { n: off })
+        } else if hi == 0xc0u64 {
+            restore_rule(mut m, low)
+        } else if op == 0x00u64 {
+            // nop
+        } else if op == 0x01u64 {
+            let addr = enc_read(d, mut c, cie.fde_enc, sec_addr, text_addr, data_addr)?
+            if addr > target {
+                return
+            }
+            m.loc = addr
+        } else if op == 0x02u64 || op == 0x03u64 || op == 0x04u64 {
+            let n = if op == 0x02u64 { 1u64 } else if op == 0x03u64 { 2u64 } else { 4u64 }
+            let delta = le_of(d, mut c, n)?
+            if !move_loc(mut m, delta, cie.code_align, target) {
+                return
+            }
+        } else if op == 0x05u64 {
+            let reg = uleb_of(d, mut c)?
+            let off = uleb_of(d, mut c)?.to_i64() * cie.data_align
+            set_rule(mut m, reg, .Offset { n: off })
+        } else if op == 0x06u64 {
+            let reg = uleb_of(d, mut c)?
+            restore_rule(mut m, reg)
+        } else if op == 0x07u64 {
+            let reg = uleb_of(d, mut c)?
+            set_rule(mut m, reg, .Undefined)
+        } else if op == 0x08u64 {
+            let reg = uleb_of(d, mut c)?
+            set_rule(mut m, reg, .Same)
+        } else if op == 0x09u64 {
+            let reg = uleb_of(d, mut c)?
+            let r2 = uleb_of(d, mut c)?
+            set_rule(mut m, reg, .Register { r: r2 })
+        } else if op == 0x0au64 {
+            m.saved.push(Saved { cfa: m.cfa, rules: m.rules.clone() })
+        } else if op == 0x0bu64 {
+            match m.saved.try_pop() {
+                .Some(s) => {
+                    m.cfa = s.cfa
+                    m.rules = s.rules
+                },
+                .None => fail .Malformed { what: "restore_state without remember_state" },
+            }
+        } else if op == 0x0cu64 {
+            let reg = uleb_of(d, mut c)?
+            let off = uleb_of(d, mut c)?
+            m.cfa = .RegOff { reg: reg, off: off.to_i64() }
+        } else if op == 0x0du64 {
+            let reg = uleb_of(d, mut c)?
+            m.cfa = .RegOff { reg: reg, off: cfa_off(m.cfa) }
+        } else if op == 0x0eu64 {
+            let off = uleb_of(d, mut c)?
+            m.cfa = .RegOff { reg: cfa_reg(m.cfa), off: off.to_i64() }
+        } else if op == 0x0fu64 {
+            let n = uleb_of(d, mut c)?
+            need(c, n)?
+            m.cfa = .CfaExpr { at: c.at, end: c.at + n }
+            c.at = c.at + n
+        } else if op == 0x10u64 {
+            let reg = uleb_of(d, mut c)?
+            let n = uleb_of(d, mut c)?
+            need(c, n)?
+            set_rule(mut m, reg, .Expr { at: c.at, end: c.at + n })
+            c.at = c.at + n
+        } else if op == 0x11u64 {
+            let reg = uleb_of(d, mut c)?
+            let off = sleb_of(d, mut c)? * cie.data_align
+            set_rule(mut m, reg, .Offset { n: off })
+        } else if op == 0x12u64 {
+            let reg = uleb_of(d, mut c)?
+            let off = sleb_of(d, mut c)? * cie.data_align
+            m.cfa = .RegOff { reg: reg, off: off }
+        } else if op == 0x13u64 {
+            let off = sleb_of(d, mut c)? * cie.data_align
+            m.cfa = .RegOff { reg: cfa_reg(m.cfa), off: off }
+        } else if op == 0x14u64 {
+            let reg = uleb_of(d, mut c)?
+            let off = uleb_of(d, mut c)?.to_i64() * cie.data_align
+            set_rule(mut m, reg, .ValOffset { n: off })
+        } else if op == 0x15u64 {
+            let reg = uleb_of(d, mut c)?
+            let off = sleb_of(d, mut c)? * cie.data_align
+            set_rule(mut m, reg, .ValOffset { n: off })
+        } else if op == 0x16u64 {
+            let reg = uleb_of(d, mut c)?
+            let n = uleb_of(d, mut c)?
+            need(c, n)?
+            set_rule(mut m, reg, .ValExpr { at: c.at, end: c.at + n })
+            c.at = c.at + n
+        } else if op == 0x2eu64 {
+            let _args = uleb_of(d, mut c)?
+        } else if op == 0x2fu64 {
+            let reg = uleb_of(d, mut c)?
+            let off = 0i64 - uleb_of(d, mut c)?.to_i64() * cie.data_align
+            set_rule(mut m, reg, .Offset { n: off })
+        } else {
+            fail .Unsupported { what: "call frame instruction" }
+        }
+    }
+}
+
+// The rule row in force at link address `pc` for FDE `fde`: the CIE's initial rules, then the FDE's
+// instructions up to pc.
+pub fn row_for(d: [u8], fde: Fde, cie: Cie, pc: u64, sec_addr: u64, text_addr: u64, data_addr: u64) -> Row fails { UnwindError } {
+    let m = new_machine()
+    exec(d, cie.insn_at, cie.insn_end, cie, mut m, 0xffffffffffffffffu64, sec_addr, text_addr, data_addr)?
+    m.init = m.rules.clone()
+    m.loc = fde.lo
+    exec(d, fde.insn_at, fde.insn_end, cie, mut m, pc, sec_addr, text_addr, data_addr)?
+    Row { cfa: m.cfa, rules: m.rules }
+}

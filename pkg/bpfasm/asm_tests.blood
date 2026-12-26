@@ -1,0 +1,178 @@
+namespace bh_bpfasm
+
+// The encodings are the bytes llvm-objdump shows for the same instructions in pkg/probes/objects/*.lst
+// (the old bpfc output), plus the forms llvm assembles the same way.
+
+priv fn same(got: Vec<u8>, want: [u8]) -> bool {
+    if got.len() != want.len() { return false }
+    let k: u64 = 0u64
+    while k < want.len() {
+        if got[k] != want[k] { return false }
+        k = k + 1u64
+    }
+    true
+}
+
+test "register constructors and checked numbers" {
+    assert(Reg.num(r10()) == 10u8)
+    assert(Reg.new(11u64) == .None)
+    assert(Reg.num(Reg.new(7u64) ?? r0()) == 7u8)
+}
+
+test "alu and moves match llvm's bytes" {
+    let a = Asm.new()
+    a.mov64_reg(r7(), r1())
+    a.rsh64_imm(r9(), 32i64)
+    a.add64_imm(r2(), -16i64)
+    a.mov32_imm(r1(), 0i64)
+    a.exit()
+    let got = Asm.encode(a)?
+    let want: [u8; 40] = [0xbfu8, 0x17u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0x77u8, 0x09u8, 0u8, 0u8, 0x20u8, 0u8, 0u8, 0u8,
+        0x07u8, 0x02u8, 0u8, 0u8, 0xf0u8, 0xffu8, 0xffu8, 0xffu8,
+        0xb4u8, 0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0x95u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert(same(got, want))
+}
+
+test "memory, helper calls and ld_imm64 match llvm's bytes" {
+    let a = Asm.new()
+    a.stx(.DW, r10(), -16i64, r9())
+    a.st_imm(.W, r10(), -4i64, 0i64)
+    a.ldx(.W, r1(), r10(), -4i64)
+    a.call_id(14u64)
+    a.ld_map_fd(r1(), 3u64)
+    let got = Asm.encode(a)?
+    let want: [u8; 48] = [0x7bu8, 0x9au8, 0xf0u8, 0xffu8, 0u8, 0u8, 0u8, 0u8,
+        0x62u8, 0x0au8, 0xfcu8, 0xffu8, 0u8, 0u8, 0u8, 0u8,
+        0x61u8, 0xa1u8, 0xfcu8, 0xffu8, 0u8, 0u8, 0u8, 0u8,
+        0x85u8, 0u8, 0u8, 0u8, 0x0eu8, 0u8, 0u8, 0u8,
+        0x18u8, 0x11u8, 0u8, 0u8, 0x03u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert(same(got, want))
+}
+
+test "ld_imm64 splits its value over two slots" {
+    let a = Asm.new()
+    a.ld_imm64(r1(), 4294967298u64)
+    let got = Asm.encode(a)?
+    let want: [u8; 16] = [0x18u8, 0x01u8, 0u8, 0u8, 0x02u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x01u8, 0u8, 0u8, 0u8]
+    assert(same(got, want))
+}
+
+test "atomic add of a dword" {
+    let a = Asm.new()
+    a.atomic(.DW, .Add, false, r1(), 0i64, r2())
+    let got = Asm.encode(a)?
+    let want: [u8; 8] = [0xdbu8, 0x21u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert(same(got, want))
+}
+
+test "forward and backward labels fix their offsets" {
+    let a = Asm.new()
+    let fwd = a.label()
+    let back = a.label()
+    a.jmp_imm(.Jeq, r0(), 0i64, fwd)
+    a.mov64_imm(r0(), 0i64)
+    a.bind(back)
+    a.jmp_imm(.Jne, r1(), 5i64, back)
+    a.bind(fwd)
+    a.exit()
+    let got = Asm.encode(a)?
+    let want: [u8; 32] = [0x15u8, 0u8, 0x02u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0xb7u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0x55u8, 0x01u8, 0xffu8, 0xffu8, 0x05u8, 0u8, 0u8, 0u8,
+        0x95u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert(same(got, want))
+}
+
+test "an unbound label, an unknown helper and a far jump are refused" {
+    let a = Asm.new()
+    let l = a.label()
+    a.ja(l)
+    a.exit()
+    match try Asm.encode(a) {
+        .Ok(_) => assert(false),
+        .Err(e) => assert(e == AsmError.UnboundLabel { label: 0u64 }),
+    }
+    let b = Asm.new()
+    b.call_helper("no_such_helper")
+    match try Asm.encode(b) {
+        .Ok(_) => assert(false),
+        .Err(e) => assert(e == AsmError.UnknownHelper { name: "no_such_helper" }),
+    }
+    let c = Asm.new()
+    let far = c.label()
+    c.ja(far)
+    let k: u64 = 0u64
+    while k < 40000u64 {
+        c.mov64_imm(r0(), 0i64)
+        k = k + 1u64
+    }
+    c.bind(far)
+    c.exit()
+    match try Asm.encode(c) {
+        .Ok(_) => assert(false),
+        .Err(e) => assert(e == AsmError.OffRange { at: 0u64, off: 40000i64 }),
+    }
+}
+
+test "the stack allocator hands out 8-byte aligned slots below r10" {
+    let a = Asm.new()
+    assert(a.slot(4u64) == -8i64)
+    assert(a.slot(8u64) == -16i64)
+    assert(a.slot(64u64) == -80i64)
+}
+
+test "the loop helpers emit a bounded backward jump" {
+    let a = Asm.new()
+    let top = a.loop_top(r6())
+    a.add64_imm(r7(), 1i64)
+    a.loop_end(r6(), 8i64, top)
+    a.exit()
+    let got = Asm.encode(a)?
+    assert(got[0] == 0xb7u8)
+    assert(got[24] == 0xa5u8)
+    assert(got[26] == 0xfdu8 && got[27] == 0xffu8)
+}
+
+test "disassembly reads the listing's instructions" {
+    let a = Asm.new()
+    a.mov64_reg(r7(), r1())
+    a.call_id(14u64)
+    a.rsh64_imm(r9(), 32i64)
+    a.stx(.DW, r10(), -16i64, r9())
+    a.add64_imm(r2(), -16i64)
+    a.ld_imm64(r1(), 0u64)
+    a.mov32_imm(r1(), 0i64)
+    a.stx(.W, r10(), -28i64, r1())
+    a.ldx(.W, r1(), r10(), -4i64)
+    a.exit()
+    let got = Asm.encode(a)?
+    let lines = disasm(got.view_of())
+    assert(lines[0] == "r7 = r1")
+    assert(lines[1] == "call 0xe")
+    assert(lines[2] == "r9 >>= 0x20")
+    assert(lines[3] == "*(u64 *)(r10 - 0x10) = r9")
+    assert(lines[4] == "r2 += -0x10")
+    assert(lines[5] == "r1 = 0x0 ll")
+    assert(lines[6] == "w1 = 0x0")
+    assert(lines[7] == "*(u32 *)(r10 - 0x1c) = w1")
+    assert(lines[8] == "w1 = *(u32 *)(r10 - 0x4)")
+    assert(lines[9] == "exit")
+    assert(lines.len() == 10u64)
+}
+
+test "disassembly reads conditional jumps and atomics" {
+    let a = Asm.new()
+    let l = a.label()
+    a.jmp_imm(.Jeq, r0(), 0i64, l)
+    a.jmp_reg(.Jeq, r1(), r8(), l)
+    a.atomic(.DW, .Add, false, r1(), 0i64, r2())
+    a.bind(l)
+    a.exit()
+    let got = Asm.encode(a)?
+    let lines = disasm(got.view_of())
+    assert(lines[0] == "if r0 == 0x0 goto +0x2")
+    assert(lines[1] == "if r1 == r8 goto +0x1")
+    assert(lines[2] == "lock *(u64 *)(r1 + 0x0) += r2")
+}

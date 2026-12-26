@@ -32,3 +32,35 @@ Blood 0.0.23 throughout. Each entry is a refusal or gap met while writing bh_elf
 Not Blood, but hit while testing (recorded in pkg/elf/README.md): the toolchain here cannot write zstd
 debug sections (`clang -gz=zstd`: ld.bfd and ld.lld are not built with zstd; llvm-objcopy lacks
 LLVM_ENABLE_ZSTD), and the Nix clang wrapper injects `-fzero-call-used-regs`, which breaks `-target bpf`.
+
+## binfmt 0.1.0 (first-party package, Blood 0.0.23)
+
+Found while rebasing the header, section and program-header decoding onto binfmt (`parse_elf64`). Each
+entry: what binfmt does, why it matters here, and what this reader did instead.
+
+**B1. `section_name` accepts a name with no terminating NUL.** `binfmt.section_name` reads through
+`endian.blood`'s `cstr(bytes, at, cap)`, which answers the whole window when no NUL is found within `cap` instead
+of refusing. Repro (`elf_tests.blood`, "binfmt.section_name accepts the unterminated name"): an image whose
+.shstrtab's final NUL is overwritten with `X` gives `section_name(.., 2) == .Some(".shstrtabX")`. This reader
+refuses that name as `Corrupt` with its own `cstr_at`; binfmt's name is not used.
+
+**B2. `parse_elf64` answers only `Option`.** The refusal carries no reason, so a truncated section table and a
+bad magic look the same. This reader keeps its typed refusals: the ident checks run first, and `table_error`
+names the table that does not fit when binfmt says `None`.
+
+**B3. `vaddr_to_offset` takes `Elf64File` by value.** A stored `Elf` cannot call it without moving or cloning
+its tables. This reader keeps its own `vaddr_to_offset` over its Segment list (same semantics: PT_LOAD, file
+bytes only). Request: a `view` parameter, or a `file.phdrs`-only overload.
+
+**B4. Looser than this reader on table sizes.** `parse_elf64` accepts e_shentsize > 64 and e_phentsize > 56 (it
+reads only the first 64 or 56 bytes). This reader refuses them as `Unsupported`, as it always has (`check_sizes`).
+Not a bug in binfmt; a policy difference.
+
+**B5. Does not check e_version (u32 at offset 20).** Read from the source, not run: only EI_CLASS, EI_DATA and
+EI_VERSION (ident byte 6) are checked. This reader checks e_version itself (`check_ident`).
+
+**B6. No section-range validation.** `parse_elf64` does not check that section data lies inside the file (only
+`section_bytes` does, when asked). This reader checks every section with data and reports `Truncated`.
+
+Not an inadequacy: the corruption sweep (every truncation and every byte overwrite of an image) produced only typed
+outcomes; binfmt did not trap on any of them, so the parse path is safe to keep.

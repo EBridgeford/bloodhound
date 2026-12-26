@@ -23,5 +23,19 @@ Blood 0.0.23. Items met while writing the loader, the session and bh_bpf_tool. E
    helper `fn keep_buf<T>(_v: T) {}` after the call, so the value is not dropped early. A `defer keep(v)`
    spelling (as the brief suggested) was not used, because the helper states the intent without a
    language feature.
-7. The bpfc driver calls `llvm-link` from PATH and reports "could not run llvm-link" outside the devshell.
-   Not a Blood problem, but the first failure to hit when running bpfc by hand.
+
+Added with the bh_bpfasm port (version: Blood 0.0.23):
+
+7. Names from another package need their full path: `bh_bpfasm.Asm.new()`, `bh_bpfasm.r0()`, `bh_bpfasm.Label`.
+   The programs file has about 450 such references; an unqualified `Asm.new()` is `unbound_name` with a
+   hint. A `use` form would make a builder package cheaper to consume.
+8. A `mut` parameter takes `mut` at every call, including the call that passes a local: `hist_add(a, ...)`
+   where the callee is `fn hist_add(mut a: Asm, ...)` is refused with `convention_mismatch`.
+9. `try` wraps one failure type. `match try run(...)` where `run` fails with `SysError` and `BpfError` is
+   refused (`type_mismatch`). bh_bpf_tool's `watch` drains with `drain(mut s) ?? default` so that `run` names
+   one failure.
+10. `Result` has no `unwrap_or`: `expr ?? fallback` is the form that works.
+11. A read parameter cannot move into a result (`moved_read_param`), e.g. `report(..., spans: str)` returning
+    `cat([..., spans, ...])`: the call passes `spans.clone()`.
+12. `open` is a Result; binding it with `let open = BpfSession.open(...)` (no `try`) is refused with
+    `unhandled_failure`; `let open = try ...` then `match open` is the form used.

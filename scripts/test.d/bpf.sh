@@ -144,6 +144,22 @@ if ! jq -e '[.collectors[] | select(.name | startswith("ebpf.uprobe")) | .active
     echo "  uprobe collector inactive"; fails=1
 fi
 
+echo "== 6b. events mode: the span ring against the in-kernel totals (rfx small-writes 5000)"
+drops=$(jq '.spans.drops' "$D/small.json")
+tot_calls=$(jq '[.syscalls[].calls] | add // 0' "$D/small.json")
+span_calls=$(jq '.spans.count' "$D/small.json")
+row "spans + drops = calls" "$span_calls+$drops" "$tot_calls" "$(verdict $([ $((span_calls + drops)) = "$tot_calls" ] && echo 1 || echo 0))"
+mism=$(jq -r '[.syscalls[] as $t | ([.spans.per_syscall[] | select(.name == $t.name) | .count] | add // 0) as $c | select($c != $t.calls) | $t.name] | length' "$D/small.json")
+row "spans per syscall = calls" "mismatch=$mism" "0" "$(verdict $([ "$mism" = 0 ] && echo 1 || echo 0))"
+tot_ns=$(jq '[.syscalls[].total_ns] | add // 0' "$D/small.json")
+span_ns=$(jq '[.spans.per_syscall[].dur_ns] | add // 0' "$D/small.json")
+ok_ns=$(awk -v a="$span_ns" -v b="$tot_ns" 'BEGIN { d = a - b; if (d < 0) d = -d; print (b > 0 && d <= 0.01 * b) ? 1 : 0 }')
+row "span durations sum to total_ns (1%)" "$span_ns" "$tot_ns" "$(verdict $ok_ns)"
+echo "== 6c. aggregate-only: totals still exact, no spans"
+"$T" --aggregate-only -- out/fixtures/rfx small-writes 5000 > "$D/agg.raw" 2>&1 || true
+grep -o '{"exit_code".*' "$D/agg.raw" > "$D/agg.json" || true
+agg_w=$(ours_calls "$D/agg.json" write); agg_spans=$(jq '.spans.count' "$D/agg.json")
+row "aggregate-only: write calls, spans" "$agg_w/$agg_spans" "5000/0" "$(verdict $([ "$agg_w" = 5000 ] && [ "$agg_spans" = 0 ] && echo 1 || echo 0))"
 echo "== done: $([ "$fails" = 0 ] && echo ALL PASS || echo FAILURES)"
 exit "$fails"
 JOB

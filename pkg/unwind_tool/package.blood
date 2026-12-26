@@ -1,0 +1,13 @@
+Package {
+    name: "bh_unwind_tool"
+    version: "0.1.0"
+    entry: "bh_unwind_tool.main"
+    caps: [.Fs, .Env, .Stdio, .Scheduler]
+    test_caps: [.Stdio]
+    deps: [
+        Dep { name: "bh_sys", source: .Path { path: "../sys" }, allow_ffi: true }
+        Dep { name: "bh_perf", source: .Path { path: "../perf" }, caps: [.Scheduler, .Stdio] }
+        Dep { name: "bh_elf", source: .Path { path: "../elf" }, caps: [.Fs] }
+        Dep { name: "bh_unwind", source: .Path { path: "../unwind" } }
+    ]
+}

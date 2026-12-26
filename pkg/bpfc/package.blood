@@ -1,7 +1,0 @@
-Package {
-    name: "bpfc"
-    version: "0.1.0"
-    entry: "bpfc.main"
-    caps: [.Fs, .Process, .Env, .Stdio]
-    test_caps: []
-}
