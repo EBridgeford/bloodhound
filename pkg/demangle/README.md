@@ -20,6 +20,24 @@ pub fn language_of(sym: str) -> bh_model.Lang   // prefixes and a structure walk
 - A `.llvm.HEX` suffix (LLVM ThinLTO) is cut before decoding. A dotted suffix that is not one of those is kept
   in `name` (`_ZN3fooE` with suffix `.0` gives `foo.0`).
 
+## Identity (identity.blood)
+
+The cross-build identity that `bloodhound diff` joins on, stored as the functions table's `key`.
+
+```blood
+pub fn strip_clone_suffixes(sym: str) -> str   // .llvm.HEX, .cold, .cold.N, .part.N off the raw symbol, repeated
+pub fn stable_name(sym: str) -> str           // demangle(strip_clone_suffixes(sym)).name: no legacy hash, no v0 disambiguator
+pub fn module_base(path: str) -> str          // out/fixtures/rfx -> rfx
+pub fn function_key(module: str, sym: str, fallback: str) -> str   // "rfx!rfx::hot_spin"
+```
+
+- The clone suffixes are cut from the raw symbol, before demangling: they sit after the mangled name, and a Blood
+  function named `cold` (`blood$…$<hash>`) keeps its name because its symbol ends in the hash.
+- `fallback` (the demangled name) keys a frame that has no symbol.
+- Left out of the key: the legacy hash, the v0 disambiguator, the module's path and build-id, and Blood's `$<32 hex>`
+  (stable across edits to other functions and to the function's own body, but it moves with the declaration; see
+  `docs/tables.md`). The tests (`identity_tests.blood`) use real symbols from the identity builds.
+
 ## Languages
 
 | Input | `lang` | `name` |

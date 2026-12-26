@@ -64,6 +64,7 @@ flags as immediates. The verifier checks the result at load.
 | bh_events | ringbuf (1 MiB) | | | span records |
 | bh_drops | percpu array | u32 0 | u64 | reserve failures |
 | bh_stacks | stack trace | u32 id | 127 frames | user stacks (off-CPU, and syscalls with `syscall_stacks`) |
+| bh_stacks2 | stack trace | u32 id | 127 frames | the same walk when bh_stacks refused it with -EEXIST (its id is tagged with `STACK_TAG2`, 2^20) |
 | bh_offcpu_start | hash | u64 tid | 16 bytes | switch-out time and stack |
 | bh_offcpu | hash | (tgid, tid, stack) 24 bytes | u64 ns | blocked time |
 | bh_uentry | hash | u64 tid | u64 ns | uprobe entry time |

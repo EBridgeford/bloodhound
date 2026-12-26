@@ -423,9 +423,16 @@ priv fn write_code(run_dir: str, frames: Vec<bh_model.Frame>, trie: bh_model.Sta
     let depth = Vec.new<u64>()
     let addr = Vec.new<u64>()
     let off = Vec.new<u64>()
+    // The cross-build key of each function (bh_demangle.function_key), taken at the function's first frame.
+    let keys = Vec.new<str>()
     for f in frames {
+        let fnid = fns.id(f.function.clone())
+        while keys.len() <= fnid { keys.push("") }
+        if keys[fnid].is_empty() {
+            keys[fnid] = bh_demangle.function_key(f.module.clone(), f.symbol.clone(), f.function.clone())
+        }
         fid.push(f.id)
-        fn_of.push(fns.id(f.function.clone()))
+        fn_of.push(fnid)
         mod_of.push(mods.id(f.module.clone()))
         file_of.push(files.id(f.file.clone()))
         line.push(f.line)
@@ -441,6 +448,7 @@ priv fn write_code(run_dir: str, frames: Vec<bh_model.Frame>, trie: bh_model.Sta
     let fs = Vec.new<arrow.Field>()
     fs.push(field_u64("function_id"))
     fs.push(field_dict("name"))
+    fs.push(field_dict("key"))
     fs.push(field_u64("self_on_cpu"))
     fs.push(field_u64("total_on_cpu"))
     fs.push(field_u64("self_off_cpu_ns"))
@@ -449,6 +457,10 @@ priv fn write_code(run_dir: str, frames: Vec<bh_model.Frame>, trie: bh_model.Sta
     let cols = Vec.new<arrow.Array>()
     cols.push(col_u64(ids.view_of(), 0u64, nf))
     cols.push(col_dict(ids.view_of(), 0u64, nf, fns.clone())?)
+    let key_ids = bh_model.Interner.new()
+    let kid = Vec.new<u64>()
+    for i in 0u64..nf { kid.push(key_ids.id(keys[i].clone())) }
+    cols.push(col_dict(kid.view_of(), 0u64, nf, key_ids.clone())?)
     cols.push(col_u64(fst.self_on.view_of(), 0u64, nf))
     cols.push(col_u64(fst.total_on.view_of(), 0u64, nf))
     cols.push(col_u64(fst.self_off_ns.view_of(), 0u64, nf))

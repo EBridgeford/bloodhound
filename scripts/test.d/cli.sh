@@ -257,4 +257,13 @@ if ! awk -v p="$pct" 'BEGIN { exit !(p < 5) }'; then
     awk -v p="$pct" 'BEGIN { exit !(p < 5) }' || fail "overhead $pct % is not under 5 % (twice)"
 fi
 
+# The summary is the agent's view: each fixture run's summary.json stays within 4.5 KB (4500 bytes). The detail is
+# behind the drill-down ids (function_id, nr, next) and the run's tables.
+for pair in "rfx:$RFX" "bfx:$BFX" "sleepy:$SLEEPY" "faults:$FAULTS" "threads:$THREADS"; do
+    n=${pair%%:*}; d=${pair#*:}
+    size=$(wc -c < "$d/summary.json")
+    [ "$size" -le 4500 ] || fail "$n: summary.json is $size bytes, over the 4.5 KB budget"
+    ok "summary $n: $size bytes"
+done
+
 echo "cli: all checks passed"

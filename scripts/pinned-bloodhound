@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# The pinned observer: prints the path of a release bloodhound built from one commit, as
+# out/pinned/<sha>/bloodhound, for the self-optimization loop (docs/self-observation.md).
+#   scripts/pinned-bloodhound [COMMIT]     COMMIT defaults to scripts/pinned-bloodhound.rev
+# The build is idempotent: an existing out/pinned/<sha>/bloodhound is reused. Otherwise the commit is checked
+# out detached into a scratch worktree under out/pinned/, built there (--release --symbols), copied and the
+# worktree removed. Run in the devshell (blood on PATH). Progress goes to stderr; the path is the only stdout.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+cd "$ROOT"
+
+WARN="$HOME/.local/state/btrfs-space-warning"
+if [[ -e "$WARN" ]]; then
+    echo "pinned-bloodhound: $WARN exists, so the disk is about to fail writes; not compiling. Its text:" >&2
+    cat "$WARN" >&2
+    exit 1
+fi
+
+commit="${1:-$(tr -d '[:space:]' < scripts/pinned-bloodhound.rev)}"
+sha="$(git rev-parse --verify --quiet "$commit^{commit}" || true)"
+if [[ -z "$sha" ]]; then
+    echo "pinned-bloodhound: not a commit: $commit" >&2
+    exit 2
+fi
+
+dest="out/pinned/$sha/bloodhound"
+if [[ -x "$dest" ]]; then
+    echo "$ROOT/$dest"
+    exit 0
+fi
+
+mkdir -p "out/pinned/$sha"
+src="$(mktemp -d "$ROOT/out/pinned/.src-$sha.XXXXXX")"
+cleanup() {
+    git worktree remove --force "$src" > /dev/null 2>&1 || rm -rf "$src"
+    git worktree prune > /dev/null 2>&1 || true
+}
+trap cleanup EXIT
+rmdir "$src"
+echo "pinned-bloodhound: building $sha in a scratch worktree" >&2
+git worktree add --detach --quiet "$src" "$sha" >&2
+(
+    cd "$src"
+    mkdir -p out/bin
+    blood build bloodhound.main --release --symbols -o out/bin/bloodhound >&2
+)
+install -m 0755 "$src/out/bin/bloodhound" "$dest.tmp"
+mv -f "$dest.tmp" "$dest"
+echo "$ROOT/$dest"

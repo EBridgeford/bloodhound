@@ -1,0 +1,88 @@
+namespace bh_demangle
+
+// Function identity across builds, for diffing a baseline against a rebuild. A key joins the same function
+// in two builds of one program; it is what `bloodhound diff` pairs on, and what the functions table stores
+// (`key`, see docs/tables.md).
+//
+// Left out of the key on purpose:
+//   - the Rust legacy hash (`::h<16 hex>`): it depends on the crate's dependency graph and metadata, so one
+//     changed dependency moves every hash. demangle already drops it.
+//   - the v0 crate disambiguator (`[1a2b3c]`): it names the defining crate's build, so demangle drops it.
+//   - the module's path and build-id: a build directory moves, and a rebuild changes the build-id. Only the
+//     module's base name stays (`rfx`, `bfx`).
+//   - Blood's `$<32 hex>` hash. Measured on bfx: it is the same across unrelated edits and across an edit to
+//     the function's own body (only a change of the declaration moves it), so it would be stable enough, but
+//     the path already names the function, and a signature change would then split a function into an added
+//     and a removed row. The path is the key.
+
+// The clone suffixes LLVM and rustc append to a symbol: `.llvm.HEX` (ThinLTO), `.cold` and `.cold.N` (the cold
+// split of a function), `.part.N` (a partial inline). They repeat, so `.part.0.cold` loses both. They sit after
+// the mangled name, so this runs on the raw symbol, before demangling. Blood's symbols end in their hash, so a
+// Blood function that is really named `cold` is not touched.
+pub fn strip_clone_suffixes(sym: str) -> str {
+    let s = sym.clone()
+    let before = s.len() + 1u64
+    while s.len() < before {
+        before = s.len()
+        s = cut_clone_once(s.clone())
+    }
+    s
+}
+
+// One suffix off the end of s, or s itself when it has none of the clone suffixes.
+fn cut_clone_once(s: str) -> str {
+    let n = s.len()
+    if s.ends_with(".cold") { return s[0u64..n - 5u64].clone() }
+    let dot = last_char(s, 46u32)
+    if dot >= n { return s.clone() }
+    let head = s[0u64..dot].clone()
+    let tail = s[dot + 1u64..n].clone()
+    let hn = head.len()
+    let pdot = last_char(head, 46u32)
+    if pdot >= hn { return s.clone() }
+    let word = head[pdot + 1u64..hn].clone()
+    if (word == "part" || word == "cold") && all_digits(tail) { return head[0u64..pdot].clone() }
+    if word == "llvm" && all_hex(tail) { return head[0u64..pdot].clone() }
+    s.clone()
+}
+
+fn all_digits(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        if !is_digit(byte_at(s, i)) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+fn all_hex(s: str) -> bool {
+    if s.len() == 0u64 { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        if !is_hex(byte_at(s, i)) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+// The readable name of a symbol with no clone suffix and no hash: the demangled path (`rfx::hot_spin`, `bfx.hot_spin`).
+// A symbol that does not decode comes back as itself (minus its clone suffix).
+pub fn stable_name(sym: str) -> str {
+    demangle(strip_clone_suffixes(sym)).name
+}
+
+// The file name of a module path (`out/fixtures/rfx` gives `rfx`); the path itself when it has no slash.
+pub fn module_base(path: str) -> str {
+    let n = path.len()
+    let i = last_char(path, 47u32)
+    if i >= n { return path.clone() }
+    path[i + 1u64..n].clone()
+}
+
+// The cross-build key of a function: "<module base name>!<stable name>". `sym` is the frame's raw symbol;
+// `fallback` (the demangled name) stands in when the frame has no symbol.
+pub fn function_key(module: str, sym: str, fallback: str) -> str {
+    let raw = if sym.len() == 0u64 { fallback.clone() } else { sym.clone() }
+    "${module_base(module)}!${stable_name(raw)}"
+}

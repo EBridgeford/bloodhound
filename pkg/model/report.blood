@@ -144,6 +144,8 @@ pub struct SampleRow {
 // anywhere on the stack (once per stack). Percentages are of all samples of that kind.
 @derive(Show, Eq, std.Json)
 pub struct FunctionStat {
+    // The function's id in the run's functions table: dense, interned over the frames in order (as seal does).
+    function_id: u64 = 0u64
     function: str
     module: str
     file: str

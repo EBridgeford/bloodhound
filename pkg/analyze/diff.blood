@@ -78,3 +78,198 @@ fn cmp_delta(a: MetricDelta, b: MetricDelta) -> std.Ordering {
     if pa < pb { return .Greater }
     std.text.cmp(a.name, b.name)
 }
+
+// One function of a run, from its functions table: the cross-build key (bh_demangle.function_key, stored by
+// seal) and the counts seal wrote for it.
+pub struct FnRecord {
+    key: str
+    name: str
+    self_on: u64
+    total_on: u64
+    self_off_ns: u64
+}
+
+// One function's change between two runs, paired on its key. status is "paired" (both runs have the key; verdict
+// "same", "up" or "down" for the self share), or "added" / "removed" (one run has it). The shares are percentages
+// of each run's on-CPU samples; delta_self_pct is current minus base (for added and removed, the whole share).
+@derive(Show, Eq, std.Json)
+pub struct FnDelta {
+    key: str
+    name: str
+    status: str
+    verdict: str
+    base_self_pct: f64
+    cur_self_pct: f64
+    delta_self_pct: f64
+    base_total_pct: f64
+    cur_total_pct: f64
+    delta_total_pct: f64
+    base_self_off_ns: u64
+    cur_self_off_ns: u64
+}
+
+// A key that more than one function of one run carries. Nothing with that key is paired: the names are listed.
+// side is "base" or "current".
+@derive(Show, Eq, std.Json)
+pub struct KeyCollision {
+    key: str
+    side: str
+    names: Vec<str>
+}
+
+// The function diff of two runs. note says why it is empty when a run has no keyed functions table.
+@derive(Show, Eq, std.Json)
+pub struct FnDiff {
+    functions: Vec<FnDelta>
+    collisions: Vec<KeyCollision>
+    note: str
+}
+
+// The functions of two runs, joined on key: paired when both runs have the key, added or removed otherwise. A key
+// that more than one function of a run carries is reported as a collision and not paired.
+pub fn diff_functions(base: [FnRecord], cur: [FnRecord]) -> FnDiff {
+    let (bcount, bfirst) = key_table(base)
+    let (ccount, cfirst) = key_table(cur)
+    let bsum = self_sum(base)
+    let csum = self_sum(cur)
+    let collisions = collisions_of(base, bcount.clone(), bfirst.clone(), "base")
+    let more = collisions_of(cur, ccount.clone(), cfirst.clone(), "current")
+    for c in move more { collisions.push(c) }
+    let functions = Vec.new<FnDelta>()
+    for i in 0u64..base.len() {
+        let k = base[i].key.clone()
+        if count_of(bcount.clone(), k.clone()) > 1u64 || count_of(ccount.clone(), k.clone()) > 1u64 { continue }
+        match cfirst.lookup_str(k.clone()) {
+            .Some(j) => functions.push(paired(base[i].clone(), cur[j].clone(), bsum, csum)),
+            .None => functions.push(lone(base[i].clone(), "removed", bsum)),
+        }
+    }
+    for j in 0u64..cur.len() {
+        let k = cur[j].key.clone()
+        if count_of(bcount.clone(), k.clone()) > 1u64 || count_of(ccount.clone(), k.clone()) > 1u64 { continue }
+        if !bfirst.contains_str(k.clone()) { functions.push(lone(cur[j].clone(), "added", csum)) }
+    }
+    functions.sort_by { (a: FnDelta, b: FnDelta) -> std.Ordering => cmp_fn(a, b) }
+    FnDiff { functions, collisions, note: "" }
+}
+
+// The count of each key in a run, and the first row that carries it.
+priv fn key_table(recs: [FnRecord]) -> (Map<str, u64>, Map<str, u64>) {
+    let count: Map<str, u64> = Map.new<str, u64>()
+    let first: Map<str, u64> = Map.new<str, u64>()
+    for i in 0u64..recs.len() {
+        let k = recs[i].key.clone()
+        match count.lookup_str(k.clone()) {
+            .Some(n) => { count.insert(k.clone(), n + 1u64) },
+            .None => {
+                count.insert(k.clone(), 1u64)
+                first.insert(k.clone(), i)
+            },
+        }
+    }
+    (count, first)
+}
+
+priv fn count_of(m: Map<str, u64>, k: str) -> u64 {
+    match m.lookup_str(k) {
+        .Some(n) => n,
+        .None => 0u64,
+    }
+}
+
+priv fn first_of(m: Map<str, u64>, k: str) -> u64 {
+    match m.lookup_str(k) {
+        .Some(n) => n,
+        .None => std.u64.MAX,
+    }
+}
+
+priv fn self_sum(recs: [FnRecord]) -> u64 {
+    let s: u64 = 0u64
+    for i in 0u64..recs.len() { s = s + recs[i].self_on }
+    s
+}
+
+// One collision per key that is carried more than once, reported at its first row.
+priv fn collisions_of(recs: [FnRecord], move count: Map<str, u64>, move first: Map<str, u64>, move side: str) -> Vec<KeyCollision> {
+    let out = Vec.new<KeyCollision>()
+    for i in 0u64..recs.len() {
+        let k = recs[i].key.clone()
+        if count_of(count.clone(), k.clone()) > 1u64 && first_of(first.clone(), k.clone()) == i {
+            let names = Vec.new<str>()
+            for j in 0u64..recs.len() {
+                if recs[j].key == k { names.push(recs[j].name.clone()) }
+            }
+            out.push(KeyCollision { key: k.clone(), side: side.clone(), names })
+        }
+    }
+    out
+}
+
+priv fn paired(b: FnRecord, c: FnRecord, bsum: u64, csum: u64) -> FnDelta {
+    let bs = round3(pct_of(b.self_on, bsum))
+    let cs = round3(pct_of(c.self_on, csum))
+    let bt = round3(pct_of(b.total_on, bsum))
+    let ct = round3(pct_of(c.total_on, csum))
+    let delta = cs - bs
+    let band = std.f64.max(NOISE_REL * std.f64.abs(bs), floor_of("self_pct"))
+    let verdict = if std.f64.abs(delta) <= band { "same" } else if delta > 0.0 { "up" } else { "down" }
+    FnDelta {
+        key: c.key.clone(),
+        name: c.name.clone(),
+        status: "paired",
+        verdict: verdict,
+        base_self_pct: bs,
+        cur_self_pct: cs,
+        delta_self_pct: round3(delta),
+        base_total_pct: bt,
+        cur_total_pct: ct,
+        delta_total_pct: round3(ct - bt),
+        base_self_off_ns: b.self_off_ns,
+        cur_self_off_ns: c.self_off_ns,
+    }
+}
+
+// A function in one run only. status is "added" (current only) or "removed" (base only).
+priv fn lone(r: FnRecord, status: str, sum: u64) -> FnDelta {
+    let added = status == "added"
+    let sp = round3(pct_of(r.self_on, sum))
+    let tp = round3(pct_of(r.total_on, sum))
+    let sig = if added { 1.0 } else { -1.0 }
+    FnDelta {
+        key: r.key.clone(),
+        name: r.name.clone(),
+        status: status.clone(),
+        verdict: status.clone(),
+        base_self_pct: if added { 0.0 } else { sp },
+        cur_self_pct: if added { sp } else { 0.0 },
+        delta_self_pct: sig * sp,
+        base_total_pct: if added { 0.0 } else { tp },
+        cur_total_pct: if added { tp } else { 0.0 },
+        delta_total_pct: sig * tp,
+        base_self_off_ns: if added { 0u64 } else { r.self_off_ns },
+        cur_self_off_ns: if added { r.self_off_ns } else { 0u64 },
+    }
+}
+
+fn fn_rank(s: str) -> u64 {
+    if s == "paired" { 0u64 } else if s == "added" { 1u64 } else { 2u64 }
+}
+
+// Paired functions first, then added and removed; within each, the largest change first, then by key.
+fn cmp_fn(a: FnDelta, b: FnDelta) -> std.Ordering {
+    let ra = fn_rank(a.status.clone())
+    let rb = fn_rank(b.status.clone())
+    if ra < rb { return .Less }
+    if ra > rb { return .Greater }
+    let pa = std.f64.abs(a.delta_self_pct)
+    let pb = std.f64.abs(b.delta_self_pct)
+    if pa > pb { return .Less }
+    if pa < pb { return .Greater }
+    std.text.cmp(a.key, b.key)
+}
+
+// The function diff of two runs when one of them has no keyed functions table: nothing paired, and why.
+pub fn function_diff_note(move note: str) -> FnDiff {
+    FnDiff { functions: Vec.new<FnDelta>(), collisions: Vec.new<KeyCollision>(), note: note }
+}

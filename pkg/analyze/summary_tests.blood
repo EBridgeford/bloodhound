@@ -1,17 +1,14 @@
 namespace bh_analyze
 
-test "the summary JSON round-trips through decode, compact and pretty" {
+test "the summary JSON round-trips: summary.json and metrics.json load back to the same summary" {
     let r = bh_model.Report { syscalls: [sc(0u64, "read", 20000u64, 0u64, 100000000u64, 81920000u64)], ..empty(1000000000u64) }
     derive(mut r)
-    let s = summarize(r, "run.db", .None)
+    let s = summarize(r, "runs/r1", .None)
     let text = s.encode()
-    let back = Summary.decode(text)?
-    assert back == s
-    let pretty = s.encode_pretty()?
-    let back2 = Summary.decode(pretty)?
-    assert back2 == s
+    let back = Summary.load(text, s.encode_metrics())?
+    assert back == Summary { all_findings: [], ..s.clone() }
     assert text.contains("\"schema\":\"bloodhound.summary.v1\"")
-    assert text.contains("bloodhound top run.db")
+    assert text.contains("bloodhound top runs/r1")
     assert s.diff.is_none()
 }
 
@@ -19,9 +16,9 @@ test "a baseline adds a diff section; an unchanged run diffs to same" {
     let r = bh_model.Report { syscalls: [sc(0u64, "read", 20000u64, 0u64, 100000000u64, 81920000u64)], ..empty(1000000000u64) }
     derive(mut r)
     let r2 = r.clone()
-    let base = summarize(r, "a.db", .None)
-    let loaded = Summary.decode(base.encode())?
-    let cur = summarize(r2, "b.db", .Some(loaded))
+    let base = summarize(r, "runs/a", .None)
+    let loaded = Summary.load(base.encode(), base.encode_metrics())?
+    let cur = summarize(r2, "runs/b", .Some(loaded))
     let d = cur.diff ?? []
     assert d.len() > 0u64
     for x in d {
@@ -29,7 +26,7 @@ test "a baseline adds a diff section; an unchanged run diffs to same" {
     }
 }
 
-test "a typical perf-tier summary stays within the 6 KB budget" {
+test "a typical perf-tier summary stays within the 4.5 KB budget" {
     let frames: Vec<bh_model.Frame> = []
     let stacks: Vec<bh_model.StackRow> = []
     let samples: Vec<bh_model.SampleRow> = []
@@ -47,6 +44,6 @@ test "a typical perf-tier summary stays within the 6 KB budget" {
         ..base
     }
     derive(mut r)
-    let j = summarize(r, "run-1.db", .None).encode()
-    assert j.len() <= 6144u64
+    let j = summarize(r, "runs/run-1", .None).encode()
+    assert j.len() <= 4500u64
 }
