@@ -32,6 +32,17 @@ Privileges on this NixOS host: `kernel.unprivileged_bpf_disabled=1`, `perf_event
 `ptrace_scope=1`, tracefs not readable. The eBPF tier therefore attaches by name with
 BPF_RAW_TRACEPOINT_OPEN (no tracefs) and is tested as root inside a KVM VM (`just vm-run`).
 
+Notes from building the tiers:
+- Perf tier off-CPU: exact blocked durations come from PERF_RECORD_SWITCH pairs, but the stack is the
+  thread's last on-CPU sample stack (an approximation). Context-switch software events fire in kernel
+  mode, which `exclude_kernel` (mandatory at paranoid 2) filters out, so the true blocked stack comes
+  only from the eBPF `sched` probe. Samples carry PERF_SAMPLE_IDENTIFIER so several events share a ring.
+- NixOS has no `/bin/true`; fixtures exec `true` from PATH, so PATH-search `openat` counts vary.
+- The Nix clang wrapper adds x86 hardening flags that break `clang -target bpf`: use the unwrapped clang
+  (`nix/vm.nix` exposes it as `clang-bpf`) or `NIX_HARDENING_ENABLE=`. bloodhound's own probes go
+  through bpfc and `llc`, which are unaffected.
+- eBPF tests run as root in a KVM VM: `scripts/vm-run -- CMD` (docs/vm.md).
+
 ## Data flow
 
 ```
