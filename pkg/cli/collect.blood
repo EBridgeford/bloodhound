@@ -65,11 +65,15 @@ priv fn open_ebpf(pid: i32, on: bool, opts: bh_bpf.BpfOptions) -> EbpfOpen needs
 // After the target exited (its maps are still there): the eBPF totals and off-CPU samples go into the aggregates
 // (replacing the perf tier's off-CPU approximation when eBPF measured it), the probes are read, the user stacks that
 // the spans point at are interned, the drops are counted, and each session is closed.
-priv fn finish_ebpf(move agg0: bh_model.Aggregates, move sessions: Vec<bh_bpf.BpfSession>, move bcap0: bh_capture.BpfCapture) -> EbpfDone needs { bh_sys.Sys, bh_bpf.Libc } {
+priv fn finish_ebpf(move agg0: bh_model.Aggregates, move sessions: Vec<bh_bpf.BpfSession>, move bcap0: bh_capture.BpfCapture) -> EbpfDone needs { bh_sys.Sys, bh_bpf.Libc, std.sys.Fs } {
     let agg = agg0
     let bcap = bcap0
     let probes = Vec.new<bh_bpf.ProbeRow>()
     let collectors = Vec.new<bh_model.Collector>()
+    let stack_reads: u64 = 0u64
+    let off_eexist: u64 = 0u64
+    let off_other: u64 = 0u64
+    let off_first: i64 = 0i64
     for s in move sessions {
         if bcap.offcpu { bh_capture.supersede_offcpu(mut agg) }
         match try bh_bpf.BpfSession.finish(s.clone(), mut agg) {
@@ -79,7 +83,10 @@ priv fn finish_ebpf(move agg0: bh_model.Aggregates, move sessions: Vec<bh_bpf.Bp
         bcap.drops = bh_bpf.BpfSession.drops(s.clone()) ?? 0u64
         let ids = match try bh_bpf.BpfSession.stack_ids(s.clone()) {
             .Ok(v) => v,
-            .Err(_) => Vec.new<i64>(),
+            .Err(_) => {
+                stack_reads = stack_reads + 1u64
+                Vec.new<i64>()
+            },
         }
         for id in ids {
             match try bh_bpf.BpfSession.user_stack(s.clone(), id) {
@@ -87,10 +94,35 @@ priv fn finish_ebpf(move agg0: bh_model.Aggregates, move sessions: Vec<bh_bpf.Bp
                     let sid = bh_model.Aggregates.intern_stack(mut agg, ips.view_of())
                     bcap.stacks.insert(id, sid)
                 },
-                .Err(_) => {},
+                .Err(_) => { stack_reads = stack_reads + 1u64 },
             }
         }
+        match try bh_bpf.BpfSession.offcpu_lost(s.clone()) {
+            .Ok(ids) => {
+                for st in ids {
+                    if st == bh_bpf.STACK_EEXIST { off_eexist = off_eexist + 1u64 } else {
+                        off_other = off_other + 1u64
+                        if off_first == 0i64 { off_first = st }
+                    }
+                }
+            },
+            .Err(_) => { stack_reads = stack_reads + 1u64 },
+        }
         bh_bpf.BpfSession.close(move s)
+    }
+    // The stacks the kernel refused (a negative id in a span) are counted by reason, from the spool: a run with
+    // no stack walk has none. Any loss is a collector entry, so the manifest's inactive list says what was lost.
+    let eexist: u64 = 0u64
+    let other: u64 = 0u64
+    if bcap.spans {
+        for sp in bcap.read_spans() {
+            if sp.stack_id < 0i64 {
+                if sp.stack_id == bh_bpf.STACK_EEXIST { eexist = eexist + 1u64 } else { other = other + 1u64 }
+            }
+        }
+    }
+    if eexist + other + off_eexist + off_other + stack_reads > 0u64 {
+        collectors.push(bh_model.Collector { name: "ebpf.stacks", active: false, detail: "stacks lost: ${eexist + other} syscall spans without a stack (${eexist} refused with EEXIST, another stack held the bucket, ${other} other errors), ${off_eexist + off_other} off-CPU samples without one (${off_eexist} EEXIST, ${off_other} other errors, first ${off_first}), ${stack_reads} stack reads failed" })
     }
     for p in probes.clone() {
         bcap.probes.push(bh_model.ProbeStat { function: p.function, module: p.binary, calls: p.calls, total_ns: p.total_ns, max_ns: p.max_ns, hist: p.hist })

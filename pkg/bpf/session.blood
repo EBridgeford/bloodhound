@@ -286,6 +286,7 @@ pub fn BpfSession.open(target_pid: i32, options: BpfOptions) -> BpfSession needs
     }
     if want_sched || stacks_on {
         Maps.ensure(mut maps, "bh_stacks", MAP_STACK_TRACE, 4u32, STACK_VALUE.to_u32(), 4096u32, 0u32)?
+        Maps.ensure(mut maps, "bh_stacks2", MAP_STACK_TRACE, 4u32, STACK_VALUE.to_u32(), 4096u32, 0u32)?
     }
     if want_sched {
         Maps.ensure(mut maps, "bh_offcpu_start", MAP_HASH, 8u32, 16u32, 16384u32, 0u32)?
@@ -300,6 +301,7 @@ pub fn BpfSession.open(target_pid: i32, options: BpfOptions) -> BpfSession needs
         inflight: maps.fd_or_zero("bh_inflight"),
         stats: maps.fd_or_zero("bh_stats"),
         stacks: maps.fd_or_zero("bh_stacks"),
+        stacks2: maps.fd_or_zero("bh_stacks2"),
         events: maps.fd_or_zero("bh_events"),
         drops: maps.fd_or_zero("bh_drops"),
         offcpu_start: maps.fd_or_zero("bh_offcpu_start"),
@@ -505,10 +507,12 @@ priv fn map_keys(fd: u64, ksize: u64) -> Vec<std.bytes.Bytes> needs { bh_sys.Sys
 priv fn stack_ips(m: Maps, id: i64) -> Vec<u64> needs { bh_sys.Sys, Libc } fails { BpfError } {
     let out = Vec.new<u64>()
     if id < 0i64 { return out }
+    let tagged = id >= STACK_TAG2
+    let slot = if tagged { id - STACK_TAG2 } else { id }
     let key = std.bytes.Bytes.zeroed(4u64)
-    key.put_u32_le(0u64, id.to_u32())
+    key.put_u32_le(0u64, slot.to_u32())
     let v = std.bytes.Bytes.zeroed(STACK_VALUE)
-    let fd = Maps.fd(m, "bh_stacks")?
+    let fd = Maps.fd(m, if tagged { "bh_stacks2" } else { "bh_stacks" })?
     if map_lookup(fd, mut key, mut v)? {
         let view = v.view_of()
         let k: u64 = 0u64
@@ -598,15 +602,19 @@ pub fn BpfSession.finish(s: BpfSession, mut agg: bh_model.Aggregates) -> Vec<Pro
     }
 }
 
-// The ids of the user stacks the kernel recorded (bh_stacks), read after the target has exited. Empty when the
+// The ids of the user stacks the kernel recorded (bh_stacks, and bh_stacks2 with STACK_TAG2), read after the target has exited. Empty when the
 // session has no stack map (no off-CPU capture and no syscall stacks).
 pub fn BpfSession.stack_ids(s: BpfSession) -> Vec<i64> needs { bh_sys.Sys, Libc } fails { BpfError } {
     let out = Vec.new<i64>()
     let fd = Maps.fd_or_zero(s.maps.clone(), "bh_stacks")
-    if fd == 0u64 { return out }
-    let keys = map_keys(fd, 4u64)?
-    for k in keys {
-        out.push(std.bytes.load_u32_le(k.view_of(), 0u64).to_u64().to_i64())
+    if fd != 0u64 {
+        let keys = map_keys(fd, 4u64)?
+        for k in keys { out.push(std.bytes.load_u32_le(k.view_of(), 0u64).to_u64().to_i64()) }
+    }
+    let fd2 = Maps.fd_or_zero(s.maps.clone(), "bh_stacks2")
+    if fd2 != 0u64 {
+        let keys2 = map_keys(fd2, 4u64)?
+        for k in keys2 { out.push(std.bytes.load_u32_le(k.view_of(), 0u64).to_u64().to_i64() + STACK_TAG2) }
     }
     out
 }
@@ -614,6 +622,20 @@ pub fn BpfSession.stack_ids(s: BpfSession) -> Vec<i64> needs { bh_sys.Sys, Libc 
 // The user stack of a recorded stack id, leaf first (see stack_ids).
 pub fn BpfSession.user_stack(s: BpfSession, id: i64) -> Vec<u64> needs { bh_sys.Sys, Libc } fails { BpfError } {
     stack_ips(s.maps.clone(), id)?
+}
+
+// The off-CPU keys whose stack the kernel did not record (a negative id): their time is counted, without its stack.
+// Read after the target has exited.
+pub fn BpfSession.offcpu_lost(s: BpfSession) -> Vec<i64> needs { bh_sys.Sys, Libc } fails { BpfError } {
+    let out = Vec.new<i64>()
+    let fd = Maps.fd_or_zero(s.maps.clone(), "bh_offcpu")
+    if fd == 0u64 { return out }
+    let keys = map_keys(fd, 24u64)?
+    for k in keys {
+        let st = std.bytes.load_i64_le(k.view_of(), 16u64)
+        if st < 0i64 { out.push(st) }
+    }
+    out
 }
 
 // Unmaps the ring and closes every attachment fd the session holds (map and program fds stay open).
