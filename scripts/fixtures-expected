@@ -101,7 +101,11 @@ bounds_json() {
         BEGIN { printf "{" ; first = 1 }
         $1 == "minflt" {
             if (scen != "faults") next
-            lo = mb * 256; hi = lo + 512
+            # One minor fault per page of the buffer: mb * 256 pages. The delta over the noop baseline measured
+            # 4092..4101 pages for 16 MiB over 15 runs (the baseline itself varies by a few pages), so the lower bound
+            # allows FAULT_TOL = 16 pages below the exact count (about 4x the worst deviation seen). The upper bound
+            # allows 512 pages for the runtime own faults (measured +0..+5).
+            lo = mb * 256 - 16; hi = mb * 256 + 512
             printf "%s\"minor_faults\":{\"min\":%d,\"max\":%d}", (first ? "" : ","), lo, hi; first = 0; next
         }
         {
