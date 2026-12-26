@@ -1,0 +1,61 @@
+namespace bh_analyze
+
+test "self counts the leaf and total counts each frame once per stack" {
+    let r = rep(1000000000u64, [fr(1u64, "main", "m.rs", 1u64), fr(2u64, "work", "w.rs", 5u64), fr(3u64, "leaf", "l.rs", 9u64)], [st(10u64, [3u64, 2u64, 1u64]), st(11u64, [2u64, 1u64])], [sm(10u64, "on_cpu", 4u64, 4000u64), sm(11u64, "on_cpu", 2u64, 2000u64)])
+    let fs = build_functions(r)
+    let leaf = find_fn(fs, "leaf", "on_cpu")
+    assert leaf.self_count == 4u64
+    assert leaf.total_count == 4u64
+    assert leaf.self_weight == 4000u64
+    let work = find_fn(fs, "work", "on_cpu")
+    assert work.self_count == 2u64
+    assert work.total_count == 6u64
+    let root = find_fn(fs, "main", "on_cpu")
+    assert root.self_count == 0u64
+    assert root.total_count == 6u64
+    assert root.total_pct == 100.0
+    assert root.file == "m.rs"
+    assert leaf.self_pct > 66.0 && leaf.self_pct < 67.0
+}
+
+test "a recursive function counts once per stack in total" {
+    let r = rep(1000000000u64, [fr(1u64, "rec", "r.rs", 2u64)], [st(1u64, [1u64, 1u64, 1u64])], [sm(1u64, "on_cpu", 3u64, 3000u64)])
+    let rec = find_fn(build_functions(r), "rec", "on_cpu")
+    assert rec.self_count == 3u64
+    assert rec.total_count == 3u64
+    assert rec.total_pct == 100.0
+}
+
+test "inline frames are functions of their own; the outer frame counts in total only" {
+    let outer = bh_model.Frame { inline_depth: 1u64, ..fr(6u64, "outer", "a.rs", 30u64) }
+    let r = rep(1000000000u64, [fr(5u64, "inner", "a.rs", 10u64), outer], [st(1u64, [5u64, 6u64])], [sm(1u64, "on_cpu", 1u64, 1000u64)])
+    let fs = build_functions(r)
+    assert find_fn(fs, "inner", "on_cpu").self_count == 1u64
+    assert find_fn(fs, "outer", "on_cpu").self_count == 0u64
+    assert find_fn(fs, "outer", "on_cpu").total_count == 1u64
+}
+
+test "unknown frames fall back to symbol, then module+offset, then address" {
+    let raw = bh_model.Frame { id: 7u64, addr: 119u64, module: "", offset: 0u64, function: "", symbol: "raw_sym", file: "", line: 0u64, lang: .Unknown, inline_depth: 0u64 }
+    let libc = bh_model.Frame { id: 8u64, addr: 4096u64, module: "libc.so.6", offset: 42u64, function: "", symbol: "", file: "", line: 0u64, lang: .Unknown, inline_depth: 0u64 }
+    let anon = bh_model.Frame { id: 9u64, addr: 153u64, module: "", offset: 0u64, function: "", symbol: "", file: "", line: 0u64, lang: .Unknown, inline_depth: 0u64 }
+    let r = rep(1000000000u64, [raw, libc, anon], [st(1u64, [7u64]), st(2u64, [8u64]), st(3u64, [9u64])], [sm(1u64, "on_cpu", 1u64, 1u64), sm(2u64, "on_cpu", 1u64, 1u64), sm(3u64, "on_cpu", 1u64, 1u64)])
+    let fs = build_functions(r)
+    assert find_fn(fs, "raw_sym", "on_cpu").self_count == 1u64
+    assert find_fn(fs, "libc.so.6+0x2a", "on_cpu").self_count == 1u64
+    assert find_fn(fs, "[unknown]+0x99", "on_cpu").self_count == 1u64
+}
+
+test "file:line comes from the hottest frame of the function" {
+    let r = rep(1000000000u64, [fr(20u64, "f", "a.rs", 5u64), fr(21u64, "f", "a.rs", 9u64)], [st(1u64, [20u64]), st(2u64, [21u64])], [sm(1u64, "on_cpu", 1u64, 1u64), sm(2u64, "on_cpu", 3u64, 3u64)])
+    let f = find_fn(build_functions(r), "f", "on_cpu")
+    assert f.self_count == 4u64
+    assert f.line == 9u64
+}
+
+test "rows are ordered by self samples, and the build is deterministic" {
+    let r = rep(1000000000u64, [fr(1u64, "a", "a.rs", 1u64), fr(2u64, "b", "b.rs", 2u64)], [st(1u64, [1u64]), st(2u64, [2u64])], [sm(1u64, "on_cpu", 1u64, 1u64), sm(2u64, "on_cpu", 5u64, 5u64)])
+    let fs = build_functions(r)
+    assert fs[0].function == "b"
+    assert build_functions(r) == build_functions(r)
+}

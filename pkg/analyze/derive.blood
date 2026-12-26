@@ -1,0 +1,54 @@
+namespace bh_analyze
+
+// Fills r.functions, r.metrics and r.findings from the raw data. Pure: no I/O, no clock.
+pub fn derive(mut r: bh_model.Report) {
+    r.functions = build_functions(r)
+    r.metrics = build_metrics(r)
+    r.findings = rank_findings(build_findings(r))
+}
+
+// Ranks findings (severity, then value over threshold, then code and subject) and keeps at most
+// MAX_FINDINGS_PER_CODE per code. The order is total, so the result is deterministic.
+pub fn rank_findings(move list: Vec<bh_model.Finding>) -> Vec<bh_model.Finding> {
+    let sorted = list
+    sorted.sort_by { (a: bh_model.Finding, b: bh_model.Finding) -> std.Ordering => cmp_finding_rank(a, b) }
+    let out: Vec<bh_model.Finding> = []
+    let counts: Map<str, u64> = Map.new<str, u64>()
+    for f in move sorted {
+        let n = counts.lookup(f.code) ?? 0u64
+        if n < MAX_FINDINGS_PER_CODE {
+            counts.insert(f.code.clone(), n + 1u64)
+            out.push(f)
+        }
+    }
+    out
+}
+
+fn sev_rank(s: bh_model.Severity) -> u64 {
+    match s {
+        .High => 0u64,
+        .Medium => 1u64,
+        .Low => 2u64,
+        .Info => 3u64,
+    }
+}
+
+// value over threshold; the value itself when there is no threshold.
+fn finding_score(f: bh_model.Finding) -> f64 {
+    if f.threshold > 0.0 { f.value / f.threshold } else { f.value }
+}
+
+fn cmp_finding_rank(a: bh_model.Finding, b: bh_model.Finding) -> std.Ordering {
+    let ra = sev_rank(a.severity)
+    let rb = sev_rank(b.severity)
+    if ra < rb { return .Less }
+    if ra > rb { return .Greater }
+    let sa = finding_score(a)
+    let sb = finding_score(b)
+    if sa > sb { return .Less }
+    if sa < sb { return .Greater }
+    match std.text.cmp(a.code, b.code) {
+        .Equal => std.text.cmp(a.subject, b.subject),
+        o => o,
+    }
+}

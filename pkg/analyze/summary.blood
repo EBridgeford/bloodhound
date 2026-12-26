@@ -1,0 +1,282 @@
+namespace bh_analyze
+
+pub const SUMMARY_SCHEMA: str = "bloodhound.summary.v1"
+pub const TOP_SYSCALLS: u64 = 10u64
+pub const TOP_FUNCTIONS: u64 = 10u64
+pub const TOP_OFF_CPU: u64 = 5u64
+
+@derive(Show, Eq, std.Json)
+pub struct CollectorNote {
+    name: str
+    reason: str
+}
+
+@derive(Show, Eq, std.Json)
+pub struct RunSummary {
+    id: str
+    label: str
+    argv: Vec<str>
+    exit_code: u64
+    signalled: bool
+    wall_ms: f64
+    collectors: Vec<str>
+    inactive: Vec<CollectorNote>
+}
+
+@derive(Show, Eq, std.Json)
+pub struct Headline {
+    wall_ms: f64
+    user_ms: f64
+    sys_ms: f64
+    cpu_util: f64
+    maxrss_kb: u64
+    syscalls: u64
+    syscall_errors: u64
+    syscall_ms: f64
+    ctx_switches_voluntary: u64
+    ctx_switches_involuntary: u64
+    page_faults_minor: u64
+    page_faults_major: u64
+    samples_on_cpu: u64
+    off_cpu_ms: f64
+    ipc: Option<f64>
+}
+
+@derive(Show, Eq, std.Json)
+pub struct SyscallRow {
+    name: str
+    calls: u64
+    errors: u64
+    total_ms: f64
+    avg_us: f64
+    avg_bytes: f64
+    share_of_wall: f64
+}
+
+@derive(Show, Eq, std.Json)
+pub struct HotRow {
+    function: str
+    file_line: str
+    lang: str
+    self_pct: f64
+    total_pct: f64
+}
+
+@derive(Show, Eq, std.Json)
+pub struct OffRow {
+    function: str
+    file_line: str
+    lang: str
+    self_ms: f64
+    total_ms: f64
+}
+
+// A finding as the summary shows it: the detail text stays in the database.
+@derive(Show, Eq, std.Json)
+pub struct FindingRow {
+    code: str
+    severity: str
+    subject: str
+    title: str
+    metric: str
+    value: f64
+    threshold: f64
+}
+
+// The agent-facing summary of one run. Compact on purpose: see README.md for the size budget.
+@derive(Show, Eq, std.Json)
+pub struct Summary {
+    schema: str = SUMMARY_SCHEMA
+    run: RunSummary
+    headline: Headline
+    top_syscalls: Vec<SyscallRow>
+    hot_functions: Vec<HotRow>
+    off_cpu: Vec<OffRow>
+    findings: Vec<FindingRow>
+    diff: Option<Vec<MetricDelta>>
+    db: str
+    next: Vec<str>
+    metrics: Map<str, f64>
+}
+
+// Builds the summary of a derived report (call derive first). `baseline` adds a diff section.
+pub fn summarize(r: bh_model.Report, db_path: str, baseline: Option<Summary>) -> Summary {
+    let s = Summary {
+        run: run_summary(r),
+        headline: headline_of(r),
+        top_syscalls: top_syscall_rows(r),
+        hot_functions: hot_rows(r),
+        off_cpu: off_rows(r),
+        findings: finding_rows(r),
+        diff: .None,
+        db: db_path.clone(),
+        next: next_hints(db_path),
+        metrics: metric_rows(r),
+    }
+    match baseline {
+        .Some(b) => Summary { diff: .Some(diff(b, s)), ..s },
+        .None => s,
+    }
+}
+
+fn run_summary(r: bh_model.Report) -> RunSummary {
+    let collectors: Vec<str> = []
+    let inactive: Vec<CollectorNote> = []
+    for c in r.run.collectors {
+        if c.active {
+            collectors.push(c.name.clone())
+        } else {
+            inactive.push(CollectorNote { name: c.name.clone(), reason: c.detail.clone() })
+        }
+    }
+    RunSummary {
+        id: r.run.id.clone(),
+        label: r.run.label.clone(),
+        argv: r.run.argv.clone(),
+        exit_code: r.run.exit_code,
+        signalled: r.run.signalled,
+        wall_ms: round3(ms(r.run.wall_ns)),
+        collectors,
+        inactive,
+    }
+}
+
+fn headline_of(r: bh_model.Report) -> Headline {
+    let calls = 0u64
+    let errors = 0u64
+    let sys_ns = 0u64
+    for s in r.syscalls {
+        calls = calls + s.calls
+        errors = errors + s.errors
+        sys_ns = sys_ns + s.total_ns
+    }
+    let on_n = 0u64
+    let off_w = 0u64
+    for s in r.samples {
+        if s.kind == "on_cpu" { on_n = on_n + s.count }
+        if s.kind == "off_cpu" { off_w = off_w + s.weight }
+    }
+    let busy = r.usage.user_ns + r.usage.sys_ns
+    let ipc: Option<f64> = match pair_rate(r, "instructions", "cycles") {
+        .Some(v) => .Some(round3(v)),
+        .None => .None,
+    }
+    Headline {
+        wall_ms: round3(ms(r.run.wall_ns)),
+        user_ms: round3(ms(r.usage.user_ns)),
+        sys_ms: round3(ms(r.usage.sys_ns)),
+        cpu_util: round3(ratio(busy.to_f64(), r.run.wall_ns.to_f64())),
+        maxrss_kb: r.usage.maxrss_kb,
+        syscalls: calls,
+        syscall_errors: errors,
+        syscall_ms: round3(ms(sys_ns)),
+        ctx_switches_voluntary: r.usage.nvcsw,
+        ctx_switches_involuntary: r.usage.nivcsw,
+        page_faults_minor: r.usage.minflt,
+        page_faults_major: r.usage.majflt,
+        samples_on_cpu: on_n,
+        off_cpu_ms: round3(ms(off_w)),
+        ipc,
+    }
+}
+
+fn top_syscall_rows(r: bh_model.Report) -> Vec<SyscallRow> {
+    let wall = r.run.wall_ns.to_f64()
+    let rows: Vec<SyscallRow> = []
+    for s in r.syscalls {
+        rows.push(SyscallRow {
+            name: syscall_label(s),
+            calls: s.calls,
+            errors: s.errors,
+            total_ms: round3(ms(s.total_ns)),
+            avg_us: round3(ratio(s.total_ns.to_f64(), s.calls.to_f64()) / 1000.0),
+            avg_bytes: round3(ratio(s.bytes.to_f64(), s.calls.to_f64())),
+            share_of_wall: round3(ratio(s.total_ns.to_f64(), wall)),
+        })
+    }
+    rows.sort_by { (a: SyscallRow, b: SyscallRow) -> std.Ordering => cmp_syscall_row(a, b) }
+    let n = std.num.min(rows.len(), TOP_SYSCALLS)
+    rows.slice(0u64, n)
+}
+
+// Most calls first, then name.
+fn cmp_syscall_row(a: SyscallRow, b: SyscallRow) -> std.Ordering {
+    if a.calls > b.calls { return .Less }
+    if a.calls < b.calls { return .Greater }
+    std.text.cmp(a.name, b.name)
+}
+
+fn hot_rows(r: bh_model.Report) -> Vec<HotRow> {
+    let out: Vec<HotRow> = []
+    for f in top_kind(r, "on_cpu", TOP_FUNCTIONS) {
+        out.push(HotRow {
+            function: f.function.clone(),
+            file_line: file_line(f.file, f.line),
+            lang: f.lang.name(),
+            self_pct: round3(f.self_pct),
+            total_pct: round3(f.total_pct),
+        })
+    }
+    out
+}
+
+fn off_rows(r: bh_model.Report) -> Vec<OffRow> {
+    let out: Vec<OffRow> = []
+    for f in top_by_weight(r, "off_cpu", TOP_OFF_CPU) {
+        out.push(OffRow {
+            function: f.function.clone(),
+            file_line: file_line(f.file, f.line),
+            lang: f.lang.name(),
+            self_ms: round3(ms(f.self_weight)),
+            total_ms: round3(ms(f.total_weight)),
+        })
+    }
+    out
+}
+
+fn next_hints(db: str) -> Vec<str> {
+    let v: Vec<str> = []
+    v.push("sqlite3 ${db} 'select * from functions order by self_pct desc limit 20'")
+    v.push("sqlite3 ${db} 'select * from findings'")
+    v
+}
+
+fn finding_rows(r: bh_model.Report) -> Vec<FindingRow> {
+    let out: Vec<FindingRow> = []
+    for f in r.findings {
+        out.push(FindingRow {
+            code: f.code.clone(),
+            severity: f.severity.name(),
+            subject: f.subject.clone(),
+            title: f.title.clone(),
+            metric: f.metric.clone(),
+            value: round3(f.value),
+            threshold: round3(f.threshold),
+        })
+    }
+    out
+}
+
+// Every metric, by name, in report order (JSON: one object).
+fn metric_rows(r: bh_model.Report) -> Map<str, f64> {
+    let out: Map<str, f64> = Map.new<str, f64>()
+    for m in r.metrics {
+        out.insert(m.name.clone(), round3(m.value))
+    }
+    out
+}
+
+// Compact JSON.
+pub fn Summary.encode(s: Summary) -> str {
+    std.json.encode(s)
+}
+
+// Indented JSON, for people.
+pub fn Summary.encode_pretty(s: Summary) -> str fails { std.json.Bad } {
+    std.json.format_pretty(std.json.encode(s))?
+}
+
+// Loads a summary written by encode (or encode_pretty), for use as a baseline.
+pub fn Summary.decode(text: str) -> Summary fails { std.json.Bad } {
+    std.json.decode<Summary>(text)?
+}

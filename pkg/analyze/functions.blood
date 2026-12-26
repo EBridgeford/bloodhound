@@ -1,0 +1,204 @@
+namespace bh_analyze
+
+// The kinds of stack samples, in the order they are reported.
+pub fn kind_names() -> Vec<str> {
+    let v: Vec<str> = []
+    v.push("on_cpu")
+    v.push("off_cpu")
+    v.push("page_fault")
+    v.push("syscall")
+    v
+}
+
+// The name a frame is known by: its function, else its raw symbol, else module+0xoffset
+// (or the runtime address when no module is known).
+pub fn frame_name(f: bh_model.Frame) -> str {
+    if f.function != "" { return f.function.clone() }
+    if f.symbol != "" { return f.symbol.clone() }
+    if f.module == "" { return "[unknown]+0x${hex_u64(f.addr)}" }
+    "${f.module}+0x${hex_u64(f.offset)}"
+}
+
+// Per function and sample kind. self counts samples whose leaf frame is in the function; total
+// counts samples with it anywhere on the stack, once per stack. Percentages are of all samples of
+// that kind, by count. file:line is the hottest frame of the function (by leaf samples of that kind).
+pub fn build_functions(r: bh_model.Report) -> Vec<bh_model.FunctionStat> {
+    let no_pos = std.u64.MAX
+
+    // One key per distinct (display name, module). Key 0 stands for frames a stack names but the
+    // report does not carry.
+    let names: Vec<str> = ["[missing frame]"]
+    let modules: Vec<str> = [""]
+    let langs: Vec<bh_model.Lang> = [.Unknown]
+    let index: Map<str, u64> = Map.new<str, u64>()
+    index.insert("[missing frame]\n", 0u64)
+    let pos_key: Vec<u64> = []
+    let pos_of: Map<u64, u64> = Map.new<u64, u64>()
+    let p = 0u64
+    for f in r.frames {
+        let name = frame_name(f)
+        let k = "${name}\n${f.module}"
+        let ki = match index.lookup(k) {
+            .Some(n) => n,
+            .None => {
+                let n = names.len()
+                index.insert(k.clone(), n)
+                names.push(name.clone())
+                modules.push(f.module.clone())
+                langs.push(f.lang)
+                n
+            }
+        }
+        pos_key.push(ki)
+        pos_of.insert(f.id, p)
+        p = p + 1u64
+    }
+    let frame_count = p
+    let n_keys = names.len()
+
+    // Per stack: its distinct keys (once per stack) and the position of its leaf frame.
+    let stack_pos: Map<u64, u64> = Map.new<u64, u64>()
+    let stack_keys: Vec<Vec<u64>> = []
+    let stack_leaf: Vec<u64> = []
+    let si = 0u64
+    for st in r.stacks {
+        stack_pos.insert(st.id, si)
+        let seen = Set.new<u64>()
+        let keys: Vec<u64> = []
+        for fid in st.frames {
+            let kk = match pos_of.lookup(fid) {
+                .Some(fp) => pos_key[fp],
+                .None => 0u64,
+            }
+            if seen.insert(kk) { keys.push(kk) }
+        }
+        let leaf = match st.frames.get_cloned(0u64) {
+            .Some(fid) => match pos_of.lookup(fid) {
+                .Some(fp) => fp,
+                .None => no_pos,
+            },
+            .None => no_pos,
+        }
+        stack_keys.push(keys)
+        stack_leaf.push(leaf)
+        si = si + 1u64
+    }
+
+    // The first frame of each key that has a file: the fallback location.
+    let first_pos: Vec<u64> = Vec.filled<u64>(n_keys, no_pos)
+    let fp = 0u64
+    for f in r.frames {
+        let ki = pos_key[fp]
+        if first_pos[ki] == no_pos && f.file != "" { first_pos[ki] = fp }
+        fp = fp + 1u64
+    }
+
+    let all: Vec<bh_model.FunctionStat> = []
+    for kn in kind_names() {
+        let self_c: Vec<u64> = Vec.filled<u64>(n_keys, 0u64)
+        let tot_c: Vec<u64> = Vec.filled<u64>(n_keys, 0u64)
+        let self_w: Vec<u64> = Vec.filled<u64>(n_keys, 0u64)
+        let tot_w: Vec<u64> = Vec.filled<u64>(n_keys, 0u64)
+        let frame_self: Vec<u64> = Vec.filled<u64>(frame_count, 0u64)
+        let kind_c = 0u64
+        for s in r.samples {
+            if s.kind == kn {
+                kind_c = kind_c + s.count
+                match stack_pos.lookup(s.stack) {
+                    .Some(sp) => {
+                        for kk in stack_keys[sp] {
+                            tot_c[kk] = tot_c[kk] + s.count
+                            tot_w[kk] = tot_w[kk] + s.weight
+                        }
+                        let lp = stack_leaf[sp]
+                        if lp != no_pos {
+                            let lk = pos_key[lp]
+                            self_c[lk] = self_c[lk] + s.count
+                            self_w[lk] = self_w[lk] + s.weight
+                            frame_self[lp] = frame_self[lp] + s.count
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+
+        // The hottest frame of each key by leaf samples of this kind carries the file:line.
+        let best_self: Vec<u64> = Vec.filled<u64>(n_keys, 0u64)
+        let best_pos: Vec<u64> = Vec.filled<u64>(n_keys, no_pos)
+        for bp in 0u64..frame_count {
+            let ki = pos_key[bp]
+            if frame_self[bp] > best_self[ki] {
+                best_self[ki] = frame_self[bp]
+                best_pos[ki] = bp
+            }
+        }
+
+        let rows: Vec<bh_model.FunctionStat> = []
+        for kk in 0u64..n_keys {
+            if tot_c[kk] > 0u64 {
+                let bpos = if best_pos[kk] != no_pos { best_pos[kk] } else { first_pos[kk] }
+                let file = if bpos == no_pos { "" } else { r.frames[bpos].file.clone() }
+                let line = if bpos == no_pos { 0u64 } else { r.frames[bpos].line }
+                rows.push(bh_model.FunctionStat {
+                    function: names[kk].clone(),
+                    module: modules[kk].clone(),
+                    file,
+                    line,
+                    lang: langs[kk],
+                    kind: kn.clone(),
+                    self_count: self_c[kk],
+                    total_count: tot_c[kk],
+                    self_weight: self_w[kk],
+                    total_weight: tot_w[kk],
+                    self_pct: pct_of(self_c[kk], kind_c),
+                    total_pct: pct_of(tot_c[kk], kind_c),
+                })
+            }
+        }
+        rows.sort_by { (a: bh_model.FunctionStat, b: bh_model.FunctionStat) -> std.Ordering => cmp_stat(a, b) }
+        for row in move rows {
+            all.push(row)
+        }
+    }
+    all
+}
+
+// Self samples first, then total, then name: the order functions are reported in.
+fn cmp_stat(a: bh_model.FunctionStat, b: bh_model.FunctionStat) -> std.Ordering {
+    if a.self_count > b.self_count { return .Less }
+    if a.self_count < b.self_count { return .Greater }
+    if a.total_count > b.total_count { return .Less }
+    if a.total_count < b.total_count { return .Greater }
+    match std.text.cmp(a.function, b.function) {
+        .Equal => std.text.cmp(a.module, b.module),
+        o => o,
+    }
+}
+
+// Heaviest self weight first, then name.
+fn cmp_weight(a: bh_model.FunctionStat, b: bh_model.FunctionStat) -> std.Ordering {
+    if a.self_weight > b.self_weight { return .Less }
+    if a.self_weight < b.self_weight { return .Greater }
+    std.text.cmp(a.function, b.function)
+}
+
+// The first k rows of one kind, in report order (on-CPU rows are already sorted by self samples).
+pub fn top_kind(r: bh_model.Report, kind: str, k: u64) -> Vec<bh_model.FunctionStat> {
+    let out: Vec<bh_model.FunctionStat> = []
+    for f in r.functions {
+        if f.kind == kind && out.len() < k { out.push(f.clone()) }
+    }
+    out
+}
+
+// The k rows of one kind with the largest self weight.
+pub fn top_by_weight(r: bh_model.Report, kind: str, k: u64) -> Vec<bh_model.FunctionStat> {
+    let v: Vec<bh_model.FunctionStat> = []
+    for f in r.functions {
+        if f.kind == kind { v.push(f.clone()) }
+    }
+    v.sort_by { (a: bh_model.FunctionStat, b: bh_model.FunctionStat) -> std.Ordering => cmp_weight(a, b) }
+    let n = std.num.min(v.len(), k)
+    v.slice(0u64, n)
+}

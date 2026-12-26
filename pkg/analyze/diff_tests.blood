@@ -1,0 +1,66 @@
+namespace bh_analyze
+
+test "a change exactly at the noise band is same; just past it is a verdict" {
+    let base = summary_with([MetricRow { name: "syscall.write.calls", value: 1000.0 }])
+    let at = summary_with([MetricRow { name: "syscall.write.calls", value: 1050.0 }])
+    let past = summary_with([MetricRow { name: "syscall.write.calls", value: 1051.0 }])
+    let down = summary_with([MetricRow { name: "syscall.write.calls", value: 949.0 }])
+    let d1 = diff(base, at)
+    assert d1[0].verdict == "same"
+    let d2 = diff(base, past)
+    assert d2[0].verdict == "worse"
+    let d3 = diff(base, down)
+    assert d3[0].verdict == "better"
+}
+
+test "tiny counts sit inside the floor of 10" {
+    let base = summary_with([MetricRow { name: "syscall.read.errors", value: 4.0 }])
+    let a = summary_with([MetricRow { name: "syscall.read.errors", value: 12.0 }])
+    let b = summary_with([MetricRow { name: "syscall.read.errors", value: 15.0 }])
+    let d1 = diff(base, a)
+    assert d1[0].verdict == "same"
+    let d2 = diff(base, b)
+    assert d2[0].verdict == "worse"
+}
+
+test "wall-clock noise is 5% or 10 ms, whichever is larger" {
+    let base = summary_with([MetricRow { name: "wall_ns", value: 1000000000.0 }])
+    let same = summary_with([MetricRow { name: "wall_ns", value: 1040000000.0 }])
+    let worse = summary_with([MetricRow { name: "wall_ns", value: 1060000000.0 }])
+    let better = summary_with([MetricRow { name: "wall_ns", value: 940000000.0 }])
+    let d1 = diff(base, same)
+    assert d1[0].verdict == "same"
+    let d2 = diff(base, worse)
+    assert d2[0].verdict == "worse"
+    let d3 = diff(base, better)
+    assert d3[0].verdict == "better"
+}
+
+test "ipc is higher-is-better" {
+    let base = summary_with([MetricRow { name: "ipc", value: 1.0 }])
+    let cur = summary_with([MetricRow { name: "ipc", value: 0.9 }])
+    let d = diff(base, cur)
+    assert d[0].verdict == "worse"
+}
+
+test "metrics with no direction are always same" {
+    let base = summary_with([MetricRow { name: "samples.on_cpu", value: 100.0 }])
+    let cur = summary_with([MetricRow { name: "samples.on_cpu", value: 200.0 }])
+    let d = diff(base, cur)
+    assert d[0].verdict == "same"
+}
+
+test "the worst regression comes first, then the rest by size" {
+    let base = summary_with([MetricRow { name: "syscall.write.calls", value: 1000.0 }, MetricRow { name: "wall_ns", value: 1000000000.0 }, MetricRow { name: "ipc", value: 2.0 }])
+    let cur = summary_with([MetricRow { name: "syscall.write.calls", value: 1200.0 }, MetricRow { name: "wall_ns", value: 800000000.0 }, MetricRow { name: "ipc", value: 1.0 }])
+    let d = diff(base, cur)
+    assert d[0].name == "ipc"
+    assert d[1].name == "syscall.write.calls"
+    assert d[2].verdict == "better"
+}
+
+test "only metrics both summaries have are compared" {
+    let base = summary_with([MetricRow { name: "a", value: 1.0 }])
+    let cur = summary_with([MetricRow { name: "b", value: 1.0 }])
+    assert diff(base, cur).len() == 0u64
+}
