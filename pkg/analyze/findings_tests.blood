@@ -1,0 +1,186 @@
+namespace bh_analyze
+
+pub fn first_finding(fs: Vec<bh_model.Finding>, code: str) -> bh_model.Finding {
+    for f in fs {
+        if f.code == code { return f.clone() }
+    }
+    bh_model.Finding { code: "", severity: .Info, subject: "", title: "", detail: "", metric: "", value: 0.0, threshold: 0.0 }
+}
+
+pub fn finding_with(fs: Vec<bh_model.Finding>, code: str, subject: str) -> bh_model.Finding {
+    for f in fs {
+        if f.code == code && f.subject == subject { return f.clone() }
+    }
+    bh_model.Finding { code: "", severity: .Info, subject: "", title: "", detail: "", metric: "", value: 0.0, threshold: 0.0 }
+}
+
+pub fn usage_of(minflt: u64, majflt: u64, maxrss_kb: u64, nvcsw: u64, nivcsw: u64) -> bh_model.Usage {
+    bh_model.Usage { user_ns: 0u64, sys_ns: 0u64, maxrss_kb, minflt, majflt, nvcsw, nivcsw, blockio: 0u64 }
+}
+
+test "syscall.excessive fires on a high call rate, not on a few calls" {
+    let r = bh_model.Report { syscalls: [sc(0u64, "read", 20000u64, 0u64, 100000000u64, 81920000u64)], ..empty(1000000000u64) }
+    derive(mut r)
+    assert has_code(r.findings, "syscall.excessive")
+    let q = bh_model.Report { syscalls: [sc(0u64, "read", 100u64, 0u64, 1000000u64, 409600u64)], ..empty(1000000000u64) }
+    derive(mut q)
+    assert !has_code(q.findings, "syscall.excessive")
+}
+
+test "syscall.small_io fires on many small writes, not on large ones" {
+    let r = bh_model.Report { syscalls: [sc(1u64, "write", 5000u64, 0u64, 10000000u64, 40000u64)], ..empty(1000000000u64) }
+    derive(mut r)
+    let f = first_finding(r.findings, "syscall.small_io")
+    assert f.subject == "write"
+    assert f.value == 8.0
+    let q = bh_model.Report { syscalls: [sc(1u64, "write", 5000u64, 0u64, 10000000u64, 20480000u64)], ..empty(1000000000u64) }
+    derive(mut q)
+    assert !has_code(q.findings, "syscall.small_io")
+}
+
+test "syscall.errors fires on a failure storm, not on a few failures" {
+    let r = bh_model.Report { syscalls: [sc(2u64, "openat", 1000u64, 600u64, 1000000u64, 0u64)], ..empty(1000000000u64) }
+    derive(mut r)
+    assert has_code(r.findings, "syscall.errors")
+    let q = bh_model.Report { syscalls: [sc(2u64, "openat", 1000u64, 10u64, 1000000u64, 0u64)], ..empty(1000000000u64) }
+    derive(mut q)
+    assert !has_code(q.findings, "syscall.errors")
+}
+
+test "syscall.slow fires when one syscall dominates wall time" {
+    let r = bh_model.Report { syscalls: [sc(202u64, "futex", 10u64, 0u64, 600000000u64, 0u64)], ..empty(1000000000u64) }
+    derive(mut r)
+    assert has_code(r.findings, "syscall.slow")
+    let q = bh_model.Report { syscalls: [sc(202u64, "futex", 10u64, 0u64, 10000000u64, 0u64)], ..empty(1000000000u64) }
+    derive(mut q)
+    assert !has_code(q.findings, "syscall.slow")
+}
+
+test "syscall.unexpected flags fsync storms, sched_yield spins and mmap churn" {
+    let fs1 = bh_model.Report { syscalls: [sc(74u64, "fsync", 200u64, 0u64, 1000u64, 0u64)], ..empty(1000000000u64) }
+    derive(mut fs1)
+    assert has_code(fs1.findings, "syscall.unexpected")
+    let fs2 = bh_model.Report { syscalls: [sc(74u64, "fsync", 50u64, 0u64, 1000u64, 0u64)], ..empty(1000000000u64) }
+    derive(mut fs2)
+    assert !has_code(fs2.findings, "syscall.unexpected")
+    let y1 = bh_model.Report { syscalls: [sc(24u64, "sched_yield", 500u64, 0u64, 1000u64, 0u64)], ..empty(1000000000u64) }
+    derive(mut y1)
+    assert !has_code(y1.findings, "syscall.unexpected")
+    let y2 = bh_model.Report { syscalls: [sc(24u64, "sched_yield", 5000u64, 0u64, 1000u64, 0u64)], ..empty(1000000000u64) }
+    derive(mut y2)
+    assert has_code(y2.findings, "syscall.unexpected")
+    let mm = bh_model.Report { syscalls: [sc(9u64, "mmap", 1500u64, 0u64, 1000u64, 0u64), sc(11u64, "munmap", 1500u64, 0u64, 1000u64, 0u64)], ..empty(1000000000u64) }
+    derive(mut mm)
+    assert first_finding(mm.findings, "syscall.unexpected").subject == "mmap/munmap"
+}
+
+test "cpu.hot_function fires at 5% of on-CPU samples and names file:line" {
+    let r = rep(1000000000u64, [fr(1u64, "hot", "h.rs", 7u64), fr(2u64, "other", "o.rs", 3u64)], [st(1u64, [1u64]), st(2u64, [2u64])], [sm(1u64, "on_cpu", 10u64, 10u64), sm(2u64, "on_cpu", 90u64, 90u64)])
+    derive(mut r)
+    let f = finding_with(r.findings, "cpu.hot_function", "hot")
+    assert f.subject == "hot"
+    assert f.title == "hot function at hot (h.rs:7)"
+    let q = rep(1000000000u64, [fr(1u64, "hot", "h.rs", 7u64), fr(2u64, "other", "o.rs", 3u64)], [st(1u64, [1u64]), st(2u64, [2u64])], [sm(1u64, "on_cpu", 2u64, 2u64), sm(2u64, "on_cpu", 98u64, 98u64)])
+    derive(mut q)
+    assert finding_with(q.findings, "cpu.hot_function", "hot").code == ""
+}
+
+test "cpu.hot_path fires when the time sits under a function that is not itself hot" {
+    let r = rep(1000000000u64, [fr(1u64, "main", "m.rs", 1u64), fr(2u64, "mid", "mid.rs", 2u64), fr(3u64, "leaf", "l.rs", 3u64), fr(4u64, "side", "s.rs", 4u64)], [st(1u64, [3u64, 2u64, 1u64]), st(2u64, [4u64, 1u64])], [sm(1u64, "on_cpu", 90u64, 90u64), sm(2u64, "on_cpu", 10u64, 10u64)])
+    derive(mut r)
+    assert first_finding(r.findings, "cpu.hot_path").subject == "mid"
+    let q = rep(1000000000u64, [fr(1u64, "main", "m.rs", 1u64), fr(3u64, "leaf", "l.rs", 3u64), fr(4u64, "side", "s.rs", 4u64)], [st(1u64, [3u64, 1u64]), st(2u64, [4u64, 1u64])], [sm(1u64, "on_cpu", 90u64, 90u64), sm(2u64, "on_cpu", 10u64, 10u64)])
+    derive(mut q)
+    assert !has_code(q.findings, "cpu.hot_path")
+}
+
+test "offcpu.blocking fires when off-CPU time is a large share of wall time" {
+    let r = rep(1000000000u64, [fr(1u64, "wait", "w.rs", 4u64)], [st(1u64, [1u64])], [sm(1u64, "off_cpu", 5u64, 300000000u64)])
+    derive(mut r)
+    assert has_code(r.findings, "offcpu.blocking")
+    let q = rep(1000000000u64, [fr(1u64, "wait", "w.rs", 4u64)], [st(1u64, [1u64])], [sm(1u64, "off_cpu", 5u64, 10000000u64)])
+    derive(mut q)
+    assert !has_code(q.findings, "offcpu.blocking")
+}
+
+test "mem.page_faults fires on a minor fault storm and on any major fault" {
+    let r = bh_model.Report { usage: usage_of(500000u64, 0u64, 0u64, 0u64, 0u64), ..empty(1000000000u64) }
+    derive(mut r)
+    assert first_finding(r.findings, "mem.page_faults").subject == "minflt"
+    let m = bh_model.Report { usage: usage_of(100u64, 1u64, 0u64, 0u64, 0u64), ..empty(1000000000u64) }
+    derive(mut m)
+    assert first_finding(m.findings, "mem.page_faults").subject == "majflt"
+    let q = bh_model.Report { usage: usage_of(100u64, 0u64, 0u64, 0u64, 0u64), ..empty(1000000000u64) }
+    derive(mut q)
+    assert !has_code(q.findings, "mem.page_faults")
+}
+
+test "mem.rss fires at 1 GiB of peak RSS" {
+    let r = bh_model.Report { usage: usage_of(0u64, 0u64, 2000000u64, 0u64, 0u64), ..empty(1000000000u64) }
+    derive(mut r)
+    assert has_code(r.findings, "mem.rss")
+    let q = bh_model.Report { usage: usage_of(0u64, 0u64, 1000u64, 0u64, 0u64), ..empty(1000000000u64) }
+    derive(mut q)
+    assert !has_code(q.findings, "mem.rss")
+}
+
+test "sched.involuntary and sched.voluntary fire on high switch rates" {
+    let r = bh_model.Report { usage: usage_of(0u64, 0u64, 0u64, 10000u64, 100000u64), ..empty(1000000000u64) }
+    derive(mut r)
+    assert has_code(r.findings, "sched.involuntary")
+    assert has_code(r.findings, "sched.voluntary")
+    let q = bh_model.Report { usage: usage_of(0u64, 0u64, 0u64, 10u64, 10u64), ..empty(1000000000u64) }
+    derive(mut q)
+    assert !has_code(q.findings, "sched.involuntary")
+    assert !has_code(q.findings, "sched.voluntary")
+}
+
+test "cpu counter findings: low IPC, cache misses and branch misses" {
+    let r = bh_model.Report { counters: [ctr("cycles", 10000000u64), ctr("instructions", 3000000u64), ctr("cache-references", 2000000u64), ctr("cache-misses", 200000u64), ctr("branch-instructions", 2000000u64), ctr("branch-misses", 100000u64)], ..empty(1000000000u64) }
+    derive(mut r)
+    assert has_code(r.findings, "cpu.low_ipc")
+    assert has_code(r.findings, "cpu.cache_misses")
+    assert has_code(r.findings, "cpu.branch_misses")
+    let q = bh_model.Report { counters: [ctr("cycles", 10000000u64), ctr("instructions", 9000000u64), ctr("cache-references", 2000000u64), ctr("cache-misses", 1000u64), ctr("branch-instructions", 2000000u64), ctr("branch-misses", 1000u64)], ..empty(1000000000u64) }
+    derive(mut q)
+    assert !has_code(q.findings, "cpu.low_ipc")
+    assert !has_code(q.findings, "cpu.cache_misses")
+    assert !has_code(q.findings, "cpu.branch_misses")
+}
+
+test "threads.imbalance fires when one thread does most of the on-CPU work" {
+    let r = bh_model.Report { threads: [th(1u32, "main", 1000u64), th(2u32, "w", 10u64), th(3u32, "w", 10u64)], ..empty(1000000000u64) }
+    derive(mut r)
+    assert has_code(r.findings, "threads.imbalance")
+    let q = bh_model.Report { threads: [th(1u32, "a", 100u64), th(2u32, "b", 100u64), th(3u32, "c", 100u64)], ..empty(1000000000u64) }
+    derive(mut q)
+    assert !has_code(q.findings, "threads.imbalance")
+}
+
+test "data.lost fires on dropped records, and data.collector_missing on an inactive collector" {
+    let r = bh_model.Report { lost: 5u64, ..empty(1000000000u64) }
+    derive(mut r)
+    assert first_finding(r.findings, "data.lost").subject == "lost"
+    let c = bh_model.Report { run: bh_model.RunInfo { id: "t", label: "t", argv: [], cwd: "/", wall_ns: 1000000000u64, exit_code: 0u64, signalled: false, sample_hz: 999u64, collectors: [bh_model.Collector { name: "bpf", active: false, detail: "EPERM" }], bloodhound_version: "0.1.0" }, ..empty(1000000000u64) }
+    derive(mut c)
+    let f = first_finding(c.findings, "data.collector_missing")
+    assert f.subject == "bpf"
+    assert f.detail == "EPERM"
+    let ok = bh_model.Report { run: bh_model.RunInfo { id: "t", label: "t", argv: [], cwd: "/", wall_ns: 1000000000u64, exit_code: 0u64, signalled: false, sample_hz: 999u64, collectors: [bh_model.Collector { name: "bpf", active: true, detail: "" }], bloodhound_version: "0.1.0" }, ..empty(1000000000u64) }
+    derive(mut ok)
+    assert !has_code(ok.findings, "data.collector_missing")
+}
+
+test "derive is deterministic and ranks severity first" {
+    let a = bh_model.Report { syscalls: [sc(0u64, "read", 20000u64, 0u64, 100000000u64, 81920000u64)], threads: [th(1u32, "a", 1000u64), th(2u32, "b", 10u64), th(3u32, "c", 10u64)], lost: 1u64, ..empty(1000000000u64) }
+    let b = bh_model.Report { syscalls: [sc(0u64, "read", 20000u64, 0u64, 100000000u64, 81920000u64)], threads: [th(1u32, "a", 1000u64), th(2u32, "b", 10u64), th(3u32, "c", 10u64)], lost: 1u64, ..empty(1000000000u64) }
+    derive(mut a)
+    derive(mut b)
+    assert a.findings == b.findings
+    let prev = 0u64
+    for f in a.findings {
+        let rank = sev_rank(f.severity)
+        assert rank >= prev
+        prev = rank
+    }
+}

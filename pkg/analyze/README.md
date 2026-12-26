@@ -1,0 +1,133 @@
+# bh_analyze
+
+The analysis and summary layer of bloodhound. Pure Blood: it takes a `bh_model.Report` (the
+symbolized result of one run) and fills in what agents read: per-function numbers, a flat metric
+table, ranked findings, and the compact JSON summary. It has no caps and no I/O.
+
+Depends only on `bh_model` (`../model`).
+
+## API
+
+```blood
+derive(mut r: bh_model.Report)              // fills r.functions, r.metrics, r.findings
+bh_analyze.build_functions(r) -> Vec<FunctionStat>
+bh_analyze.build_metrics(r) -> Vec<Metric>
+bh_analyze.build_findings(r) -> Vec<Finding>   // unranked; derive ranks them
+bh_analyze.rank_findings(list) -> Vec<Finding> // severity, value/threshold, code, subject; cap per code
+
+summarize(r: Report, db_path: str, baseline: Option<Summary>) -> Summary   // call derive first
+Summary.encode(s) -> str                      // compact JSON
+Summary.encode_pretty(s) -> str fails { std.json.Bad }
+Summary.decode(text) -> Summary fails { std.json.Bad }   // accepts what encode writes
+diff(base: Summary, cur: Summary) -> Vec<MetricDelta>    // worst regression first
+```
+
+`Summary` has `schema: "bloodhound.summary.v1"`, `run`, `headline`, `top_syscalls`, `hot_functions`,
+`off_cpu`, `findings`, `diff` (null without a baseline), `db`, `next` and `metrics`.
+
+## Functions
+
+One row per sample kind (`on_cpu`, `off_cpu`, `page_fault`, `syscall`) and function. The key is
+the function name and module; unknown frames fall back to the symbol, then `module+0xOFFSET`, then
+`[unknown]+0xADDR` when no module is known.
+
+- `self_*`: samples whose leaf frame (inline depth 0) is in the function.
+- `total_*`: samples whose stack contains the function, counted once per stack, so recursion does
+  not double count.
+- `*_pct`: percent of all samples of that kind, by count.
+- `file`/`line`: the hottest frame of the function for that kind (the fallback is its first frame
+  with a file).
+
+## Metrics
+
+`value` is in the unit shown. "better" says which direction is good; `neither` metrics are
+informational and always diff as `same`. A metric's direction is a function of its name
+(`better_of`), so a summary can be diffed without the report it came from.
+
+| name | unit | better | notes |
+|---|---|---|---|
+| `wall_ns` | ns | lower | |
+| `user_ns`, `sys_ns` | ns | lower | rusage of the process tree |
+| `cpu_util` | ratio | neither | (user + sys) / wall; above 1 when threads overlap |
+| `maxrss_kb` | kb | lower | peak resident set |
+| `minflt`, `majflt` | count | lower | page faults, minor and major |
+| `nvcsw`, `nivcsw` | count | lower | voluntary and involuntary context switches |
+| `syscalls.calls`, `syscalls.errors` | count | lower | only when syscall data exists |
+| `syscalls.total_ns` | ns | lower | summed over threads; can exceed wall |
+| `syscalls.per_sec` | per_sec | lower | calls per second of wall time |
+| `syscall.<name>.calls`, `.errors` | count | lower | `<name>` is `nr<N>` when unnamed |
+| `syscall.<name>.total_ns` | ns | lower | |
+| `syscall.<name>.bytes` | bytes | neither | positive returns of the read/write family |
+| `counter.<name>` | count | lower | perf counters as scaled by the collector |
+| `ipc` | ratio | higher | instructions / cycles, when both counters exist |
+| `cache_miss_rate` | ratio | lower | cache-misses / cache-references |
+| `branch_miss_rate` | ratio | lower | branch-misses / branch-instructions |
+| `samples.on_cpu`, `samples.off_cpu` | count | neither | sample counts |
+| `off_cpu_ns` | ns | lower | only when off-CPU samples exist |
+| `threads` | count | neither | threads seen |
+| `lost` | count | lower | records the kernel dropped |
+| `empty_stacks` | count | lower | samples with no user stack |
+| `fn.<function>.self_pct` | pct | neither | top 20 on-CPU functions |
+
+## Findings
+
+Every finding has `code`, `severity` (`high`, `medium`, `low`, `info`), `subject`, `title`,
+`detail`, `metric`, `value` and `threshold`. `value` and `threshold` are in the unit of `metric`,
+except `syscall.small_io`, where they are average bytes per call. Severity comes from the estimated
+share of wall time (at least 25% high, 5% medium, 1% low), or, when no time applies, from value
+over threshold (4x high, 2x medium, 1x low). The order is severity, then value over threshold,
+then code, then subject, and each code keeps at most 8 findings.
+
+| code | trigger | metric |
+|---|---|---|
+| `syscall.excessive` | at least 1000 calls and at least 5000 calls per second of wall time | `syscalls.per_sec` |
+| `syscall.small_io` | read/write family, at least 1000 calls, average under 512 bytes | `syscall.<name>.bytes` |
+| `syscall.errors` | at least 100 errors and at least 10% of calls | `syscall.<name>.errors` |
+| `syscall.slow` | one syscall with at least 10% of wall time | `syscall.<name>.total_ns` |
+| `syscall.unexpected` | fsync/fdatasync at least 100 calls; sched_yield at least 1000; mmap and munmap at least 1000 each | `syscall.<name>.calls` |
+| `cpu.hot_function` | self at least 5% of on-CPU samples | `fn.<f>.self_pct` |
+| `cpu.hot_path` | total between 50% and 95%, self at most 20% of total | `fn.<f>.total_pct` |
+| `offcpu.blocking` | off-CPU time at least 20% of wall | `off_cpu_ns` |
+| `mem.page_faults` | minor faults at least 1000 and 10000 per second; or any major fault | `minflt`, `majflt` |
+| `mem.rss` | peak RSS at least 1 GiB | `maxrss_kb` |
+| `sched.involuntary` | at least 100 and 500 per second | `nivcsw` |
+| `sched.voluntary` | at least 500 and 5000 per second | `nvcsw` |
+| `cpu.low_ipc` | IPC under 0.5 with at least 1M cycles | `ipc` |
+| `cpu.cache_misses` | miss rate at least 5% with at least 1M references | `cache_miss_rate` |
+| `cpu.branch_misses` | miss rate at least 2% with at least 1M branches | `branch_miss_rate` |
+| `threads.imbalance` | busiest thread at least 2x the mean of the threads that ran | `threads.on_cpu_max_over_mean` |
+| `data.lost` | any lost record (subject `lost`), or empty stacks at least 1% of on-CPU samples (subject `empty_stacks`); severity low | `lost`, `empty_stacks` |
+| `data.collector_missing` | a collector did not run; detail says why; severity info | `collector.<name>.active` |
+
+What each code means and how to fix it is in `docs/findings.md`. Thresholds live in one place:
+`thresholds.blood`.
+
+## Diff
+
+`diff(base, cur)` compares the metrics both summaries have. A change within
+`max(5% of |base|, floor)` is `same`. The floor depends on the metric: wall, user and sys time 10 ms;
+other times 1 ms; memory 1 MiB; rates 10 per second; `ipc` and `cpu_util` 0.02; percentages 0.5
+points; counts 10. Outside that band the verdict follows the metric's direction: `better` or
+`worse`. Neither-direction metrics are `same`. Results are sorted worst regression first (largest
+relative change first), then `same`, then `better`.
+
+Wall-clock metrics are noisy. Compare runs of the same program on an idle machine, and treat small
+swings in `wall_ns`, `user_ns`, `sys_ns` and `off_cpu_ns` as noise.
+
+## Size
+
+A typical perf-tier run (13 functions, 4 counters, 4 threads, no syscall data) encodes to 4378 bytes
+(measured). That is above the 2 to 4 KB target: the summary carries every metric as required, and
+the top 10 hot-function rows are the other large part. The budget test (`summary_tests.blood`)
+asserts 4608 bytes for that fixture. Findings in the summary omit `detail`; the database keeps it.
+
+## Limits
+
+- Percent figures are by sample count. Off-CPU ranking is by weight.
+- `file:line` is the hottest frame of a function for that kind; a function with several source
+  locations shows only one.
+- `syscall.small_io` names the leaf of the hottest syscall-kind stack, or the hottest on-CPU
+  function. It does not know which stack issued which syscall.
+- Error findings carry counts only: the errno is not in the report (use `strace -e trace=NAME`).
+- A missing collector means its metrics are absent, not zero; `diff` skips metrics one side lacks.
+- Summary `next` hints name the `functions` and `findings` tables; `bh_store` must create those names.

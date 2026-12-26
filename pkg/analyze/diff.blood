@@ -1,0 +1,80 @@
+namespace bh_analyze
+
+// A change inside max(NOISE_REL * |base|, the metric's floor) is "same". Wall-clock metrics are
+// noisy: compare runs of the same program on an idle machine, and expect small swings to be noise.
+pub const NOISE_REL: f64 = 0.05
+
+@derive(Show, Eq, std.Json)
+pub struct MetricDelta {
+    name: str
+    base: f64
+    current: f64
+    delta: f64
+    pct: f64
+    verdict: str
+}
+
+// The smallest change that counts, in the metric's unit: wall-clock time 10 ms, other time 1 ms,
+// memory 1 MiB, rates 10 per second, ratios and percentages 0.02 and 0.5, counts 10.
+pub fn floor_of(name: str) -> f64 {
+    if name == "wall_ns" || name == "user_ns" || name == "sys_ns" { return 10000000.0 }
+    if name.ends_with("_ns") { return 1000000.0 }
+    if name.ends_with("_kb") { return 1024.0 }
+    if name.ends_with("self_pct") || name.ends_with("total_pct") { return 0.5 }
+    if name.ends_with("per_sec") { return 10.0 }
+    if name == "ipc" || name == "cpu_util" || name.ends_with("miss_rate") { return 0.02 }
+    10.0
+}
+
+// Compares the metrics both summaries have, worst regression first: worse (largest relative change
+// first), then same, then better. Metrics with direction Neither are always "same".
+pub fn diff(base: Summary, cur: Summary) -> Vec<MetricDelta> {
+    let out: Vec<MetricDelta> = []
+    for name in cur.metrics.keys_view() {
+        match (base.metrics.lookup(name), cur.metrics.lookup(name)) {
+            (.Some(bv), .Some(cv)) => out.push(delta_of(name, bv, cv)),
+            _ => {}
+        }
+    }
+    out.sort_by { (a: MetricDelta, b: MetricDelta) -> std.Ordering => cmp_delta(a, b) }
+    out
+}
+
+fn delta_of(name: str, bv: f64, cv: f64) -> MetricDelta {
+    let delta = cv - bv
+    let pct = if bv == 0.0 { 0.0 } else { delta / std.f64.abs(bv) * 100.0 }
+    let band = std.f64.max(NOISE_REL * std.f64.abs(bv), floor_of(name))
+    let verdict = if std.f64.abs(delta) <= band {
+        "same"
+    } else {
+        match better_of(name) {
+            .Lower => if delta < 0.0 { "better" } else { "worse" },
+            .Higher => if delta > 0.0 { "better" } else { "worse" },
+            .Neither => "same",
+        }
+    }
+    MetricDelta {
+        name: name.clone(),
+        base: round3(bv),
+        current: round3(cv),
+        delta: round3(delta),
+        pct: round3(pct),
+        verdict,
+    }
+}
+
+fn verdict_rank(v: str) -> u64 {
+    if v == "worse" { 0u64 } else if v == "same" { 1u64 } else { 2u64 }
+}
+
+fn cmp_delta(a: MetricDelta, b: MetricDelta) -> std.Ordering {
+    let ra = verdict_rank(a.verdict)
+    let rb = verdict_rank(b.verdict)
+    if ra < rb { return .Less }
+    if ra > rb { return .Greater }
+    let pa = std.f64.abs(a.pct)
+    let pb = std.f64.abs(b.pct)
+    if pa > pb { return .Less }
+    if pa < pb { return .Greater }
+    std.text.cmp(a.name, b.name)
+}

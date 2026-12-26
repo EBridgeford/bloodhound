@@ -1,0 +1,48 @@
+namespace bh_analyze
+
+test "metric directions follow the names" {
+    assert better_of("wall_ns") == .Lower
+    assert better_of("syscall.read.calls") == .Lower
+    assert better_of("syscalls.per_sec") == .Lower
+    assert better_of("ipc") == .Higher
+    assert better_of("cpu_util") == .Neither
+    assert better_of("fn.main.self_pct") == .Neither
+    assert better_of("syscall.write.bytes") == .Neither
+}
+
+test "syscall metrics exist only with syscall data, one set per call name" {
+    let r = bh_model.Report { syscalls: [sc(0u64, "read", 10u64, 1u64, 5000u64, 100u64)], ..empty(2000000000u64) }
+    let mets = build_metrics(r)
+    assert metric_of(mets, "syscalls.calls") == 10.0
+    assert metric_of(mets, "syscall.read.calls") == 10.0
+    assert metric_of(mets, "syscall.read.errors") == 1.0
+    assert metric_of(mets, "syscalls.per_sec") == 5.0
+    assert !has_metric(build_metrics(empty(2000000000u64)), "syscalls.calls")
+}
+
+test "ipc and miss rates exist only when their counters do" {
+    let r = bh_model.Report { counters: [ctr("cycles", 1000u64), ctr("instructions", 2000u64), ctr("cache-references", 100u64), ctr("cache-misses", 5u64)], ..empty(1000000000u64) }
+    let mets = build_metrics(r)
+    assert metric_of(mets, "ipc") == 2.0
+    assert metric_of(mets, "cache_miss_rate") == 0.05
+    assert metric_of(mets, "counter.cycles") == 1000.0
+    assert !has_metric(mets, "branch_miss_rate")
+}
+
+test "fn metrics cover the top 20 on-CPU functions" {
+    let frames: Vec<bh_model.Frame> = []
+    let stacks: Vec<bh_model.StackRow> = []
+    let samples: Vec<bh_model.SampleRow> = []
+    for i in 1u64..26u64 {
+        frames.push(fr(i, "f${i}", "a.rs", i))
+        stacks.push(st(i, [i]))
+        samples.push(sm(i, "on_cpu", i, i))
+    }
+    let r = rep(1000000000u64, frames, stacks, samples)
+    derive(mut r)
+    let n = 0u64
+    for m in r.metrics {
+        if m.name.starts_with("fn.") { n = n + 1u64 }
+    }
+    assert n == 20u64
+}
