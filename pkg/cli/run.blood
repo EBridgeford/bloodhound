@@ -3,6 +3,7 @@ namespace bloodhound
 pub const VERSION: str = "0.1.0"
 pub const POLL_MS: i32 = 50i32
 pub const OUT_DIR: str = "out/bloodhound"
+pub const COUNTER_MS: u64 = 100u64
 
 // bloodhound's own messages: stderr, prefixed, and silent with --quiet.
 pub fn note(quiet: bool, msg: str) needs { std.sys.Stdio } {
@@ -191,6 +192,14 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
     let opts = bh_perf.Options { hz: a.hz, off_cpu: a.offcpu, fault_stacks: a.faults, ..bh_perf.Options.default() }
     let state = std.sync.Atomic.new(0u64)
     let stop = std.sync.Atomic.new(false)
+    let label = a.label.clone()
+    let db = if a.db.is_empty() {
+        let _ = std.sys.Fs.make_dir_all(OUT_DIR) ?? ()
+        default_db(label)
+    } else { a.db.clone() }
+    // The raw capture sits beside the database; replay reads it after exit.
+    let capdir = "${db}.capture"
+    let _ = std.sys.Fs.make_dir_all(capdir.clone()) ?? ()
     let t_start = bh_sys.mono_ns()
     // The target's module (ELF and every DWARF unit) and the shared objects bloodhound itself maps (libc and
     // friends, which the target usually maps too) are loaded by a worker while the target runs, so symbolize
@@ -202,7 +211,7 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
         if p != real && !warm_paths.contains(p.clone()) { warm_paths.push(p.clone()) }
     }
     let joined = scope {
-        let t = fork { gather(pid, opts, state, stop, POLL_MS) }
+        let t = fork { gather(pid, opts, state, stop, POLL_MS, capdir.clone(), COUNTER_MS) }
         let w = fork { bh_symbolize.warm_all(warm_paths) }
         while state.load(std.sync.Ordering.Acquire) == 0u64 {
             bh_perf.sleep_ms(1i32)
@@ -219,19 +228,21 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
     }
     let (g, ce_opt, t_rel, t_exit, warmed) = joined
     let t_wait_done = bh_sys.mono_ns()
+    let Gathered { ok, error, agg, counters, collectors, capture } = move g
     let wall_ns = bh_sys.mono_ns() - t0
     let ce = match ce_opt {
         .Some(c) => c,
         .None => bh_sys.ChildExit { pid, exit_code: 1u64, signalled: false, utime_ns: 0u64, stime_ns: 0u64, maxrss_kb: 0u64, minflt: 0u64, majflt: 0u64, nvcsw: 0u64, nivcsw: 0u64, blockio: 0u64 },
     }
-    if !g.ok { note(a.quiet, "perf tier off: ${g.error}") }
+    if !ok { note(a.quiet, "perf tier off: ${error}") }
+    let phases = [
+        bh_capture.Phase { name: "setup", begin_ns: t0, end_ns: t_start },
+        bh_capture.Phase { name: "target", begin_ns: t_rel, end_ns: t_exit },
+    ]
+    bh_capture.Capture.write_meta(capture, phases)
+    let g = Gathered { ok, error, agg, counters, collectors, capture }
 
     let kernel = kernel_release()
-    let label = a.label.clone()
-    let db = if a.db.is_empty() {
-        let _ = std.sys.Fs.make_dir_all(OUT_DIR) ?? ()
-        default_db(label)
-    } else { a.db.clone() }
     let id = "${label}-${t0}"
     let t_sym0 = bh_sys.mono_ns()
     let sym = bh_symbolize.symbolize_warm(g.agg, move warmed)
