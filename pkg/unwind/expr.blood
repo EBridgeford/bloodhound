@@ -1,0 +1,169 @@
+namespace bh_unwind
+
+// Reads n bytes (n <= 8) little-endian at address addr of memory mem, which starts at mem_base.
+pub fn mem_read(mem: [u8], mem_base: u64, addr: u64, n: u64) -> u64 fails { UnwindError } {
+    if addr < mem_base {
+        fail .Truncated { at: addr }
+    }
+    let off = addr - mem_base
+    if off > mem.len() || n > mem.len() - off {
+        fail .Truncated { at: addr }
+    }
+    le_at(mem, off, n)?
+}
+
+// The value of DWARF register r, if the frame knows it.
+pub fn reg_val(regs: [u64], known: u64, r: u64) -> u64 fails { UnwindError } {
+    if r >= regs.len() || r >= 64u64 || ((known >> r) & 1u64) == 0u64 {
+        fail .Unsupported { what: "expression reads an unknown register" }
+    }
+    regs[r]
+}
+
+fn pop_of(mut st: Vec<u64>) -> u64 fails { UnwindError } {
+    match st.try_pop() {
+        .Some(v) => v,
+        .None => fail .Malformed { what: "expression stack underflow" },
+    }
+}
+
+// A signed 16-bit operand (DW_OP_bra, DW_OP_skip).
+fn s16_of(d: [u8], mut c: Cur) -> i64 fails { UnwindError } {
+    sext(le_of(d, mut c, 2u64)?, 16u64).to_i64()
+}
+
+// Evaluates a DWARF expression at [at, end) of d and returns the top of its stack. `regs` holds the
+// DWARF-numbered registers, valid where bit n of `known` is set. Memory reads come from `mem` (the stack
+// snapshot, starting at mem_base); `frame_cfa` is what DW_OP_call_frame_cfa pushes. Expressions that need
+// anything else (register locations, piece) fail.
+@overflow(wrap)
+pub fn eval_expr(d: [u8], at: u64, end: u64, regs: [u64], known: u64, mem: [u8], mem_base: u64, frame_cfa: u64) -> u64 fails { UnwindError } {
+    let st: Vec<u64> = Vec.new()
+    let c = cur(d, at, end)?
+    while c.at < c.end {
+        if st.len() > 64u64 {
+            fail .Malformed { what: "expression stack too deep" }
+        }
+        let op = u8_of(d, mut c)?
+        if op >= 0x30u64 && op <= 0x4fu64 {
+            st.push(op - 0x30u64)
+        } else if op >= 0x70u64 && op <= 0x8fu64 {
+            let off = sleb_of(d, mut c)?
+            let base = reg_val(regs, known, op - 0x70u64)?
+            st.push(base + off.to_u64())
+        } else if op == 0x92u64 {
+            let r = uleb_of(d, mut c)?
+            let off = sleb_of(d, mut c)?
+            let base = reg_val(regs, known, r)?
+            st.push(base + off.to_u64())
+        } else if op == 0x08u64 {
+            st.push(u8_of(d, mut c)?)
+        } else if op == 0x09u64 {
+            st.push(sext(u8_of(d, mut c)?, 8u64))
+        } else if op == 0x0au64 {
+            st.push(le_of(d, mut c, 2u64)?)
+        } else if op == 0x0bu64 {
+            st.push(sext(le_of(d, mut c, 2u64)?, 16u64))
+        } else if op == 0x0cu64 {
+            st.push(le_of(d, mut c, 4u64)?)
+        } else if op == 0x0du64 {
+            st.push(sext(le_of(d, mut c, 4u64)?, 32u64))
+        } else if op == 0x0eu64 || op == 0x0fu64 {
+            st.push(le_of(d, mut c, 8u64)?)
+        } else if op == 0x10u64 {
+            st.push(uleb_of(d, mut c)?)
+        } else if op == 0x11u64 {
+            st.push(sleb_of(d, mut c)?.to_u64())
+        } else if op == 0x06u64 {
+            let a = pop_of(mut st)?
+            st.push(mem_read(mem, mem_base, a, 8u64)?)
+        } else if op == 0x94u64 {
+            let n = u8_of(d, mut c)?
+            if n > 8u64 {
+                fail .Unsupported { what: "deref_size wider than 8" }
+            }
+            let a = pop_of(mut st)?
+            st.push(mem_read(mem, mem_base, a, n)?)
+        } else if op == 0x12u64 {
+            let a = pop_of(mut st)?
+            st.push(a)
+            st.push(a)
+        } else if op == 0x13u64 {
+            let _a = pop_of(mut st)?
+        } else if op == 0x14u64 {
+            if st.len() < 2u64 {
+                fail .Malformed { what: "expression stack underflow" }
+            }
+            st.push(st[st.len() - 2u64])
+        } else if op == 0x15u64 {
+            let idx = u8_of(d, mut c)?
+            if idx >= st.len() {
+                fail .Malformed { what: "pick past the stack" }
+            }
+            st.push(st[st.len() - 1u64 - idx])
+        } else if op == 0x16u64 {
+            let a = pop_of(mut st)?
+            let b = pop_of(mut st)?
+            st.push(a)
+            st.push(b)
+        } else if op == 0x17u64 {
+            let a = pop_of(mut st)?
+            let b = pop_of(mut st)?
+            let e = pop_of(mut st)?
+            st.push(a)
+            st.push(e)
+            st.push(b)
+        } else if op == 0x19u64 {
+            let a = pop_of(mut st)?.to_i64()
+            st.push(if a < 0i64 { 0u64 - a.to_u64() } else { a.to_u64() })
+        } else if op == 0x1au64 || op == 0x1cu64 || op == 0x1eu64 || op == 0x21u64 || op == 0x22u64 || op == 0x24u64 || op == 0x25u64 || op == 0x27u64 {
+            let b = pop_of(mut st)?
+            let a = pop_of(mut st)?
+            let r = if op == 0x1au64 { a & b } else if op == 0x1cu64 { a - b } else if op == 0x1eu64 { a * b } else if op == 0x21u64 { a | b } else if op == 0x22u64 { a + b } else if op == 0x24u64 { a << b } else if op == 0x25u64 { a >> b } else { a ^ b }
+            st.push(r)
+        } else if op == 0x1bu64 || op == 0x1du64 || op == 0x26u64 {
+            let b = pop_of(mut st)?.to_i64()
+            let a = pop_of(mut st)?.to_i64()
+            if b == 0i64 {
+                fail .Malformed { what: "division by zero in expression" }
+            }
+            let sh = if b < 0i64 || b > 63i64 { 63i64 } else { b }
+            let r = if op == 0x1bu64 { a / b } else if op == 0x1du64 { a % b } else { a >> sh }
+            st.push(r.to_u64())
+        } else if op == 0x1fu64 {
+            let a = pop_of(mut st)?
+            st.push(0u64 - a)
+        } else if op == 0x20u64 {
+            let a = pop_of(mut st)?
+            st.push(0xffffffffffffffffu64 ^ a)
+        } else if op == 0x23u64 {
+            let a = pop_of(mut st)?
+            let k = uleb_of(d, mut c)?
+            st.push(a + k)
+        } else if op >= 0x29u64 && op <= 0x2du64 {
+            let b = pop_of(mut st)?.to_i64()
+            let a = pop_of(mut st)?.to_i64()
+            let t = if op == 0x29u64 { a == b } else if op == 0x2au64 { a >= b } else if op == 0x2bu64 { a > b } else if op == 0x2cu64 { a <= b } else if op == 0x2du64 { a < b } else { a != b }
+            st.push(if t { 1u64 } else { 0u64 })
+        } else if op == 0x28u64 {
+            let off = s16_of(d, mut c)?
+            let cond = pop_of(mut st)?
+            if cond != 0u64 {
+                c.at = c.at + off.to_u64()
+            }
+        } else if op == 0x2fu64 {
+            let off = s16_of(d, mut c)?
+            c.at = c.at + off.to_u64()
+        } else if op == 0x96u64 || op == 0x9fu64 {
+            // nop; stack_value only says the result is a value, which the caller already knows.
+        } else if op == 0x9cu64 {
+            st.push(frame_cfa)
+        } else {
+            fail .Unsupported { what: "expression operator" }
+        }
+    }
+    if st.len() == 0u64 {
+        fail .Malformed { what: "expression left no value" }
+    }
+    st[st.len() - 1u64]
+}
