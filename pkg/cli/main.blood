@@ -1,0 +1,51 @@
+namespace bloodhound
+
+// bloodhound: observes a compiled program (perf tier, unprivileged) and writes what it did to SQLite plus a
+// JSON summary. See USAGE (bloodhound --help) and docs/design.md.
+pub fn main() -> u8 {
+    provide { bh_sys.Sys, std.tasks.PoolTasks, std.sys.Host } {
+        let argv = std.os.args()
+        dispatch(argv)
+    }
+}
+
+priv fn dispatch(argv: Vec<str>) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    if argv.len() == 0u64 {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2u8
+    }
+    let cmd = argv[0u64]
+    let rest = argv.slice(1u64, argv.len())
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        emit(USAGE)
+        return 0u8
+    }
+    if cmd == "run" {
+        match try parse_run(rest) {
+            .Ok(a) => return run_target(a),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bloodhound: ${e.msg}")
+                std.sys.Stdio.eprintln(USAGE)
+                return 2u8
+            },
+        }
+    }
+    if cmd == "report" {
+        if rest.len() != 1u64 {
+            std.sys.Stdio.eprintln("bloodhound: report takes one DB path")
+            return 2u8
+        }
+        return report_cmd(rest[0u64])
+    }
+    if cmd == "diff" {
+        if rest.len() != 2u64 {
+            std.sys.Stdio.eprintln("bloodhound: diff takes BASE.json CUR.json")
+            return 2u8
+        }
+        return diff_cmd(rest[0u64], rest[1u64])
+    }
+    if cmd == "doctor" { return doctor_cmd() }
+    std.sys.Stdio.eprintln("bloodhound: unknown command ${cmd}")
+    std.sys.Stdio.eprintln(USAGE)
+    2u8
+}

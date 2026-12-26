@@ -1,0 +1,252 @@
+namespace bh_symbolize
+
+// Turns the raw addresses of an Aggregates into bh_model rows: frames (with inline chains), stacks,
+// samples and mappings. Runs after the target exits, never while it runs.
+//
+// Each distinct program counter (pc) is resolved once. A stack's leaf keeps its address; every other
+// position (a return address) resolves addr - 1, so the call site gets the line of the call
+// (llvm-symbolizer semantics). A frame is identified by (addr, pc, inline depth). Each module file is
+// opened and its DWARF is looked up in one batch per call.
+
+pub struct Symbolized {
+    frames: Vec<bh_model.Frame>
+    stacks: Vec<bh_model.StackRow>
+    samples: Vec<bh_model.SampleRow>
+    mappings: Vec<bh_model.MappingRow>
+}
+
+pub const NO_MAPPING: u64 = 18446744073709551615u64
+
+// The index of the mapping holding addr: the latest one that contains it. Stacks carry no pid, so when
+// two processes map the same address the latest mapping wins; a pid-aware caller would prefer its own.
+priv fn mapping_of(maps: [bh_model.Mapping], addr: u64) -> u64 {
+    let i = maps.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if maps[i].contains(addr) { return i }
+    }
+    NO_MAPPING
+}
+
+// The distinct pcs of the run, with the mapping each falls in. A pc's slot is its index here.
+priv struct PcTable {
+    slot: Map<u64, u64>
+    pcs: Vec<u64>
+    mapping: Vec<u64>
+}
+
+priv fn PcTable.new() -> PcTable {
+    PcTable { slot: Map.new<u64, u64>(), pcs: Vec.new<u64>(), mapping: Vec.new<u64>() }
+}
+
+priv fn PcTable.slot_for(mut t: PcTable, pc: u64, maps: [bh_model.Mapping]) -> u64 {
+    if t.slot.contains(pc) { return t.slot.get(pc) ?? 0u64 }
+    let s = t.pcs.len()
+    t.pcs.push(pc)
+    t.mapping.push(mapping_of(maps, pc))
+    t.slot.insert(pc, s)
+    s
+}
+
+priv fn lang_of_dwarf(code: u64) -> bh_model.Lang {
+    if code == 0xb100u64 { return .Blood }
+    if code == 0x1cu64 { return .Rust }
+    if code == 0x01u64 || code == 0x02u64 || code == 0x0cu64 || code == 0x1du64 { return .C }
+    if code == 0x04u64 || code == 0x1au64 || code == 0x21u64 { return .Cpp }
+    .Unknown
+}
+
+// The symbol's own language when it says one; else the unit's (plain DWARF names say nothing).
+priv fn lang_or(l: bh_model.Lang, unit: u64) -> bh_model.Lang {
+    match l {
+        .Rust => .Rust,
+        .Blood => .Blood,
+        .Cpp => .Cpp,
+        _ => lang_of_dwarf(unit),
+    }
+}
+
+// A frame for an address with nothing known about it, in a module (or in no module at all).
+priv fn bare_frame(module: str, offset: u64) -> bh_model.Frame {
+    bh_model.Frame {
+        id: 0u64, addr: 0u64, module: module.clone(), offset, function: "", symbol: "",
+        file: "", line: 0u64, lang: .Unknown, inline_depth: 0u64,
+    }
+}
+
+// The frames of one pc: the inline chain from the innermost (depth 0) to the out-of-line function. The
+// outermost frame takes its name from the symbol table when there is one (Blood's DWARF has no linkage
+// name), otherwise from DWARF. With no DWARF, the symbol alone gives one frame.
+priv fn frames_of(module: str, offset: u64, locs: Vec<bh_dwarf.Location>, sym: str, unit: u64) -> Vec<bh_model.Frame> {
+    let out: Vec<bh_model.Frame> = Vec.new<bh_model.Frame>()
+    let n = locs.len()
+    if n == 0u64 {
+        if sym.is_empty() {
+            out.push(bare_frame(module, offset))
+            return out
+        }
+        let d = bh_demangle.demangle(sym)
+        out.push(bh_model.Frame {
+            id: 0u64, addr: 0u64, module: module.clone(), offset, function: d.name.clone(), symbol: sym.clone(),
+            file: "", line: 0u64, lang: lang_or(d.lang, unit), inline_depth: 0u64,
+        })
+        return out
+    }
+    for i in 0u64..n {
+        let loc = locs[i]
+        let outer = i + 1u64 == n
+        let raw: str = if outer && !sym.is_empty() { sym } else { loc.function }
+        let d = bh_demangle.demangle(raw)
+        let fname: str = if d.name.is_empty() { loc.name } else { d.name.clone() }
+        out.push(bh_model.Frame {
+            id: 0u64, addr: 0u64, module: module.clone(), offset, function: fname.clone(),
+            symbol: raw.clone(), file: loc.file.clone(), line: loc.line, lang: lang_or(d.lang, unit),
+            inline_depth: i,
+        })
+    }
+    out
+}
+
+// Resolves every pc of one module file (the slots whose mapping is `path`) into `templates`.
+priv fn resolve_module(path: str, maps: [bh_model.Mapping], table: PcTable, mut templates: Vec<Vec<bh_model.Frame>>) needs { std.sys.Fs } {
+    let members: Vec<u64> = Vec.new<u64>()
+    for s in 0u64..table.pcs.len() {
+        let mi = table.mapping[s]
+        if mi != NO_MAPPING && maps[mi].path == path { members.push(s) }
+    }
+    if members.len() == 0u64 { return }
+    match load_module(path) {
+        .None => {
+            for s in members {
+                let mi = table.mapping[s]
+                templates[s] = Vec.new<bh_model.Frame>()
+                templates[s].push(bare_frame(path, bh_model.Mapping.file_offset(maps[mi], table.pcs[s])))
+            }
+        },
+        .Some(m) => {
+            let Module { elf, funcs, dwarf } = move m
+            let slots: Vec<u64> = Vec.new<u64>()
+            let vaddrs: Vec<u64> = Vec.new<u64>()
+            for s in members {
+                let mi = table.mapping[s]
+                let off = bh_model.Mapping.file_offset(maps[mi], table.pcs[s])
+                match elf.offset_to_vaddr(off) {
+                    .Some(v) => {
+                        slots.push(s)
+                        vaddrs.push(v)
+                    },
+                    .None => {
+                        templates[s] = Vec.new<bh_model.Frame>()
+                        templates[s].push(bare_frame(path, off))
+                    },
+                }
+            }
+            if slots.len() == 0u64 { return }
+            let (locs, units) = match dwarf {
+                .Some(d) => {
+                    let u: Vec<u64> = Vec.new<u64>()
+                    for v in vaddrs { u.push(d.language(v) ?? 0u64) }
+                    (d.lookup_many(vaddrs.clone()), u)
+                },
+                .None => {
+                    let none: Vec<Vec<bh_dwarf.Location>> = Vec.new<Vec<bh_dwarf.Location>>()
+                    let u: Vec<u64> = Vec.new<u64>()
+                    for v in vaddrs {
+                        none.push(Vec.new<bh_dwarf.Location>())
+                        u.push(0u64)
+                    }
+                    (none, u)
+                },
+            }
+            for k in 0u64..slots.len() {
+                let s = slots[k]
+                let mi = table.mapping[s]
+                let off = bh_model.Mapping.file_offset(maps[mi], table.pcs[s])
+                let sym: str = symbol_name(funcs, vaddrs[k])
+                templates[s] = frames_of(path, off, locs[k].clone(), sym, units[k])
+            }
+        },
+    }
+}
+
+// Symbolizes everything an Aggregates holds. Never fails: an address that cannot be resolved gives a
+// frame with what is known (its module and file offset, or nothing).
+pub fn symbolize(agg: bh_model.Aggregates) -> Symbolized needs { std.sys.Fs } {
+    let maps = agg.mappings.view_of()
+    let table = PcTable.new()
+
+    // Every stack position -> pc slot.
+    let slots_of: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    let nst = agg.stacks.len()
+    for sid in 0u64..nst {
+        let ips = agg.stacks[sid]
+        let row: Vec<u64> = Vec.new<u64>()
+        for i in 0u64..ips.len() {
+            let ip = ips[i]
+            let pc = if i == 0u64 || ip == 0u64 { ip } else { ip - 1u64 }
+            row.push(PcTable.slot_for(mut table, pc, maps))
+        }
+        slots_of.push(row)
+    }
+
+    // Resolve each module file once.
+    let templates: Vec<Vec<bh_model.Frame>> = Vec.new<Vec<bh_model.Frame>>()
+    for s in 0u64..table.pcs.len() { templates.push(Vec.new<bh_model.Frame>()) }
+    let seen: Vec<str> = Vec.new<str>()
+    for s in 0u64..table.pcs.len() {
+        let mi = table.mapping[s]
+        if mi == NO_MAPPING {
+            templates[s].push(bare_frame("", 0u64))
+            continue
+        }
+        let path = maps[mi].path.clone()
+        if seen.contains(path) { continue }
+        seen.push(path.clone())
+        resolve_module(path, maps, table, mut templates)
+    }
+
+    // Number frames: one id per (addr, pc, inline depth), dense from 0.
+    let frames: Vec<bh_model.Frame> = Vec.new<bh_model.Frame>()
+    let ids = Map.new<Vec<u64>, u64>()
+    let stacks: Vec<bh_model.StackRow> = Vec.new<bh_model.StackRow>()
+    for sid in 0u64..nst {
+        let ips = agg.stacks[sid]
+        let fids: Vec<u64> = Vec.new<u64>()
+        for i in 0u64..ips.len() {
+            let ip = ips[i]
+            let s = slots_of[sid][i]
+            let pc = table.pcs[s]
+            let tpl = templates[s]
+            for d in 0u64..tpl.len() {
+                let key: Vec<u64> = Vec.new<u64>()
+                key.push(ip)
+                key.push(pc)
+                key.push(d)
+                if !ids.contains(key) {
+                    let id = frames.len()
+                    let f = tpl[d].clone()
+                    frames.push(bh_model.Frame { id: id, addr: ip, ..f })
+                    ids.insert(key.clone(), id)
+                }
+                fids.push(ids.get(key) ?? 0u64)
+            }
+        }
+        stacks.push(bh_model.StackRow { id: sid, frames: fids })
+    }
+
+    let samples: Vec<bh_model.SampleRow> = Vec.new<bh_model.SampleRow>()
+    for k in agg.cells.keys() {
+        match agg.cells.get_view(k) {
+            .Some(c) => samples.push(bh_model.SampleRow {
+                stack: c.stack, kind: bh_model.SampleKind.name(c.kind), count: c.count, weight: c.weight,
+            }),
+            .None => {},
+        }
+    }
+
+    let mappings: Vec<bh_model.MappingRow> = Vec.new<bh_model.MappingRow>()
+    for m in agg.mappings {
+        mappings.push(bh_model.MappingRow { pid: m.pid, start: m.start, end: m.end, pgoff: m.pgoff, path: m.path.clone() })
+    }
+    Symbolized { frames, stacks, samples, mappings }
+}

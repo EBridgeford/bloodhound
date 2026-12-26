@@ -22,3 +22,13 @@ test-scripts:
 [positional-arguments]
 vm-run *ARGS:
     scripts/vm-run "$@"
+
+# Build the bloodhound program: out/bin/bloodhound (release, with symbols).
+build:
+    mkdir -p out/bin
+    blood build bloodhound.main --release --symbols -o out/bin/bloodhound
+
+# Run bloodhound, for example: just bloodhound run -- out/fixtures/rfx hot
+[positional-arguments]
+bloodhound *ARGS: build
+    out/bin/bloodhound "$@"

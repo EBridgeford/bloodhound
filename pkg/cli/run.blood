@@ -1,0 +1,206 @@
+namespace bloodhound
+
+pub const VERSION: str = "0.1.0"
+pub const POLL_MS: i32 = 50i32
+pub const OUT_DIR: str = "out/bloodhound"
+
+// bloodhound's own messages: stderr, prefixed, and silent with --quiet.
+pub fn note(quiet: bool, msg: str) needs { std.sys.Stdio } {
+    if !quiet { std.sys.Stdio.eprintln("bloodhound: ${msg}") }
+}
+
+// Writes text and a newline to stdout. A closed pipe is not an error for the run.
+pub fn emit(text: str) needs { std.sys.Stdio } {
+    let v = std.bytes.Bytes.new()
+    v.push_str(text)
+    v.push_byte(10u8)
+    let _ = std.sys.Stdio.write_out(v.view_of()) ?? ()
+}
+
+// The text of a file, or "" when it cannot be read.
+pub fn read_or_empty(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? ""
+}
+
+// The text of a file, or .None when it cannot be read.
+pub fn read_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try { Option.Some(std.sys.Fs.read_text(path)?) } catch { _ => Option.None }
+}
+
+// The running kernel's release string (uname -r), or "" when it is unknown.
+pub fn kernel_release() -> str needs { std.sys.Fs } {
+    read_or_empty("/proc/sys/kernel/osrelease").trim()
+}
+
+// The target's exit status (0..255). A signal already came through as 128 + signal.
+pub fn status_of(code: u64) -> u8 {
+    if code > 255u64 { 255u8 } else { code.to_u8() }
+}
+
+// The first <label>-<n>.db name in OUT_DIR that is not taken.
+pub fn default_db(label: str) -> str needs { std.sys.Fs } {
+    let n: u64 = 1u64
+    while n < 1000000u64 {
+        let p = "${OUT_DIR}/${label}-${n}.db"
+        if !(std.sys.Fs.exists(p) ?? true) { return p }
+        n = n + 1u64
+    }
+    "${OUT_DIR}/${label}-overflow.db"
+}
+
+// The report's syscall rows, from the aggregates.
+priv fn syscall_rows(agg: bh_model.Aggregates) -> Vec<bh_model.SyscallStat> {
+    let out = Vec.new<bh_model.SyscallStat>()
+    for nr in agg.syscalls.keys() {
+        match agg.syscalls.get_view(nr) {
+            .Some(s) => out.push(bh_model.SyscallStat {
+                nr: s.nr, name: bh_model.syscall_name(s.nr), calls: s.calls, errors: s.errors, total_ns: s.total_ns,
+                max_ns: s.max_ns, min_ns: if s.calls == 0u64 { 0u64 } else { s.min_ns }, bytes: s.bytes, hist: s.hist.clone(),
+            }),
+            .None => {},
+        }
+    }
+    out
+}
+
+// The report's thread rows, from the aggregates.
+priv fn thread_rows(agg: bh_model.Aggregates) -> Vec<bh_model.ThreadStat> {
+    let out = Vec.new<bh_model.ThreadStat>()
+    for tid in agg.threads.keys() {
+        match agg.threads.get_view(tid) {
+            .Some(t) => out.push(bh_model.ThreadStat {
+                pid: t.pid, tid: t.tid, comm: t.comm.clone(), samples: t.samples, on_cpu_ns: t.on_cpu_ns,
+                off_cpu_ns: t.off_cpu_ns, switches: t.switches, preempted: t.preempted,
+            }),
+            .None => {},
+        }
+    }
+    out
+}
+
+// Everything the target did, as the report. bh_analyze.derive fills the derived parts afterwards.
+priv fn build_report(move label: str, move id: str, move argv: Vec<str>, wall_ns: u64, ce: bh_sys.ChildExit, hz: u64, move kernel: str, move g: Gathered, move sym: bh_symbolize.Symbolized) -> bh_model.Report needs { std.sys.Env } {
+    let exe: str = if sym.mappings.len() > 0u64 { sym.mappings[0u64].path.clone() } else { argv[0u64].clone() }
+    let cwd: str = std.sys.Env.var("PWD") ?? ""
+    let syscalls = syscall_rows(g.agg)
+    let threads = thread_rows(g.agg)
+    let lost = g.agg.lost
+    let empty_stacks = g.agg.empty_stacks
+    bh_model.Report {
+        run: bh_model.RunInfo {
+            schema: bh_model.REPORT_SCHEMA, id, label, argv, cwd, exe, wall_ns,
+            exit_code: ce.exit_code, signalled: ce.signalled, sample_hz: hz,
+            collectors: g.collectors, bloodhound_version: VERSION, kernel,
+        },
+        usage: bh_model.Usage {
+            user_ns: ce.utime_ns, sys_ns: ce.stime_ns, maxrss_kb: ce.maxrss_kb, minflt: ce.minflt, majflt: ce.majflt,
+            nvcsw: ce.nvcsw, nivcsw: ce.nivcsw, blockio: ce.blockio,
+        },
+        counters: g.counters,
+        syscalls,
+        threads,
+        mappings: sym.mappings,
+        frames: sym.frames,
+        stacks: sym.stacks,
+        samples: sym.samples,
+        probes: Vec.new<bh_model.ProbeStat>(),
+        lost,
+        empty_stacks,
+    }
+}
+
+// The baseline summary for --baseline, or .None (with a note) when it cannot be read.
+priv fn load_baseline(a: RunArgs) -> Option<bh_analyze.Summary> needs { std.sys.Fs, std.sys.Stdio } {
+    if a.baseline.is_empty() { return .None }
+    let text = match read_opt(a.baseline) {
+        .Some(t) => t,
+        .None => {
+            note(a.quiet, "cannot read baseline ${a.baseline}; running without it")
+            return .None
+        },
+    }
+    match try bh_analyze.Summary.decode(text) {
+        .Ok(s) => .Some(s),
+        .Err(_) => {
+            note(a.quiet, "baseline ${a.baseline} is not a bloodhound summary; running without it")
+            .None
+        },
+    }
+}
+
+// Runs the target under observation and writes the results. Returns the target's exit status.
+pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let t0 = bh_sys.mono_ns()
+    let child = match try bh_sys.spawn_held(a.cmd.clone()) {
+        .Ok(c) => c,
+        .Err(e) => {
+            note(a.quiet, "cannot start ${a.cmd[0u64]}: ${e}")
+            return 127u8
+        },
+    }
+    let pid = child.pid
+    let opts = bh_perf.Options { hz: a.hz, off_cpu: a.offcpu, fault_stacks: a.faults, ..bh_perf.Options.default() }
+    let state = std.sync.Atomic.new(0u64)
+    let stop = std.sync.Atomic.new(false)
+    let t_start = bh_sys.mono_ns()
+    let joined = scope {
+        let t = fork { gather(pid, opts, state, stop, POLL_MS) }
+        while state.load(std.sync.Ordering.Acquire) == 0u64 {
+            bh_perf.sleep_ms(1i32)
+        }
+        let _ = bh_sys.HeldChild.release(move child) ?? 0i32
+        let t_rel = bh_sys.mono_ns()
+        let ce = bh_sys.wait_child(pid, false) ?? .None
+        let t_exit = bh_sys.mono_ns()
+        stop.store(true, std.sync.Ordering.Release)
+        let g = std.tasks.Task.join_ok(move t)
+        (g, ce, t_rel, t_exit)
+    }
+    let (g, ce_opt, t_rel, t_exit) = joined
+    let t_wait_done = bh_sys.mono_ns()
+    let wall_ns = bh_sys.mono_ns() - t0
+    let ce = match ce_opt {
+        .Some(c) => c,
+        .None => bh_sys.ChildExit { pid, exit_code: 1u64, signalled: false, utime_ns: 0u64, stime_ns: 0u64, maxrss_kb: 0u64, minflt: 0u64, majflt: 0u64, nvcsw: 0u64, nivcsw: 0u64, blockio: 0u64 },
+    }
+    if !g.ok { note(a.quiet, "perf tier off: ${g.error}") }
+
+    let kernel = kernel_release()
+    let label = a.label.clone()
+    let db = if a.db.is_empty() {
+        let _ = std.sys.Fs.make_dir_all(OUT_DIR) ?? ()
+        default_db(label)
+    } else { a.db.clone() }
+    let id = "${label}-${t0}"
+    let t_sym0 = bh_sys.mono_ns()
+    let sym = bh_symbolize.symbolize(g.agg)
+    let t_sym1 = bh_sys.mono_ns()
+    let report = build_report(move label, move id, a.cmd.clone(), wall_ns, ce, a.hz, move kernel, move g, move sym)
+    bh_analyze.derive(mut report)
+    let baseline = load_baseline(a)
+    let summary = bh_analyze.summarize(report, db, baseline)
+    let text = bh_analyze.Summary.encode_pretty(summary) ?? bh_analyze.Summary.encode(summary)
+    let t_an = bh_sys.mono_ns()
+    let status = status_of(ce.exit_code)
+    match try bh_store.write_report(report, text, db) {
+        .Ok(_) => {},
+        .Err(e) => {
+            note(a.quiet, "cannot write ${db}: ${e}")
+            return 70u8
+        },
+    }
+    let t_wr = bh_sys.mono_ns()
+    let side = "${db}.summary.json"
+    let _ = std.sys.write_text(side, text) ?? ()
+    if a.json == "-" {
+        if !a.quiet { emit(text) }
+    } else {
+        let _ = std.sys.write_text(a.json, text) ?? ()
+    }
+    note(a.quiet, "wrote ${db} and ${side}")
+    if (std.sys.Env.var("BLOODHOUND_TIMING") ?? "").len() > 0u64 {
+        let ms = 1000000u64
+        std.sys.Stdio.eprintln("bloodhound: timing setup ${(t_rel - t_start) / 1000u64} us, target ${(t_exit - t_rel) / ms} ms, collector tail ${(t_wait_done - t_exit) / 1000u64} us, symbolize ${(t_sym1 - t_sym0) / ms} ms, analyze ${(t_an - t_sym1) / 1000u64} us, store and write ${(t_wr - t_an) / 1000u64} us")
+    }
+    status
+}

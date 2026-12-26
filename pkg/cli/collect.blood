@@ -1,0 +1,97 @@
+namespace bloodhound
+
+// The collector: one pool thread that owns every session and drains them all into one Aggregates.
+// The main thread starts the child held, runs gather on a pool worker, releases the child once the worker
+// publishes its state, and blocks in wait_child. Sessions are opened inside the worker (a linear session
+// cannot cross the fork), so the only shared state is two atomics: `state` (0 pending, 1 sessions open,
+// 2 open failed) and `stop`.
+//
+// The loop polls the fds of all sessions in one call and drains each of them. The eBPF tier adds a
+// session of the same shape (fds, drain, read counters, collectors, close): open it in gather_sources and
+// it joins the same poll list. Until then the seam reports ebpf as not integrated.
+
+// Poll batch: bh_sys.poll takes at most this many fds per call (the kernel's limit is larger, but one
+// call with 64 covers the rings of a 64-CPU machine).
+pub const POLL_FDS: u64 = 64u64
+
+// What the collector hands back: the aggregates, the counters read after the final drain, the collectors
+// and whether the perf tier opened at all (error says why when not).
+pub struct Gathered {
+    ok: bool
+    error: str
+    agg: bh_model.Aggregates
+    counters: Vec<bh_model.Counter>
+    collectors: Vec<bh_model.Collector>
+}
+
+// The eBPF tier's place in the collector list, until bh_bpf is integrated.
+pub fn ebpf_seam() -> bh_model.Collector {
+    bh_model.Collector { name: "ebpf", active: false, detail: "not integrated" }
+}
+
+// Runs on a pool worker: opens the perf session on the held pid, publishes state, collects until stop,
+// reads the counters, closes. Never fails: an open failure comes back as ok = false.
+pub fn gather(pid: i32, options: bh_perf.Options, state: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>, poll_ms: i32) -> Gathered needs { bh_sys.Sys } {
+    match try bh_perf.Session.open(pid, options) {
+        .Ok(s) => {
+            state.store(1u64, std.sync.Ordering.Release)
+            let sources = Vec.new_linear<bh_perf.Session>()
+            sources.push_linear(move s)
+            collect_all(move sources, bh_model.Aggregates.new(), stop, poll_ms)
+        },
+        .Err(e) => {
+            state.store(2u64, std.sync.Ordering.Release)
+            Gathered {
+                ok: false, error: "$e", agg: bh_model.Aggregates.new(), counters: Vec.new<bh_model.Counter>(),
+                collectors: [ebpf_seam()],
+            }
+        },
+    }
+}
+
+// Polls the fds of every session (one call), then drains each. Sleeps when there is nothing to poll.
+priv fn poll_all(sessions: Vec<bh_perf.Session>, poll_ms: i32) needs { bh_sys.Sys } {
+    let fds = std.bytes.Bytes.with_capacity(4u64 * POLL_FDS)
+    let n: u64 = 0u64
+    for s in sessions {
+        for fd in bh_perf.Session.fds(s) {
+            if n < POLL_FDS {
+                fds.push_u32_le(fd.to_u32())
+                n = n + 1u64
+            }
+        }
+    }
+    if n == 0u64 {
+        bh_perf.sleep_ms(poll_ms)
+        return
+    }
+    let revents = std.bytes.Bytes.zeroed(2u64 * n)
+    let _ = bh_sys.Sys.poll(fds.view_of(), poll_ms, mut revents.slice_mut(0u64, revents.len()))
+}
+
+// Drains every session into agg. Each drain copies whole records only; a short ring is read next time.
+priv fn drain_all(mut sessions: Vec<bh_perf.Session>, mut agg: bh_model.Aggregates) needs { bh_sys.Sys } {
+    for s in mut sessions {
+        let _ = bh_perf.Session.drain(mut s, mut agg)
+    }
+}
+
+// The loop: poll and drain until stop, then one final drain so nothing the target produced is lost. Then
+// the counters and collectors, and every session closed.
+priv fn collect_all(move sessions: Vec<bh_perf.Session>, move agg: bh_model.Aggregates, stop: std.sync.Atomic<bool>, poll_ms: i32) -> Gathered needs { bh_sys.Sys } {
+    let a = agg
+    while !stop.load(std.sync.Ordering.Acquire) {
+        poll_all(sessions, poll_ms)
+        drain_all(mut sessions, mut a)
+    }
+    drain_all(mut sessions, mut a)
+    let counters = Vec.new<bh_model.Counter>()
+    let collectors = Vec.new<bh_model.Collector>()
+    for s in sessions {
+        for c in move bh_perf.Session.read_counters(s) { counters.push(move c) }
+        for c in move bh_perf.Session.collectors(s) { collectors.push(move c) }
+    }
+    collectors.push(ebpf_seam())
+    Vec.drain_with(move sessions) { move x => bh_perf.Session.close(move x) }
+    Gathered { ok: true, error: "", agg: a, counters, collectors }
+}

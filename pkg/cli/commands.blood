@@ -1,0 +1,126 @@
+namespace bloodhound
+
+pub const USAGE: str = r#"usage: bloodhound <command> [options]
+
+  run [--db PATH] [--json PATH|-] [--baseline SUMMARY.json] [--label NAME] [--hz N]
+      [--no-offcpu] [--fault-stacks] [--quiet] -- CMD ARGS...
+      Observe CMD (its stdout and stderr pass through), write the DB and the summary,
+      and exit with CMD's exit status. Default DB: out/bloodhound/<label>-<n>.db.
+      e.g. bloodhound run --json - -- out/fixtures/rfx hot
+  report DB
+      Print the summary of a run (read from DB.summary.json, written by run).
+  diff BASE.json CUR.json
+      Compare two summaries: one JSON object of metric deltas, worst regression first.
+      e.g. bloodhound diff base.summary.json out/bloodhound/rfx-2.db.summary.json
+  doctor
+      Which observation tiers work here, and why, as JSON.
+  --help
+      This text. Each command's exit status: the target's for run, 0 ok, 2 usage, 1 failure.
+
+Results: out/bloodhound/<label>-<n>.db (SQLite, schema in docs/schema.md) and <db>.summary.json.
+Privilege tiers and what each gives: skill/bloodhound/SKILL.md."#
+
+// The summary of a finished run: DB.summary.json next to the DB, printed.
+pub fn report_cmd(db: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let path = "${db}.summary.json"
+    match read_opt(path) {
+        .Some(t) => {
+            emit(t)
+            0u8
+        },
+        .None => {
+            std.sys.Stdio.eprintln("bloodhound: no summary at ${path} (run the program first with bloodhound run)")
+            1u8
+        },
+    }
+}
+
+// Two summaries diffed: one JSON object with the metric deltas.
+@derive(std.Json)
+pub struct DiffOut {
+    base: str
+    current: str
+    deltas: Vec<bh_analyze.MetricDelta>
+}
+
+pub fn diff_cmd(base_path: str, cur_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let base = match read_opt(base_path) {
+        .Some(t) => t,
+        .None => {
+            std.sys.Stdio.eprintln("bloodhound: cannot read ${base_path}")
+            return 1u8
+        },
+    }
+    let cur = match read_opt(cur_path) {
+        .Some(t) => t,
+        .None => {
+            std.sys.Stdio.eprintln("bloodhound: cannot read ${cur_path}")
+            return 1u8
+        },
+    }
+    let b = match try bh_analyze.Summary.decode(base) {
+        .Ok(s) => s,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("bloodhound: ${base_path} is not a summary")
+            return 1u8
+        },
+    }
+    let c = match try bh_analyze.Summary.decode(cur) {
+        .Ok(s) => s,
+        .Err(_) => {
+            std.sys.Stdio.eprintln("bloodhound: ${cur_path} is not a summary")
+            return 1u8
+        },
+    }
+    let deltas = bh_analyze.diff(b, c)
+    emit(std.json.encode(DiffOut { base: base_path.clone(), current: cur_path.clone(), deltas }))
+    0u8
+}
+
+// What this host can observe. perf: a sampling event on a held child; ebpf: not integrated yet.
+@derive(std.Json)
+pub struct Doctor {
+    kernel: str
+    perf_event_paranoid: str
+    perf_sampling_on_child: bool
+    perf_detail: str
+    ebpf_active: bool
+    ebpf_detail: str
+}
+
+priv fn trimmed(path: str) -> str needs { std.sys.Fs } {
+    read_or_empty(path).trim()
+}
+
+// Opens a sampling session on a child held before exec, then lets it go and reaps it.
+priv fn probe_perf() -> (bool, str) needs { bh_sys.Sys } {
+    let child = match try bh_sys.spawn_held(["sh", "-c", "exit 0"]) {
+        .Ok(c) => c,
+        .Err(e) => return (false, "cannot start a probe child: ${e}"),
+    }
+    let pid = child.pid
+    let r = match try bh_perf.Session.open(pid, bh_perf.Options.default()) {
+        .Ok(s) => {
+            bh_perf.Session.close(move s)
+            (true, "ok")
+        },
+        .Err(e) => (false, "${e}"),
+    }
+    let _ = bh_sys.HeldChild.release(move child) ?? 0i32
+    let _ = bh_sys.wait_child(pid, false) ?? .None
+    r
+}
+
+pub fn doctor_cmd() -> u8 needs { bh_sys.Sys, std.sys.Fs, std.sys.Stdio } {
+    let (ok, detail) = probe_perf()
+    let d = Doctor {
+        kernel: trimmed("/proc/sys/kernel/osrelease"),
+        perf_event_paranoid: trimmed("/proc/sys/kernel/perf_event_paranoid"),
+        perf_sampling_on_child: ok,
+        perf_detail: detail,
+        ebpf_active: false,
+        ebpf_detail: "not integrated",
+    }
+    emit(std.json.encode(d))
+    0u8
+}

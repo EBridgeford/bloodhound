@@ -1,0 +1,12 @@
+Package {
+    name: "bh_symbolize"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: [.Fs, .Stdio]
+    deps: [
+        Dep { name: "bh_model", source: .Path { path: "../model" } }
+        Dep { name: "bh_elf", source: .Path { path: "../elf" } }
+        Dep { name: "bh_dwarf", source: .Path { path: "../dwarf" } }
+        Dep { name: "bh_demangle", source: .Path { path: "../demangle" } }
+    ]
+}
