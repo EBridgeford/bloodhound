@@ -1,0 +1,8 @@
+Package {
+    name: "bh_elf_tool"
+    version: "0.1.0"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "bh_elf", source: .Path { path: "../elf" } }
+    ]
+}

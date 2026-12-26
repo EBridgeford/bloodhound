@@ -1,0 +1,188 @@
+namespace bh_elf
+
+pub const STT_NOTYPE: u8 = 0u8
+pub const STT_OBJECT: u8 = 1u8
+pub const STT_FUNC: u8 = 2u8
+pub const STT_SECTION: u8 = 3u8
+pub const STT_FILE: u8 = 4u8
+pub const STT_TLS: u8 = 6u8
+pub const STT_GNU_IFUNC: u8 = 10u8
+
+pub const STB_LOCAL: u8 = 0u8
+pub const STB_GLOBAL: u8 = 1u8
+pub const STB_WEAK: u8 = 2u8
+
+pub const SHN_UNDEF: u16 = 0u16
+
+const SYM_SIZE: u64 = 24u64
+
+// One Elf64_Sym: `index` is its position in its table, `kind`/`bind`/`visibility` are the raw st_info
+// and st_other fields (STT_*, STB_*, STV_*).
+@derive(Eq, Show)
+pub struct Symbol {
+    index: u64
+    name: str
+    value: u64
+    size: u64
+    kind: u8
+    bind: u8
+    visibility: u8
+    shndx: u16
+}
+
+pub fn Symbol.type_name(s: Symbol) -> str {
+    if s.kind == STT_NOTYPE { return "NOTYPE" }
+    if s.kind == STT_OBJECT { return "OBJECT" }
+    if s.kind == STT_FUNC { return "FUNC" }
+    if s.kind == STT_SECTION { return "SECTION" }
+    if s.kind == STT_FILE { return "FILE" }
+    if s.kind == STT_TLS { return "TLS" }
+    if s.kind == STT_GNU_IFUNC { return "IFUNC" }
+    "OTHER"
+}
+
+// Every entry of the first section of kind `kind`, or none if there is no such section.
+priv fn table_index(e: Elf, kind: u32) -> Option<u64> {
+    for s in e.secs {
+        if s.kind == kind { return .Some(s.index) }
+    }
+    .None
+}
+
+priv fn read_symbols(e: Elf, table: u64) -> Vec<Symbol> fails { ElfError } {
+    let .Some(t) = e.secs.get_view(table) else { fail .BadIndex { index: table } }
+    if t.kind != SHT_SYMTAB && t.kind != SHT_DYNSYM { fail .Corrupt { what: "symbol table section type" } }
+    let .Some(strs) = e.secs.get_view(t.link.to_u64()) else { fail .Corrupt { what: "symbol string table link" } }
+    if strs.kind != SHT_STRTAB { fail .Corrupt { what: "symbol string table link is not a string table" } }
+    if t.size % SYM_SIZE != 0u64 { fail .Corrupt { what: "symbol table size" } }
+    let tab = e.bytes.view_of()[t.offset..t.offset + t.size]
+    let st = e.bytes.view_of()[strs.offset..strs.offset + strs.size]
+    let n = t.size / SYM_SIZE
+    let out: Vec<Symbol> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        let at = i * SYM_SIZE
+        let name_off = rd(tab, at, 4u64)
+        let info = rd(tab, at + 4u64, 1u64)
+        let other = rd(tab, at + 5u64, 1u64)
+        let name = match cstr_at(st, name_off) {
+            .Some(s) => s,
+            .None => fail .Corrupt { what: "symbol name" },
+        }
+        out.push(Symbol {
+            index: i,
+            name,
+            value: rd(tab, at + 8u64, 8u64),
+            size: rd(tab, at + 16u64, 8u64),
+            kind: (info % 16u64).to_u8(),
+            bind: (info / 16u64).to_u8(),
+            visibility: (other % 4u64).to_u8(),
+            shndx: rd(tab, at + 6u64, 2u64).to_u16(),
+        })
+    }
+    out
+}
+
+// Every entry of .symtab (empty for a stripped file), in table order.
+pub fn Elf.symbols(e: Elf) -> Vec<Symbol> fails { ElfError } {
+    match table_index(e, SHT_SYMTAB) {
+        .Some(i) => read_symbols(e, i)?,
+        .None => Vec.new(),
+    }
+}
+
+// Every entry of .dynsym, in table order.
+pub fn Elf.dynamic_symbols(e: Elf) -> Vec<Symbol> fails { ElfError } {
+    match table_index(e, SHT_DYNSYM) {
+        .Some(i) => read_symbols(e, i)?,
+        .None => Vec.new(),
+    }
+}
+
+// One function, ready for address lookup: [addr, addr + size), or open-ended when size is 0.
+@derive(Eq, Show)
+pub struct FuncSym {
+    addr: u64
+    size: u64
+    name: str
+    kind: u8
+    bind: u8
+}
+
+// The function table of one file, sorted by address with one entry per address.
+pub struct SymbolTable {
+    priv list: Vec<FuncSym>
+}
+
+// Only defined functions (STT_FUNC or STT_GNU_IFUNC with a section and a nonzero address).
+priv fn append_funcs(move out: Vec<FuncSym>, move syms: Vec<Symbol>) -> Vec<FuncSym> {
+    for s in move syms {
+        if (s.kind == STT_FUNC || s.kind == STT_GNU_IFUNC) && s.value != 0u64 && s.shndx != SHN_UNDEF {
+            out.push(FuncSym { addr: s.value, size: s.size, name: s.name.clone(), kind: s.kind, bind: s.bind })
+        }
+    }
+    out
+}
+
+// Lower ranks come first among symbols at one address: GLOBAL/WEAK before LOCAL, then sized before
+// unsized.
+priv fn rank(f: FuncSym) -> u64 {
+    let g: u64 = if f.bind == STB_LOCAL { 2u64 } else { 0u64 }
+    let z: u64 = if f.size == 0u64 { 1u64 } else { 0u64 }
+    g + z
+}
+
+priv fn cmp_funcs(a: FuncSym, b: FuncSym) -> std.Ordering {
+    a.addr.cmp(b.addr).then(rank(a).cmp(rank(b))).then(std.text.cmp(a.name, b.name))
+}
+
+// The function table of .symtab and .dynsym together. Sorted by address; at one address the best
+// candidate is kept (rank above); a size-0 entry is extended to the next entry's address.
+pub fn SymbolTable.functions(e: Elf) -> SymbolTable fails { ElfError } {
+    let st = Elf.symbols(e)?
+    let dy = Elf.dynamic_symbols(e)?
+    let first = append_funcs(Vec.new(), move st)
+    let raw = append_funcs(move first, move dy)
+    raw.sort_by { (a: FuncSym, b: FuncSym) -> std.Ordering => cmp_funcs(a, b) }
+    let list: Vec<FuncSym> = Vec.new()
+    for f in move raw {
+        let n = list.len()
+        if n == 0u64 || list[n - 1u64].addr != f.addr { list.push(f) }
+    }
+    let n = list.len()
+    for i in 0u64..n {
+        if list[i].size == 0u64 && i + 1u64 < n {
+            let next = list[i + 1u64].addr
+            list[i].size = next - list[i].addr
+        }
+    }
+    SymbolTable { list }
+}
+
+pub fn SymbolTable.len(t: SymbolTable) -> u64 {
+    t.list.len()
+}
+
+// A copy of the whole table, in address order.
+pub fn SymbolTable.funcs(t: SymbolTable) -> Vec<FuncSym> {
+    t.list.clone()
+}
+
+pub fn SymbolTable.get(t: SymbolTable, i: u64) -> Option<view FuncSym> from { t } {
+    t.list.get_view(i)
+}
+
+// The function containing `vaddr`: the last entry starting at or before it, provided it is open-ended
+// (size 0) or `vaddr` lies inside its size. O(log n) binary search.
+pub fn SymbolTable.lookup(t: SymbolTable, vaddr: u64) -> Option<view FuncSym> from { t } {
+    let n = t.list.len()
+    let upper = loop (lo: u64 = 0u64, hi: u64 = n) {
+        if lo >= hi { break lo }
+        let mid = lo + (hi - lo) / 2u64
+        if t.list[mid].addr <= vaddr { continue(mid + 1u64, hi) }
+        continue(lo, mid)
+    }
+    if upper == 0u64 { return .None }
+    let c = t.list.get_view(upper - 1u64)?
+    if c.size > 0u64 && vaddr - c.addr >= c.size { return .None }
+    .Some(c)
+}

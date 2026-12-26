@@ -1,0 +1,432 @@
+namespace bh_elf
+
+// ELF64 little-endian reader for ET_EXEC, ET_DYN (PIE and shared libraries) and ET_REL objects on
+// x86-64 and EM_BPF. The file bytes are owned by the Elf. Every offset and size read from the file
+// is checked against them before use, so corrupt input is an ElfError, never a trap.
+
+pub const SHT_NULL: u32 = 0u32
+pub const SHT_PROGBITS: u32 = 1u32
+pub const SHT_SYMTAB: u32 = 2u32
+pub const SHT_STRTAB: u32 = 3u32
+pub const SHT_RELA: u32 = 4u32
+pub const SHT_NOTE: u32 = 7u32
+pub const SHT_NOBITS: u32 = 8u32
+pub const SHT_REL: u32 = 9u32
+pub const SHT_DYNSYM: u32 = 11u32
+
+pub const SHF_WRITE: u64 = 1u64
+pub const SHF_ALLOC: u64 = 2u64
+pub const SHF_EXECINSTR: u64 = 4u64
+pub const SHF_COMPRESSED: u64 = 2048u64
+
+pub const PT_LOAD: u32 = 1u32
+
+pub const ELFCOMPRESS_ZLIB: u32 = 1u32
+pub const ELFCOMPRESS_ZSTD: u32 = 2u32
+
+pub const EM_X86_64: u16 = 62u16
+pub const EM_BPF: u16 = 247u16
+
+// Largest decompressed section accepted; bounds the allocation a hostile ch_size can ask for.
+pub const MAX_DECOMPRESSED: u64 = 4294967296u64
+
+// Why a file could not be read. `what` names the header, table or section concerned.
+@derive(Eq, Show)
+pub enum ElfError {
+    NotElf,
+    Unsupported { what: str, value: u64 },
+    Truncated { what: str, offset: u64, size: u64, len: u64 },
+    Corrupt { what: str },
+    BadIndex { index: u64 },
+    Decompress { what: str },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Rel, Exec, Dyn, Core, Other { value: u16 } }
+
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .Rel => "rel",
+        .Exec => "exec",
+        .Dyn => "dyn",
+        .Core => "core",
+        .Other { .. } => "other",
+    }
+}
+
+// One section header. `index` is its position in the table; `name` is resolved from .shstrtab.
+@derive(Eq, Show)
+pub struct Section {
+    index: u64
+    name: str
+    kind: u32
+    flags: u64
+    addr: u64
+    offset: u64
+    size: u64
+    link: u32
+    info: u32
+    align: u64
+    entsize: u64
+}
+
+// One program header.
+@derive(Copy, Eq, Show)
+pub struct Segment {
+    kind: u32
+    flags: u32
+    offset: u64
+    vaddr: u64
+    filesz: u64
+    memsz: u64
+    align: u64
+}
+
+// One REL (addend 0, `has_addend` false) or RELA entry. `sym` indexes the symbol table named by the
+// relocation section's `link`; `kind` is the machine relocation type (R_BPF_64_64 etc.).
+@derive(Copy, Eq, Show)
+pub struct Reloc {
+    offset: u64
+    kind: u32
+    sym: u32
+    addend: i64
+    has_addend: bool
+}
+
+pub struct Elf {
+    priv bytes: Vec<u8>
+    priv etype: u16
+    priv machine: u16
+    priv entry: u64
+    priv secs: Vec<Section>
+    priv segs: Vec<Segment>
+}
+
+// True when [off, off + size) lies inside a buffer of length len, without overflowing.
+pub fn in_range(off: u64, size: u64, len: u64) -> bool {
+    off <= len && size <= len - off
+}
+
+// Little-endian unsigned value of `n` bytes (n <= 8) at `at`; .None if they are not all inside `d`.
+pub fn le_at(d: [u8], at: u64, n: u64) -> Option<u64> {
+    if n > 8u64 || !in_range(at, n, d.len()) { return .None }
+    let v = loop (i: u64 = 0u64, acc: u64 = 0u64) {
+        if i == n { break acc }
+        continue(i + 1u64, acc + (d[at + i].to_u64() << (i * 8u64)))
+    }
+    .Some(v)
+}
+
+// `le_at` for offsets already checked by the caller.
+priv fn rd(d: [u8], at: u64, n: u64) -> u64 {
+    le_at(d, at, n) ?? 0u64
+}
+
+// Rounds up to a multiple of 4 (note and debuglink padding).
+pub fn align4(x: u64) -> u64 {
+    (x + 3u64) / 4u64 * 4u64
+}
+
+// The NUL-terminated string starting at `at`, decoded lossily; .None if no NUL follows before the end.
+pub fn cstr_at(d: [u8], at: u64) -> Option<str> {
+    if at >= d.len() { return .None }
+    let end = d.find_byte(at, d.len(), 0u8)
+    if end == d.len() { return .None }
+    .Some(std.text.from_utf8_lossy(d[at..end]))
+}
+
+priv struct Layout {
+    etype: u16
+    machine: u16
+    entry: u64
+    secs: Vec<Section>
+    segs: Vec<Segment>
+}
+
+// Reads and validates an ELF64 little-endian image. The bytes are kept; nothing is copied out of them
+// except names and the section and segment tables.
+pub fn Elf.parse(move bytes: Vec<u8>) -> Elf fails { ElfError } {
+    let l = read_layout(bytes.view_of())?
+    Elf { bytes, etype: l.etype, machine: l.machine, entry: l.entry, secs: l.secs, segs: l.segs }
+}
+
+// Reads a file and parses it.
+pub fn Elf.open(path: str) -> Elf needs { std.sys.Fs } fails { ElfError, std.sys.IoError } {
+    let b = std.sys.Fs.read_regular_bounded(path, std.u64.MAX)?
+    Elf.parse(std.bytes.Bytes.into_vec(move b))?
+}
+
+priv fn read_layout(d: [u8]) -> Layout fails { ElfError } {
+    let len = d.len()
+    if len < 64u64 { fail .Truncated { what: "ELF header", offset: 0u64, size: 64u64, len } }
+    if d[0u64] != 127u8 || d[1u64] != 69u8 || d[2u64] != 76u8 || d[3u64] != 70u8 { fail .NotElf }
+    if d[4u64] != 2u8 { fail .Unsupported { what: "EI_CLASS (need ELFCLASS64)", value: d[4u64].to_u64() } }
+    if d[5u64] != 1u8 { fail .Unsupported { what: "EI_DATA (need little-endian)", value: d[5u64].to_u64() } }
+    if rd(d, 20u64, 4u64) != 1u64 { fail .Unsupported { what: "e_version", value: rd(d, 20u64, 4u64) } }
+    let etype = rd(d, 16u64, 2u64).to_u16()
+    let machine = rd(d, 18u64, 2u64).to_u16()
+    let entry = rd(d, 24u64, 8u64)
+    let phoff = rd(d, 32u64, 8u64)
+    let shoff = rd(d, 40u64, 8u64)
+    let phentsize = rd(d, 54u64, 2u64)
+    let phnum = rd(d, 56u64, 2u64)
+    let shentsize = rd(d, 58u64, 2u64)
+    let shnum = rd(d, 60u64, 2u64)
+    let shstrndx = rd(d, 62u64, 2u64)
+    let segs = read_segments(d, phoff, phentsize, phnum)?
+    let secs = read_sections(d, shoff, shentsize, shnum, shstrndx)?
+    Layout { etype, machine, entry, secs, segs }
+}
+
+priv fn read_segments(d: [u8], phoff: u64, phentsize: u64, phnum: u64) -> Vec<Segment> fails { ElfError } {
+    let out: Vec<Segment> = Vec.new()
+    if phnum == 0u64 { return out }
+    if phentsize != 56u64 { fail .Unsupported { what: "e_phentsize", value: phentsize } }
+    let need = phnum * 56u64
+    if !in_range(phoff, need, d.len()) {
+        fail .Truncated { what: "program header table", offset: phoff, size: need, len: d.len() }
+    }
+    for i in 0u64..phnum {
+        let at = phoff + i * 56u64
+        out.push(Segment {
+            kind: rd(d, at, 4u64).to_u32(),
+            flags: rd(d, at + 4u64, 4u64).to_u32(),
+            offset: rd(d, at + 8u64, 8u64),
+            vaddr: rd(d, at + 16u64, 8u64),
+            filesz: rd(d, at + 32u64, 8u64),
+            memsz: rd(d, at + 40u64, 8u64),
+            align: rd(d, at + 48u64, 8u64),
+        })
+    }
+    out
+}
+
+priv fn read_sections(d: [u8], shoff: u64, shentsize: u64, shnum: u64, shstrndx: u64) -> Vec<Section> fails { ElfError } {
+    let out: Vec<Section> = Vec.new()
+    if shoff == 0u64 { return out }
+    let len = d.len()
+    if shentsize != 64u64 { fail .Unsupported { what: "e_shentsize", value: shentsize } }
+    if !in_range(shoff, 64u64, len) {
+        fail .Truncated { what: "section header table", offset: shoff, size: 64u64, len }
+    }
+    // Extended numbering: with e_shnum 0 or e_shstrndx SHN_XINDEX the real values are in section 0.
+    let count = if shnum == 0u64 { rd(d, shoff + 32u64, 8u64) } else { shnum }
+    let strndx = if shstrndx == 65535u64 { rd(d, shoff + 40u64, 4u64) } else { shstrndx }
+    if count == 0u64 { return out }
+    if count > len / 64u64 || !in_range(shoff, count * 64u64, len) {
+        fail .Truncated { what: "section header table", offset: shoff, size: count * 64u64, len }
+    }
+    if strndx >= count { fail .Corrupt { what: "e_shstrndx" } }
+    let stroff = rd(d, shoff + strndx * 64u64 + 24u64, 8u64)
+    let strsize = rd(d, shoff + strndx * 64u64 + 32u64, 8u64)
+    if !in_range(stroff, strsize, len) {
+        fail .Truncated { what: "section name table", offset: stroff, size: strsize, len }
+    }
+    let names = d[stroff..stroff + strsize]
+    for i in 0u64..count {
+        let at = shoff + i * 64u64
+        let name_off = rd(d, at, 4u64)
+        let kind = rd(d, at + 4u64, 4u64).to_u32()
+        let flags = rd(d, at + 8u64, 8u64)
+        let addr = rd(d, at + 16u64, 8u64)
+        let offset = rd(d, at + 24u64, 8u64)
+        let size = rd(d, at + 32u64, 8u64)
+        let link = rd(d, at + 40u64, 4u64).to_u32()
+        let info = rd(d, at + 44u64, 4u64).to_u32()
+        let align = rd(d, at + 48u64, 8u64)
+        let entsize = rd(d, at + 56u64, 8u64)
+        let name = match cstr_at(names, name_off) {
+            .Some(s) => s,
+            .None => fail .Corrupt { what: "section name" },
+        }
+        let has_data = kind != SHT_NOBITS && kind != SHT_NULL
+        if has_data && !in_range(offset, size, len) {
+            fail .Truncated { what: "section $name", offset, size, len }
+        }
+        out.push(Section { index: i, name, kind, flags, addr, offset, size, link, info, align, entsize })
+    }
+    out
+}
+
+// The machine kind, type and entry of the file.
+pub fn Elf.kind(e: Elf) -> Kind {
+    if e.etype == 1u16 { return .Rel }
+    if e.etype == 2u16 { return .Exec }
+    if e.etype == 3u16 { return .Dyn }
+    if e.etype == 4u16 { return .Core }
+    .Other { value: e.etype }
+}
+
+pub fn Elf.machine(e: Elf) -> u16 {
+    e.machine
+}
+
+pub fn Elf.entry(e: Elf) -> u64 {
+    e.entry
+}
+
+// All section headers, in table order (index 0 is the null section). A copy: names included.
+pub fn Elf.sections(e: Elf) -> Vec<Section> {
+    e.secs.clone()
+}
+
+pub fn Elf.section(e: Elf, index: u64) -> Option<view Section> from { e } {
+    e.secs.get_view(index)
+}
+
+pub fn Elf.section_by_name(e: Elf, name: str) -> Option<view Section> from { e } {
+    for s in e.secs {
+        if s.name == name { return e.secs.get_view(s.index) }
+    }
+    .None
+}
+
+pub fn Elf.segments(e: Elf) -> Vec<Segment> {
+    e.segs.clone()
+}
+
+// The bytes of a section; for SHF_COMPRESSED sections, the decompressed contents (zlib or zstd, as
+// the Elf64_Chdr says). NOBITS and empty sections give an empty Vec.
+pub fn Elf.section_data(e: Elf, index: u64) -> Vec<u8> fails { ElfError } {
+    let .Some(s) = e.secs.get_view(index) else { fail .BadIndex { index } }
+    if s.kind == SHT_NOBITS || s.kind == SHT_NULL || s.size == 0u64 { return Vec.new() }
+    let raw = e.bytes.view_of()[s.offset..s.offset + s.size]
+    if (s.flags & SHF_COMPRESSED) == 0u64 { return raw.to_vec() }
+    decompress_section(raw)?
+}
+
+priv fn decompress_section(raw: [u8]) -> Vec<u8> fails { ElfError } {
+    if raw.len() < 24u64 { fail .Corrupt { what: "compressed section header" } }
+    let ch_type = rd(raw, 0u64, 4u64).to_u32()
+    let ch_size = rd(raw, 8u64, 8u64)
+    if ch_size > MAX_DECOMPRESSED { fail .Corrupt { what: "compressed section size" } }
+    let payload = raw[24u64..raw.len()]
+    let out = if ch_type == ELFCOMPRESS_ZLIB {
+        inflate_zlib_payload(payload)?
+    } else if ch_type == ELFCOMPRESS_ZSTD {
+        inflate_zstd_payload(payload, ch_size)?
+    } else {
+        fail .Unsupported { what: "ELFCOMPRESS type", value: ch_type.to_u64() }
+    }
+    if out.len() != ch_size { fail .Corrupt { what: "decompressed size differs from ch_size" } }
+    out
+}
+
+priv fn inflate_zlib_payload(payload: [u8]) -> Vec<u8> fails { ElfError } {
+    let r = try std.compress.deflate.inflate_zlib(payload, std.compress.deflate.Options.default())
+    match r {
+        .Ok(v) => v,
+        .Err(_) => fail .Decompress { what: "zlib section" },
+    }
+}
+
+priv fn inflate_zstd_payload(payload: [u8], size: u64) -> Vec<u8> fails { ElfError } {
+    let r = try std.compress.zstd.decompress(payload, size)
+    match r {
+        .Ok(v) => v,
+        .Err(_) => fail .Decompress { what: "zstd section" },
+    }
+}
+
+// True when the note at `d[name_at..]` is named `want` (namesz bytes including its NUL).
+priv fn name_matches(d: [u8], name_at: u64, namesz: u64, want: str) -> bool {
+    std.text.from_utf8_lossy(d[name_at..name_at + namesz - 1u64]) == want
+}
+
+// The descriptor of the first note of type `want` and name `name` in a SHT_NOTE body.
+priv fn note_desc(d: [u8], want: u64, name: str) -> Option<Vec<u8>> {
+    let len = d.len()
+    let at: u64 = 0u64
+    while at + 12u64 <= len {
+        let namesz = rd(d, at, 4u64)
+        let descsz = rd(d, at + 4u64, 4u64)
+        let ty = rd(d, at + 8u64, 4u64)
+        let name_at = at + 12u64
+        let desc_at = name_at + align4(namesz)
+        if !in_range(name_at, namesz, len) || !in_range(desc_at, descsz, len) { return .None }
+        let named = namesz >= 1u64 && name_matches(d, name_at, namesz, name)
+        if ty == want && named { return .Some(d[desc_at..desc_at + descsz].to_vec()) }
+        at = desc_at + align4(descsz)
+    }
+    .None
+}
+
+// The NT_GNU_BUILD_ID descriptor (the build id bytes), from the first SHT_NOTE section that has it.
+pub fn Elf.build_id(e: Elf) -> Option<Vec<u8>> {
+    for s in e.secs {
+        if s.kind == SHT_NOTE && (s.flags & SHF_COMPRESSED) == 0u64 {
+            let raw = e.bytes.view_of()[s.offset..s.offset + s.size]
+            let found = note_desc(raw, 3u64, "GNU")
+            if found.is_some() { return found }
+        }
+    }
+    .None
+}
+
+// The .gnu_debuglink file name and its CRC32, or .None if the section is absent or malformed.
+pub fn Elf.debuglink(e: Elf) -> Option<(str, u32)> {
+    let s = e.section_by_name(".gnu_debuglink")?
+    if s.kind == SHT_NOBITS { return .None }
+    let raw = e.bytes.view_of()[s.offset..s.offset + s.size]
+    let name = cstr_at(raw, 0u64)?
+    let crc = le_at(raw, align4(name.len() + 1u64), 4u64)?
+    .Some((name, crc.to_u32()))
+}
+
+// The entries of a SHT_REL or SHT_RELA section (its `link` is the symbol table, `info` the section
+// it applies to).
+pub fn Elf.relocations(e: Elf, index: u64) -> Vec<Reloc> fails { ElfError } {
+    let .Some(s) = e.secs.get_view(index) else { fail .BadIndex { index } }
+    let rela = s.kind == SHT_RELA
+    if !rela && s.kind != SHT_REL { fail .Unsupported { what: "relocation section type", value: s.kind.to_u64() } }
+    let entsize: u64 = if rela { 24u64 } else { 16u64 }
+    if s.entsize != 0u64 && s.entsize != entsize { fail .Corrupt { what: "relocation entsize" } }
+    let out: Vec<Reloc> = Vec.new()
+    if s.size == 0u64 { return out }
+    if s.size % entsize != 0u64 { fail .Corrupt { what: "relocation table size" } }
+    let raw = e.bytes.view_of()[s.offset..s.offset + s.size]
+    for i in 0u64..s.size / entsize {
+        let at = i * entsize
+        let info = rd(raw, at + 8u64, 8u64)
+        out.push(Reloc {
+            offset: rd(raw, at, 8u64),
+            kind: info.to_u32(),
+            sym: (info / 4294967296u64).to_u32(),
+            addend: if rela { rd(raw, at + 16u64, 8u64).to_i64() } else { 0i64 },
+            has_addend: rela,
+        })
+    }
+    out
+}
+
+// Indexes of the REL/RELA sections that apply to section `target` (their sh_info).
+pub fn Elf.reloc_sections_for(e: Elf, target: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for s in e.secs {
+        if (s.kind == SHT_REL || s.kind == SHT_RELA) && s.info.to_u64() == target { out.push(s.index) }
+    }
+    out
+}
+
+// The file offset of a virtual address, through the PT_LOAD segment that maps it (its file bytes
+// only: .bss-like tails are not mapped). ET_REL has no segments, so this is .None there.
+pub fn Elf.vaddr_to_offset(e: Elf, addr: u64) -> Option<u64> {
+    for p in e.segs {
+        if p.kind == PT_LOAD && addr >= p.vaddr {
+            let x = addr - p.vaddr
+            if x < p.filesz && p.offset <= std.u64.MAX - x { return .Some(p.offset + x) }
+        }
+    }
+    .None
+}
+
+// The virtual address of a file offset, through the PT_LOAD segment whose file bytes hold it.
+pub fn Elf.offset_to_vaddr(e: Elf, off: u64) -> Option<u64> {
+    for p in e.segs {
+        if p.kind == PT_LOAD && off >= p.offset {
+            let x = off - p.offset
+            if x < p.filesz && p.vaddr <= std.u64.MAX - x { return .Some(p.vaddr + x) }
+        }
+    }
+    .None
+}

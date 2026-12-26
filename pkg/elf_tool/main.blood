@@ -1,0 +1,206 @@
+namespace bh_elf_tool
+
+// Diagnostic CLI over bh_elf, for the oracle script (scripts/test.d/elf.sh) and for timing. Every
+// number is decimal; one record per line.
+//   info FILE          kind, machine, entry, one "section" line per section, one "segment" per phdr
+//   syms FILE          every entry of .symtab and .dynsym
+//   funcs FILE         the function table: addr size name
+//   lookup FILE ADDR.. the function containing each ADDR, or "none", one line each
+//   section FILE NAME  the (decompressed) length of a section
+//   dump FILE NAME     the (decompressed) bytes of a section, raw on stdout
+//   relocs FILE INDEX  the entries of a REL/RELA section
+//   notes FILE         build-id (hex) and debuglink
+//   bench FILE         parse plus function-table counts (time it with the shell)
+pub fn main() fails { bh_elf.ElfError, std.sys.IoError } {
+    provide { std.sys.Host } {
+        let argv = std.os.args()
+        if argv.len() < 2u64 {
+            std.sys.Stdio.eprintln("usage: bh_elf_tool info|syms|funcs|lookup|section|relocs|notes|bench FILE [ARG]")
+            return
+        }
+        let cmd = argv[0u64]
+        let needs_arg = cmd == "section" || cmd == "dump" || cmd == "relocs"
+        if needs_arg && argv.len() < 3u64 {
+            std.sys.Stdio.eprintln("$cmd needs an argument (see the header of main.blood)")
+            return
+        }
+        let e = bh_elf.Elf.open(argv[1u64])?
+        let out = std.bytes.Bytes.new()
+        if cmd == "info" { cmd_info(e, mut out) }
+        else if cmd == "syms" { cmd_syms(e, mut out)? }
+        else if cmd == "funcs" { cmd_funcs(e, mut out)? }
+        else if cmd == "lookup" { cmd_lookup(e, argv, mut out)? }
+        else if cmd == "section" { cmd_section(e, argv[2u64], mut out)? }
+        else if cmd == "relocs" { cmd_relocs(e, argv[2u64], mut out)? }
+        else if cmd == "dump" { cmd_dump(e, argv[2u64], mut out)? }
+        else if cmd == "notes" { cmd_notes(e, mut out) }
+        else if cmd == "bench" { cmd_bench(e, mut out)? }
+        else { std.sys.Stdio.eprintln("unknown command: $cmd"); return }
+        std.sys.Stdio.write_out(out.view_of())?
+    }
+}
+
+priv fn cmd_info(e: bh_elf.Elf, mut out: std.bytes.Bytes) {
+    out.push_str("kind ")
+    out.push_str(bh_elf.Kind.name(e.kind()))
+    out.push_str("\nmachine ")
+    out.push_u64(e.machine().to_u64())
+    out.push_str("\nentry ")
+    out.push_u64(e.entry())
+    out.push_byte(10u8)
+    let ss = e.sections()
+    for i in 0u64..ss.len() {
+        let s = ss[i]
+        out.push_str("section ")
+        out.push_u64(s.index)
+        out.push_byte(32u8)
+        out.push_str(s.name)
+        out.push_byte(32u8)
+        out.push_u64(s.kind.to_u64())
+        out.push_byte(32u8)
+        out.push_u64(s.flags)
+        out.push_byte(32u8)
+        out.push_u64(s.addr)
+        out.push_byte(32u8)
+        out.push_u64(s.offset)
+        out.push_byte(32u8)
+        out.push_u64(s.size)
+        out.push_byte(10u8)
+    }
+    let ps = e.segments()
+    for i in 0u64..ps.len() {
+        let p = ps[i]
+        out.push_str("segment ")
+        out.push_u64(p.kind.to_u64())
+        out.push_byte(32u8)
+        out.push_u64(p.offset)
+        out.push_byte(32u8)
+        out.push_u64(p.vaddr)
+        out.push_byte(32u8)
+        out.push_u64(p.filesz)
+        out.push_byte(32u8)
+        out.push_u64(p.memsz)
+        out.push_byte(10u8)
+    }
+}
+
+priv fn put_syms(mut out: std.bytes.Bytes, label: str, syms: Vec<bh_elf.Symbol>) {
+    for s in syms {
+        out.push_str(label)
+        out.push_byte(32u8)
+        out.push_u64(s.index)
+        out.push_byte(32u8)
+        out.push_u64(s.value)
+        out.push_byte(32u8)
+        out.push_u64(s.size)
+        out.push_byte(32u8)
+        out.push_u64(s.kind.to_u64())
+        out.push_byte(32u8)
+        out.push_u64(s.bind.to_u64())
+        out.push_byte(32u8)
+        out.push_u64(s.shndx.to_u64())
+        out.push_byte(32u8)
+        out.push_str(s.name)
+        out.push_byte(10u8)
+    }
+}
+
+priv fn cmd_syms(e: bh_elf.Elf, mut out: std.bytes.Bytes) fails { bh_elf.ElfError } {
+    put_syms(mut out, "symtab", e.symbols()?)
+    put_syms(mut out, "dynsym", e.dynamic_symbols()?)
+}
+
+priv fn cmd_funcs(e: bh_elf.Elf, mut out: std.bytes.Bytes) fails { bh_elf.ElfError } {
+    let t = bh_elf.SymbolTable.functions(e)?
+    let fs = bh_elf.SymbolTable.funcs(t)
+    for i in 0u64..fs.len() {
+        let f = fs[i]
+        out.push_u64(f.addr)
+        out.push_byte(32u8)
+        out.push_u64(f.size)
+        out.push_byte(32u8)
+        out.push_str(f.name)
+        out.push_byte(10u8)
+    }
+}
+
+priv fn cmd_lookup(e: bh_elf.Elf, argv: Vec<str>, mut out: std.bytes.Bytes) fails { bh_elf.ElfError } {
+    let t = bh_elf.SymbolTable.functions(e)?
+    for i in 2u64..argv.len() {
+        let addr = std.num.parse_u64(argv[i]) ?? 0u64
+        let hit = t.lookup(addr)
+        if hit is .Some(f) {
+            out.push_str(f.name)
+        } else {
+            out.push_str("none")
+        }
+        out.push_byte(10u8)
+    }
+}
+
+priv fn cmd_section(e: bh_elf.Elf, name: str, mut out: std.bytes.Bytes) fails { bh_elf.ElfError } {
+    if e.section_by_name(name) is .Some(s) {
+        let data = e.section_data(s.index)?
+        out.push_u64(data.len())
+    } else {
+        out.push_str("none")
+    }
+    out.push_byte(10u8)
+}
+
+priv fn cmd_dump(e: bh_elf.Elf, name: str, mut out: std.bytes.Bytes) fails { bh_elf.ElfError } {
+    if e.section_by_name(name) is .Some(s) {
+        let data = e.section_data(s.index)?
+        out.push_bytes(data.view_of())
+    }
+}
+
+priv fn cmd_relocs(e: bh_elf.Elf, arg: str, mut out: std.bytes.Bytes) fails { bh_elf.ElfError } {
+    let index = std.num.parse_u64(arg) ?? 0u64
+    let rs = e.relocations(index)?
+    for r in rs {
+        out.push_u64(r.offset)
+        out.push_byte(32u8)
+        out.push_u64(r.kind.to_u64())
+        out.push_byte(32u8)
+        out.push_u64(r.sym.to_u64())
+        out.push_byte(32u8)
+        out.push_i64(r.addend)
+        out.push_byte(10u8)
+    }
+}
+
+priv fn hex_digit(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn cmd_notes(e: bh_elf.Elf, mut out: std.bytes.Bytes) {
+    out.push_str("build-id ")
+    if e.build_id() is .Some(id) {
+        for b in id {
+            out.push_byte(hex_digit(b / 16u8))
+            out.push_byte(hex_digit(b % 16u8))
+        }
+    } else {
+        out.push_str("none")
+    }
+    out.push_byte(10u8)
+    out.push_str("debuglink ")
+    if e.debuglink() is .Some(dl) {
+        out.push_str(dl.0)
+        out.push_byte(32u8)
+        out.push_u64(dl.1.to_u64())
+    } else {
+        out.push_str("none")
+    }
+    out.push_byte(10u8)
+}
+
+priv fn cmd_bench(e: bh_elf.Elf, mut out: std.bytes.Bytes) fails { bh_elf.ElfError } {
+    let t = bh_elf.SymbolTable.functions(e)?
+    out.push_str("sections ")
+    out.push_u64(e.sections().len())
+    out.push_str(" functions ")
+    out.push_u64(bh_elf.SymbolTable.len(t))
+    out.push_byte(10u8)
+}
