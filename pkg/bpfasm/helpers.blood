@@ -1,0 +1,86 @@
+namespace bh_bpfasm
+
+// The helper ids (linux/bpf.h's enum bpf_func_id, as the kernel numbers them), by the name without the
+// bpf_ prefix. Only the helpers bloodhound uses are listed; add one with its number from the header.
+// The ids 1, 2, 3, 5, 14, 27, 35, 113, 131, 132 and 174 are the ones the old objects called (lst files).
+pub fn helper_id(name: str) -> Option<u64> {
+    if name == "map_lookup_elem" { return .Some(1u64) }
+    if name == "map_update_elem" { return .Some(2u64) }
+    if name == "map_delete_elem" { return .Some(3u64) }
+    if name == "probe_read" { return .Some(4u64) }
+    if name == "ktime_get_ns" { return .Some(5u64) }
+    if name == "get_prandom_u32" { return .Some(7u64) }
+    if name == "get_smp_processor_id" { return .Some(8u64) }
+    if name == "get_current_pid_tgid" { return .Some(14u64) }
+    if name == "get_current_uid_gid" { return .Some(15u64) }
+    if name == "perf_event_output" { return .Some(25u64) }
+    if name == "get_stackid" { return .Some(27u64) }
+    if name == "get_current_task" { return .Some(35u64) }
+    if name == "probe_read_kernel" { return .Some(113u64) }
+    if name == "ringbuf_output" { return .Some(130u64) }
+    if name == "ringbuf_reserve" { return .Some(131u64) }
+    if name == "ringbuf_submit" { return .Some(132u64) }
+    if name == "ringbuf_discard" { return .Some(133u64) }
+    if name == "get_attach_cookie" { return .Some(174u64) }
+    .None
+}
+
+// Map helpers take their key and value by address: the caller stores them on the stack first, and the
+// helpers below point r2 and r3 at those stack slots (offsets from r10, as Asm.slot returns them).
+
+// r0 = the value of map_fd at the key stored at key_off (null when absent). Clobbers r1 to r5.
+pub fn Asm.lookup(mut a: Asm, map_fd: u64, key_off: i64) {
+    a.ld_map_fd(r1(), map_fd)
+    a.mov64_reg(r2(), r10())
+    a.add64_imm(r2(), key_off)
+    a.call_helper("map_lookup_elem")
+}
+
+// As lookup, then goto miss when r0 is null.
+pub fn Asm.lookup_or_jump(mut a: Asm, map_fd: u64, key_off: i64, miss: Label) {
+    a.lookup(map_fd, key_off)
+    a.jmp_imm(.Jeq, r0(), 0i64, miss)
+}
+
+// map[key] = *val_off, with flags (0 any, 1 no-exist, 2 exist). Clobbers r1 to r5; r0 is the result.
+pub fn Asm.update(mut a: Asm, map_fd: u64, key_off: i64, val_off: i64, flags: i64) {
+    a.ld_map_fd(r1(), map_fd)
+    a.mov64_reg(r2(), r10())
+    a.add64_imm(r2(), key_off)
+    a.mov64_reg(r3(), r10())
+    a.add64_imm(r3(), val_off)
+    a.mov64_imm(r4(), flags)
+    a.call_helper("map_update_elem")
+}
+
+// delete(map_fd, key at key_off). Clobbers r1 to r5.
+pub fn Asm.delete(mut a: Asm, map_fd: u64, key_off: i64) {
+    a.ld_map_fd(r1(), map_fd)
+    a.mov64_reg(r2(), r10())
+    a.add64_imm(r2(), key_off)
+    a.call_helper("map_delete_elem")
+}
+
+// Zeroes size bytes of the stack at off (size a multiple of 8).
+pub fn Asm.zero_slot(mut a: Asm, off: i64, size: u64) {
+    let k: u64 = 0u64
+    while k < size {
+        a.st_imm(.DW, r10(), off + k.to_i64(), 0i64)
+        k = k + 8u64
+    }
+}
+
+// Opens a counted loop on ctr: sets ctr to 0 and binds the top label, which it returns. The body
+// follows; Asm.loop_end closes it. The verifier accepts it because ctr runs from 0 up to count.
+pub fn Asm.loop_top(mut a: Asm, ctr: Reg) -> Label {
+    a.mov64_imm(ctr, 0i64)
+    let top = a.label()
+    a.bind(top)
+    top
+}
+
+// Closes a loop opened by loop_top: ctr += 1, and back to top while ctr < count.
+pub fn Asm.loop_end(mut a: Asm, ctr: Reg, count: i64, top: Label) {
+    a.add64_imm(ctr, 1i64)
+    a.jmp_imm(.Jlt, ctr, count, top)
+}

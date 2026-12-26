@@ -1,0 +1,170 @@
+namespace bh_bpfasm
+
+// A disassembler for listings and tests, in the text llvm-objdump prints for the instructions this
+// package emits (without the offsets, the bytes and symbol names). One line per instruction; a ld_imm64
+// (two slots) is one line.
+
+priv fn hex(v: u64) -> str {
+    if v == 0u64 { return "0x0" }
+    let table = b"0123456789abcdef"
+    let rev = Vec.new<u8>()
+    let x = v
+    while x > 0u64 {
+        rev.push(table[(x & 15u64)])
+        x = x >> 4u64
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("0x")
+    let i = rev.len()
+    while i > 0u64 {
+        i = i - 1u64
+        out.push_byte(rev[i])
+    }
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// A signed value: -0x10 or 0x10.
+priv fn shex(v: i64) -> str {
+    if v < 0i64 { return cat2("-", hex((0i64 - v).to_u64())) }
+    hex(v.to_u64())
+}
+
+// A signed offset in slots: +0x3 or -0x3.
+priv fn soff(v: i64) -> str {
+    if v < 0i64 { return cat2("-", hex((0i64 - v).to_u64())) }
+    cat2("+", hex(v.to_u64()))
+}
+
+// A memory operand's offset: + 0x0 or - 0x10.
+priv fn moff(v: i64) -> str {
+    if v < 0i64 { return cat2(" - ", hex((0i64 - v).to_u64())) }
+    cat2(" + ", hex(v.to_u64()))
+}
+
+priv fn cat2(a: str, b: str) -> str {
+    let s = a.clone()
+    std.text.push(mut s, b)
+    s
+}
+
+priv fn reg_name(n: u8, wide: bool) -> str {
+    let names = ["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9", "r10"]
+    if wide { return names[n.to_u64()].clone() }
+    cat2("w", std.text.show(n))
+}
+
+// The width of a memory access, from the size bits of its opcode.
+priv fn size_name(code: u8) -> str {
+    let s = code & 0x18u8
+    if s == 0x10u8 { return "u8" }
+    if s == 0x08u8 { return "u16" }
+    if s == 0x00u8 { return "u32" }
+    "u64"
+}
+
+priv fn alu_sym(op: u8) -> str {
+    if op == 0x00u8 { return "+=" }
+    if op == 0x10u8 { return "-=" }
+    if op == 0x20u8 { return "*=" }
+    if op == 0x30u8 { return "/=" }
+    if op == 0x40u8 { return "|=" }
+    if op == 0x50u8 { return "&=" }
+    if op == 0x60u8 { return "<<=" }
+    if op == 0x70u8 { return ">>=" }
+    if op == 0x90u8 { return "%=" }
+    if op == 0xa0u8 { return "^=" }
+    if op == 0xc0u8 { return "s>>=" }
+    "="
+}
+
+priv fn jmp_sym(op: u8) -> str {
+    if op == 0x10u8 { return "==" }
+    if op == 0x20u8 { return ">" }
+    if op == 0x30u8 { return ">=" }
+    if op == 0x40u8 { return "&" }
+    if op == 0x50u8 { return "!=" }
+    if op == 0x60u8 { return "s>" }
+    if op == 0x70u8 { return "s>=" }
+    if op == 0xa0u8 { return "<" }
+    if op == 0xb0u8 { return "<=" }
+    if op == 0xc0u8 { return "s<" }
+    if op == 0xd0u8 { return "s<=" }
+    "?"
+}
+
+// One instruction whose first slot is pc: its text, and how many slots it took.
+priv fn one(code: [u8], pc: u64) -> (str, u64) {
+    let at = pc * 8u64
+    let op = code[at]
+    let regs = code[at + 1u64]
+    let dst = regs & 15u8
+    let src = regs >> 4u8
+    let off = std.bytes.load_u16_le(code, at + 2u64).to_u64()
+    let off_s: i64 = if off >= 32768u64 { off.to_i64() - 65536i64 } else { off.to_i64() }
+    let imm = std.bytes.load_u32_le(code, at + 4u64).to_u64()
+    let imm_s: i64 = if imm >= 2147483648u64 { imm.to_i64() - 4294967296i64 } else { imm.to_i64() }
+    let cls = op & 7u8
+    let aop = op & 0xf0u8
+
+    if op == 0x18u8 {
+        let hi = std.bytes.load_u32_le(code, at + 12u64).to_u64()
+        let v = imm + hi * 4294967296u64
+        let r = reg_name(dst, true)
+        if src == 1u8 { return (cat2(r, " = map_fd ${imm} ll"), 2u64) }
+        if src == 2u8 { return (cat2(r, " = map_value fd ${imm} + ${hex(hi)} ll"), 2u64) }
+        return (cat2(r, cat2(" = ", cat2(hex(v), " ll"))), 2u64)
+    }
+    if op == 0x85u8 {
+        if src == 1u8 { return (cat2("call pc", soff(imm_s + 1i64)), 1u64) }
+        return (cat2("call ", hex(imm)), 1u64)
+    }
+    if op == 0x95u8 { return ("exit", 1u64) }
+    if op == 0x05u8 { return (cat2("goto ", soff(off_s)), 1u64) }
+
+    if cls == 0x04u8 || cls == 0x07u8 {
+        let wide = cls == 0x07u8
+        let d = reg_name(dst, wide)
+        let rhs = if (op & 0x08u8) == 0x08u8 { reg_name(src, wide) } else { shex(imm_s) }
+        if aop == 0x80u8 { return (cat2(d.clone(), cat2(" = -", d)), 1u64) }
+        if aop == 0xb0u8 { return (cat2(d, cat2(" = ", rhs)), 1u64) }
+        return (cat2(d, cat2(" ", cat2(alu_sym(aop), cat2(" ", rhs)))), 1u64)
+    }
+    if cls == 0x05u8 || cls == 0x06u8 {
+        let wide = cls == 0x05u8
+        let rhs = if (op & 0x08u8) == 0x08u8 { reg_name(src, wide) } else { shex(imm_s) }
+        let cond = cat2(reg_name(dst, wide), cat2(" ", cat2(jmp_sym(aop), cat2(" ", rhs))))
+        return (cat2("if ", cat2(cond, cat2(" goto ", soff(off_s)))), 1u64)
+    }
+    if cls == 0x01u8 {
+        let mem = cat2("(", cat2(reg_name(src, true), moff(off_s)))
+        return (cat2(reg_name(dst, false), cat2(" = *(", cat2(size_name(op), cat2(" *)", cat2(mem, ")"))))), 1u64)
+    }
+    if cls == 0x02u8 {
+        let mem = cat2("(", cat2(reg_name(dst, true), moff(off_s)))
+        return (cat2("*(", cat2(size_name(op), cat2(" *)", cat2(mem, cat2(") = ", shex(imm_s)))))), 1u64)
+    }
+    if cls == 0x03u8 {
+        let wide = size_name(op) == "u64"
+        let mem = cat2("(", cat2(reg_name(dst, true), moff(off_s)))
+        if (op & 0xe0u8) == 0xc0u8 {
+            let fa = imm_s.to_u64() & 0xf0u64
+            let sym = if fa == 0x00u64 { "+=" } else if fa == 0x40u64 { "|=" } else if fa == 0x50u64 { "&=" } else if fa == 0xa0u64 { "^=" } else { "xchg" }
+            return (cat2("lock *(", cat2(size_name(op), cat2(" *)", cat2(mem, cat2(") ", cat2(sym, cat2(" ", reg_name(src, wide)))))))), 1u64)
+        }
+        return (cat2("*(", cat2(size_name(op), cat2(" *)", cat2(mem, cat2(") = ", reg_name(src, wide)))))), 1u64)
+    }
+    (cat2("(unknown ", cat2(hex(op.to_u64()), ")")), 1u64)
+}
+
+// One line per instruction of the encoded program.
+pub fn disasm(code: [u8]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let n = code.len() / 8u64
+    let pc: u64 = 0u64
+    while pc < n {
+        let r = one(code, pc)
+        out.push(r.0)
+        pc = pc + r.1
+    }
+    out
+}

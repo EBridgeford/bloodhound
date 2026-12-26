@@ -1,8 +1,0 @@
-namespace bpfc
-
-// Every bpfc failure. The message says what was rejected and where: a Blood function, an export, a
-// section or a file.
-@derive(Show)
-pub struct Failure {
-    message: str
-}

@@ -1,0 +1,45 @@
+namespace bh_bpf
+
+// Every probe program assembles (the encoder checks offsets, immediates and helper names), and starts the
+// way its listing does. The verifier itself runs in the VM (scripts/test.d/bpf.sh).
+
+pub fn test_fds() -> Fds {
+    Fds { targets: 3u64, inflight: 4u64, stats: 5u64, stacks: 6u64, events: 7u64, drops: 8u64, offcpu_start: 9u64, offcpu: 10u64, uentry: 11u64, ustats: 12u64, negcache: 13u64 }
+}
+
+pub fn test_offs() -> TaskOffsets {
+    TaskOffsets { pid: 2328u64, tgid: 2336u64, real_parent: 2368u64 }
+}
+
+test "every probe program assembles in each shape" {
+    let f = test_fds()
+    let o = test_offs()
+    let a = sys_enter_prog(f.clone(), o.clone(), true, true)?
+    let b = sys_enter_prog(f.clone(), o.clone(), false, false)?
+    let c = sys_exit_prog(f.clone(), true)?
+    let d = sys_exit_prog(f.clone(), false)?
+    let e = task_newtask_prog(f.clone(), o.clone())?
+    let g = sched_switch_prog(f.clone(), o.clone(), true)?
+    let h = uprobe_entry_prog(f.clone())?
+    let i = uprobe_ret_prog(f.clone())?
+    assert(a.len() % 8u64 == 0u64 && a.len() > 0u64)
+    assert(b.len() < a.len())
+    assert(c.len() > d.len())
+    assert(e.len() > 0u64 && g.len() > 0u64 && h.len() > 0u64 && i.len() > 0u64)
+    assert(a[0] == 0xbfu8 && a[1] == 0x17u8)
+    assert(c[0] == 0xbfu8 && c[1] == 0x17u8)
+}
+
+test "the sys_enter program names its targets map by fd" {
+    let f = test_fds()
+    let o = test_offs()
+    let a = sys_enter_prog(f, o, false, false)?
+    let lines = bh_bpfasm.disasm(a.view_of())
+    let found = false
+    let i: u64 = 0u64
+    while i < lines.len() {
+        if lines[i] == "r1 = map_fd 3 ll" { found = true }
+        i = i + 1u64
+    }
+    assert(found)
+}
