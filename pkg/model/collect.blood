@@ -1,0 +1,251 @@
+namespace bh_model
+
+// What collectors feed while the target runs: raw runtime addresses and kernel facts, no symbols.
+// The perf collector (bh_perf) and the eBPF collector (bh_bpf) both write one `Aggregates`, owned by
+// the collector thread; nothing here allocates per event once a stack or thread has been seen.
+
+// What a stack sample measures. The weight's unit depends on the kind (see `StackCell.weight`).
+@derive(Copy, Eq, Show)
+pub enum SampleKind {
+    // perf cpu-clock sampling: the thread was on a CPU. weight = sample period in ns.
+    OnCpu
+    // eBPF sched_switch: the thread blocked. weight = ns spent off CPU, attributed to the stack
+    // it blocked in.
+    OffCpu
+    // A user page fault (perf page-faults sampling or eBPF). weight = 1 per fault.
+    PageFault
+    // A syscall entry stack (eBPF sys_enter with user stacks). weight = ns in the syscall.
+    Syscall
+}
+
+pub fn SampleKind.index(k: SampleKind) -> u64 {
+    match k {
+        .OnCpu => 0u64,
+        .OffCpu => 1u64,
+        .PageFault => 2u64,
+        .Syscall => 3u64,
+    }
+}
+
+pub fn SampleKind.name(k: SampleKind) -> str {
+    match k {
+        .OnCpu => "on_cpu",
+        .OffCpu => "off_cpu",
+        .PageFault => "page_fault",
+        .Syscall => "syscall",
+    }
+}
+
+pub const SAMPLE_KINDS: u64 = 4u64
+
+// An executable mapping of a traced process (perf PERF_RECORD_MMAP2, or /proc/PID/maps at attach).
+// Runtime address a maps to file offset `a - start + pgoff` in `path`.
+pub struct Mapping {
+    pid: u32
+    start: u64
+    end: u64
+    pgoff: u64
+    path: str
+}
+
+pub fn Mapping.contains(m: Mapping, addr: u64) -> bool {
+    addr >= m.start && addr < m.end
+}
+
+pub fn Mapping.file_offset(m: Mapping, addr: u64) -> u64 {
+    addr - m.start + m.pgoff
+}
+
+// Per-thread facts.
+pub struct ThreadAgg {
+    pid: u32
+    tid: u32
+    comm: str = ""
+    samples: u64 = 0
+    on_cpu_ns: u64 = 0
+    off_cpu_ns: u64 = 0
+    // Times it left a CPU, and how many of those were involuntary (preempted while runnable).
+    switches: u64 = 0
+    preempted: u64 = 0
+    first_ns: u64 = 0
+    last_ns: u64 = 0
+}
+
+pub const HIST_BUCKETS: u64 = 64u64
+
+// One syscall number's totals. hist[i] counts calls whose duration d has floor(log2(d ns)) == i
+// (d == 0 counts in bucket 0). `bytes` sums positive returns of the read/write family.
+pub struct SyscallAgg {
+    nr: u64
+    calls: u64 = 0
+    errors: u64 = 0
+    total_ns: u64 = 0
+    max_ns: u64 = 0
+    min_ns: u64 = std.u64.MAX
+    bytes: u64 = 0
+    hist: Vec<u64> = []
+}
+
+// Stack samples of one kind on one interned stack.
+pub struct StackCell {
+    stack: u64
+    kind: SampleKind
+    count: u64 = 0
+    weight: u64 = 0
+}
+
+pub struct Aggregates {
+    // Interned user stacks: runtime instruction addresses, leaf first.
+    priv stack_ids: Map<Vec<u64>, u64>
+    stacks: Vec<Vec<u64>>
+    // Keyed by stack * SAMPLE_KINDS + kind.index().
+    cells: Map<u64, StackCell>
+    threads: Map<u32, ThreadAgg>
+    mappings: Vec<Mapping>
+    syscalls: Map<u64, SyscallAgg>
+    // Records the kernel dropped because a ring was full (PERF_RECORD_LOST, ringbuf reserve failures).
+    lost: u64 = 0
+    // Samples whose stack could not be read (empty callchain).
+    empty_stacks: u64 = 0
+    first_ns: u64 = 0
+    last_ns: u64 = 0
+}
+
+pub fn Aggregates.new() -> Aggregates {
+    Aggregates {
+        stack_ids: Map.new<Vec<u64>, u64>(),
+        stacks: [],
+        cells: Map.new<u64, StackCell>(),
+        threads: Map.new<u32, ThreadAgg>(),
+        mappings: [],
+        syscalls: Map.new<u64, SyscallAgg>(),
+    }
+}
+
+priv fn Aggregates.seen(mut a: Aggregates, time_ns: u64) {
+    if time_ns == 0u64 { return }
+    if a.first_ns == 0u64 || time_ns < a.first_ns { a.first_ns = time_ns }
+    if time_ns > a.last_ns { a.last_ns = time_ns }
+}
+
+// The id of a stack (leaf first), interning it on first sight. Ids are dense from 0.
+pub fn Aggregates.intern_stack(mut a: Aggregates, ips: [u64]) -> u64 {
+    let key = ips.to_vec()
+    if a.stack_ids.get_view(key) is .Some(id) { return id.to_owned() }
+    let id = a.stacks.len()
+    a.stacks.push(key.clone())
+    a.stack_ids.insert(move key, id)
+    id
+}
+
+priv fn Aggregates.thread(mut a: Aggregates, pid: u32, tid: u32) {
+    if !a.threads.contains(tid) {
+        a.threads.insert(tid, ThreadAgg { pid, tid })
+    }
+}
+
+// One stack sample. `weight` is in the kind's unit (see SampleKind).
+pub fn Aggregates.add_sample(mut a: Aggregates, pid: u32, tid: u32, time_ns: u64, kind: SampleKind, weight: u64, ips: [u64]) {
+    a.seen(time_ns)
+    a.thread(pid, tid)
+    if ips.is_empty() { a.empty_stacks = a.empty_stacks + 1u64 }
+    let stack = a.intern_stack(ips)
+    let key = stack * SAMPLE_KINDS + kind.index()
+    if !a.cells.contains(key) {
+        a.cells.insert(key, StackCell { stack, kind })
+    }
+    let cell = a.cells.get(key) ?? StackCell { stack, kind }
+    a.cells.insert(key, StackCell { count: cell.count + 1u64, weight: cell.weight + weight, ..cell })
+    let t = a.threads.get(tid) ?? ThreadAgg { pid, tid }
+    let t2 = match kind {
+        .OnCpu => ThreadAgg { samples: t.samples + 1u64, on_cpu_ns: t.on_cpu_ns + weight, ..t },
+        .OffCpu => ThreadAgg { off_cpu_ns: t.off_cpu_ns + weight, ..t },
+        _ => t,
+    }
+    a.threads.insert(tid, t2)
+}
+
+pub fn Aggregates.add_mapping(mut a: Aggregates, move m: Mapping) {
+    a.mappings.push(move m)
+}
+
+// The comm (thread name) of a thread, from PERF_RECORD_COMM or the eBPF task.
+pub fn Aggregates.set_comm(mut a: Aggregates, pid: u32, tid: u32, comm: str) {
+    a.thread(pid, tid)
+    let t = a.threads.get(tid) ?? ThreadAgg { pid, tid }
+    a.threads.insert(tid, ThreadAgg { comm: comm.clone(), ..t })
+}
+
+// A thread left a CPU at time_ns; `preempted` when it was still runnable.
+pub fn Aggregates.add_switch_out(mut a: Aggregates, pid: u32, tid: u32, time_ns: u64, preempted: bool) {
+    a.seen(time_ns)
+    a.thread(pid, tid)
+    let t = a.threads.get(tid) ?? ThreadAgg { pid, tid }
+    let p: u64 = if preempted { 1u64 } else { 0u64 }
+    a.threads.insert(tid, ThreadAgg { switches: t.switches + 1u64, preempted: t.preempted + p, ..t })
+}
+
+// A thread started (fork/clone) or exited.
+pub fn Aggregates.add_thread_span(mut a: Aggregates, pid: u32, tid: u32, time_ns: u64, exited: bool) {
+    a.seen(time_ns)
+    a.thread(pid, tid)
+    let t = a.threads.get(tid) ?? ThreadAgg { pid, tid }
+    let t2 = if exited { ThreadAgg { last_ns: time_ns, ..t } } else { ThreadAgg { first_ns: time_ns, ..t } }
+    a.threads.insert(tid, t2)
+}
+
+pub fn hist_bucket(d_ns: u64) -> u64 {
+    if d_ns == 0u64 { return 0u64 }
+    63u64 - d_ns.leading_zeros()
+}
+
+// One finished syscall (per-event eBPF records).
+pub fn Aggregates.add_syscall_event(mut a: Aggregates, nr: u64, dur_ns: u64, ret: i64, counts_bytes: bool) {
+    let s = a.syscalls.get(nr) ?? SyscallAgg { nr, hist: Vec.filled<u64>(HIST_BUCKETS, 0u64) }
+    let hist = s.hist.clone()
+    let b = hist_bucket(dur_ns)
+    hist[b] = hist[b] + 1u64
+    let err: u64 = if ret < 0i64 && ret > -4096i64 { 1u64 } else { 0u64 }
+    let by: u64 = if counts_bytes && ret > 0i64 { ret.to_u64() } else { 0u64 }
+    a.syscalls.insert(nr, SyscallAgg {
+        nr,
+        calls: s.calls + 1u64,
+        errors: s.errors + err,
+        total_ns: s.total_ns + dur_ns,
+        max_ns: std.num.max(s.max_ns, dur_ns),
+        min_ns: std.num.min(s.min_ns, dur_ns),
+        bytes: s.bytes + by,
+        hist,
+    })
+}
+
+// Totals for one syscall number already aggregated in the kernel (eBPF maps): merged into what is
+// there. `hist` has HIST_BUCKETS entries (missing ones count as 0).
+pub fn Aggregates.add_syscall_totals(mut a: Aggregates, move t: SyscallAgg) {
+    let s = a.syscalls.get(t.nr) ?? SyscallAgg { nr: t.nr, hist: Vec.filled<u64>(HIST_BUCKETS, 0u64) }
+    let hist = Vec.filled<u64>(HIST_BUCKETS, 0u64)
+    for i in 0u64..HIST_BUCKETS {
+        let x: u64 = (s.hist.get_cloned(i) ?? 0u64) + (t.hist.get_cloned(i) ?? 0u64)
+        hist[i] = x
+    }
+    a.syscalls.insert(t.nr, SyscallAgg {
+        nr: t.nr,
+        calls: s.calls + t.calls,
+        errors: s.errors + t.errors,
+        total_ns: s.total_ns + t.total_ns,
+        max_ns: std.num.max(s.max_ns, t.max_ns),
+        min_ns: std.num.min(s.min_ns, t.min_ns),
+        bytes: s.bytes + t.bytes,
+        hist,
+    })
+}
+
+pub fn Aggregates.add_lost(mut a: Aggregates, n: u64) {
+    a.lost = a.lost + n
+}
+
+// True for syscalls whose positive return is a byte count (read/write family, sendto, recvfrom...).
+pub fn syscall_counts_bytes(nr: u64) -> bool {
+    let n = syscall_name(nr)
+    n == "read" || n == "write" || n == "pread64" || n == "pwrite64" || n == "readv" || n == "writev" || n == "preadv" || n == "pwritev" || n == "preadv2" || n == "pwritev2" || n == "sendto" || n == "recvfrom" || n == "sendmsg" || n == "recvmsg" || n == "sendfile" || n == "splice" || n == "copy_file_range" || n == "getdents64"
+}

@@ -1,0 +1,231 @@
+namespace bh_model
+
+// The finished, symbolized result of one run. bloodhound builds it from `Aggregates` after the target
+// exits (symbolization happens then, never while the target runs); bh_analyze fills `functions`,
+// `metrics` and `findings`; bh_store writes all of it to SQLite; the summary JSON is a view of it.
+// Field names here are the column names in SQLite and the keys in JSON: keep them stable, snake_case.
+
+pub const REPORT_SCHEMA: str = "bloodhound.report.v1"
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Lang { Rust, Blood, C, Cpp, Unknown }
+
+pub fn Lang.name(l: Lang) -> str {
+    match l {
+        .Rust => "rust",
+        .Blood => "blood",
+        .C => "c",
+        .Cpp => "cpp",
+        .Unknown => "unknown",
+    }
+}
+
+// One observation source and whether it ran. `detail` says why not (for example
+// "bpf: EPERM (needs CAP_BPF and CAP_PERFMON)"), so an agent knows which numbers are missing.
+@derive(Show, Eq, std.Json)
+pub struct Collector {
+    name: str
+    active: bool
+    detail: str
+}
+
+@derive(Show, Eq, std.Json)
+pub struct RunInfo {
+    schema: str = REPORT_SCHEMA
+    // Unique per run: "<label>-<start mono ns>".
+    id: str
+    label: str
+    argv: Vec<str>
+    cwd: str
+    // The traced executable as resolved at exec (first mapping of the main binary).
+    exe: str = ""
+    wall_ns: u64
+    exit_code: u64
+    signalled: bool
+    sample_hz: u64
+    collectors: Vec<Collector>
+    bloodhound_version: str
+    kernel: str = ""
+}
+
+// wait4 rusage of the target (its whole process tree as reaped).
+@derive(Copy, Show, Eq, std.Json)
+pub struct Usage {
+    user_ns: u64
+    sys_ns: u64
+    maxrss_kb: u64
+    minflt: u64
+    majflt: u64
+    nvcsw: u64
+    nivcsw: u64
+    blockio: u64
+}
+
+// A perf counter. `value` is scaled by enabled/running when the kernel multiplexed it.
+@derive(Show, Eq, std.Json)
+pub struct Counter {
+    name: str
+    value: u64
+    enabled_ns: u64
+    running_ns: u64
+}
+
+@derive(Show, Eq, std.Json)
+pub struct SyscallStat {
+    nr: u64
+    name: str
+    calls: u64
+    errors: u64
+    total_ns: u64
+    max_ns: u64
+    min_ns: u64
+    bytes: u64
+    // HIST_BUCKETS log2(ns) buckets.
+    hist: Vec<u64>
+}
+
+@derive(Show, Eq, std.Json)
+pub struct ThreadStat {
+    pid: u32
+    tid: u32
+    comm: str
+    samples: u64
+    on_cpu_ns: u64
+    off_cpu_ns: u64
+    switches: u64
+    preempted: u64
+}
+
+@derive(Show, Eq, std.Json)
+pub struct MappingRow {
+    pid: u32
+    start: u64
+    end: u64
+    pgoff: u64
+    path: str
+}
+
+// One symbolized location. An address inside inlined code expands to several frames: the innermost
+// has `inline_depth` 0 and the same `addr`; callers it was inlined into count up.
+@derive(Show, Eq, std.Json)
+pub struct Frame {
+    id: u64
+    addr: u64
+    module: str
+    // Offset in the module file; 0 with module "" when the address was in no known mapping.
+    offset: u64
+    // Demangled, without the hash suffix (Rust "core::fmt::write", Blood "app.parse_row"). "" if unknown.
+    function: str
+    // Raw symbol name as in the symbol table.
+    symbol: str
+    file: str
+    line: u64
+    lang: Lang
+    inline_depth: u64
+}
+
+// A stack: frame ids, leaf first, inline frames expanded.
+@derive(Show, Eq, std.Json)
+pub struct StackRow {
+    id: u64
+    frames: Vec<u64>
+}
+
+@derive(Show, Eq, std.Json)
+pub struct SampleRow {
+    stack: u64
+    // SampleKind.name(): "on_cpu", "off_cpu", "page_fault", "syscall".
+    kind: str
+    count: u64
+    weight: u64
+}
+
+// Per function and sample kind: self counts samples whose leaf frame is in it, total samples with it
+// anywhere on the stack (once per stack). Percentages are of all samples of that kind.
+@derive(Show, Eq, std.Json)
+pub struct FunctionStat {
+    function: str
+    module: str
+    file: str
+    line: u64
+    lang: Lang
+    kind: str
+    self_count: u64
+    total_count: u64
+    self_weight: u64
+    total_weight: u64
+    self_pct: f64
+    total_pct: f64
+}
+
+// A function traced with a uprobe/uretprobe pair (eBPF), when asked for with --probe.
+@derive(Show, Eq, std.Json)
+pub struct ProbeStat {
+    function: str
+    module: str
+    calls: u64
+    total_ns: u64
+    max_ns: u64
+    hist: Vec<u64>
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Severity { Info, Low, Medium, High }
+
+pub fn Severity.name(s: Severity) -> str {
+    match s {
+        .Info => "info",
+        .Low => "low",
+        .Medium => "medium",
+        .High => "high",
+    }
+}
+
+// Something an agent should look at. `code` is stable and machine-matchable ("syscall.small_writes",
+// "cpu.hot_function", ...; bh_analyze documents the set); `subject` is what it is about (a syscall
+// or function name); `metric`/`value`/`threshold` say what tripped it.
+@derive(Show, Eq, std.Json)
+pub struct Finding {
+    code: str
+    severity: Severity
+    subject: str
+    title: str
+    detail: str
+    metric: str
+    value: f64
+    threshold: f64
+}
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Better { Lower, Higher, Neither }
+
+// A flat, stable number for diffing runs ("wall_ns", "syscalls.calls", "syscall.write.calls",
+// "cpu.samples", "counter.instructions", ...).
+@derive(Show, Eq, std.Json)
+pub struct Metric {
+    name: str
+    value: f64
+    unit: str
+    better: Better
+}
+
+@derive(Show, Eq, std.Json)
+pub struct Report {
+    run: RunInfo
+    usage: Usage
+    counters: Vec<Counter>
+    syscalls: Vec<SyscallStat>
+    threads: Vec<ThreadStat>
+    mappings: Vec<MappingRow>
+    frames: Vec<Frame>
+    stacks: Vec<StackRow>
+    samples: Vec<SampleRow>
+    probes: Vec<ProbeStat>
+    // Filled by bh_analyze.
+    functions: Vec<FunctionStat> = []
+    metrics: Vec<Metric> = []
+    findings: Vec<Finding> = []
+    // Records the kernel dropped (ring full), and samples with no user stack.
+    lost: u64 = 0
+    empty_stacks: u64 = 0
+}

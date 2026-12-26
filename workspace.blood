@@ -1,0 +1,4 @@
+Workspace {
+    members: ["pkg/*", "fixtures/blood/*"]
+    toolchain: "0.0.23"
+}

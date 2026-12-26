@@ -1,0 +1,68 @@
+namespace bh_sys
+
+// perf_event_attr for a software counter on this process (type, size, config, flags), the
+// smallest layout the kernel accepts (PERF_ATTR_SIZE_VER0 is 64 bytes).
+priv fn sw_counter_attr(config: u64) -> std.bytes.Bytes {
+    let a = std.bytes.Bytes.zeroed(64u64)
+    a.put_u32_le(0u64, 1u32) // PERF_TYPE_SOFTWARE
+    a.put_u32_le(4u64, 64u32)
+    a.put_u64_le(8u64, config)
+    a.put_u64_le(40u64, 32u64 + 64u64) // exclude_kernel | exclude_hv
+    a
+}
+
+test "perf_event_open counts task clock on this process" {
+    provide { Sys } {
+        let attr = sw_counter_attr(1u64) // PERF_COUNT_SW_TASK_CLOCK
+        let fd = ok(.PerfEventOpen, Sys.perf_event_open(attr.view_of(), 0i32, -1i32, -1i32, 0u64))?
+        let spin: u64 = 0u64
+        for i in 0u64..200000u64 { spin = spin.wrapping_add(i) }
+        let _ = spin.black_box()
+        let buf = std.bytes.Bytes.zeroed(8u64)
+        let n = ok(.Read, Sys.read(fd.to_i32(), mut buf.slice_mut(0u64, 8u64)))?
+        assert n == 8u64
+        let rd = std.bytes.Reader.new(buf.view_of())
+        let v: u64 = rd.u64_le() ?? 0u64
+        assert v > 0u64
+        let _ = Sys.close(fd.to_i32())
+    }
+}
+
+test "a held child runs only after release and reports its exit" {
+    provide { Sys } {
+        let c = spawn_held(["sh", "-c", "exit 7"])?
+        let pid = c.pid
+        let early: Option<ChildExit> = wait_child(pid, true) ?? .None
+        assert early.is_none()
+        let _ = HeldChild.release(move c)?
+        let .Some(e) = wait_child(pid, false)? else { assert false; return }
+        assert e.exit_code == 7u64
+        assert e.signalled == false
+    }
+}
+
+test "an abandoned held child never runs" {
+    provide { Sys } {
+        let c = spawn_held(["sh", "-c", "exit 0"])?
+        HeldChild.abandon(move c)
+    }
+}
+
+test "the binding is callable from a pool worker" {
+    provide { Sys, std.tasks.PoolTasks } {
+        let me = Sys.getpid()
+        scope {
+            let t = fork { Sys.getpid() }
+            assert std.tasks.Task.join_ok(move t) == me
+        }
+    }
+}
+
+test "mono_ns moves forward" {
+    provide { Sys } {
+        let a = mono_ns()
+        let b = mono_ns()
+        assert b >= a
+        assert a > 0u64
+    }
+}

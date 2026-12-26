@@ -1,0 +1,149 @@
+namespace bh_sys
+
+// The flat C surface of bh_sys.c. Pointers cross as u64 (0 is NULL), buffers as [u8] (ptr, len).
+// Every call returns >= 0 on success and -errno on failure; `ok` turns that into a typed failure.
+// Nothing here keeps state: fds, mappings and pids are owned by the callers (bh_perf, bh_bpf, bloodhound).
+// Shareable: the C functions are stateless and thread-safe, so collector threads may call them.
+pub shareable extern service Sys {
+    fn perf_event_open(attr: [u8], pid: i32, cpu: i32, group_fd: i32, flags: u64) -> i64 = "bh_perf_event_open"
+    fn bpf(cmd: i32, mut attr: [u8]) -> i64 = "bh_bpf"
+    fn ioctl(fd: i32, req: u64, arg: u64) -> i64 = "bh_ioctl"
+    fn close(fd: i32) -> i64 = "bh_close"
+    fn read(fd: i32, mut buf: [u8]) -> i64 = "bh_read"
+    fn mmap(fd: i32, len: u64, prot: i32, flags: i32, off: u64) -> i64 = "bh_mmap"
+    fn munmap(addr: u64, len: u64) -> i64 = "bh_munmap"
+    fn peek(addr: u64, mut out: [u8]) -> i64 = "bh_peek"
+    fn perf_ring_drain(base: u64, mut out: [u8]) -> i64 = "bh_perf_ring_drain"
+    fn bpf_ring_drain(cons: u64, prod: u64, data_size: u64, mut out: [u8]) -> i64 = "bh_bpf_ring_drain"
+    fn spawn_held(argv_flat: [u8], mut gate_out: [u8]) -> i64 = "bh_spawn_held"
+    fn release(gate: i32) -> i64 = "bh_release"
+    fn wait(pid: i32, options: i32, mut out: [u8]) -> i64 = "bh_wait"
+    fn kill(pid: i32, sig: i32) -> i64 = "bh_kill"
+    fn poll(fds: [u8], timeout_ms: i32, mut revents_out: [u8]) -> i64 = "bh_poll"
+    fn clock_ns(clockid: i32) -> i64 = "bh_clock_ns"
+    fn getpid() -> i64 = "bh_getpid"
+    fn page_size() -> i64 = "bh_page_size"
+    fn ncpus() -> i64 = "bh_ncpus"
+}
+
+// A failed syscall: which call, and the positive errno.
+@derive(Copy, Eq, Show)
+pub struct SysError {
+    call: SysCall
+    errno: i64
+}
+
+@derive(Copy, Eq, Show)
+pub enum SysCall { PerfEventOpen, Bpf, Ioctl, Close, Read, Mmap, Munmap, Spawn, Release, Wait, Kill, Poll, Clock }
+
+pub const EPERM: i64 = 1i64
+pub const ENOENT: i64 = 2i64
+pub const ESRCH: i64 = 3i64
+pub const EINTR: i64 = 4i64
+pub const EAGAIN: i64 = 11i64
+pub const EACCES: i64 = 13i64
+pub const EINVAL: i64 = 22i64
+pub const ENOSYS: i64 = 38i64
+pub const EOPNOTSUPP: i64 = 95i64
+
+pub const CLOCK_MONOTONIC: i32 = 1i32
+pub const WNOHANG: i32 = 1i32
+pub const SIGKILL: i32 = 9i32
+pub const SIGTERM: i32 = 15i32
+pub const PROT_READ: i32 = 1i32
+pub const PROT_WRITE: i32 = 2i32
+pub const MAP_SHARED: i32 = 1i32
+
+// The non-negative result of a call, or its errno as a typed failure.
+pub fn ok(call: SysCall, r: i64) -> u64 fails { SysError } {
+    if r < 0i64 { fail SysError { call, errno: 0i64 - r } }
+    r.to_u64()
+}
+
+// True when a failure means "not allowed here" (missing capability or a restrictive sysctl), as
+// opposed to a bug: callers use it to fall back to a lower tier instead of failing the run.
+pub fn SysError.is_permission(e: SysError) -> bool {
+    e.errno == EPERM || e.errno == EACCES
+}
+
+// Resource usage of an exited child, from wait4.
+@derive(Copy, Eq, Show)
+pub struct ChildExit {
+    pid: i32
+    exit_code: u64
+    signalled: bool
+    utime_ns: u64
+    stime_ns: u64
+    maxrss_kb: u64
+    minflt: u64
+    majflt: u64
+    nvcsw: u64
+    nivcsw: u64
+    blockio: u64
+}
+
+// A child started by `spawn_held`: it has not exec'd yet. Linear so the gate is always released
+// (or the child killed): a held child that is dropped would block forever.
+pub linear struct HeldChild {
+    pid: i32
+    priv gate: i32
+}
+
+// Starts argv[0] (searched in PATH) with argv, held before execve. Attach observers to `pid`,
+// then `HeldChild.release` it.
+pub fn spawn_held(argv: Vec<str>) -> HeldChild needs { Sys } fails { SysError } {
+    let flat = std.bytes.Bytes.new()
+    for a in argv {
+        flat.push_str(a)
+        flat.push_byte(0u8)
+    }
+    let gate = std.bytes.Bytes.zeroed(4u64)
+    let pid = ok(.Spawn, Sys.spawn_held(flat.view_of(), mut gate.slice_mut(0u64, 4u64)))?
+    let rd = std.bytes.Reader.new(gate.view_of())
+    let g: u32 = rd.u32_le() ?? 0u32
+    HeldChild { pid: pid.to_i32(), gate: g.to_i32() }
+}
+
+// Lets the held child exec; returns its pid.
+pub fn HeldChild.release(move c: HeldChild) -> i32 needs { Sys } fails { SysError } {
+    let HeldChild { pid, gate } = move c
+    let _ = ok(.Release, Sys.release(gate))?
+    pid
+}
+
+// Kills a held child that will never be released (setup failed), and reaps it.
+pub fn HeldChild.abandon(move c: HeldChild) needs { Sys } {
+    let HeldChild { pid, gate } = move c
+    let _ = Sys.kill(pid, SIGKILL)
+    let _ = Sys.release(gate)
+    let out = std.bytes.Bytes.zeroed(80u64)
+    let _ = Sys.wait(pid, 0i32, mut out.slice_mut(0u64, 80u64))
+}
+
+// Blocks until pid exits (or, with `nohang`, returns .None if it is still running).
+pub fn wait_child(pid: i32, nohang: bool) -> Option<ChildExit> needs { Sys } fails { SysError } {
+    let out = std.bytes.Bytes.zeroed(80u64)
+    let opts: i32 = if nohang { WNOHANG } else { 0i32 }
+    let r = ok(.Wait, Sys.wait(pid, opts, mut out.slice_mut(0u64, 80u64)))?
+    if r == 0u64 { return .None }
+    let rd = std.bytes.Reader.new(out.view_of())
+    let exit_code = rd.u64_le() ?? 0u64
+    let signalled = rd.u64_le() ?? 0u64
+    let utime_ns = rd.u64_le() ?? 0u64
+    let stime_ns = rd.u64_le() ?? 0u64
+    let maxrss_kb = rd.u64_le() ?? 0u64
+    let minflt = rd.u64_le() ?? 0u64
+    let majflt = rd.u64_le() ?? 0u64
+    let nvcsw = rd.u64_le() ?? 0u64
+    let nivcsw = rd.u64_le() ?? 0u64
+    let blockio = rd.u64_le() ?? 0u64
+    .Some(ChildExit {
+        pid, exit_code, signalled: signalled == 1u64, utime_ns, stime_ns, maxrss_kb, minflt, majflt, nvcsw, nivcsw, blockio
+    })
+}
+
+// CLOCK_MONOTONIC in ns: the clock every bloodhound timestamp uses (perf with use_clockid, BPF's
+// bpf_ktime_get_ns).
+pub fn mono_ns() -> u64 needs { Sys } {
+    Sys.clock_ns(CLOCK_MONOTONIC).to_u64()
+}
