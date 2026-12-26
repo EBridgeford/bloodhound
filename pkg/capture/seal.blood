@@ -508,7 +508,7 @@ pub struct Sealed {
 // symbolization its frames and stacks, phases its run phases, and the capture supplies the counter log, the
 // counter names and the spool totals. Writes are best effort per table: a failed table is counted in failed and
 // absent from the manifest, and ok is false.
-pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_symbolize.Symbolized, phases: [Phase], bpf: BpfCapture) -> Sealed needs { std.sys.Fs } {
+pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_symbolize.Symbolized, phases: [Phase], bpf: BpfCapture, unwind: CfiTally) -> Sealed needs { std.sys.Fs } {
     let _ = std.sys.Fs.make_dir_all("${run_dir}/tables") ?? ()
     // The stack trie: every symbolized stack, interned leaf first, so shared prefixes share nodes. trie_of maps
     // an aggregate stack id (the symbolization's StackRow id) to its trie node.
@@ -574,6 +574,8 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
     let on = if bpf.active { "true" } else { "false" }
     let src = if bpf.offcpu { "ebpf" } else { "perf" }
     body = "${body}  \"bpf\": {\"active\": ${on}, \"spans\": ${ncalls}, \"drops\": ${bpf.drops}, \"spool\": {\"files\": ${bpf.files}, \"bytes\": ${bpf.spool_bytes}, \"write_errors\": ${bpf.write_errors}}, \"offcpu\": \"${src}\"},\n"
+    let uw = "{\"mode\": \"${if unwind.on { "cfi" } else { "fp" }}\", \"samples\": ${unwind.samples}, \"unwound\": ${unwind.unwound}, \"no_regs\": ${unwind.no_regs}, \"stack_bytes\": ${unwind.stack_bytes}, \"stack_truncated\": ${unwind.stack_truncated}, \"frames_cfi\": ${unwind.frames_cfi}, \"frames_fp\": ${unwind.frames_fp}, \"modules\": ${unwind.modules}, \"tables_failed\": ${unwind.tables_failed}}"
+    body = "${body}  \"unwind\": ${uw},\n"
     let pj = ""
     let pn: u64 = 0u64
     for p in bpf.probes.clone() {

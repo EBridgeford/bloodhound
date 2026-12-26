@@ -169,5 +169,33 @@ check("small_writes: syscall.excessive and syscall.small_io fire from eBPF data"
 check("enoent: syscall.errors fires from eBPF data", "syscall.errors" in codes("enoent"), str(codes("enoent")))
 check("fork: syscall.slow fires from eBPF data", "syscall.slow" in codes("fork"), str(codes("fork")))
 
+# --unwind cfi: every sample unwound by CFI on the frame-pointer build; on the build without frame pointers the
+# stacks reach main, and the frame-pointer walk on the same binary does not (printed, as the contrast).
+def cfi_checks():
+    run, man = load("cfi-hot")
+    uw = man["unwind"]
+    check("cfi-hot: mode cfi, every sample unwound, no frame-pointer fallback",
+          uw["mode"] == "cfi" and uw["samples"] > 0 and uw["unwound"] == uw["samples"] and uw["frames_fp"] == 0, str(uw))
+    run, man = load("cfi-nofp")
+    uw = man["unwind"]
+    check("cfi-nofp: CFI unwinds every sample of the no-frame-pointer build", uw["unwound"] == uw["samples"] and uw["samples"] > 0 and uw["frames_cfi"] > 0, str(uw))
+    stacks, frames, funcs = trie(run)
+    deepest = []
+    for r in rows(run, "samples"):
+        if r["event"] == "on_cpu":
+            names = path_names(run, stacks, frames, funcs, r["stack_id"])
+            if len(names) > len(deepest):
+                deepest = names
+    check("cfi-nofp: the deepest stack reaches main", any(n == "main" or n.endswith("::main") for n in deepest),
+          " > ".join(deepest[:8]))
+    run, man = load("fp-nofp")
+    stacks, frames, funcs = trie(run)
+    reached = any(any(n == "main" or n.endswith("::main") for n in path_names(run, stacks, frames, funcs, r["stack_id"]))
+                  for r in rows(run, "samples") if r["event"] == "on_cpu")
+    print(f"INFO fp-nofp (frame-pointer walk, no frame pointers): a stack reaches main: {reached}")
+
+
+cfi_checks()
+
 print(f"{len(fails)} failed")
 sys.exit(1 if fails else 0)

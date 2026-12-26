@@ -23,6 +23,25 @@ $B run --db "$V/aggonly.db" --json "$V/aggonly.json" --aggregate-only --quiet --
 echo "case aggonly: run exit $?"
 $B run --db "$V/stacks.db" --json "$V/stacks.json" --syscall-stacks --quiet -- out/fixtures/rfx small-writes 300 > "$V/stacks.target" 2>&1
 echo "case stacks: run exit $?"
+# --unwind cfi on the frame-pointer build (every sample by CFI), then on the binary without frame pointers.
+$B run --db "$V/cfi-hot.db" --json "$V/cfi-hot.json" --unwind cfi --quiet -- out/fixtures/rfx hot 50 > "$V/cfi-hot.target" 2>&1
+echo "case cfi_hot: run exit $?"
+$B run --db "$V/cfi-nofp.db" --json "$V/cfi-nofp.json" --unwind cfi --quiet -- out/fixtures/rfx-nofp hot 50 > "$V/cfi-nofp.target" 2>&1
+echo "case cfi_nofp: run exit $?"
+$B run --db "$V/fp-nofp.db" --json "$V/fp-nofp.json" --quiet -- out/fixtures/rfx-nofp hot 50 > "$V/fp-nofp.target" 2>&1
+echo "case fp_nofp: run exit $?"
+# Overhead of cfi against fp on rfx hot (500 calls, about 4 s), target-phase ms, 5 runs each; the spool size from the manifest.
+for mode in fp cfi; do
+    extra=""
+    [ "$mode" = cfi ] && extra="--unwind cfi"
+    for i in 1 2 3 4 5; do
+        BLOODHOUND_TIMING=1 $B run --db "$V/hot500-$mode-$i.db" --json /dev/null $extra -- out/fixtures/rfx hot 500 2> "$V/hot500-$mode-$i.timing" > /dev/null
+    done
+    med=$(for i in 1 2 3 4 5; do sed -n 's/.*target \([0-9]*\) ms.*/\1/p' "$V/hot500-$mode-$i.timing"; done | sort -n | awk '{ a[NR] = $1 } END { print a[int((NR + 1) / 2)] }')
+    spool=$(jq -r '.spool.bytes' "$V/hot500-$mode-1.db.run/manifest.json")
+    samples=$(jq -r '.unwind.samples' "$V/hot500-$mode-1.db.run/manifest.json")
+    echo "overhead rfx hot 500, $mode: target phase ${med} ms (median of 5), perf spool ${spool} bytes, unwind samples ${samples}"
+done
 # Overhead: wall-clock medians of 5 runs, plain against bloodhound run (events, aggregate-only). The target's own
 # time comes from BLOODHOUND_TIMING. Not asserted: printed for docs/ebpf.md.
 med() { sort -n | awk '{ a[NR] = $1 } END { print a[int((NR + 1) / 2)] }'; }

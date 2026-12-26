@@ -17,6 +17,11 @@ fi
 mkdir -p "$E/host"
 blood build bloodhound.main --release -o out/bloodhound
 scripts/build-fixtures > "$E/fixtures.log" 2>&1 || { cat "$E/fixtures.log"; exit 1; }
+if [[ ! -x out/fixtures/rfx-nofp ]]; then
+    # The same rfx crate without frame pointers (the CFI proof needs one), in its own target directory.
+    (cd fixtures/rust && RUSTFLAGS="-C force-frame-pointers=no" forge build --release --target-dir "$ROOT_DIR/out/rfx-nofp-target")
+    install -m 0755 out/rfx-nofp-target/release/rfx out/fixtures/rfx-nofp
+fi
 fails=0
 ok() { echo "PASS $*"; }
 bad() { echo "FAIL $*" >&2; fails=1; }

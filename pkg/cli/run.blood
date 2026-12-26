@@ -222,7 +222,7 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.T
     // Ctrl-C reaches the target through the process group already; a signal sent to bloodhound (kill -TERM, a
     // script) is forwarded to the target while it runs (bh_sys.SignalForwarder: only signals a process sent).
     let sig_fd = bh_sys.SignalForwarder.fd(fwd)
-    let opts = bh_perf.Options { hz: a.hz, off_cpu: a.offcpu, fault_stacks: a.faults, ..bh_perf.Options.default() }
+    let opts = bh_perf.Options { hz: a.hz, off_cpu: a.offcpu, fault_stacks: a.faults, regs_stack: a.unwind == "cfi", stack_bytes: a.stack_bytes, ..bh_perf.Options.default() }
     let probes = Vec.new<bh_bpf.ProbeSpec>()
     for v in a.probes.clone() { probes.push(probe_spec(v, exe.clone())) }
     let bopts = bh_bpf.BpfOptions { syscalls: true, off_cpu: a.offcpu, events: !a.aggregate_only, aggregate_only: a.aggregate_only, syscall_stacks: a.syscall_stacks, probes }
@@ -272,7 +272,7 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.T
     bh_sys.SignalForwarder.close(move fwd)
     let (g, ce_opt, t_rel, t_exit, warmed) = joined
     let t_wait_done = bh_sys.mono_ns()
-    let Gathered { ok, error, agg, counters, collectors, capture, bpf, probes } = move g
+    let Gathered { ok, error, agg, counters, collectors, capture, bpf, probes, unwind } = move g
     let wall_ns = bh_sys.mono_ns() - t0
     let ce = match ce_opt {
         .Some(c) => c,
@@ -284,14 +284,14 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.T
         bh_capture.Phase { name: "target", begin_ns: t_rel, end_ns: t_exit },
     ]
     bh_capture.Capture.write_meta(capture, phases)
-    let g = Gathered { ok, error, agg, counters, collectors, capture, bpf, probes }
+    let g = Gathered { ok, error, agg, counters, collectors, capture, bpf, probes, unwind }
 
     let kernel = kernel_release()
     let id = "${label}-${t0}"
     let t_sym0 = bh_sys.mono_ns()
     let sym = bh_symbolize.symbolize_warm(g.agg, move warmed)
     // Seal: the star-schema tables and manifest, next to the database (replay and symbolize are done).
-    let sealed = bh_capture.seal(g.capture, "${db}.run", g.agg, sym, phases, g.bpf)
+    let sealed = bh_capture.seal(g.capture, "${db}.run", g.agg, sym, phases, g.bpf, g.unwind)
     if !sealed.ok { note(a.quiet, "sealing ${db}.run: ${sealed.failed} table(s) failed") }
     let t_sym1 = bh_sys.mono_ns()
     let report = build_report(move label, move id, a.cmd.clone(), exe, wall_ns, ce, a.hz, move kernel, move g, move sym)

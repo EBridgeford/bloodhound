@@ -16,6 +16,7 @@ pub struct RunArgs {
     quiet: bool = false
     ebpf: bool = true
     unwind: str = "fp"
+    stack_bytes: u64 = 16384u64
     aggregate_only: bool = false
     syscall_stacks: bool = false
     probes: Vec<str> = []
@@ -71,9 +72,14 @@ pub fn parse_run(args: [str]) -> RunArgs fails { UsageError } {
             i = i + 1u64
         } else if x == "--unwind" {
             let v = value_after(args, i, x)?
-            if v == "cfi" { fail UsageError { msg: "--unwind cfi is not built yet (the stack-snapshot capture and the bh_unwind integration); use the default fp" } }
-            if v != "fp" { fail UsageError { msg: "--unwind takes fp or cfi, got $v" } }
+            if v != "fp" && v != "cfi" { fail UsageError { msg: "--unwind takes fp or cfi, got $v" } }
             a.unwind = v
+            i = i + 2u64
+        } else if x == "--stack-bytes" {
+            let v = value_after(args, i, x)?
+            let sb = std.num.parse_u64(v) ?? 0u64
+            if sb == 0u64 || sb > 65528u64 || sb % 8u64 != 0u64 { fail UsageError { msg: "--stack-bytes needs a multiple of 8 from 8 to 65528, got $v" } }
+            a.stack_bytes = sb
             i = i + 2u64
         } else if x == "--no-ebpf" {
             a.ebpf = false

@@ -147,6 +147,7 @@ pub fn Capture.write_meta(c: Capture, phases: [Phase]) needs { std.sys.Fs } {
 
 // What replay gives back: the aggregates (what bh_analyze reads), the decode totals and how much spool it read.
 pub struct Replayed {
+    unwind: CfiTally
     agg: bh_model.Aggregates
     stats: bh_perf.DecodeStats
     spool_files: u64
@@ -155,7 +156,7 @@ pub struct Replayed {
 
 // Decodes one spool file into agg and state. Returns the number of frames decoded (a frame that runs past the
 // end of the file is not decoded).
-priv fn decode_file(dir: str, n: u64, layout: bh_perf.SampleLayout, mut agg: bh_model.Aggregates, mut state: bh_perf.DecodeState) -> u64 needs { std.sys.Fs } {
+priv fn decode_file(dir: str, n: u64, layout: bh_perf.SampleLayout, mut agg: bh_model.Aggregates, mut state: bh_perf.DecodeState, mut cfi: Cfi) -> u64 needs { std.sys.Fs } {
     let bytes = std.sys.Fs.read_regular_bounded("${dir}/perf-${n}.bin", MAX_SPOOL_FILE) ?? std.bytes.Bytes.new()
     let view = bytes.view_of()
     let total = view.len()
@@ -164,7 +165,11 @@ priv fn decode_file(dir: str, n: u64, layout: bh_perf.SampleLayout, mut agg: bh_
     while at + 8u64 <= total {
         let len = bh_perf.le32(view, at + 4u64)
         if at + 8u64 + len > total { break }
-        let _ = bh_perf.decode(view[at + 8u64..at + 8u64 + len], layout, mut agg, mut state)
+        if cfi.on {
+            decode_frame(view[at + 8u64..at + 8u64 + len], layout.clone(), mut agg, mut state, mut cfi)
+        } else {
+            let _ = bh_perf.decode(view[at + 8u64..at + 8u64 + len], layout, mut agg, mut state)
+        }
         frames = frames + 1u64
         at = at + 8u64 + len
     }
@@ -202,17 +207,18 @@ pub fn parse_u64(s: str) -> u64 {
 // Decodes the spool as it is written, on its own thread: spool file n is decoded once `flushed` is past it, so
 // when the target exits only the last file is left. Returns when the collector has set `finished` and every
 // published file is decoded. The decoder is the same one the live path always used, fed in spool order.
-pub fn replay_live(dir: str, flushed: std.sync.Atomic<u64>, finished: std.sync.Atomic<bool>) -> Replayed needs { std.sys.Fs, bh_sys.Sys } {
+pub fn replay_live(dir: str, flushed: std.sync.Atomic<u64>, finished: std.sync.Atomic<bool>, cfi_on: bool) -> Replayed needs { std.sys.Fs, bh_sys.Sys } {
     let layout = bh_perf.SampleLayout { fault_ids: read_faults(dir.clone()) }
     let agg = bh_model.Aggregates.new()
     let state = bh_perf.DecodeState.new()
+    let cfi = Cfi.new(cfi_on)
     let n: u64 = 0u64
     let frames: u64 = 0u64
     loop {
         let done = finished.load(std.sync.Ordering.Acquire)
         let have = flushed.load(std.sync.Ordering.Acquire)
         if n < have {
-            frames = frames + decode_file(dir.clone(), n, layout.clone(), mut agg, mut state)
+            frames = frames + decode_file(dir.clone(), n, layout.clone(), mut agg, mut state, mut cfi)
             n = n + 1u64
         } else if done {
             break
@@ -220,7 +226,7 @@ pub fn replay_live(dir: str, flushed: std.sync.Atomic<u64>, finished: std.sync.A
             bh_perf.sleep_ms(1i32)
         }
     }
-    Replayed { agg, stats: state.stats, spool_files: n, chunks: frames }
+    Replayed { agg, stats: state.stats, spool_files: n, chunks: frames, unwind: cfi.tally }
 }
 
 // Polls the fds of every session and the signal forwarder's descriptor (the last entry) in one call. When that

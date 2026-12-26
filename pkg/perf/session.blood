@@ -21,10 +21,14 @@ pub struct Options {
     off_cpu: bool = true
     fault_stacks: bool = false
     counters: bool = true
+    // --unwind cfi: each on-CPU sample also carries its user registers and a snapshot of stack_bytes of the stack
+    // (REGS_USER, STACK_USER), so the replay can unwind it with .eh_frame.
+    regs_stack: bool = false
+    stack_bytes: u64 = 16384u64
 }
 
 pub fn Options.default() -> Options {
-    Options { hz: 999u64, ring_pages: 64u64, max_stack: 127u64, off_cpu: true, fault_stacks: false, counters: true }
+    Options { hz: 999u64, ring_pages: 64u64, max_stack: 127u64, off_cpu: true, fault_stacks: false, counters: true, regs_stack: false, stack_bytes: 16384u64 }
 }
 
 @derive(Show, Eq)
@@ -88,7 +92,9 @@ pub fn sampling_attr(options: Options) -> Attr {
         config: SW_CPU_CLOCK,
         sample: options.hz,
         freq: true,
-        sample_type: sampling_sample_type(),
+        sample_type: sampling_sample_type() + if options.regs_stack { SAMPLE_REGS_USER + SAMPLE_STACK_USER } else { 0u64 },
+        sample_regs_user: if options.regs_stack { REGS_USER_MASK } else { 0u64 },
+        sample_stack_user: if options.regs_stack { options.stack_bytes.to_u32() } else { 0u32 },
         sample_id_all: true,
         disabled: true,
         inherit: true,

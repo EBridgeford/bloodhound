@@ -39,3 +39,14 @@ Added with the bh_bpfasm port (version: Blood 0.0.23):
     `cat([..., spans, ...])`: the call passes `spans.clone()`.
 12. `open` is a Result; binding it with `let open = BpfSession.open(...)` (no `try`) is refused with
     `unhandled_failure`; `let open = try ...` then `match open` is the form used.
+
+## ebpf-run (Blood 0.0.23)
+
+13. **A libc call made from a pool worker needs `shareable extern service`.** `bh_bpf.Libc` (memset with n = 0, the
+    address-of helper) was refused on the collector's fork with `worker_violation` until it was marked
+    `shareable`. The call touches no memory and keeps no state, so the mark is correct here; in general every
+    worker-reachable foreign binding needs the same review. Repro: `pub extern service Libc { fn f(..) = "memset" }`
+    reached from `fork { ... }`.
+14. **Ringbuf drain returns bytes, and the framing is not visible to the caller.** `drain` decodes into structs, so
+    spooling raw records needed a new `drain_raw` that appends the scratch bytes unchanged (`push_bytes(view_range)`).
+    Not a language bug, but the decoder had to be exposed separately as `decode_records` for the seal.

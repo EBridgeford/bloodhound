@@ -12,6 +12,7 @@ namespace bloodhound
 // whether the perf tier opened at all (error says why when not). agg is filled by replay. bpf is the eBPF spool and
 // probes the uprobe rows; both are empty when the eBPF tier did not run.
 pub struct Gathered {
+    unwind: bh_capture.CfiTally
     ok: bool
     error: str
     agg: bh_model.Aggregates
@@ -112,6 +113,7 @@ pub fn gather(pid: i32, options: bh_perf.Options, state: std.sync.Atomic<u64>, s
     let eb = open_ebpf(pid, ebpf_on, bopts.clone())
     let spans_on = bopts.events && !bopts.aggregate_only && eb.sessions.len() > 0u64
     let ebpf_active = eb.sessions.len() > 0u64
+    let cfi_on = options.regs_stack
     match try bh_perf.Session.open(pid, options) {
         .Ok(s) => {
             state.store(1u64, std.sync.Ordering.Release)
@@ -122,7 +124,7 @@ pub fn gather(pid: i32, options: bh_perf.Options, state: std.sync.Atomic<u64>, s
             sources.push_linear(move s)
             let bcap = bh_capture.BpfCapture.new(dir.clone(), ebpf_active, spans_on, eb.offcpu)
             let (done, rep) = scope {
-                let rt = fork { bh_capture.replay_live(dir.clone(), flushed, finished) }
+                let rt = fork { bh_capture.replay_live(dir.clone(), flushed, finished, cfi_on) }
                 let done = bh_capture.collect(move sources, move eb.sessions, bcap, bh_capture.Capture.new(dir.clone(), pid), stop, flushed, poll_ms, counter_ms, sig_fd, pid)
                 finished.store(true, std.sync.Ordering.Release)
                 let rep = std.tasks.Task.join_ok(move rt)
@@ -133,7 +135,7 @@ pub fn gather(pid: i32, options: bh_perf.Options, state: std.sync.Atomic<u64>, s
             let fin = finish_ebpf(rep.agg, done.bpf, done.bcap)
             for c in move fin.collectors { collectors.push(c) }
             Gathered {
-                ok: true, error: "", agg: fin.agg, counters: done.counters,
+                unwind: rep.unwind, ok: true, error: "", agg: fin.agg, counters: done.counters,
                 collectors, capture: done.cap, bpf: fin.bpf, probes: fin.probes,
             }
         },
@@ -145,7 +147,7 @@ pub fn gather(pid: i32, options: bh_perf.Options, state: std.sync.Atomic<u64>, s
                 idle = forward_wait(sig_fd, pid, poll_ms)
             }
             Gathered {
-                ok: false, error: "${e}", agg: bh_model.Aggregates.new(), counters: Vec.new<bh_model.Counter>(),
+                unwind: bh_capture.CfiTally.new(false), ok: false, error: "${e}", agg: bh_model.Aggregates.new(), counters: Vec.new<bh_model.Counter>(),
                 collectors: eb.collectors, capture: bh_capture.Capture.new(move dir, pid),
                 bpf: bh_capture.BpfCapture.new("", false, false, false), probes: Vec.new<bh_bpf.ProbeRow>(),
             }
