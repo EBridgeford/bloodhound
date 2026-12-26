@@ -24,8 +24,8 @@ runs/last holds the id of the newest run (the query commands accept `last` for i
 ## Tables
 
 Fact tables are sorted by `(tid, ts)` (samples, spans) or `(counter_id, ts)` (counters). Dimension tables
-(`functions`, `frames`, `stacks`) have no time column. Ids are per run: join across runs on names
-(`functions.name`) or hashes, never on the numeric ids.
+(`functions`, `frames`, `stacks`) have no time column. Ids are per run: join across runs on `functions.key`
+(the cross-build function identity, below), never on the numeric ids.
 
 ### events
 
@@ -91,6 +91,7 @@ until the eBPF tier (syscall spans) lands.
 |---|---|---|
 | `function_id` | uint64 | dense, per run |
 | `name` | dictionary<utf8> | demangled name (`rfx::hot_spin`) |
+| `key` | dictionary<utf8> | cross-build identity, `<module base name>!<stable name>` (`rfx!rfx::hot_spin`); what `diff` joins on |
 | `self_on_cpu` | uint64 | on-CPU samples with this function as the leaf (sum over all rows is the on-CPU sample count) |
 | `total_on_cpu` | uint64 | on-CPU samples with this function anywhere on the stack, counted once per sample |
 | `self_off_cpu_ns` | uint64 | blocked time (off-CPU sample weights, ns) with this function as the leaf |
@@ -99,6 +100,21 @@ until the eBPF tier (syscall spans) lands.
 `bloodhound top` reads these four columns: shares are `self_on_cpu / sum(self_on_cpu)` and so on. A perf-tier
 off-CPU sample has no stack of its own (it carries the last on-CPU stack, which is empty for a program that never
 ran on CPU), so off-CPU attribution is empty there; the eBPF tier adds true off-CPU stacks.
+
+`key` is the function's identity across builds. It is `<module>!<name>`: the module's base name (`rfx`, not the
+path or build-id of the file) and the stable name, the demangled name with LLVM's clone suffixes (`.llvm.N`, `.cold`,
+`.part.N`) removed (`bh_demangle.stable_name`). Left out, on purpose: the Rust legacy hash (`::h<16 hex>`) and the v0
+crate disambiguator (both move with the build's dependency graph); Blood's `$<32 hex>` hash (it is stable across edits
+to other functions and to the function's own body, measured on bfx, but it only moves with the declaration, and a
+signature change would then split the function, so the path is the key). The same function has the same key under
+legacy and v0 mangling. Two functions of one run with the same key (a function and its `.cold` part, say) are reported
+by `bloodhound diff` as a collision and are not paired. A run sealed before this column existed has no key: `diff`
+says so instead of pairing.
+
+`bloodhound diff RUN_A RUN_B` pairs the functions on `key` under `functions`: `functions.functions[]` has `status`
+(`paired`, `added` or `removed`; a function on one side only is never paired), `verdict` (for a paired function `same`,
+`up` or `down`, the change in its self share of on-CPU samples past the noise band; `added` or `removed` otherwise), the
+shares of both runs, and `functions.collisions`.
 
 ### frames
 

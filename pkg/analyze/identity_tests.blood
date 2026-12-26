@@ -1,0 +1,77 @@
+namespace bh_analyze
+
+// The function diff joins on key. Each run here has 1000 on-CPU samples; the shares are the sample counts / 10.
+fn frec(key: str, name: str, self_on: u64) -> FnRecord {
+    FnRecord { key: key.clone(), name: name.clone(), self_on: self_on, total_on: self_on, self_off_ns: 0u64 }
+}
+
+fn filler(self_on: u64) -> FnRecord {
+    frec("rfx!rfx::other", "rfx::other", self_on)
+}
+
+test "functions pair on key across builds, whatever their ids and order" {
+    let base = [frec("rfx!rfx::hot_spin", "rfx::hot_spin", 700u64), frec("rfx!rfx::warm_spin", "rfx::warm_spin", 200u64), filler(100u64)]
+    let cur = [filler(100u64), frec("rfx!rfx::warm_spin", "rfx::warm_spin", 200u64), frec("rfx!rfx::hot_spin", "rfx::hot_spin", 700u64)]
+    let d = diff_functions(base, cur)
+    assert d.collisions.len() == 0u64
+    assert d.functions.len() == 3u64
+    let i = 0u64
+    while i < 3u64 {
+        assert d.functions[i].status == "paired"
+        assert d.functions[i].verdict == "same"
+        i = i + 1u64
+    }
+    assert d.functions[0].key == "rfx!rfx::hot_spin"
+    assert d.functions[0].base_self_pct == 70.0
+    assert d.functions[0].cur_self_pct == 70.0
+}
+
+test "a self share that moves past the band is up or down, and the sign follows the change" {
+    let base = [frec("rfx!rfx::hot_spin", "rfx::hot_spin", 700u64), filler(300u64)]
+    let cur = [frec("rfx!rfx::hot_spin", "rfx::hot_spin", 500u64), filler(500u64)]
+    let d = diff_functions(base, cur)
+    assert d.functions[0].key == "rfx!rfx::hot_spin"
+    assert d.functions[0].verdict == "down"
+    assert d.functions[0].delta_self_pct == -20.0
+    let up = diff_functions(cur, base)
+    assert up.functions[0].verdict == "up"
+}
+
+test "a function on one side only is added or removed, never paired" {
+    let base = [frec("rfx!rfx::old_fn", "rfx::old_fn", 400u64), filler(600u64)]
+    let cur = [frec("rfx!rfx::new_fn", "rfx::new_fn", 400u64), filler(600u64)]
+    let d = diff_functions(base, cur)
+    assert d.functions.len() == 3u64
+    let removed = 0u64
+    let added = 0u64
+    for f in d.functions {
+        if f.status == "removed" {
+            removed = removed + 1u64
+            assert f.key == "rfx!rfx::old_fn"
+            assert f.verdict == "removed"
+            assert f.delta_self_pct == -40.0
+        } else if f.status == "added" {
+            added = added + 1u64
+            assert f.key == "rfx!rfx::new_fn"
+            assert f.delta_self_pct == 40.0
+        } else {
+            assert f.status == "paired"
+        }
+    }
+    assert removed == 1u64
+    assert added == 1u64
+}
+
+test "two functions of one run with the same key are a collision, and the key is not paired" {
+    let base = [frec("rfx!rfx::hot_spin", "rfx::hot_spin", 700u64), frec("rfx!rfx::hot_spin", "rfx::hot_spin.cold", 100u64), filler(200u64)]
+    let cur = [frec("rfx!rfx::hot_spin", "rfx::hot_spin", 700u64), filler(300u64)]
+    let d = diff_functions(base, cur)
+    assert d.collisions.len() == 1u64
+    assert d.collisions[0].key == "rfx!rfx::hot_spin"
+    assert d.collisions[0].side == "base"
+    assert d.collisions[0].names.len() == 2u64
+    for f in d.functions {
+        assert f.key != "rfx!rfx::hot_spin"
+    }
+    assert d.functions.len() == 1u64
+}

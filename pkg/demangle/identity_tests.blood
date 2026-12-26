@@ -1,0 +1,74 @@
+namespace bh_demangle
+
+// Real symbols from the identity builds (out/identity: rfx legacy and v0, bfx), and the clone suffixes LLVM adds.
+// The legacy hash of hot_spin is 8a9ca2b8638b7367 and the v0 crate disambiguator is Cs9qAkVUATscF_.
+
+test "a legacy Rust symbol keeps its path and loses the hash" {
+    assert stable_name("_ZN3rfx8hot_spin17h8a9ca2b8638b7367E") == "rfx::hot_spin"
+    assert stable_name("_ZN3rfx15hot_path_parent17h1d411676737d8393E") == "rfx::hot_path_parent"
+}
+
+test "a v0 symbol loses the crate disambiguator" {
+    assert stable_name("_RNvCs9qAkVUATscF_3rfx8hot_spin") == "rfx::hot_spin"
+    assert stable_name("_RNvCs9qAkVUATscF_3rfx9warm_spin") == "rfx::warm_spin"
+}
+
+test "a Blood symbol keeps its path and loses the content hash" {
+    assert stable_name("blood$$bfx_bfx.warm_spin$$94565cbad9c255e490749edd1cb3754f") == "bfx.warm_spin"
+    assert stable_name("blood$$bfx_bfx.hot_path_parent$$932b41506227043bbfb5a6f4a04b8062") == "bfx.hot_path_parent"
+}
+
+test "a Blood instance name keeps its instance segment, which is part of the path" {
+    assert stable_name("blood$$bfx_bfx.enoent_5a2d5b7dbf67c930d138fa284d07c9cf081203f64a4539391$$9a77e13099d0ee597847b4ad3c2d2ec8") == "bfx.enoent_5a2d5b7dbf67c930d138fa284d07c9cf081203f64a4539391"
+}
+
+test "a Blood function named cold is not a clone" {
+    assert stable_name("blood$$bfx_bfx.cold$$07256e44b575af307faca96f4b2909f1") == "bfx.cold"
+}
+
+test "LLVM clone suffixes go, alone and stacked" {
+    assert stable_name("_ZN3rfx8hot_spin17h8a9ca2b8638b7367E.cold") == "rfx::hot_spin"
+    assert stable_name("_ZN3rfx8hot_spin17h8a9ca2b8638b7367E.part.0") == "rfx::hot_spin"
+    assert stable_name("_ZN3rfx8hot_spin17h8a9ca2b8638b7367E.part.0.cold") == "rfx::hot_spin"
+    assert stable_name("_ZN3rfx8hot_spin17h8a9ca2b8638b7367E.cold.1") == "rfx::hot_spin"
+    assert stable_name("_ZN3rfx8hot_spin17h8a9ca2b8638b7367E.llvm.9D1C9369") == "rfx::hot_spin"
+    assert stable_name("_RNvCs9qAkVUATscF_3rfx8hot_spin.llvm.A5310EB9") == "rfx::hot_spin"
+}
+
+test "a suffix that is not a clone suffix stays" {
+    assert stable_name("_RNvNtNtNtNtCs92dm3009vxr_4rand4rngs7adapter9reseeding4fork23FORK_HANDLER_REGISTERED.0.0") == "rand::rngs::adapter::reseeding::fork::FORK_HANDLER_REGISTERED.0.0"
+    assert strip_clone_suffixes("_ZN3rfx8hot_spin17h8a9ca2b8638b7367E.0") == "_ZN3rfx8hot_spin17h8a9ca2b8638b7367E.0"
+}
+
+test "a symbol that does not decode is kept, minus any clone suffix" {
+    assert stable_name("not a symbol.cold") == "not a symbol"
+    assert stable_name("") == ""
+}
+
+test "the module part is the base name, not the path" {
+    assert module_base("out/identity/rfx-a/target/release/rfx") == "rfx"
+    assert module_base("/usr/lib/libc.so.6") == "libc.so.6"
+    assert module_base("rfx") == "rfx"
+    assert module_base("") == ""
+}
+
+test "the key joins module and stable name, identically for both builds and both manglings" {
+    let legacy = function_key("out/identity/rfx-a/target/release/rfx", "_ZN3rfx8hot_spin17h8a9ca2b8638b7367E", "rfx::hot_spin")
+    let rebuilt = function_key("/tmp/elsewhere/rfx", "_ZN3rfx8hot_spin17h8a9ca2b8638b7367E", "rfx::hot_spin")
+    let v0 = function_key("out/identity/rfx-v0/target/release/rfx", "_RNvCs9qAkVUATscF_3rfx8hot_spin", "rfx::hot_spin")
+    assert legacy == "rfx!rfx::hot_spin"
+    assert rebuilt == legacy
+    assert v0 == legacy
+    let blood = function_key("out/identity/bfx-a/bfx", "blood$$bfx_bfx.warm_spin$$94565cbad9c255e490749edd1cb3754f", "bfx.warm_spin")
+    assert blood == "bfx!bfx.warm_spin"
+}
+
+test "a frame with no symbol keys on its demangled name" {
+    assert function_key("out/fixtures/rfx", "", "rfx::hot_spin") == "rfx!rfx::hot_spin"
+}
+
+test "a cold part and its parent share a key, so a run that has both reports a collision" {
+    let parent = function_key("rfx", "_ZN3rfx8hot_spin17h8a9ca2b8638b7367E", "rfx::hot_spin")
+    let cold = function_key("rfx", "_ZN3rfx8hot_spin17h8a9ca2b8638b7367E.cold", "rfx::hot_spin.cold")
+    assert parent == cold
+}

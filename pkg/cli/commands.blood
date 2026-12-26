@@ -114,6 +114,7 @@ priv fn sort_desc(move rows: Vec<TopRow>) -> Vec<TopRow> {
 // One function's counts, from a run's functions table (seal's per-function self and total counts).
 pub struct FnRow {
     name: str
+    key: str
     self_on: u64
     total_on: u64
     self_off_ns: u64
@@ -164,12 +165,13 @@ priv fn read_functions_or_fail(dir: str) -> Vec<FnRow> needs { std.sys.Fs } fail
     let rows = Vec.new<FnRow>()
     for b in batches {
         let nm = names(b, "name")?
+    let ky = names(b, "key")?
         let so = u64s(b, "self_on_cpu")?
         let to = u64s(b, "total_on_cpu")?
         let sf = u64s(b, "self_off_cpu_ns")?
         let tf = u64s(b, "total_off_cpu_ns")?
         for i in 0u64..nm.len() {
-            rows.push(FnRow { name: nm[i].clone(), self_on: so[i], total_on: to[i], self_off_ns: sf[i], total_off_ns: tf[i] })
+            rows.push(FnRow { name: nm[i].clone(), key: ky[i].clone(), self_on: so[i], total_on: to[i], self_off_ns: sf[i], total_off_ns: tf[i] })
         }
     }
     rows
@@ -264,6 +266,31 @@ pub struct DiffOut {
     base: str
     current: str
     deltas: Vec<bh_analyze.MetricDelta>
+    functions: bh_analyze.FnDiff
+}
+
+// The functions of a run as the diff's records.
+priv fn fn_records(rows: Vec<FnRow>) -> Vec<bh_analyze.FnRecord> {
+    let out = Vec.new<bh_analyze.FnRecord>()
+    for r in rows {
+        out.push(bh_analyze.FnRecord { key: r.key.clone(), name: r.name.clone(), self_on: r.self_on, total_on: r.total_on, self_off_ns: r.self_off_ns })
+    }
+    out
+}
+
+// The functions of two runs joined on key. A run whose functions table has no key (sealed before identity) gives an empty diff with a note.
+priv fn function_diff(bd: str, cd: str) -> bh_analyze.FnDiff needs { std.sys.Fs } {
+    match read_functions(bd) {
+        .Some(b) => match read_functions(cd) {
+            .Some(c) => {
+                let br = fn_records(b)
+                let cr = fn_records(c)
+                bh_analyze.diff_functions(br.view_of(), cr.view_of())
+            },
+            .None => bh_analyze.function_diff_note("${cd} has no keyed functions table: seal it again"),
+        },
+        .None => bh_analyze.function_diff_note("${bd} has no keyed functions table: seal it again"),
+    }
 }
 
 pub fn diff_cmd(base_run: str, cur_run: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -296,7 +323,8 @@ pub fn diff_cmd(base_run: str, cur_run: str) -> u8 needs { std.sys.Fs, std.sys.S
         },
     }
     let deltas = bh_analyze.diff(b, c)
-    emit(std.json.encode(DiffOut { base: bd.clone(), current: cd.clone(), deltas }))
+    let functions = function_diff(bd.clone(), cd.clone())
+    emit(std.json.encode(DiffOut { base: bd.clone(), current: cd.clone(), deltas, functions }))
     0u8
 }
 
