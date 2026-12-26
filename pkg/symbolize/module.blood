@@ -1,0 +1,140 @@
+namespace bh_symbolize
+
+// One loaded module: its ELF (for address mapping), its function table and, when it has debug info
+// (in the file itself or in a separate debug file), its DWARF.
+pub struct Module {
+    elf: bh_elf.Elf
+    funcs: Option<bh_elf.SymbolTable>
+    dwarf: Option<bh_dwarf.Dwarf>
+}
+
+priv fn hex_digit(v: u64) -> u8 {
+    "0123456789abcdef".byte(v)
+}
+
+// Lowercase hex of bytes, as a build id prints.
+pub fn hex_of(b: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for x in b {
+        out.push_byte(hex_digit(x.to_u64() / 16u64))
+        out.push_byte(hex_digit(x.to_u64() % 16u64))
+    }
+    out.to_str() ?? ""
+}
+
+// Opens an ELF file; a missing or corrupt file is .None (the caller falls back to the mapping alone).
+priv fn open_elf(path: str) -> Option<bh_elf.Elf> needs { std.sys.Fs } {
+    try { Option.Some(bh_elf.Elf.open(path)?) } catch { _ => Option.None }
+}
+
+// The bytes of a named section, empty when it is missing or cannot be decoded.
+priv fn section_bytes(e: bh_elf.Elf, name: str) -> Vec<u8> {
+    match e.section_by_name(name) {
+        .Some(s) => {
+            let idx = s.index
+            match try bh_elf.Elf.section_data(e, idx) {
+                .Ok(v) => v,
+                .Err(_) => Vec.new<u8>(),
+            }
+        },
+        .None => Vec.new<u8>(),
+    }
+}
+
+// DWARF of an ELF file, when it has a .debug_info section that the reader accepts.
+priv fn dwarf_of(e: bh_elf.Elf) -> Option<bh_dwarf.Dwarf> {
+    if e.section_by_name(".debug_info") is .None { return .None }
+    let s = bh_dwarf.DwarfSections {
+        info: section_bytes(e, ".debug_info"),
+        abbrev: section_bytes(e, ".debug_abbrev"),
+        line: section_bytes(e, ".debug_line"),
+        str: section_bytes(e, ".debug_str"),
+        line_str: section_bytes(e, ".debug_line_str"),
+        str_offsets: section_bytes(e, ".debug_str_offsets"),
+        addr: section_bytes(e, ".debug_addr"),
+        ranges: section_bytes(e, ".debug_ranges"),
+        rnglists: section_bytes(e, ".debug_rnglists"),
+        aranges: section_bytes(e, ".debug_aranges"),
+        loclists: section_bytes(e, ".debug_loclists"),
+    }
+    match try bh_dwarf.Dwarf.load(move s) {
+        .Ok(d) => .Some(d),
+        .Err(_) => .None,
+    }
+}
+
+// The directory part of a path ("" when it has none, "/" for a file in the root).
+priv fn dir_of(path: str) -> str {
+    let i = path.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if path.byte(i) == 47u8 {
+            if i == 0u64 { return "/" }
+            return path[0u64..i].clone()
+        }
+    }
+    ""
+}
+
+priv fn same_build_id(a: bh_elf.Elf, b: bh_elf.Elf) -> bool {
+    match (a.build_id(), b.build_id()) {
+        (.Some(x), .Some(y)) => hex_of(x.view_of()) == hex_of(y.view_of()),
+        _ => true,
+    }
+}
+
+// A separate debug file for a module with no DWARF: by build id under /usr/lib/debug/.build-id, then by
+// .gnu_debuglink next to the file, in its .debug/ directory, and under /usr/lib/debug. A candidate whose
+// build id differs from the module's is skipped (when both have one). The CRC of the link is not checked.
+priv fn separate_debug(path: str, e: bh_elf.Elf) -> Option<bh_elf.Elf> needs { std.sys.Fs } {
+    let bid = e.build_id()
+    let cands: Vec<str> = []
+    if bid is .Some(b) {
+        let h = hex_of(b.view_of())
+        if h.len() > 2u64 {
+            cands.push("/usr/lib/debug/.build-id/${h[0u64..2u64]}/${h[2u64..h.len()]}.debug")
+        }
+    }
+    if e.debuglink() is .Some(dl) {
+        let name = dl.0
+        let dir = dir_of(path)
+        cands.push("${dir}/${name}")
+        cands.push("${dir}/.debug/${name}")
+        cands.push("/usr/lib/debug${dir}/${name}")
+    }
+    for c in cands {
+        if !(std.sys.Fs.exists(c) ?? false) { continue }
+        if open_elf(c) is .Some(other) {
+            if same_build_id(e, other) { return .Some(other) }
+        }
+    }
+    .None
+}
+
+// The symbol-table name of the function holding vaddr, "" when there is none.
+pub fn symbol_name(funcs: Option<bh_elf.SymbolTable>, vaddr: u64) -> str {
+    match funcs {
+        .Some(t) => match t.lookup(vaddr) {
+            .Some(f) => f.name.clone(),
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+// Loads a module: ELF, function table and DWARF (its own, else from a separate debug file).
+// .None when the file cannot be read as ELF.
+pub fn load_module(path: str) -> Option<Module> needs { std.sys.Fs } {
+    let e = open_elf(path)?
+    let funcs: Option<bh_elf.SymbolTable> = match try bh_elf.SymbolTable.functions(e) {
+        .Ok(t) => .Some(t),
+        .Err(_) => .None,
+    }
+    let dw = dwarf_of(e)
+    if dw is .None {
+        if separate_debug(path, e) is .Some(sep) {
+            dw = dwarf_of(sep)
+        }
+    }
+    .Some(Module { elf: e, funcs, dwarf: dw })
+}
