@@ -12,6 +12,7 @@ Package {
         Dep { name: "bh_unwind", source: .Path { path: "../unwind" } }
         Dep { name: "bh_perf", source: .Path { path: "../perf" }, caps: [.Scheduler, .Stdio, .Env] }
         Dep { name: "bh_symbolize", source: .Path { path: "../symbolize" }, caps: [.Fs] }
+        Dep { name: "bh_demangle", source: .Path { path: "../demangle" } }
         Dep { name: "arrow", source: .Blood }
         Dep { name: "sketch", source: .Blood }
     ]
