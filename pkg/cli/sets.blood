@@ -1,0 +1,535 @@
+namespace bloodhound
+
+// Run sets: `bloodhound bench` measures one command N times (or N plain runs, or two commands interleaved in ABBA order)
+// and writes a set directory <out>/<set_id>/ with set.json and runs/<run_id>/ (docs/tables.md, "Run sets"). A run
+// directory is a set of one, so diff reads either.
+
+pub const SET_SCHEMA: str = "bloodhound.set.v1"
+
+@derive(Show, Eq)
+pub struct BenchError { msg: str }
+
+// The options of `bench`: the number of measured runs and of warmup runs (not kept in the set), plain (no observation),
+// abba (two commands, interleaved; cmd_b is the second), and the run options with the first command in run.
+pub struct BenchArgs {
+    runs: u64
+    warmup: u64
+    plain: bool
+    abba: bool
+    run: RunArgs
+    cmd_b: Vec<str>
+}
+
+// One measured run: its id and directory (plain runs: "" and "plain-N"), its exit status, and the plain runs' rusage
+// (zero for an observed run, whose metrics are in its own summary).
+pub struct Shot {
+    run_id: str
+    dir: str
+    exit_code: u64
+    wall_ns: f64
+    user_ns: f64
+    sys_ns: f64
+    maxrss_kb: f64
+    minflt: f64
+    majflt: f64
+    nvcsw: f64
+    nivcsw: f64
+}
+
+// One run of a set as set.json lists it.
+@derive(std.Json)
+pub struct RunRef {
+    run_id: str
+    dir: str
+    exit_code: u64
+}
+
+// One function across the runs of a set: its self and total share (percent of each run's on-CPU samples), one value per
+// run in run order, 0 where a run did not see the function.
+@derive(std.Json)
+pub struct FnSeries {
+    key: str
+    name: str
+    self_pct: Vec<f64>
+    total_pct: Vec<f64>
+}
+
+// A set on disk (set.json). metrics holds one series per metric that every run has (one value per run, in run order).
+// meta is the observation and host of the first run (plain sets: bh_capture.plain_meta with the target and host filled).
+@derive(std.Json)
+pub struct SetFile {
+    schema: str = SET_SCHEMA
+    set_id: str
+    label: str
+    kind: str
+    command: Vec<str>
+    requested: u64
+    warmup: u64
+    meta: bh_capture.RunMeta
+    runs: Vec<RunRef>
+    metrics: Vec<bh_analyze.MetricSeries>
+    functions: Vec<FnSeries>
+}
+
+// The meta block of a run's manifest.json (other fields are ignored).
+@derive(std.Json)
+pub struct ManifestMeta {
+    meta: bh_capture.RunMeta
+}
+
+// A set as diff reads it: a set directory's set.json, or a run directory as a set of one (kind "run", runs 1). has_meta
+// is false for a run sealed before the metadata block existed.
+pub struct SetView {
+    dir: str
+    kind: str
+    runs: u64
+    meta: bh_capture.RunMeta
+    has_meta: bool
+    metrics: Vec<bh_analyze.MetricSeries>
+    functions: Vec<FnSeries>
+}
+
+// The summary of a run's metrics, the manifest's meta, or nothing when either is missing.
+priv fn manifest_meta(dir: str) -> Option<bh_capture.RunMeta> needs { std.sys.Fs } {
+    match read_opt("${dir}/manifest.json") {
+        .Some(t) => {
+            match try std.json.decode<ManifestMeta>(t) {
+                .Ok(m) => .Some(m.meta),
+                .Err(_) => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+// One series per metric that every summary has, in run order.
+pub fn metric_series(sums: [bh_analyze.Summary]) -> Vec<bh_analyze.MetricSeries> {
+    let out: Vec<bh_analyze.MetricSeries> = Vec.new<bh_analyze.MetricSeries>()
+    if sums.len() == 0u64 { return out }
+    for name in sums[0u64].metrics.keys_view() {
+        let vals: Vec<f64> = Vec.new<f64>()
+        let all = true
+        for s in sums {
+            match s.metrics.lookup(name) {
+                .Some(v) => vals.push(v),
+                .None => { all = false },
+            }
+        }
+        if all { out.push(bh_analyze.MetricSeries { name: name.clone(), values: vals }) }
+    }
+    out
+}
+
+// The rusage metrics of plain runs, one series each.
+priv fn plain_series(shots: [Shot]) -> Vec<bh_analyze.MetricSeries> {
+    let names: Vec<str> = Vec.new<str>()
+    names.push("wall_ns")
+    names.push("user_ns")
+    names.push("sys_ns")
+    names.push("maxrss_kb")
+    names.push("minflt")
+    names.push("majflt")
+    names.push("nvcsw")
+    names.push("nivcsw")
+    let out: Vec<bh_analyze.MetricSeries> = Vec.new<bh_analyze.MetricSeries>()
+    for k in 0u64..names.len() {
+        let vals: Vec<f64> = Vec.new<f64>()
+        for s in shots {
+            let v = if k == 0u64 { s.wall_ns } else if k == 1u64 { s.user_ns } else if k == 2u64 { s.sys_ns } else if k == 3u64 { s.maxrss_kb } else if k == 4u64 { s.minflt } else if k == 5u64 { s.majflt } else if k == 6u64 { s.nvcsw } else { s.nivcsw }
+            vals.push(v)
+        }
+        out.push(bh_analyze.MetricSeries { name: names[k].clone(), values: vals })
+    }
+    out
+}
+
+// The shares of each function in a run, by key (the first row of a key wins): self and total, percent of the run's
+// on-CPU samples (the same denominator as top).
+priv fn share_maps(rows: [FnRow]) -> (Map<str, f64>, Map<str, f64>) {
+    let selfm: Map<str, f64> = Map.new<str, f64>()
+    let totm: Map<str, f64> = Map.new<str, f64>()
+    let base: u64 = 0u64
+    for r in rows { base = base + r.self_on }
+    for r in rows {
+        match selfm.lookup_str(r.key.clone()) {
+            .Some(_) => {},
+            .None => {
+                selfm.insert(r.key.clone(), bh_analyze.pct_of(r.self_on, base))
+                totm.insert(r.key.clone(), bh_analyze.pct_of(r.total_on, base))
+            },
+        }
+    }
+    (selfm, totm)
+}
+
+// The per-function series of a list of run directories, one per key that any run has, in order of first appearance.
+// A run without a functions table contributes zeros.
+pub fn fn_series(dirs: [str]) -> Vec<FnSeries> needs { std.sys.Fs } {
+    let keys: Vec<str> = Vec.new<str>()
+    let names: Vec<str> = Vec.new<str>()
+    let index: Map<str, u64> = Map.new<str, u64>()
+    for d in dirs {
+        let rows = match read_functions(d.clone()) {
+            .Some(r) => r,
+            .None => Vec.new<FnRow>(),
+        }
+        for r in rows {
+            match index.lookup_str(r.key.clone()) {
+                .Some(_) => {},
+                .None => {
+                    index.insert(r.key.clone(), keys.len())
+                    keys.push(r.key.clone())
+                    names.push(r.name.clone())
+                },
+            }
+        }
+    }
+    let n: u64 = dirs.len()
+    let k: u64 = keys.len()
+    let selfv: Vec<f64> = Vec.filled(k * n, 0.0)
+    let totv: Vec<f64> = Vec.filled(k * n, 0.0)
+    let run: u64 = 0u64
+    for d in dirs {
+        let rows = match read_functions(d.clone()) {
+            .Some(r) => r,
+            .None => Vec.new<FnRow>(),
+        }
+        let (sm, tm) = share_maps(rows.view_of())
+        for j in 0u64..k {
+            match sm.lookup_str(keys[j].clone()) {
+                .Some(v) => { selfv[j * n + run] = v },
+                .None => {},
+            }
+            match tm.lookup_str(keys[j].clone()) {
+                .Some(v) => { totv[j * n + run] = v },
+                .None => {},
+            }
+        }
+        run = run + 1u64
+    }
+    let out: Vec<FnSeries> = Vec.new<FnSeries>()
+    for j in 0u64..k {
+        let sp: Vec<f64> = Vec.new<f64>()
+        let tp: Vec<f64> = Vec.new<f64>()
+        for i in 0u64..n {
+            sp.push(selfv[j * n + i])
+            tp.push(totv[j * n + i])
+        }
+        out.push(FnSeries { key: keys[j].clone(), name: names[j].clone(), self_pct: sp, total_pct: tp })
+    }
+    out
+}
+
+priv fn write_text_file(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let v = std.bytes.Bytes.new()
+    v.push_str(text)
+    bh_capture.write_file(path, v.view_of())
+}
+
+// The set or run a RUN argument names. A set directory holds set.json; a run directory is a set of one. None when
+// neither is there.
+pub fn load_view(arg: str) -> Option<SetView> needs { std.sys.Fs } {
+    let dir = match resolve_run(arg.clone()) {
+        .Some(d) => d,
+        .None => return .None,
+    }
+    match read_opt("${dir}/set.json") {
+        .Some(t) => {
+            match try std.json.decode<SetFile>(t) {
+                .Ok(f) => .Some(SetView {
+                    dir: dir.clone(), kind: f.kind.clone(), runs: f.runs.len(), meta: f.meta.clone(), has_meta: true,
+                    metrics: f.metrics.clone(), functions: f.functions.clone(),
+                }),
+                .Err(_) => .None,
+            }
+        },
+        .None => run_view(dir),
+    }
+}
+
+// A run directory as a set of one.
+priv fn run_view(dir: str) -> Option<SetView> needs { std.sys.Fs } {
+    let s = match load_summary(dir.clone()) {
+        .Some(x) => x,
+        .None => return .None,
+    }
+    let has = false
+    let meta = bh_capture.plain_meta()
+    match manifest_meta(dir.clone()) {
+        .Some(m) => {
+            meta = m
+            has = true
+        },
+        .None => {},
+    }
+    let sums: Vec<bh_analyze.Summary> = Vec.new<bh_analyze.Summary>()
+    sums.push(s)
+    let ds: Vec<str> = Vec.new<str>()
+    ds.push(dir.clone())
+    .Some(SetView {
+        dir: dir.clone(), kind: "run", runs: 1u64, meta: meta, has_meta: has,
+        metrics: metric_series(sums.view_of()), functions: fn_series(ds.view_of()),
+    })
+}
+
+// A function series as the diff's records: each run's median share, scaled to whole numbers (the diff's shares are
+// recomputed from these, so they match the medians to 0.01 points).
+pub fn fn_records(fs: [FnSeries]) -> Vec<bh_analyze.FnRecord> {
+    let out: Vec<bh_analyze.FnRecord> = Vec.new<bh_analyze.FnRecord>()
+    for f in fs {
+        let sv = bh_analyze.median_of(f.self_pct.view_of())
+        let tv = bh_analyze.median_of(f.total_pct.view_of())
+        out.push(bh_analyze.FnRecord {
+            key: f.key.clone(), name: f.name.clone(),
+            self_on: std.f64.round(sv * 10000.0).to_u64(), total_on: std.f64.round(tv * 10000.0).to_u64(), self_off_ns: 0u64,
+        })
+    }
+    out
+}
+
+priv fn bs(b: bool) -> str {
+    if b { "true" } else { "false" }
+}
+
+priv fn join(xs: [str]) -> str {
+    let out = ""
+    let first = true
+    for x in xs {
+        if first {
+            out = x.clone()
+            first = false
+        } else {
+            out = "${out},${x}"
+        }
+    }
+    out
+}
+
+priv fn mf(name: str, move value: str, hard: bool) -> bh_analyze.MetaField {
+    bh_analyze.MetaField { name: name.clone(), value: value, hard: hard }
+}
+
+// The comparability fields of a set. Hard fields change the metrics (a difference refuses the diff); the others are
+// the host and the target, which may differ for an optimization (a difference warns).
+pub fn meta_fields(v: SetView) -> Vec<bh_analyze.MetaField> {
+    let out: Vec<bh_analyze.MetaField> = Vec.new<bh_analyze.MetaField>()
+    if !v.has_meta { return out }
+    let m = v.meta.clone()
+    out.push(mf("tier", m.tier.clone(), true))
+    out.push(mf("ebpf", bs(m.ebpf), true))
+    out.push(mf("events", bs(m.events), true))
+    out.push(mf("syscall_stacks", bs(m.syscall_stacks), true))
+    out.push(mf("probes", join(m.probes.view_of()), true))
+    out.push(mf("unwind", m.unwind.clone(), true))
+    out.push(mf("stack_bytes", "${m.stack_bytes}", true))
+    out.push(mf("hz", "${m.hz}", true))
+    out.push(mf("counter_ms", "${m.counter_ms}", true))
+    out.push(mf("offcpu", bs(m.offcpu), true))
+    out.push(mf("fault_stacks", bs(m.fault_stacks), true))
+    out.push(mf("ebpf_reason", m.ebpf_reason.clone(), false))
+    out.push(mf("collectors", join(m.collectors.view_of()), false))
+    out.push(mf("argv", join(m.argv.view_of()), false))
+    out.push(mf("target_exe", m.target_exe.clone(), false))
+    out.push(mf("target_build_id", m.target_build_id.clone(), false))
+    out.push(mf("target_size", "${m.target_size}", false))
+    out.push(mf("bloodhound_version", m.bloodhound_version.clone(), false))
+    out.push(mf("bloodhound_build", m.bloodhound_build.clone(), false))
+    out.push(mf("host_cpu", m.host_cpu.clone(), false))
+    out.push(mf("host_cpus", "${m.host_cpus}", false))
+    out.push(mf("kernel", m.kernel.clone(), false))
+    out.push(mf("perf_event_paranoid", m.perf_event_paranoid.clone(), false))
+    out.push(mf("governor", m.governor.clone(), false))
+    out
+}
+
+// The target as an absolute path, resolved the way the observed run resolves it.
+priv fn target_exe(cmd: Vec<str>) -> str needs { bh_sys.Sys, std.sys.Env } fails { BenchError } {
+    match try bh_sys.resolve_exe(cmd[0u64].clone()) {
+        .Ok(p) => absolute(p),
+        .Err(_) => { fail BenchError { msg: "cannot start ${cmd[0u64]}: not found" } },
+    }
+}
+
+// One plain run: the command started and waited for with the same rusage bookkeeping as an observed run, but no
+// observation. wall is from before the spawn to the exit, as the observed wall is from before its spawn too.
+priv fn plain_shot(cmd: Vec<str>) -> Shot needs { bh_sys.Sys, std.sys.Env } fails { BenchError } {
+    let t0 = bh_sys.mono_ns()
+    let child = match try bh_sys.spawn_inherit(cmd.clone()) {
+        .Ok(c) => c,
+        .Err(_) => { fail BenchError { msg: "cannot start ${cmd[0u64]}" } },
+    }
+    let pid = child.pid
+    let _ = bh_sys.HeldChild.release(move child) ?? 0i32
+    match try bh_sys.wait_exited(pid) {
+        .Ok(_) => (),
+        .Err(_) => (),
+    }
+    let t1 = bh_sys.mono_ns()
+    let ce: Option<bh_sys.ChildExit> = match try bh_sys.wait_child(pid, false) {
+        .Ok(c) => c,
+        .Err(_) => .None,
+    }
+    match ce {
+        .Some(c) => Shot {
+            run_id: "", dir: "", exit_code: c.exit_code, wall_ns: (t1 - t0).to_f64(), user_ns: c.utime_ns.to_f64(),
+            sys_ns: c.stime_ns.to_f64(), maxrss_kb: c.maxrss_kb.to_f64(), minflt: c.minflt.to_f64(), majflt: c.majflt.to_f64(),
+            nvcsw: c.nvcsw.to_f64(), nivcsw: c.nivcsw.to_f64(),
+        },
+        .None => { fail BenchError { msg: "lost the exit status of ${cmd[0u64]}" } },
+    }
+}
+
+// One observed run of ra's command, written under runs_dir.
+priv fn observed_shot(ra: RunArgs, runs_dir: str) -> Shot needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals } fails { BenchError } {
+    let r = ra.clone()
+    r.out = runs_dir.clone()
+    r.quiet = true
+    let o = observe(r)
+    if o.dir == "" {
+        fail BenchError { msg: "the run of ${ra.cmd[0u64]} did not write its run directory under ${runs_dir}" }
+    }
+    Shot {
+        run_id: o.id.clone(), dir: o.dir.clone(), exit_code: o.status.to_u64(), wall_ns: 0.0, user_ns: 0.0, sys_ns: 0.0,
+        maxrss_kb: 0.0, minflt: 0.0, majflt: 0.0, nvcsw: 0.0, nivcsw: 0.0,
+    }
+}
+
+priv fn shot(ra: RunArgs, plain: bool, runs_dir: str) -> Shot needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals } fails { BenchError } {
+    if plain { plain_shot(ra.cmd.clone())? } else { observed_shot(ra, runs_dir)? }
+}
+
+// Writes a set directory's set.json from its runs. Observed runs contribute their summaries, manifests and function
+// tables; plain runs their rusage. Fails when a run's summary or manifest cannot be read.
+priv fn finish_set(dir: str, set_id: str, label: str, command: Vec<str>, requested: u64, warmup: u64, shots: [Shot], plain: bool, exe: str) -> SetFile needs { std.sys.Fs } fails { BenchError } {
+    let refs: Vec<RunRef> = Vec.new<RunRef>()
+    let dirs: Vec<str> = Vec.new<str>()
+    let sums: Vec<bh_analyze.Summary> = Vec.new<bh_analyze.Summary>()
+    for s in shots {
+        refs.push(RunRef { run_id: s.run_id.clone(), dir: s.dir.clone(), exit_code: s.exit_code })
+        if !plain {
+            dirs.push(s.dir.clone())
+            match load_summary(s.dir.clone()) {
+                .Some(x) => sums.push(x),
+                .None => { fail BenchError { msg: "cannot read the summary of ${s.dir}" } },
+            }
+        }
+    }
+    let meta = if plain {
+        plain_run_meta(command.clone(), exe.clone())
+    } else {
+        match manifest_meta(dirs[0u64].clone()) {
+            .Some(m) => m,
+            .None => { fail BenchError { msg: "${dirs[0u64]} has no run metadata in its manifest" } },
+        }
+    }
+    let kind = if plain { "plain" } else { "observed" }
+    let metrics = if plain { plain_series(shots) } else { metric_series(sums.view_of()) }
+    let functions = if plain { Vec.new<FnSeries>() } else { fn_series(dirs.view_of()) }
+    let file = SetFile {
+        set_id: set_id.clone(), label: label.clone(), kind: kind, command: command.clone(), requested: requested, warmup: warmup,
+        meta: meta, runs: refs, metrics: metrics, functions: functions,
+    }
+    if !write_text_file("${dir}/set.json", std.json.encode(file.clone())) {
+        fail BenchError { msg: "cannot write ${dir}/set.json" }
+    }
+    file
+}
+
+// The output of bench: where the set is and what it holds (the set itself is set.json).
+@derive(std.Json)
+pub struct BenchOut {
+    set: str
+    set_id: str
+    kind: str
+    runs: u64
+    warmup: u64
+    command: Vec<str>
+}
+
+// Makes the set's directories: runs/ (and warmup/ when there is any warmup).
+priv fn make_set_dirs(dir: str, warmup: u64) needs { std.sys.Fs } fails { BenchError } {
+    let _ = std.sys.Fs.make_dir_all("${dir}/runs") ?? ()
+    if warmup > 0u64 {
+        let _ = std.sys.Fs.make_dir_all("${dir}/warmup") ?? ()
+    }
+}
+
+// bench: N runs of one command (observed, or plain with --plain), after K warmup runs, into a set. With --abba, the two
+// commands alternate (A B, B A, ...) and each gets a set, and the diff of the two is printed.
+pub fn bench_cmd(a: BenchArgs) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals } {
+    match try bench_text(a) {
+        .Ok(text) => {
+            emit(text)
+            0u8
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("bloodhound: ${e.msg}")
+            1u8
+        },
+    }
+}
+
+priv fn bench_text(a: BenchArgs) -> str needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals } fails { BenchError } {
+    if a.abba { return abba_text(a)? }
+    let label = a.run.label.clone()
+    let set_id = run_id(label.clone(), bh_sys.Sys.clock_ns(CLOCK_REALTIME).to_u64(), 0i32)
+    let dir = "${a.run.out}/${set_id}"
+    make_set_dirs(dir.clone(), a.warmup)?
+    let exe = if a.plain { target_exe(a.run.cmd.clone())? } else { "" }
+    for _ in 0u64..a.warmup {
+        let _ = shot(a.run.clone(), a.plain, "${dir}/warmup")?
+    }
+    let shots: Vec<Shot> = Vec.new<Shot>()
+    for i in 0u64..a.runs {
+        let s = shot(a.run.clone(), a.plain, "${dir}/runs")?
+        if a.plain { s.run_id = "plain-${i}" }
+        shots.push(s)
+    }
+    let file = finish_set(dir.clone(), set_id.clone(), label.clone(), a.run.cmd.clone(), a.runs, a.warmup, shots.view_of(), a.plain, exe)?
+    std.json.encode(BenchOut { set: dir.clone(), set_id: set_id.clone(), kind: file.kind.clone(), runs: a.runs, warmup: a.warmup, command: a.run.cmd.clone() })
+}
+
+// ABBA: the two commands run in the palindromic order of build_abba_schedule (A B, B A, A B, ...), so drift in the host
+// cancels across each pair. Each command gets its own set; the diff of the two (A against B) is the result.
+priv fn abba_text(a: BenchArgs) -> str needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals } fails { BenchError } {
+    let label = a.run.label.clone()
+    let stamp = run_id(label.clone(), bh_sys.Sys.clock_ns(CLOCK_REALTIME).to_u64(), 0i32)
+    let id_a = "${stamp}-a"
+    let id_b = "${stamp}-b"
+    let dir_a = "${a.run.out}/${id_a}"
+    let dir_b = "${a.run.out}/${id_b}"
+    let ra = a.run.clone()
+    let run_b = a.run.clone()
+    run_b.cmd = a.cmd_b.clone()
+    run_b.label = basename(a.cmd_b[0u64])
+    make_set_dirs(dir_a.clone(), a.warmup)?
+    make_set_dirs(dir_b.clone(), a.warmup)?
+    let exe_a = if a.plain { target_exe(ra.cmd.clone())? } else { "" }
+    let exe_b = if a.plain { target_exe(run_b.cmd.clone())? } else { "" }
+    for _ in 0u64..a.warmup {
+        let _ = shot(ra.clone(), a.plain, "${dir_a}/warmup")?
+        let _ = shot(run_b.clone(), a.plain, "${dir_b}/warmup")?
+    }
+    let shots_a: Vec<Shot> = Vec.new<Shot>()
+    let shots_b: Vec<Shot> = Vec.new<Shot>()
+    let slots = std.perf.stats.build_abba_schedule(2u64, a.runs)
+    for slot in slots {
+        if slot.index == 0u64 {
+            let s = shot(ra.clone(), a.plain, "${dir_a}/runs")?
+            if a.plain { s.run_id = "plain-${shots_a.len()}" }
+            shots_a.push(s)
+        } else {
+            let s = shot(run_b.clone(), a.plain, "${dir_b}/runs")?
+            if a.plain { s.run_id = "plain-${shots_b.len()}" }
+            shots_b.push(s)
+        }
+    }
+    let fa = finish_set(dir_a.clone(), id_a.clone(), "${label}-a", ra.cmd.clone(), a.runs, a.warmup, shots_a.view_of(), a.plain, exe_a)?
+    let fb = finish_set(dir_b.clone(), id_b.clone(), "${label}-b", run_b.cmd.clone(), a.runs, a.warmup, shots_b.view_of(), a.plain, exe_b)?
+    let d = diff_text(dir_a.clone(), dir_b.clone(), "", false)
+    if d.status != 0u8 { fail BenchError { msg: d.err.clone() } }
+    if !write_text_file("${a.run.out}/${stamp}-abba.diff.json", d.text.clone()) { fail BenchError { msg: "cannot write the abba diff" } }
+    let _ = fa
+    let _ = fb
+    d.text
+}

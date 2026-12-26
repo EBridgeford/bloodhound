@@ -1,0 +1,139 @@
+namespace bloodhound
+
+// What observed a run, what it observed and where: the comparability block of manifest.json (bh_capture.RunMeta).
+// Read once per run, after the target has exited, so none of it is in the target's time.
+
+// Lowercase hex of bytes.
+fn hex_of(xs: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for x in xs {
+        let b = x.to_u64()
+        out.push_byte("0123456789abcdef".byte(b / 16u64))
+        out.push_byte("0123456789abcdef".byte(b % 16u64))
+    }
+    out.to_str() ?? ""
+}
+
+// The identity of an ELF file and its size in bytes: its GNU build-id (hex), or, when it has none (rustc's default
+// binaries), "xxh64:" and the xxh64 of the file. ("", 0) when the file cannot be read.
+pub fn build_id_of(path: str) -> (str, u64) needs { std.sys.Fs } {
+    let bytes = match try std.sys.Fs.read_regular_bounded(path, std.u64.MAX) {
+        .Ok(b) => b,
+        .Err(_) => return ("", 0u64),
+    }
+    let size = bytes.len()
+    let hash = "xxh64:${bh_analyze.hex_u64(std.hash.xxh64(bytes.view_of(), 0u64))}"
+    let elf = match try bh_elf.Elf.parse(std.bytes.Bytes.into_vec(move bytes)) {
+        .Ok(e) => e,
+        .Err(_) => return (hash, size),
+    }
+    match elf.build_id() {
+        .Some(id) => (hex_of(id.view_of()), size),
+        .None => (hash, size),
+    }
+}
+
+// The text after the first colon of a line, trimmed ("" when there is none).
+fn after_colon(line: str) -> str {
+    let n = line.len()
+    let i: u64 = 0u64
+    while i < n {
+        if line.byte(i) == 58u8 { return line[i + 1u64..n].trim() }
+        i = i + 1u64
+    }
+    ""
+}
+
+// The CPU model name, from /proc/cpuinfo ("" when it is unknown).
+pub fn host_cpu() -> str needs { std.sys.Fs } {
+    for line in read_or_empty("/proc/cpuinfo").lines() {
+        if line.starts_with("model name") { return after_colon(line) }
+    }
+    ""
+}
+
+// The number of logical CPUs (the processor entries of /proc/cpuinfo).
+pub fn host_cpus() -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0u64
+    for line in read_or_empty("/proc/cpuinfo").lines() {
+        if line.starts_with("processor") { n = n + 1u64 }
+    }
+    n
+}
+
+// The cpufreq governor of CPU 0 ("" when it is not readable, as on a VM without cpufreq).
+pub fn governor() -> str needs { std.sys.Fs } {
+    read_or_empty("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor").trim()
+}
+
+// /proc/sys/kernel/perf_event_paranoid, as the kernel has it.
+pub fn perf_paranoid() -> str needs { std.sys.Fs } {
+    read_or_empty("/proc/sys/kernel/perf_event_paranoid").trim()
+}
+
+// The host's facts (CPU, count, kernel, paranoid level, governor) and bloodhound's own build id, shared by every meta.
+priv fn host_facts() -> (str, u64, str, str, str) needs { std.sys.Fs } {
+    (host_cpu(), host_cpus(), kernel_release(), perf_paranoid(), governor())
+}
+
+// The meta of an observed run: its settings (a: the options it ran with), the target, the host. tier is "ebpf" when the
+// eBPF tier was active, "perf" when only the perf tier ran, and "off" when neither did.
+pub fn run_meta(move a: RunArgs, move exe: str, perf_ok: bool, bpf_active: bool, move collectors: Vec<bh_model.Collector>) -> bh_capture.RunMeta needs { std.sys.Fs } {
+    let ebpf_reason = ""
+    let names: Vec<str> = Vec.new<str>()
+    for c in collectors {
+        names.push(c.name.clone())
+        if c.name == "ebpf" && !c.active { ebpf_reason = c.detail.clone() }
+    }
+    let tier = if bpf_active { "ebpf" } else if perf_ok { "perf" } else { "off" }
+    let probes: Vec<str> = if bpf_active { a.probes.clone() } else { Vec.new<str>() }
+    let (tid, tsize) = build_id_of(exe.clone())
+    let (bid, _) = build_id_of("/proc/self/exe")
+    let (cpu, ncpu, kernel, paranoid, gov) = host_facts()
+    bh_capture.RunMeta {
+        tier: tier,
+        ebpf: bpf_active,
+        ebpf_reason: ebpf_reason,
+        collectors: names,
+        events: bpf_active && !a.aggregate_only,
+        syscall_stacks: bpf_active && a.syscall_stacks,
+        probes: probes,
+        unwind: a.unwind.clone(),
+        stack_bytes: a.stack_bytes,
+        hz: a.hz,
+        counter_ms: a.counter_ms,
+        offcpu: a.offcpu,
+        fault_stacks: a.faults,
+        bloodhound_version: VERSION,
+        bloodhound_build: bid,
+        target_exe: exe.clone(),
+        target_build_id: tid,
+        target_size: tsize,
+        argv: a.cmd.clone(),
+        host_cpu: cpu,
+        host_cpus: ncpu,
+        kernel: kernel,
+        perf_event_paranoid: paranoid,
+        governor: gov,
+    }
+}
+
+// The meta of a plain run (bench --plain): the target and the host, and no observation.
+pub fn plain_run_meta(move argv: Vec<str>, move exe: str) -> bh_capture.RunMeta needs { std.sys.Fs } {
+    let (tid, tsize) = build_id_of(exe.clone())
+    let (bid, _) = build_id_of("/proc/self/exe")
+    let (cpu, ncpu, kernel, paranoid, gov) = host_facts()
+    let m = bh_capture.plain_meta()
+    m.bloodhound_version = VERSION
+    m.bloodhound_build = bid
+    m.target_exe = exe.clone()
+    m.target_build_id = tid
+    m.target_size = tsize
+    m.argv = argv
+    m.host_cpu = cpu
+    m.host_cpus = ncpu
+    m.kernel = kernel
+    m.perf_event_paranoid = paranoid
+    m.governor = gov
+    m
+}

@@ -620,7 +620,7 @@ pub struct Sealed {
 // symbolization its frames and stacks, phases its run phases, and the capture supplies the counter log, the
 // counter names and the spool totals. Writes are best effort per table: a failed table is counted in failed and
 // absent from the manifest, and ok is false.
-pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_symbolize.Symbolized, phases: [Phase], bpf: BpfCapture, unwind: CfiTally) -> Sealed needs { std.sys.Fs } {
+pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_symbolize.Symbolized, phases: [Phase], bpf: BpfCapture, unwind: CfiTally, meta: RunMeta) -> Sealed needs { std.sys.Fs } {
     let _ = std.sys.Fs.make_dir_all("${run_dir}/tables") ?? ()
     // The stack trie: every symbolized stack, interned leaf first, so shared prefixes share nodes. trie_of maps
     // an aggregate stack id (the symbolization's StackRow id) to its trie node.
@@ -709,6 +709,7 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
     }
     body = "${body}  \"sketches\": {\"files\": ${sk_tally.files}, \"failed\": ${sk_tally.failed}},\n"
     body = "${body}  \"probes\": [${pj}],\n"
+    body = "${body}  \"meta\": ${std.json.encode(meta)},\n"
     body = "${body}  \"failed_tables\": ${failed}\n}\n"
     let out = std.bytes.Bytes.new()
     out.push_str(body)

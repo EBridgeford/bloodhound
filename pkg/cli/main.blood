@@ -78,11 +78,24 @@ priv fn dispatch(argv: Vec<str>) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.task
         return report_cmd(rest[0u64])
     }
     if cmd == "diff" {
-        if rest.len() != 2u64 {
-            std.sys.Stdio.eprintln("bloodhound: diff takes RUN_A RUN_B (run directories, or last)")
-            return 2u8
+        match try parse_diff(rest) {
+            .Ok(a) => return diff_cmd(a),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bloodhound: ${e.msg}")
+                std.sys.Stdio.eprintln(USAGE)
+                return 2u8
+            },
         }
-        return diff_cmd(rest[0u64], rest[1u64])
+    }
+    if cmd == "bench" {
+        match try parse_bench(rest) {
+            .Ok(a) => return bench_cmd(a),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bloodhound: ${e.msg}")
+                std.sys.Stdio.eprintln(USAGE)
+                return 2u8
+            },
+        }
     }
     if cmd == "doctor" { return doctor_cmd() }
     std.sys.Stdio.eprintln("bloodhound: unknown command ${cmd}")

@@ -19,8 +19,17 @@ summarize(r: Report, dir: str, baseline: Option<Summary>) -> Summary   // call d
 Summary.encode(s) -> str                      // compact JSON for summary.json (metrics left out)
 Summary.encode_metrics(s) -> str              // the metric map, for metrics.json
 Summary.load(text, metrics_text) -> Summary fails { std.json.Bad }   // accepts what encode and encode_metrics write
-diff(base: Summary, cur: Summary) -> Vec<MetricDelta>    // worst regression first
+diff(base: Summary, cur: Summary) -> Vec<MetricDelta>    // worst regression first (single runs: the noise band)
+judge_metric(name, base: [f64], cur: [f64]) -> MetricVerdict   // one metric over the runs of two sets (verdict.blood)
+judge_all(base: [MetricSeries], cur: [MetricSeries]) -> Vec<MetricVerdict>   // worst first
+pick_primary(verdicts, want) -> Primary                        // the metric the diff's verdict rests on
+compare_meta(base: [MetaField], cur: [MetaField]) -> Comparability   // refused (hard) and warned fields
+set_share_verdict(fd, bself, cself, btot, ctot) -> FnDelta      // a function's per-run verdict
 ```
+
+Verdicts (verdict.blood): a metric's values are judged by std.perf.stats.analyze_ns (the paired-ratio judge) when they
+have spread, exactly when they are counts with none; better and worse follow the metric's direction (better_of), and
+a change inside the 2% band is same. The metric list and the reasons are in docs/tables.md ("Verdicts").
 
 `Summary` has `schema: "bloodhound.summary.v1"`, `run`, `headline`, `top_syscalls`, `hot_functions`,
 `by_physical`, `off_cpu`, `findings`, `findings_total`, `diff` (null without a baseline), `dir`, `next`, and

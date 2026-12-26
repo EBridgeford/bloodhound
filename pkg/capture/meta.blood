@@ -1,0 +1,50 @@
+namespace bh_capture
+
+pub const META_SCHEMA: str = "bloodhound.meta.v1"
+
+// What a run's numbers depend on, written as the "meta" block of manifest.json (and copied into set.json by
+// `bloodhound bench`). bloodhound diff reads it to refuse runs whose observation settings differ and to warn about
+// hosts, targets and builds that differ (docs/tables.md, "Run metadata").
+//   tier: "ebpf" (the eBPF tier was active), "perf" (the perf tier only), "off" (no collector ran), "plain" (a
+//     bench --plain set: N runs without observation, so only the rusage metrics exist).
+//   bloodhound_build: the build-id of the bloodhound binary, hex. There is no build-time commit constant in Blood,
+//     so the build-id is the identity of the program that observed the run.
+//   target_build_id: the target's GNU build-id, hex ("" when it has none). target_size: its file size in bytes.
+@derive(Show, Eq, std.Json)
+pub struct RunMeta {
+    schema: str = META_SCHEMA
+    tier: str
+    ebpf: bool
+    ebpf_reason: str
+    collectors: Vec<str>
+    events: bool
+    syscall_stacks: bool
+    probes: Vec<str>
+    unwind: str
+    stack_bytes: u64
+    hz: u64
+    counter_ms: u64
+    offcpu: bool
+    fault_stacks: bool
+    bloodhound_version: str
+    bloodhound_build: str
+    target_exe: str
+    target_build_id: str
+    target_size: u64
+    argv: Vec<str>
+    host_cpu: str
+    host_cpus: u64
+    kernel: str
+    perf_event_paranoid: str
+    governor: str
+}
+
+// The meta block of a plain (unobserved) set: the observation fields are zero or empty.
+pub fn plain_meta() -> RunMeta {
+    RunMeta {
+        tier: "plain", ebpf: false, ebpf_reason: "", collectors: [], events: false, syscall_stacks: false,
+        probes: [], unwind: "", stack_bytes: 0u64, hz: 0u64, counter_ms: 0u64, offcpu: false, fault_stacks: false,
+        bloodhound_version: "", bloodhound_build: "", target_exe: "", target_build_id: "", target_size: 0u64,
+        argv: [], host_cpu: "", host_cpus: 0u64, kernel: "", perf_event_paranoid: "", governor: "",
+    }
+}

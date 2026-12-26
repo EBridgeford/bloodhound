@@ -32,3 +32,23 @@ Blood 0.0.23. Each entry is a compiler refusal that cost a rewrite (messages quo
 is refused by the access check: `cannot move out of read parameter s`, because `..s` moves the rest of `s`.
 Writing `..s.clone()` (or `move s` at the call sites) is the fix. Read parameters are not moved by a struct
 update, so the error is easy to miss in a short function. Found in summary.blood (`Summary.encode`).
+
+## verdict (std.perf.stats, Blood 0.0.23)
+
+6. `std.perf.stats.analyze_ns` takes `u64` samples and fails closed on any zero (`InvalidSamples`). A zero is a valid
+   value for a time that rounds down (rusage `sys_ns` is in coarse steps: 0 in several runs of a 3 ms target, Repro:
+   `bloodhound bench --plain --runs 20 -- out/fixtures/rfx small-writes 5000`) and for a counter that did not read.
+   bh_analyze maps the verdict to `inconclusive{InvalidSamples}` and says so; it does not add an offset, because an
+   offset invents a ratio. A zero-spread count is judged exactly (bh_analyze.judge_metric), so this only bites noisy
+   metrics.
+
+7. `analyze_ns` pairs its samples by index and takes the shorter vector's length. Two independent sets (not ABBA) are
+   therefore paired arbitrarily; the bootstrap of the paired-ratio median is still a fair interval for the ratio of
+   medians, but the MAD and IQR gates see both sets' noise. Documented in docs/tables.md ("Verdicts").
+
+8. Scaling: `analyze_ns` has no float input, so ratios, percentages and rates are scaled by 1e6 and rounded before the
+   call (`scale_of`). Times and counts are whole already.
+
+9. `for x in move xs` is needed to push a loop's items into an owned `Vec` from a read parameter (`set_share_verdict` and
+   `function_verdicts`): `for f in move fns` with `let fns = fd.functions.clone()`. Iterating `fd.functions` directly and
+   pushing `f` is refused with `convention_mismatch`.

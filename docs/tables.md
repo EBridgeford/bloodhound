@@ -186,6 +186,8 @@ id, so one forward pass sees parents first; depth follows the parent. A stack's 
   "empty_stacks": 0,
   "origin_ns": 10089295206000,
   "spool": {"files": 10, "bytes": 159496, "write_errors": 0},
+  "probes": [],
+  "meta": {"schema": "bloodhound.meta.v1", "tier": "perf", "ebpf": false, "...": "see Run metadata"},
   "sketches": {"files": 2, "failed": 0},
   "failed_tables": 0
 }
@@ -201,6 +203,7 @@ id, so one forward pass sees parents first; depth follows the parent. A stack's 
 - `sketches`: sketch files written, and groups that failed to write (see `sketches` below).
 - `spool`: capture files, bytes, and failed writes during capture (a failed write means the run is incomplete).
 - `failed_tables`: tables that did not write (their entry is absent); the run is not complete if this is not 0.
+- `probes` (eBPF uprobes: calls, total and max ns) and `meta` (what the run's numbers depend on, below).
 
 ## sketches
 
@@ -222,6 +225,87 @@ spans of that window; the total stays exact). `sketch` is Blood's own format, so
 The total is checked against the spans table by `scripts/test.d/trace.sh`; the quantiles are checked against exact
 quantiles of the spans by `scripts/test.d/drill.sh` (host) and `scripts/test.d/e2e/check.py` (eBPF, 5000 writes).
 
+## Run metadata (manifest.json `meta`)
+
+`meta` says what the run's numbers depend on, so `bloodhound diff` can tell comparable runs from the rest
+(schema `bloodhound.meta.v1`, the `RunMeta` struct of `pkg/capture/meta.blood`):
+
+- observation: `tier` (`ebpf` when the eBPF tier was active, `perf` when only the perf tier ran, `off` when neither
+  did, `plain` for a bench `--plain` set), `ebpf` and `ebpf_reason` (why it is not active), `collectors`, `events`
+  (eBPF events on: false with `--aggregate-only`), `syscall_stacks`, `probes`, `unwind` (`fp` or `cfi`), `stack_bytes`,
+  `hz`, `counter_ms`, `offcpu`, `fault_stacks`;
+- bloodhound: `bloodhound_version` and `bloodhound_build`, the GNU build-id of the bloodhound binary (Blood has no
+  build-time constant for a commit, so the build-id is the identity of the program that observed the run);
+- target: `target_exe` (absolute), `target_build_id` (its GNU build-id; a file with none, such as rustc's default
+  binaries, gets `xxh64:` and the xxh64 of the file), `target_size` (bytes), `argv`;
+- host: `host_cpu` (model name), `host_cpus`, `kernel`, `perf_event_paranoid`, `governor` (cpufreq, `""` when not
+  readable).
+
+`diff` refuses a pair whose hard fields differ (`tier`, `ebpf`, `events`, `syscall_stacks`, `probes`, `unwind`,
+`stack_bytes`, `hz`, `counter_ms`, `offcpu`, `fault_stacks`): they change the metrics. It warns for the rest (host,
+kernel, argv, target path and build-id, bloodhound's build). A run without `meta` (sealed before this block existed)
+is diffed with a warning that the settings were not checked.
+
+## Run sets (set.json)
+
+`bloodhound bench` writes a set directory `DIR/<set_id>/` (`set_id` is `<label>-<UTC>-<4 hex>`, as a run id):
+
+```
+DIR/<set_id>/
+  set.json                 the set (schema bloodhound.set.v1)
+  runs/<run_id>/           the measured runs, each a run directory (manifest, summary, tables)
+  warmup/<run_id>/         the warmup runs (not in set.json)
+```
+
+`set.json`:
+
+- `kind`: `observed` (runs under observation) or `plain` (`--plain`: no observation, rusage only);
+  `command`, `requested` (measured runs), `warmup`;
+- `meta`: the first run's `meta` (plain sets: the target and host, with `tier` `plain`);
+- `runs`: `[{run_id, dir, exit_code}]` in run order (`dir` is `""` for plain runs);
+- `metrics`: `[{name, values}]`, one series per metric every run has, one value per run in run order. The names are
+  the summary's metrics (`wall_ns`, `user_ns`, `sys_ns`, `counter.instructions`, `fn.<name>.self_pct`, ...); plain
+  sets have `wall_ns`, `user_ns`, `sys_ns`, `maxrss_kb`, `minflt`, `majflt`, `nvcsw` and `nivcsw`;
+- `functions`: `[{key, name, self_pct, total_pct}]`, one series per function key any run has (the shares of each
+  run's on-CPU samples, 0 where a run did not see the function).
+
+`bench --abba` writes two sets (`<label>-<stamp>-a` and `-b`) and `<label>-<stamp>-abba.diff.json`, the diff of the
+two. A run directory is a set of one: `diff` reads either.
+
+## Verdicts (`bloodhound diff`)
+
+`diff BASE CURRENT` (sets or runs) prints one JSON object (`pkg/analyze/verdict.blood`, `pkg/cli/commands.blood`):
+
+- `comparable`: `{ok, forced, refused, warnings}`. A refusal is exit 2 with `{error, base, current, fields, hint}`
+  naming the hard fields that differ; `--force` compares anyway and lists them in `warnings`.
+- `verdict`: the primary verdict: `metric`, `why`, `verdict`, `reason`, `method`, the medians (`base`, `current`),
+  `ratio`, `ci_lo`, `ci_hi`, and the run counts. The default metric is the first of `counter.instructions`,
+  `syscalls.calls`, `minflt`, `majflt`, `counter.task_clock_ns`, `user_ns`, `wall_ns` with a usable verdict; `--metric
+  NAME` names another.
+- `deltas`: every metric both sets have, worst first, each with `name`, `base`, `current` (medians), `delta`, `pct`,
+  `ratio` (current over base), `ci_lo`/`ci_hi` (its 95% interval), `verdict`, `reason`, `method`, `n_base`,
+  `n_current`.
+- `functions`: the function diff (`functions.functions[]`, joined on `key`), with `verdict` `same`, `up`, `down`,
+  `added`, `removed` or `inconclusive`, `reason`, and `basis`: `band` (two single runs: the noise band of
+  the single-run diff) or `runs` (per-run shares: `InsufficientSamples` under six runs, `OverlappingRange` when the
+  runs of the two sides overlap and the medians differ).
+
+Each metric's `verdict` is one of:
+
+- `better` or `worse`: the interval of current over base lies wholly outside the 2% band, on the metric's side
+  (`analyze_ns`, the paired-ratio judge of `std.perf.stats`: a bootstrap interval of the median pair ratio, the MAD and
+  IQR gates and the bimodality check). Values are scaled to whole numbers first: ratios, percentages and rates by a
+  million, the rest as they are. Pairs are by index (the ABBA sets pair their own runs).
+- `same`: the interval lies inside the 2% band (or an exact count is equal).
+- `inconclusive` with `reason`: `InsufficientSamples` (fewer than six runs on a side; every noisy metric of a single
+  run), `InvalidSamples` (a zero value in a paired metric: no ratio exists), `OverlappingCi`, `BelowThreshold`,
+  `Noisy` (dispersed pairs), `Bimodal` (two clusters), or `NoDirection` (the metric has no better side).
+- `method`: `exact` for a count (`syscall.*.calls`, `.errors`, `.bytes`, the page faults, switches, and any count
+  with no spread on either side when each side has two runs): equal is `same`, otherwise `better` or `worse` with a
+  degenerate interval (`ci_lo` = `ci_hi` = `ratio`); `paired` for the analyze_ns judge; `none` when there is nothing
+  to judge.
+
+Single runs: a noisy metric is `inconclusive` with `InsufficientSamples`, a deterministic count is still exact.
 ## Reading the tables
 
 ### pyarrow

@@ -146,7 +146,7 @@ priv fn thread_rows(agg: bh_model.Aggregates) -> Vec<bh_model.ThreadStat> {
 }
 
 // The program's path as it was run: the resolved name, made absolute against PWD when it was relative.
-priv fn absolute(p: str) -> str needs { std.sys.Env } {
+pub fn absolute(p: str) -> str needs { std.sys.Env } {
     if p.starts_with("/") { return p.clone() }
     let cwd = std.sys.Env.var("PWD") ?? ""
     if cwd.is_empty() { p.clone() } else { "${cwd}/${p}" }
@@ -231,16 +231,29 @@ priv fn shared_objects() -> Vec<str> needs { std.sys.Fs } {
     out
 }
 
-// Runs the target under observation and writes the run directory <out>/<run_id>/: manifest.json, summary.json,
-// tables/*.arrow, sketches/ and (until sealed) capture/. Returns the target's exit status.
+// One observed run: the target's exit status, and the run directory and its id ("" for both when the run directory
+// could not be written, so the run did not count).
+pub struct Observed {
+    status: u8
+    dir: str
+    id: str
+}
+
+// Runs the target under observation and writes the run directory <out>/<run_id>/. Returns the target's exit status.
 pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals } {
+    observe(a).status
+}
+
+// Runs the target under observation and writes the run directory <out>/<run_id>/: manifest.json, summary.json,
+// tables/*.arrow, sketches/ and (until sealed) capture/. Returns the outcome (see Observed).
+pub fn observe(a: RunArgs) -> Observed needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals } {
     let t0 = bh_sys.mono_ns()
     // Resolve the program once (PATH search here, not in the child), so the child issues one execve.
     let exe = match try bh_sys.resolve_exe(a.cmd[0u64].clone()) {
         .Ok(p) => absolute(p),
         .Err(_) => {
             note(a.quiet, "cannot start ${a.cmd[0u64]}: not found")
-            return 127u8
+            return Observed { status: 127u8, dir: "", id: "" }
         },
     }
     let argv = Vec.new<str>()
@@ -252,7 +265,7 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.T
         .Ok(f) => f,
         .Err(e) => {
             note(a.quiet, "cannot watch signals: ${e}")
-            return 70u8
+            return Observed { status: 70u8, dir: "", id: "" }
         },
     }
     let child = match try bh_sys.spawn_held(exe.clone(), argv, bh_sys.inherited_env()) {
@@ -260,7 +273,7 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.T
         .Err(e) => {
             bh_sys.SignalForwarder.close(move fwd)
             note(a.quiet, "cannot start ${a.cmd[0u64]}: ${e}")
-            return 127u8
+            return Observed { status: 127u8, dir: "", id: "" }
         },
     }
     let pid = child.pid
@@ -335,7 +348,8 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.T
     let t_sym0 = bh_sys.mono_ns()
     let sym = bh_symbolize.symbolize_warm(g.agg, move warmed)
     // Seal: the tables and manifest into the run directory (replay and symbolize are done).
-    let sealed = bh_capture.seal(g.capture, rd.clone(), g.agg, sym, phases, g.bpf, g.unwind)
+    let meta = run_meta(a.clone(), exe.clone(), g.ok, g.bpf.active, g.collectors.clone())
+    let sealed = bh_capture.seal(g.capture, rd.clone(), g.agg, sym, phases, g.bpf, g.unwind, meta)
     if !sealed.ok { note(a.quiet, "sealing ${rd}: ${sealed.failed} table(s) failed") }
     // The raw logs are only needed to seal: remove them once the run is sealed, unless --keep-raw.
     if sealed.ok && !a.keep_raw { let _ = bh_capture.remove_raw(g.capture) }
@@ -352,7 +366,7 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.T
     let side = "${rd}/summary.json"
     if !write_text(side.clone(), text.clone()) {
         note(a.quiet, "cannot write ${side}")
-        return 70u8
+        return Observed { status: 70u8, dir: "", id: "" }
     }
     if !write_text("${rd}/metrics.json", metrics_text.clone()) { note(a.quiet, "cannot write ${rd}/metrics.json") }
     if !write_text("${rd}/findings.json", findings_text.clone()) { note(a.quiet, "cannot write ${rd}/findings.json") }
@@ -364,5 +378,5 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.T
         let ms = 1000000u64
         std.sys.Stdio.eprintln("bloodhound: timing setup ${(t_rel - t_start) / 1000u64} us, target ${(t_exit - t_rel) / ms} ms, collector tail ${(t_wait_done - t_exit) / 1000u64} us, symbolize ${(t_sym1 - t_sym0) / ms} ms, analyze ${(t_an - t_sym1) / 1000u64} us")
     }
-    status
+    Observed { status: status, dir: rd.clone(), id: id.clone() }
 }

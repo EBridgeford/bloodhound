@@ -26,8 +26,15 @@ pub const USAGE: str = r#"usage: bloodhound <command> [options]
       e.g. bloodhound hist last write --kind syscall
   report RUN
       The run's summary.json.
-  diff RUN_A RUN_B
-      Compare two runs: one JSON object of metric deltas, worst regression first.
+  bench [--runs N] [--warmup K] [--plain] [--abba] [--out DIR] [--label NAME] [run options] -- CMD ARGS...
+      [--vs CMD2 ARGS...]   (with --abba only)
+      Measure CMD N times (default 10, after K warmup runs, default 1), each observed as in run, or with --plain
+      unobserved (wall, user, sys, rusage). Writes the set DIR/<set_id>/: set.json and runs/<run_id>/. --abba runs
+      CMD and CMD2 interleaved (A B, B A, ...), writes a set for each and prints their diff.
+  diff BASE CURRENT [--metric NAME] [--force]
+      Compare two sets (or runs; a run is a set of one) with noise-aware verdicts: per metric the medians, the ratio,
+      a 95% interval and better, worse, same or inconclusive{reason}; the primary verdict names the metric it rests
+      on. Exit 2 with the differing fields when the observation settings differ (--force compares anyway, with a warning).
   doctor
       Which observation tiers work here, and why, as JSON.
   --help
@@ -292,74 +299,167 @@ pub fn top_cmd(call: TopCall) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0u8
 }
 
-// Two runs diffed: one JSON object with the metric deltas. The runs join on metric names, never on per-run ids.
+// The comparability of two sets, as diff reports it. forced: the refused fields were compared anyway (--force).
+@derive(std.Json)
+pub struct Comparable {
+    ok: bool
+    forced: bool
+    refused: Vec<bh_analyze.FieldDiff>
+    warnings: Vec<str>
+}
+
+// The diff's verdict: the primary metric, why it was chosen, and its verdict and interval. reason is NotInBoth when the
+// metric is not in both sets.
+@derive(std.Json)
+pub struct PrimaryOut {
+    metric: str
+    found: bool
+    why: str
+    verdict: str
+    reason: str
+    method: str
+    base: f64
+    current: f64
+    ratio: f64
+    ci_lo: f64
+    ci_hi: f64
+    n_base: u64
+    n_current: u64
+}
+
+// Two sets (or runs) diffed: the comparability, the primary verdict, every metric's verdict (worst first) and the
+// function verdicts.
 @derive(std.Json)
 pub struct DiffOut {
     base: str
     current: str
-    deltas: Vec<bh_analyze.MetricDelta>
+    base_runs: u64
+    current_runs: u64
+    comparable: Comparable
+    verdict: PrimaryOut
+    deltas: Vec<bh_analyze.MetricVerdict>
     functions: bh_analyze.FnDiff
 }
 
-// The functions of a run as the diff's records.
-priv fn fn_records(rows: Vec<FnRow>) -> Vec<bh_analyze.FnRecord> {
-    let out = Vec.new<bh_analyze.FnRecord>()
-    for r in rows {
-        out.push(bh_analyze.FnRecord { key: r.key.clone(), name: r.name.clone(), self_on: r.self_on, total_on: r.total_on, self_off_ns: r.self_off_ns })
-    }
-    out
+// A refused diff: the hard fields that differ.
+@derive(std.Json)
+pub struct RefusalOut {
+    error: str
+    base: str
+    current: str
+    fields: Vec<bh_analyze.FieldDiff>
+    hint: str
 }
 
-// The functions of two runs joined on key. A run whose functions table has no key (sealed before identity) gives an empty diff with a note.
-priv fn function_diff(bd: str, cd: str) -> bh_analyze.FnDiff needs { std.sys.Fs } {
-    match read_functions(bd) {
-        .Some(b) => match read_functions(cd) {
-            .Some(c) => {
-                let br = fn_records(b)
-                let cr = fn_records(c)
-                bh_analyze.diff_functions(br.view_of(), cr.view_of())
-            },
-            .None => bh_analyze.function_diff_note("${cd} has no keyed functions table: seal it again"),
-        },
-        .None => bh_analyze.function_diff_note("${bd} has no keyed functions table: seal it again"),
+// What a diff produced: the status (0 ok, 2 refused, 1 failure), the JSON on stdout, and a message for stderr.
+pub struct DiffResult {
+    status: u8
+    text: str
+    err: str
+}
+
+priv fn primary_out(p: bh_analyze.Primary, vs: [bh_analyze.MetricVerdict]) -> PrimaryOut {
+    for v in vs {
+        if v.name == p.metric {
+            return PrimaryOut {
+                metric: p.metric.clone(), found: p.found, why: p.why.clone(), verdict: v.verdict.clone(), reason: v.reason.clone(),
+                method: v.method.clone(), base: v.base, current: v.current, ratio: v.ratio, ci_lo: v.ci_lo, ci_hi: v.ci_hi,
+                n_base: v.n_base, n_current: v.n_current,
+            }
+        }
+    }
+    PrimaryOut {
+        metric: p.metric.clone(), found: false, why: p.why.clone(), verdict: "inconclusive", reason: "NotInBoth", method: "none",
+        base: 0.0, current: 0.0, ratio: 0.0, ci_lo: 0.0, ci_hi: 0.0, n_base: 0u64, n_current: 0u64,
     }
 }
 
-pub fn diff_cmd(base_run: str, cur_run: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let bd = match resolve_run(base_run.clone()) {
-        .Some(d) => d,
-        .None => {
-            std.sys.Stdio.eprintln("bloodhound: no run called ${base_run}")
-            return 1u8
-        },
+// The function series of a key (empty when the set lacks it).
+priv fn find_fn(fs: [FnSeries], key: str) -> FnSeries {
+    for f in fs {
+        if f.key == key { return f.clone() }
     }
-    let cd = match resolve_run(cur_run.clone()) {
-        .Some(d) => d,
-        .None => {
-            std.sys.Stdio.eprintln("bloodhound: no run called ${cur_run}")
-            return 1u8
-        },
-    }
-    let b = match load_summary(bd.clone()) {
-        .Some(s) => s,
-        .None => {
-            std.sys.Stdio.eprintln("bloodhound: ${bd} has no summary")
-            return 1u8
-        },
-    }
-    let c = match load_summary(cd.clone()) {
-        .Some(s) => s,
-        .None => {
-            std.sys.Stdio.eprintln("bloodhound: ${cd} has no summary")
-            return 1u8
-        },
-    }
-    let deltas = bh_analyze.diff(b, c)
-    let functions = function_diff(bd.clone(), cd.clone())
-    emit(std.json.encode(DiffOut { base: bd.clone(), current: cd.clone(), deltas, functions }))
-    0u8
+    FnSeries { key: key.clone(), name: "", self_pct: Vec.new<f64>(), total_pct: Vec.new<f64>() }
 }
 
+// The function diff of two sets. Paired functions are joined on key (diff_functions). With two single runs the verdict is
+// the noise band of diff; when either side is a set of runs it is the per-run verdict (set_share_verdict).
+priv fn function_verdicts(b: SetView, c: SetView) -> bh_analyze.FnDiff {
+    if b.kind == "plain" || c.kind == "plain" {
+        return bh_analyze.function_diff_note("a plain set has no functions table: bench it without --plain")
+    }
+    if b.functions.len() == 0u64 || c.functions.len() == 0u64 {
+        return bh_analyze.function_diff_note("a run has no keyed functions table: seal it again")
+    }
+    let br = fn_records(b.functions.view_of())
+    let cr = fn_records(c.functions.view_of())
+    let fd = bh_analyze.diff_functions(br.view_of(), cr.view_of())
+    if b.runs <= 1u64 && c.runs <= 1u64 { return fd }
+    let cols = fd.collisions.clone()
+    let note = fd.note.clone()
+    let out: Vec<bh_analyze.FnDelta> = Vec.new<bh_analyze.FnDelta>()
+    let fns = fd.functions.clone()
+    for f in move fns {
+        if f.status == "paired" {
+            let bf = find_fn(b.functions.view_of(), f.key.clone())
+            let cf = find_fn(c.functions.view_of(), f.key.clone())
+            out.push(bh_analyze.set_share_verdict(f, bf.self_pct.view_of(), cf.self_pct.view_of(), bf.total_pct.view_of(), cf.total_pct.view_of()))
+        } else {
+            out.push(f)
+        }
+    }
+    bh_analyze.FnDiff { functions: out, collisions: cols, note: note }
+}
+
+// The diff of two sets (or runs): refused when a hard observation field differs (unless force), otherwise the verdicts.
+pub fn diff_text(base_run: str, cur_run: str, want: str, force: bool) -> DiffResult needs { std.sys.Fs } {
+    let b = match load_view(base_run.clone()) {
+        .Some(v) => v,
+        .None => return DiffResult { status: 1u8, text: "", err: "bloodhound: no run or set called ${base_run}" },
+    }
+    let c = match load_view(cur_run.clone()) {
+        .Some(v) => v,
+        .None => return DiffResult { status: 1u8, text: "", err: "bloodhound: no run or set called ${cur_run}" },
+    }
+    let cmp = bh_analyze.compare_meta(meta_fields(b.clone()).view_of(), meta_fields(c.clone()).view_of())
+    if cmp.refused.len() > 0u64 && !force {
+        let text = std.json.encode(RefusalOut {
+            error: "not comparable: observation settings differ (these change the metrics); --force diffs them with a warning",
+            base: b.dir.clone(), current: c.dir.clone(), fields: cmp.refused.clone(),
+            hint: "tier, unwind, hz, counter period, off-CPU, fault stacks, events, syscall stacks and probes must match to compare",
+        })
+        return DiffResult { status: 2u8, text: text, err: "" }
+    }
+    let warnings: Vec<str> = Vec.new<str>()
+    for f in cmp.refused {
+        warnings.push("${f.field}: ${f.base} -> ${f.current} (forced)")
+    }
+    for f in cmp.warned {
+        warnings.push("${f.field}: ${f.base} -> ${f.current}")
+    }
+    if cmp.missing != "" {
+        warnings.push("${cmp.missing}: no run metadata (sealed before the metadata block): settings not checked")
+    }
+    let vs = bh_analyze.judge_all(b.metrics.view_of(), c.metrics.view_of())
+    let p = bh_analyze.pick_primary(vs.view_of(), want.clone())
+    let forced = cmp.refused.len() > 0u64
+    let out = DiffOut {
+        base: b.dir.clone(), current: c.dir.clone(), base_runs: b.runs, current_runs: c.runs,
+        comparable: Comparable { ok: true, forced: forced, refused: cmp.refused.clone(), warnings: warnings },
+        verdict: primary_out(p, vs.view_of()),
+        deltas: vs.clone(),
+        functions: function_verdicts(b.clone(), c.clone()),
+    }
+    DiffResult { status: 0u8, text: std.json.encode(out), err: "" }
+}
+
+// diff BASE CURRENT: the verdicts of two sets or runs, as JSON (see diff_text). Exit 0, or 2 when refused.
+pub fn diff_cmd(a: DiffArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let r = diff_text(a.base.clone(), a.cur.clone(), a.metric.clone(), a.force)
+    if r.err != "" { std.sys.Stdio.eprintln(r.err.clone()) }
+    if r.text != "" { emit(r.text.clone()) }
+    r.status
+}
 // What this host can observe. perf: a sampling event on a held child; ebpf: not integrated yet.
 @derive(std.Json)
 pub struct Doctor {

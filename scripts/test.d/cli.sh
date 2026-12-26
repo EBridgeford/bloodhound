@@ -145,29 +145,26 @@ ok "last: runs/last names the newest run for top and report"
 "$BH" --help | grep -q 'bloodhound run' || fail "--help"
 ok "report, doctor and --help"
 
-# --- baseline: the second run of the same program diffs as same for most metrics ---------------------------
+# --- baseline: the second run of the same program against the first. Single runs are noisy: no metric may be better or
+# worse (the noisy ones are inconclusive, the exact counts are exact). The sets and their verdicts are checked in verdict.sh.
 "$BH" run --quiet --label cur --out "$T/cur" --baseline "$RFX/summary.json" -- out/fixtures/rfx hot
 CUR=$(rundir "$T/cur")
-"$BH" diff "$RFX" "$CUR" > "$T/diff.json"
-total=$(jq '.deltas | length' "$T/diff.json")
-same=$(jq '[.deltas[] | select(.verdict == "same")] | length' "$T/diff.json")
-awk -v s="$same" -v t="$total" 'BEGIN { exit !(t > 0 && s / t >= 0.6) }' \
-    || fail "baseline diff: only $same of $total metrics are same"
-ok "baseline diff: $same of $total metrics same"
+"$BH" diff "$RFX" "$CUR" > "$T/diff.json" || fail "baseline diff: exit $?"
+nbw=$(jq '[.deltas[] | select(.method == "paired" and (.verdict == "better" or .verdict == "worse"))] | length' "$T/diff.json")
+[ "$nbw" = 0 ] || fail "baseline diff: $nbw noisy metric(s) better or worse between two single runs"
+ok "baseline diff: no noisy metric better or worse between two single runs (primary: $(jq -r .verdict.metric "$T/diff.json"))"
 
-# diff joins on metric names: small-writes (200k unbuffered 1-byte writes) against buffered-writes (the same bytes
-# through an 8 KiB buffer). The perf tier has no syscall counts, so the metric is system CPU time (sys_ns, from
-# rusage): the buffered run must show it lower, with the verdict better.
+# diff of a small-writes run against a buffered-writes run: one run each cannot show sys_ns (InsufficientSamples), so
+# it is inconclusive; the significant verdicts are in verdict.sh (bench sets).
 "$BH" run --quiet --label small --out "$T/small" -- out/fixtures/rfx small-writes
 "$BH" run --quiet --label buffered --out "$T/buffered" -- out/fixtures/rfx buffered-writes
 SMALL=$(rundir "$T/small")
 BUF=$(rundir "$T/buffered")
 "$BH" diff "$SMALL" "$BUF" > "$T/small-vs-buffered.json"
-sysv=$(jq -r '[.deltas[] | select(.name == "sys_ns")][0] | "\(.delta) \(.verdict)"' "$T/small-vs-buffered.json")
-case "$sysv" in -*" better") ok "diff small-writes vs buffered-writes: sys_ns $sysv" ;;
-    *) fail "diff small-writes vs buffered-writes: sys_ns is '$sysv', expected a negative delta and better" ;;
+sysv=$(jq -r '[.deltas[] | select(.name == "sys_ns")][0] | "\(.verdict) \(.reason)"' "$T/small-vs-buffered.json")
+case "$sysv" in "inconclusive InsufficientSamples") ok "diff small-writes vs buffered-writes (one run each): sys_ns $sysv" ;;
+    *) fail "diff small-writes vs buffered-writes: sys_ns is '$sysv', expected inconclusive InsufficientSamples" ;;
 esac
-
 # --- signals: a signal sent to bloodhound by a process reaches the target; bloodhound waits, writes the run
 # directory and exits with the target's status (128 + signal). The helper runs in the background; bloodhound runs
 # in the foreground, because a background job in a non-interactive shell starts with SIGINT ignored.
