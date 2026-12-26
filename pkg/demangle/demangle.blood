@@ -1,0 +1,105 @@
+namespace bh_demangle
+
+// A demangled symbol. `name` is the readable name without the hash. `hash` is the hash text as the
+// symbol spells it: "h" and 16 hex digits for Rust legacy, 32 hex digits for Blood, "" otherwise.
+@derive(Show, Eq)
+pub struct Demangled { name: str, lang: bh_model.Lang, hash: str }
+
+// The symbol itself, unchanged, in the given language.
+pub fn raw(sym: str, lang: bh_model.Lang) -> Demangled {
+    Demangled { name: sym.clone(), lang: lang, hash: "" }
+}
+
+// Which scheme a symbol is in. Cheap: prefixes, plus the structure walk of a legacy Rust name.
+// Rust legacy and v0 names are Rust, Blood's `blood$` names are Blood, other `_Z` names are Cpp, plain
+// C identifiers are C, and anything else is Unknown.
+pub fn language_of(sym: str) -> bh_model.Lang {
+    let base = cut_llvm(sym)
+    if base.starts_with(r#"blood$"#) { return .Blood }
+    if v0_prefix_len(base) > 0u64 { return .Rust }
+    if legacy_start(base) > 0u64 {
+        let ok = try legacy_shape(base)
+        match ok {
+            .Ok(_) => return .Rust,
+            .Err(_) => {},
+        }
+    }
+    if base.starts_with("_Z") || base.starts_with("__Z") { return .Cpp }
+    if is_c_ident(base) { return .C }
+    .Unknown
+}
+
+// Demangles one symbol. Never fails: a symbol that does not decode comes back raw, in the language
+// `language_of` names.
+pub fn demangle(sym: str) -> Demangled {
+    let lang = language_of(sym)
+    let base = cut_llvm(sym)
+    let decoded: Result<Demangled, Fault> = match lang {
+        .Rust => if v0_prefix_len(base) > 0u64 { try v0_demangle(base) } else { try legacy_demangle(base) },
+        .Blood => try blood_demangle(base),
+        .Cpp => try itanium_demangle(base),
+        _ => .Err(.Invalid),
+    }
+    match decoded {
+        .Ok(d) => d,
+        .Err(_) => raw(sym, lang),
+    }
+}
+
+// A C identifier: letters, digits and underscores, not starting with a digit.
+pub fn is_c_ident(sym: str) -> bool {
+    let n = sym.len()
+    if n == 0u64 { return false }
+    let first = byte_at(sym, 0u64)
+    if !(is_upper(first) || is_lower(first) || first == 95u32) { return false }
+    let i: u64 = 1u64
+    while i < n {
+        let c = byte_at(sym, i)
+        if !(is_upper(c) || is_lower(c) || is_digit(c) || c == 95u32) { return false }
+        i = i + 1u64
+    }
+    true
+}
+
+// Blood names: `blood$<path>$<hash>`, where <path> is a dotted namespace path and the hash follows the
+// last `$`. The path repeats the package name in front ("pkg_pkg.fn"), so that prefix is dropped:
+// `blood$spike_spike.prog$...` is `spike.prog`. Names with no package prefix (std) are kept as they are.
+pub fn blood_demangle(sym: str) -> Demangled fails { Fault } {
+    let rest = sym[6u64..sym.len()].clone()
+    let n = rest.len()
+    let cut = last_char(rest, 36u32)
+    let body = rest[0u64..cut].clone()
+    let hash = ""
+    if cut < n {
+        hash = rest[cut + 1u64..n].clone()
+        if hash.len() == 0u64 { fail .Invalid }
+        let i: u64 = 0u64
+        while i < hash.len() {
+            if !is_hex(byte_at(hash, i)) { fail .Invalid }
+            i = i + 1u64
+        }
+    }
+    if body.len() == 0u64 { fail .Invalid }
+    let j: u64 = 0u64
+    while j < body.len() {
+        let c = byte_at(body, j)
+        if !(is_upper(c) || is_lower(c) || is_digit(c) || c == 95u32 || c == 46u32) { fail .Invalid }
+        j = j + 1u64
+    }
+    Demangled { name: strip_package(body), lang: .Blood, hash: hash.clone() }
+}
+
+// `pkg_pkg.rest` becomes `pkg.rest`. Returns the body unchanged when it has no such prefix.
+pub fn strip_package(body: str) -> str {
+    let k: u64 = 1u64
+    while k < body.len() {
+        if byte_at(body, k) == 95u32 {
+            let after = k + 1u64
+            if matches_at(body, after, body[0u64..k]) && byte_at(body, after + k) == 46u32 {
+                return body[after..body.len()].clone()
+            }
+        }
+        k = k + 1u64
+    }
+    body.clone()
+}

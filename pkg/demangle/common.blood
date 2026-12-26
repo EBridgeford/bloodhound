@@ -1,0 +1,235 @@
+namespace bh_demangle
+
+// Why a parse stopped. `demangle` returns the raw symbol for any of them, so a malformed symbol
+// is never an error for the caller.
+pub enum Fault { Invalid, TooDeep, TooBig }
+
+// Limits. A symbol that needs more work or output than these is returned raw, so one hostile symbol
+// costs bounded time and memory (a v0 backref can reprint a large subtree many times over).
+pub const MAX_OUT: u64 = 1048576u64
+pub const MAX_DEPTH: u64 = 500u64
+pub const MAX_STEPS: u64 = 4000000u64
+// Numbers above this are invalid wherever they appear. It is far above any symbol's length and small
+// enough that the parsers' arithmetic cannot overflow.
+pub const MAX_NUM: u64 = 1099511627776u64
+
+pub const CH_APOS: u32 = 39u32
+pub const CH_QUOTE: u32 = 34u32
+pub const CH_BSLASH: u32 = 92u32
+
+// The code of the byte at i, or 0 past the end. 0 is never a grammar byte, so a check for any grammar
+// byte fails there.
+pub fn byte_at(s: str, i: u64) -> u32 {
+    if i < s.len() { s.byte(i).to_u32() } else { 0u32 }
+}
+
+pub fn is_digit(c: u32) -> bool { c >= 48u32 && c <= 57u32 }
+pub fn is_lower(c: u32) -> bool { c >= 97u32 && c <= 122u32 }
+pub fn is_upper(c: u32) -> bool { c >= 65u32 && c <= 90u32 }
+pub fn is_lower_hex(c: u32) -> bool { is_digit(c) || (c >= 97u32 && c <= 102u32) }
+pub fn is_hex(c: u32) -> bool { is_lower_hex(c) || (c >= 65u32 && c <= 70u32) }
+pub fn is_base62(c: u32) -> bool { is_digit(c) || is_lower(c) || is_upper(c) }
+
+pub fn hex_value(c: u32) -> u64 {
+    if is_digit(c) { (c - 48u32).to_u64() } else if is_lower(c) { (c - 97u32 + 10u32).to_u64() } else { (c - 65u32 + 10u32).to_u64() }
+}
+
+// 0-9 are 0-9, a-z are 10-35, A-Z are 36-61.
+pub fn base62_value(c: u32) -> u64 {
+    if is_digit(c) { (c - 48u32).to_u64() } else if is_lower(c) { (c - 97u32 + 10u32).to_u64() } else { (c - 65u32 + 36u32).to_u64() }
+}
+
+// Scalar values: below U+110000 and not a surrogate.
+pub fn is_scalar(v: u64) -> bool { v < 1114112u64 && !(v >= 55296u64 && v <= 57343u64) }
+
+// Index of the first `c` in s at or after `from`, or s.len().
+pub fn find_char(s: str, from: u64, c: u32) -> u64 {
+    let i = from
+    while i < s.len() {
+        if byte_at(s, i) == c { return i }
+        i = i + 1u64
+    }
+    s.len()
+}
+
+// Index of the first byte at or after `from` that is `a` or `b`, or s.len().
+pub fn find_either(s: str, from: u64, a: u32, b: u32) -> u64 {
+    let i = from
+    while i < s.len() {
+        let c = byte_at(s, i)
+        if c == a || c == b { return i }
+        i = i + 1u64
+    }
+    s.len()
+}
+
+// Index of the last `c` in s, or s.len().
+pub fn last_char(s: str, c: u32) -> u64 {
+    let i = s.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if byte_at(s, i) == c { return i }
+    }
+    s.len()
+}
+
+// True when needle occurs in s at index i.
+pub fn matches_at(s: str, i: u64, needle: str) -> bool {
+    let j: u64 = 0u64
+    while j < needle.len() {
+        if byte_at(s, i + j) != byte_at(needle, j) { return false }
+        j = j + 1u64
+    }
+    true
+}
+
+// Index of the first occurrence of needle in s, or s.len().
+pub fn find_str(s: str, needle: str) -> u64 {
+    if needle.len() > s.len() { return s.len() }
+    let i: u64 = 0u64
+    while i + needle.len() <= s.len() {
+        if matches_at(s, i, needle) { return i }
+        i = i + 1u64
+    }
+    s.len()
+}
+
+// Appends the UTF-8 encoding of a scalar value.
+pub fn push_utf8(mut b: std.bytes.Bytes, c: u32) {
+    if c < 128u32 {
+        b.push_byte(c.to_u8())
+    } else if c < 2048u32 {
+        b.push_byte((192u32 | (c >> 6u32)).to_u8())
+        b.push_byte((128u32 | (c & 63u32)).to_u8())
+    } else if c < 65536u32 {
+        b.push_byte((224u32 | (c >> 12u32)).to_u8())
+        b.push_byte((128u32 | ((c >> 6u32) & 63u32)).to_u8())
+        b.push_byte((128u32 | (c & 63u32)).to_u8())
+    } else {
+        b.push_byte((240u32 | (c >> 18u32)).to_u8())
+        b.push_byte((128u32 | ((c >> 12u32) & 63u32)).to_u8())
+        b.push_byte((128u32 | ((c >> 6u32) & 63u32)).to_u8())
+        b.push_byte((128u32 | (c & 63u32)).to_u8())
+    }
+}
+
+// The text of one scalar value.
+pub fn utf8_str(c: u32) -> str {
+    let b = std.bytes.Bytes.with_capacity(4u64)
+    push_utf8(mut b, c)
+    b.to_str() ?? ""
+}
+
+// Lowercase hex digits of v, without leading zeros (0 is "0").
+pub fn hex_str(v: u64) -> str {
+    let digits: Vec<u8> = Vec.new()
+    let x = v
+    if x == 0u64 { digits.push(48u8) }
+    while x > 0u64 {
+        let d = (x % 16u64).to_u8()
+        if d < 10u8 { digits.push(48u8 + d) } else { digits.push(87u8 + d) }
+        x = x / 16u64
+    }
+    let b = std.bytes.Bytes.with_capacity(digits.len())
+    let k = digits.len()
+    while k > 0u64 {
+        k = k - 1u64
+        b.push_byte(digits[k])
+    }
+    b.to_str() ?? ""
+}
+
+// The state of one demangling pass. `src` is the text being read and `pos` is the next byte to read.
+// `out` is the printed name; `quiet` > 0 suppresses printing (rustc-demangle's skipping_printing).
+// `bound` counts the binder lifetimes in scope. `steps` and `depth` bound the work.
+// The Itanium parser also uses `subs` (substitution candidates), `last_src`, `last_templ` and `cv`.
+pub struct Printer {
+    src: str,
+    pos: u64,
+    depth: u64,
+    steps: u64,
+    quiet: u64,
+    bound: u64,
+    out: std.bytes.Bytes,
+    subs: Vec<str>,
+    last_src: str,
+    last_templ: bool,
+    cv: str,
+}
+
+pub fn Printer.new(src: str) -> Printer {
+    Printer {
+        src: src.clone(),
+        pos: 0u64,
+        depth: 0u64,
+        steps: 0u64,
+        quiet: 0u64,
+        bound: 0u64,
+        out: std.bytes.Bytes.with_capacity(64u64),
+        subs: Vec.new(),
+        last_src: "",
+        last_templ: false,
+        cv: "",
+    }
+}
+
+pub fn Printer.step(mut p: Printer) fails { Fault } {
+    p.steps = p.steps + 1u64
+    if p.steps > MAX_STEPS { fail .TooBig }
+}
+
+pub fn Printer.push_depth(mut p: Printer) fails { Fault } {
+    p.depth = p.depth + 1u64
+    if p.depth > MAX_DEPTH { fail .TooDeep }
+}
+
+pub fn Printer.pop_depth(mut p: Printer) {
+    if p.depth > 0u64 { p.depth = p.depth - 1u64 }
+}
+
+// Appends text to the output, within MAX_OUT.
+pub fn Printer.put(mut p: Printer, s: str) fails { Fault } {
+    if p.quiet > 0u64 { return }
+    if p.out.len() + s.len() > MAX_OUT { fail .TooBig }
+    p.out.push_str(s)
+}
+
+pub fn Printer.put_char(mut p: Printer, c: u32) fails { Fault } {
+    p.put(utf8_str(c))?
+}
+
+pub fn Printer.put_num(mut p: Printer, n: u64) fails { Fault } {
+    p.put(std.text.show(n))?
+}
+
+pub fn Printer.peek(p: Printer) -> u32 {
+    byte_at(p.src, p.pos)
+}
+
+// Reads the next byte, failing at the end of the symbol.
+pub fn Printer.next(mut p: Printer) -> u32 fails { Fault } {
+    p.step()?
+    if p.pos >= p.src.len() { fail .Invalid }
+    let c = byte_at(p.src, p.pos)
+    p.pos = p.pos + 1u64
+    c
+}
+
+// Reads the next byte when it is c.
+pub fn Printer.eat(mut p: Printer, c: u32) -> bool {
+    if p.pos < p.src.len() && byte_at(p.src, p.pos) == c {
+        p.pos = p.pos + 1u64
+        true
+    } else {
+        false
+    }
+}
+
+// The printed name: the output must be UTF-8, which it is by construction.
+pub fn Printer.finish(p: Printer) -> str fails { Fault } {
+    let r = try p.out.to_str()
+    match r {
+        .Ok(s) => s,
+        .Err(_) => fail .Invalid,
+    }
+}

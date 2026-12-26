@@ -1,0 +1,690 @@
+namespace bh_demangle
+
+// Rust v0 (`_R`, RFC 2603), printed the way rustc-demangle's non-alternate-free printer does, in
+// its `{:#}` form: no crate disambiguators, no type suffixes on constants. The printer reads the
+// mangling and writes the path as it goes. A backref moves the reader to an earlier offset of the
+// same symbol and prints what it finds there, so nothing is built twice.
+
+// One identifier: `ascii` and, for punycode identifiers, the `punycode` part after the last '_'.
+pub struct V0Ident {
+    ascii: str,
+    punycode: str,
+}
+
+// The length of the "_R" (or "__R") prefix when a path follows it, else 0.
+pub fn v0_prefix_len(sym: str) -> u64 {
+    if sym.starts_with("_R") && is_upper(byte_at(sym, 2u64)) { 2u64 }
+    else if sym.starts_with("__R") && is_upper(byte_at(sym, 3u64)) { 3u64 }
+    else { 0u64 }
+}
+
+pub fn v0_demangle(sym: str) -> Demangled fails { Fault } {
+    let pre = v0_prefix_len(sym)
+    if pre == 0u64 { fail .Invalid }
+    let inner = sym[pre..sym.len()].clone()
+    let i: u64 = 0u64
+    while i < inner.len() {
+        if byte_at(inner, i) >= 128u32 { fail .Invalid }
+        i = i + 1u64
+    }
+    let p = Printer.new(inner.clone())
+    p.print_path(true)?
+    // An instantiating crate path may follow the item path. rustc-demangle parses it but does not print it.
+    if is_upper(p.peek()) {
+        p.quiet = p.quiet + 1u64
+        p.print_path(false)?
+        p.quiet = p.quiet - 1u64
+    }
+    let suffix = inner[p.pos..inner.len()].clone()
+    if suffix.len() > 0u64 {
+        if byte_at(suffix, 0u64) != 46u32 { fail .Invalid }
+        let j: u64 = 0u64
+        while j < suffix.len() {
+            let c = byte_at(suffix, j)
+            if c < 33u32 || c > 126u32 { fail .Invalid }
+            j = j + 1u64
+        }
+    }
+    p.put(suffix)?
+    let name = p.finish()?
+    Demangled { name: name, lang: .Rust, hash: "" }
+}
+
+// Reads a base-62 integer ending in '_' (rustc's integer_62): "_" is 0, otherwise the digits plus one.
+pub fn Printer.integer_62(mut p: Printer) -> u64 fails { Fault } {
+    if p.eat(95u32) { return 0u64 }
+    let x: u64 = 0u64
+    while !p.eat(95u32) {
+        let c = p.next()?
+        if !is_base62(c) { fail .Invalid }
+        let d = base62_value(c)
+        // exact overflow check: x * 62 + d must fit in 64 bits
+        if x > (18446744073709551615u64 - d) / 62u64 { fail .Invalid }
+        x = x * 62u64 + d
+    }
+    if x == 18446744073709551615u64 { fail .Invalid }
+    x + 1u64
+}
+
+// An optional tagged base-62 integer: 0 when the tag is absent.
+pub fn Printer.opt_integer_62(mut p: Printer, tag: u32) -> u64 fails { Fault } {
+    if !p.eat(tag) { return 0u64 }
+    let v = p.integer_62()?
+    if v == 18446744073709551615u64 { fail .Invalid }
+    v + 1u64
+}
+
+pub fn Printer.disambiguator(mut p: Printer) -> u64 fails { Fault } {
+    p.opt_integer_62(115u32)?
+}
+
+// The namespace of a nested path: an uppercase letter (closure, shim, ...), or 0 for a lowercase one.
+pub fn Printer.namespace(mut p: Printer) -> u32 fails { Fault } {
+    let c = p.next()?
+    if is_upper(c) { c } else if is_lower(c) { 0u32 } else { fail .Invalid }
+}
+
+// A decimal number, at least one digit.
+pub fn Printer.digit10(mut p: Printer) -> u64 fails { Fault } {
+    let c = p.peek()
+    if !is_digit(c) { fail .Invalid }
+    p.pos = p.pos + 1u64
+    (c - 48u32).to_u64()
+}
+
+// An identifier: optional 'u' (punycode), a decimal length, an optional '_', then the bytes.
+pub fn Printer.ident(mut p: Printer) -> V0Ident fails { Fault } {
+    let is_puny = p.eat(117u32)
+    let len = p.digit10()?
+    if len != 0u64 {
+        while is_digit(p.peek()) {
+            let d = p.digit10()?
+            if len > MAX_NUM { fail .Invalid }
+            len = len * 10u64 + d
+        }
+    }
+    let _ = p.eat(95u32)
+    let start = p.pos
+    if len > p.src.len() - start { fail .Invalid }
+    p.pos = start + len
+    let ident = p.src[start..p.pos].clone()
+    if is_puny {
+        let cut = last_char(ident, 95u32)
+        let ascii = ""
+        let puny = ident.clone()
+        if cut < ident.len() {
+            ascii = ident[0u64..cut].clone()
+            puny = ident[cut + 1u64..ident.len()].clone()
+        }
+        if puny.len() == 0u64 { fail .Invalid }
+        return V0Ident { ascii: ascii, punycode: puny }
+    }
+    V0Ident { ascii: ident, punycode: "" }
+}
+
+// Prints an identifier. Punycode that does not decode prints as `punycode{ascii-punycode}`.
+pub fn Printer.put_ident(mut p: Printer, id: V0Ident) fails { Fault } {
+    if id.punycode.len() == 0u64 {
+        p.put(id.ascii)?
+        return
+    }
+    let decoded = try punycode_text(id.ascii, id.punycode)
+    match decoded {
+        .Ok(s) => p.put(s)?,
+        .Err(_) => {
+            p.put("punycode{")?
+            if id.ascii.len() > 0u64 {
+                p.put(id.ascii)?
+                p.put("-")?
+            }
+            p.put(id.punycode)?
+            p.put("}")?
+        },
+    }
+}
+
+// Enters a backref target: the reader moves there and the depth grows, as in rustc's backref parser.
+pub fn Printer.enter(mut p: Printer, target: u64) fails { Fault } {
+    p.push_depth()?
+    p.pos = target
+}
+
+// Leaves a backref: the reader returns to `saved`.
+pub fn Printer.leave(mut p: Printer, saved: u64) {
+    p.pop_depth()
+    p.pos = saved
+}
+
+// A backref target: the offset in the symbol, which must be before the backref itself.
+pub fn Printer.backref(mut p: Printer) -> u64 fails { Fault } {
+    let s_start = p.pos - 1u64
+    let i = p.integer_62()?
+    if i >= s_start { fail .Invalid }
+    i
+}
+
+// Prints items until the closing 'E', with `sep` between them, and returns how many there were. The
+// kind picks the item: 0 generic argument, 1 type, 2 constant, 3 dyn trait, 4 struct field of a constant.
+pub fn Printer.sep_list(mut p: Printer, kind: u32, sep: str) -> u64 fails { Fault } {
+    let count: u64 = 0u64
+    while !p.eat(69u32) {
+        if count > 0u64 { p.put(sep)? }
+        if kind == 0u32 {
+            p.generic_arg()?
+        } else if kind == 1u32 {
+            p.print_type()?
+        } else if kind == 2u32 {
+            p.print_const(true)?
+        } else if kind == 3u32 {
+            p.dyn_trait()?
+        } else {
+            p.const_field()?
+        }
+        count = count + 1u64
+    }
+    count
+}
+
+pub fn Printer.generic_arg(mut p: Printer) fails { Fault } {
+    if p.eat(76u32) {
+        let lt = p.integer_62()?
+        p.lifetime(lt)?
+    } else if p.eat(75u32) {
+        p.print_const(false)?
+    } else {
+        p.print_type()?
+    }
+}
+
+// A lifetime by its de Bruijn-style index: 'a, 'b, ... in the order the binders bind them.
+pub fn Printer.lifetime(mut p: Printer, lt: u64) fails { Fault } {
+    if p.quiet > 0u64 { return }
+    p.put("'")?
+    if lt == 0u64 {
+        p.put("_")?
+        return
+    }
+    if lt > p.bound { fail .Invalid }
+    let depth = p.bound - lt
+    if depth < 26u64 {
+        p.put_char((97u64 + depth).to_u32())?
+    } else {
+        p.put("_")?
+        p.put_num(depth)?
+    }
+}
+
+// Reads an optional binder and prints "for<'a, ...> " for it. Returns how many lifetimes to close.
+pub fn Printer.binder_open(mut p: Printer) -> u64 fails { Fault } {
+    let n = p.opt_integer_62(71u32)?
+    if p.quiet > 0u64 { return 0u64 }
+    if n > 0u64 {
+        p.put("for<")?
+        let i: u64 = 0u64
+        while i < n {
+            if i > 0u64 { p.put(", ")? }
+            p.bound = p.bound + 1u64
+            p.lifetime(1u64)?
+            i = i + 1u64
+        }
+        p.put("> ")?
+    }
+    n
+}
+
+pub fn Printer.binder_close(mut p: Printer, n: u64) {
+    p.bound = p.bound - n
+}
+
+// The text of a basic type tag, or "" when the tag is not a basic type.
+pub fn basic_type(tag: u32) -> str {
+    match tag {
+        98u32 => "bool",
+        99u32 => "char",
+        101u32 => "str",
+        117u32 => "()",
+        97u32 => "i8",
+        115u32 => "i16",
+        108u32 => "i32",
+        120u32 => "i64",
+        110u32 => "i128",
+        105u32 => "isize",
+        104u32 => "u8",
+        116u32 => "u16",
+        109u32 => "u32",
+        121u32 => "u64",
+        111u32 => "u128",
+        106u32 => "usize",
+        102u32 => "f32",
+        100u32 => "f64",
+        122u32 => "!",
+        112u32 => "_",
+        118u32 => "...",
+        _ => "",
+    }
+}
+
+pub fn Printer.print_type(mut p: Printer) fails { Fault } {
+    if p.eat(119u32) { p.put("#[splat] ")? }
+    let tag = p.next()?
+    let basic = basic_type(tag)
+    if basic.len() > 0u64 {
+        p.put(basic)?
+        return
+    }
+    p.push_depth()?
+    if tag == 82u32 || tag == 81u32 {
+        p.put("&")?
+        if p.eat(76u32) {
+            let lt = p.integer_62()?
+            if lt != 0u64 {
+                p.lifetime(lt)?
+                p.put(" ")?
+            }
+        }
+        if tag != 82u32 { p.put("mut ")? }
+        p.print_type()?
+    } else if tag == 80u32 || tag == 79u32 {
+        p.put("*")?
+        if tag != 80u32 { p.put("mut ")? } else { p.put("const ")? }
+        p.print_type()?
+    } else if tag == 65u32 || tag == 83u32 {
+        p.put("[")?
+        p.print_type()?
+        if tag == 65u32 {
+            p.put("; ")?
+            p.print_const(true)?
+        }
+        p.put("]")?
+    } else if tag == 84u32 {
+        p.put("(")?
+        let count = p.sep_list(1u32, ", ")?
+        if count == 1u64 { p.put(",")? }
+        p.put(")")?
+    } else if tag == 70u32 {
+        let n = p.binder_open()?
+        p.fn_type()?
+        p.binder_close(n)
+    } else if tag == 68u32 {
+        p.put("dyn ")?
+        let n = p.binder_open()?
+        p.sep_list(3u32, " + ")?
+        p.binder_close(n)
+        if !p.eat(76u32) { fail .Invalid }
+        let lt = p.integer_62()?
+        if lt != 0u64 {
+            p.put(" + ")?
+            p.lifetime(lt)?
+        }
+    } else if tag == 66u32 {
+        let back = p.backref()?
+        let saved = p.pos
+        p.enter(back)?
+        p.print_type()?
+        p.leave(saved)
+    } else if tag == 87u32 {
+        p.print_type()?
+        p.put(" is ")?
+        p.print_pat()?
+    } else {
+        p.pos = p.pos - 1u64
+        p.print_path(false)?
+    }
+    p.pop_depth()
+}
+
+// A function pointer after its 'F' and binder: [U] [K (C | ident)] params [return type].
+pub fn Printer.fn_type(mut p: Printer) fails { Fault } {
+    let is_unsafe = p.eat(85u32)
+    let has_abi = false
+    let abi = ""
+    if p.eat(75u32) {
+        has_abi = true
+        if p.eat(67u32) {
+            abi = "C"
+        } else {
+            let a = p.ident()?
+            if a.ascii.len() == 0u64 || a.punycode.len() > 0u64 { fail .Invalid }
+            abi = a.ascii.replace("_", "-")
+        }
+    }
+    if is_unsafe { p.put("unsafe ")? }
+    if has_abi {
+        p.put("extern \"")?
+        p.put(abi)?
+        p.put("\" ")?
+    }
+    p.put("fn(")?
+    p.sep_list(1u32, ", ")?
+    p.put(")")?
+    if !p.eat(117u32) {
+        p.put(" -> ")?
+        p.print_type()?
+    }
+}
+
+// One dyn trait: a path (possibly with generic args), then associated bindings "Name = value".
+pub fn Printer.dyn_trait(mut p: Printer) fails { Fault } {
+    let open = p.path_maybe_open_generics()?
+    while p.eat(112u32) {
+        if !open {
+            p.put("<")?
+            open = true
+        } else {
+            p.put(", ")?
+        }
+        let name = p.ident()?
+        p.put_ident(name)?
+        p.put(" = ")?
+        if p.eat(75u32) { p.print_const(false)? } else { p.print_type()? }
+    }
+    if open { p.put(">")? }
+}
+
+// A path that may take generic args inline. Returns whether a '<' is still open.
+pub fn Printer.path_maybe_open_generics(mut p: Printer) -> bool fails { Fault } {
+    if p.eat(66u32) {
+        let back = p.backref()?
+        let saved = p.pos
+        p.enter(back)?
+        let open = p.path_maybe_open_generics()?
+        p.leave(saved)
+        return open
+    }
+    if p.eat(73u32) {
+        p.print_path(false)?
+        p.put("<")?
+        p.sep_list(0u32, ", ")?
+        return true
+    }
+    p.print_path(false)?
+    false
+}
+
+pub fn Printer.print_pat(mut p: Printer) fails { Fault } {
+    let tag = p.next()?
+    if tag == 82u32 {
+        p.print_const(false)?
+        p.put("..=")?
+        p.print_const(false)?
+    } else if tag == 79u32 {
+        p.push_depth()?
+        p.print_pat()?
+        while !p.eat(69u32) {
+            p.put(" | ")?
+            p.print_pat()?
+        }
+        p.pop_depth()
+    } else if tag == 78u32 {
+        p.put("!null")?
+    } else {
+        fail .Invalid
+    }
+}
+
+// A struct field of a constant: disambiguator, name, ": ", value.
+pub fn Printer.const_field(mut p: Printer) fails { Fault } {
+    let _ = p.disambiguator()?
+    let name = p.ident()?
+    p.put_ident(name)?
+    p.put(": ")?
+    p.print_const(true)?
+}
+
+// The hex digits of a constant (lowercase, closed by '_'), without the '_'.
+pub fn Printer.hex_nibbles(mut p: Printer) -> str fails { Fault } {
+    let start = p.pos
+    let done = false
+    while !done {
+        let c = p.next()?
+        if c == 95u32 {
+            done = true
+        } else if !is_lower_hex(c) {
+            fail .Invalid
+        }
+    }
+    p.src[start..p.pos - 1u64].clone()
+}
+
+// The value of a hex string when it fits in 64 bits (leading zeros ignored).
+pub fn try_uint(h: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < h.len() && byte_at(h, i) == 48u32 { i = i + 1u64 }
+    if h.len() - i > 16u64 { return .None }
+    let v: u64 = 0u64
+    while i < h.len() {
+        v = v * 16u64 + hex_value(byte_at(h, i))
+        i = i + 1u64
+    }
+    .Some(v)
+}
+
+// Prints a character (or string element) between quotes, escaped the way Rust's escape_debug does,
+// except that a single quote is not escaped in a double-quoted string and vice versa.
+pub fn Printer.put_escaped(mut p: Printer, c: u32, quote: u32) fails { Fault } {
+    if (quote == CH_APOS && c == CH_QUOTE) || (quote == CH_QUOTE && c == CH_APOS) {
+        p.put_char(c)?
+        return
+    }
+    if c == 9u32 { p.put("\\t")? }
+    else if c == 10u32 { p.put("\\n")? }
+    else if c == 13u32 { p.put("\\r")? }
+    else if c == 0u32 { p.put("\\0")? }
+    else if c == CH_BSLASH { p.put("\\\\")? }
+    else if c == CH_APOS || c == CH_QUOTE {
+        p.put("\\")?
+        p.put_char(c)?
+    }
+    else if c < 32u32 || (c >= 127u32 && c <= 159u32) {
+        p.put("\\u{")?
+        p.put(hex_str(c.to_u64()))?
+        p.put("}")?
+    }
+    else { p.put_char(c)? }
+}
+
+pub fn Printer.print_quoted_char(mut p: Printer, c: u32) fails { Fault } {
+    p.put("'")?
+    p.put_escaped(c, CH_APOS)?
+    p.put("'")?
+}
+
+// A string constant's bytes (hex pairs), printed as a quoted string.
+pub fn Printer.const_str(mut p: Printer) fails { Fault } {
+    let hex = p.hex_nibbles()?
+    let n = hex.len()
+    if n % 2u64 != 0u64 { fail .Invalid }
+    let b = std.bytes.Bytes.with_capacity(n / 2u64)
+    let j: u64 = 0u64
+    while j < n {
+        let hi = hex_value(byte_at(hex, j))
+        let lo = hex_value(byte_at(hex, j + 1u64))
+        b.push_byte((hi * 16u64 + lo).to_u8())
+        j = j + 2u64
+    }
+    let r = try b.to_str()
+    let s = match r {
+        .Ok(s) => s,
+        .Err(_) => fail .Invalid,
+    }
+    p.put("\"")?
+    for c in s.chars() {
+        p.put_escaped(c, CH_QUOTE)?
+    }
+    p.put("\"")?
+}
+
+// A constant's value. `in_value` is true where braces are not needed (inside a constant).
+pub fn Printer.print_const(mut p: Printer, in_value: bool) fails { Fault } {
+    let tag = p.next()?
+    p.push_depth()?
+    let braces = false
+    if tag == 112u32 {
+        p.put("_")?
+    } else if tag == 104u32 || tag == 116u32 || tag == 109u32 || tag == 121u32 || tag == 111u32 || tag == 106u32 {
+        p.print_const_uint()?
+    } else if tag == 97u32 || tag == 115u32 || tag == 108u32 || tag == 120u32 || tag == 110u32 || tag == 105u32 {
+        if p.eat(110u32) { p.put("-")? }
+        p.print_const_uint()?
+    } else if tag == 98u32 {
+        let v = try_uint(p.hex_nibbles()?)
+        match v {
+            .Some(0u64) => p.put("false")?,
+            .Some(1u64) => p.put("true")?,
+            _ => fail .Invalid,
+        }
+    } else if tag == 99u32 {
+        let v = try_uint(p.hex_nibbles()?)
+        match v {
+            .Some(x) => {
+                if !is_scalar(x) { fail .Invalid }
+                p.print_quoted_char(x.to_u32())?
+            },
+            .None => fail .Invalid,
+        }
+    } else if tag == 101u32 {
+        if !in_value {
+            braces = true
+            p.put("{")?
+        }
+        p.put("*")?
+        p.const_str()?
+    } else if tag == 82u32 || tag == 81u32 {
+        if tag == 82u32 && p.eat(101u32) {
+            p.const_str()?
+        } else {
+            if !in_value {
+                braces = true
+                p.put("{")?
+            }
+            p.put("&")?
+            if tag != 82u32 { p.put("mut ")? }
+            p.print_const(true)?
+        }
+    } else if tag == 65u32 {
+        if !in_value {
+            braces = true
+            p.put("{")?
+        }
+        p.put("[")?
+        p.sep_list(2u32, ", ")?
+        p.put("]")?
+    } else if tag == 84u32 {
+        if !in_value {
+            braces = true
+            p.put("{")?
+        }
+        p.put("(")?
+        let count = p.sep_list(2u32, ", ")?
+        if count == 1u64 { p.put(",")? }
+        p.put(")")?
+    } else if tag == 86u32 {
+        if !in_value {
+            braces = true
+            p.put("{")?
+        }
+        p.print_path(true)?
+        let k = p.next()?
+        if k == 85u32 {
+            // a unit struct or variant: nothing more
+        } else if k == 84u32 {
+            p.put("(")?
+            p.sep_list(2u32, ", ")?
+            p.put(")")?
+        } else if k == 83u32 {
+            p.put(" { ")?
+            p.sep_list(4u32, ", ")?
+            p.put(" }")?
+        } else {
+            fail .Invalid
+        }
+    } else if tag == 66u32 {
+        let back = p.backref()?
+        let saved = p.pos
+        p.enter(back)?
+        p.print_const(in_value)?
+        p.leave(saved)
+    } else {
+        fail .Invalid
+    }
+    if braces { p.put("}")? }
+    p.pop_depth()
+}
+
+// An unsigned or signed constant: its hex digits, printed as a decimal (or as 0x... if it does not fit).
+pub fn Printer.print_const_uint(mut p: Printer) fails { Fault } {
+    let hex = p.hex_nibbles()?
+    match try_uint(hex) {
+        .Some(v) => p.put_num(v)?,
+        .None => {
+            p.put("0x")?
+            p.put(hex)?
+        },
+    }
+}
+
+// A path. `in_value` selects the turbofish form of generic args (`::<T>`) that expressions use.
+pub fn Printer.print_path(mut p: Printer, in_value: bool) fails { Fault } {
+    p.push_depth()?
+    let tag = p.next()?
+    if tag == 67u32 {
+        let _ = p.disambiguator()?
+        let name = p.ident()?
+        p.put_ident(name)?
+    } else if tag == 78u32 {
+        let ns = p.namespace()?
+        p.print_path(in_value)?
+        let dis = p.disambiguator()?
+        let name = p.ident()?
+        let named = name.ascii.len() > 0u64 || name.punycode.len() > 0u64
+        if ns != 0u32 {
+            p.put("::{")?
+            if ns == 67u32 {
+                p.put("closure")?
+            } else if ns == 83u32 {
+                p.put("shim")?
+            } else {
+                p.put_char(ns)?
+            }
+            if named {
+                p.put(":")?
+                p.put_ident(name)?
+            }
+            p.put("#")?
+            p.put_num(dis)?
+            p.put("}")?
+        } else if named {
+            p.put("::")?
+            p.put_ident(name)?
+        }
+    } else if tag == 77u32 || tag == 88u32 || tag == 89u32 {
+        if tag != 89u32 {
+            let _ = p.disambiguator()?
+            p.quiet = p.quiet + 1u64
+            p.print_path(false)?
+            p.quiet = p.quiet - 1u64
+        }
+        p.put("<")?
+        p.print_type()?
+        if tag != 77u32 {
+            p.put(" as ")?
+            p.print_path(false)?
+        }
+        p.put(">")?
+    } else if tag == 73u32 {
+        p.print_path(in_value)?
+        if in_value { p.put("::")? }
+        p.put("<")?
+        p.sep_list(0u32, ", ")?
+        p.put(">")?
+    } else if tag == 66u32 {
+        let back = p.backref()?
+        let saved = p.pos
+        p.enter(back)?
+        p.print_path(in_value)?
+        p.leave(saved)
+    } else {
+        fail .Invalid
+    }
+    p.pop_depth()
+}

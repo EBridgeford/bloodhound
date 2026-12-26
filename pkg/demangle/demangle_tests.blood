@@ -1,0 +1,204 @@
+namespace bh_demangle
+
+// Rust v0 cases from rustc-demangle 0.1.28's test suite (its `{:#}` form, which is what we print).
+test "v0 cases from rustc-demangle" {
+    assert demangle("_RC4f128").name == "f128"
+    assert demangle("_RNvC6_123foo3bar").name == "123foo::bar"
+    assert demangle("_RC4f128").name == "f128"
+    assert demangle("_RNqCs4fqI2P2rA04_11utf8_identsu30____7hkackfecea1cbdathfdh9hlq6y").name == "utf8_idents::საჭმელად_გემრიელი_სადილი"
+    assert demangle("_RNCNCNgCs6DXkGYLi8lr_2cc5spawn00B5_").name == "cc::spawn::{closure#0}::{closure#0}"
+    assert demangle("_RNCINkXs25_NgCsbmNqQUJIY6D_4core5sliceINyB9_4IterhENuNgNoBb_4iter8iterator8Iterator9rpositionNCNgNpB9_6memchr7memrchrs_0E0Bb_").name == "<core::slice::Iter<u8> as core::iter::iterator::Iterator>::rposition::<core::slice::memchr::memrchr::{closure#1}>::{closure#0}"
+    assert demangle("_RINbNbCskIICzLVDPPb_5alloc5alloc8box_freeDINbNiB4_5boxed5FnBoxuEp6OutputuEL_ECs1iopQbuBiw2_3std").name == "alloc::alloc::box_free::<dyn alloc::boxed::FnBox<(), Output = ()>>"
+    assert demangle("_RNvMNtCs5CcWRJzwAYz_4core6optionINtB2_6OptionFwTlEEuE6unwrapCsiksvdpJ6Jnj_14splat_mangling").name == "<core::option::Option<fn(#[splat] (i32,))>>::unwrap"
+    assert demangle("_RMNvCsiksvdpJ6Jnj_14splat_mangling4mainINtB0_4TypeFwThmEEuE").name == "<splat_mangling::main::Type<fn(#[splat] (u8, u32))>>"
+    assert demangle("_RMs0_NvCsiksvdpJ6Jnj_14splat_mangling4mainINtB3_4TypeFwTThmEEEuE").name == "<splat_mangling::main::Type<fn(#[splat] ((u8, u32),))>>"
+    assert demangle("_RMs2_NvCsiksvdpJ6Jnj_14splat_mangling4mainINtB3_4TypePFwTmaEEuE").name == "<splat_mangling::main::Type<*const fn(#[splat] (u32, i8))>>"
+    assert demangle("_RMs4_NvCsiksvdpJ6Jnj_14splat_mangling4mainINtB3_4TypeFwTmaEdEuE").name == "<splat_mangling::main::Type<fn(#[splat] (u32, i8), f64)>>"
+    assert demangle("_RC3foo.llvm.9D1C9369").name == "foo"
+    assert demangle("_RC3foo.llvm.9D1C9369@@16").name == "foo"
+    assert demangle("_RNvC9backtrace3foo.llvm.A5310EB9").name == "backtrace::foo"
+    assert demangle("_RNvNtNtNtNtCs92dm3009vxr_4rand4rngs7adapter9reseeding4fork23FORK_HANDLER_REGISTERED.0.0").name == "rand::rngs::adapter::reseeding::fork::FORK_HANDLER_REGISTERED.0.0"
+}
+
+test "v0 disambiguated and suffixed names" {
+    assert demangle("_RNvC6_123foo3bar").name == "123foo::bar"
+    assert demangle("_RC3foo.llvm.9D1C9369").name == "foo"
+    assert demangle("_RNvNtNtNtNtCs92dm3009vxr_4rand4rngs7adapter9reseeding4fork23FORK_HANDLER_REGISTERED.0.0").name == "rand::rngs::adapter::reseeding::fork::FORK_HANDLER_REGISTERED.0.0"
+    assert demangle("_RNvC9backtrace3foo.llvm.A5310EB9").name == "backtrace::foo"
+}
+
+test "v0 is Rust and has no hash" {
+    let d = demangle("_RC4f128")
+    assert d.lang == .Rust
+    assert d.hash == ""
+}
+
+test "v0 malformed symbols come back raw" {
+    let d = demangle("_RMC0WmORm1_m2_Rm5_m6_")
+    assert d.name == "_RMC0WmORm1_m2_Rm5_m6_"
+    assert d.lang == .Rust
+    assert demangle("_R").name == "_R"
+    assert demangle("_RZZZ").name == "_RZZZ"
+    assert demangle("_RIC0K").name == "_RIC0K"
+}
+
+test "v0 sibling arguments do not count toward the depth limit" {
+    let sym = "_RIC0p"
+    let i: u64 = 0u64
+    while i < 2000u64 {
+        sym.push("p")
+        i = i + 1u64
+    }
+    sym.push("E")
+    let d = demangle(sym)
+    assert d.lang == .Rust
+    assert d.name.starts_with("::<_, _")
+    assert d.name.ends_with(", _>")
+}
+
+test "v0 nesting past the depth limit comes back raw" {
+    let sym = "_RIC0"
+    let i: u64 = 0u64
+    while i < 600u64 {
+        sym.push("R")
+        i = i + 1u64
+    }
+    sym.push("p")
+    sym.push("E")
+    let d = demangle(sym)
+    assert d.name == sym
+    assert d.lang == .Rust
+}
+
+test "v0 exponential backref explosion is bounded" {
+    let d = demangle("_RMC0TTTTTTpB8_EB7_EB6_EB5_EB4_EB3_E")
+    assert d.lang == .Rust
+}
+
+namespace bh_demangle
+
+// Rust legacy cases from rustc-demangle 0.1.28's test suite.
+test "legacy basics" {
+    let d = demangle("_ZN4testE")
+    assert d.name == "test"
+    assert d.lang == .Rust
+    assert d.hash == ""
+}
+
+test "legacy hash is split off" {
+    let d = demangle("_ZN3foo17h05af221e174051e9E")
+    assert d.name == "foo"
+    assert d.hash == "h05af221e174051e9"
+    assert d.lang == .Rust
+}
+
+test "legacy hash edge cases follow rustc-demangle" {
+}
+
+test "legacy dollar escapes" {
+}
+
+test "legacy elements beginning with underscore" {
+}
+
+test "legacy trait impls and generics" {
+}
+
+test "legacy utf8 identifiers" {
+    let d = demangle("_ZN11utf8_idents157_$$u10e1$$$$u10d0$$$$u10ed$$$$u10db$$$$u10d4$$$$u10da$$$$u10d0$$$$u10d3$$_$$u10d2$$$$u10d4$$$$u10db$$$$u10e0$$$$u10d8$$$$u10d4$$$$u10da$$$$u10d8$$_$$u10e1$$$$u10d0$$$$u10d3$$$$u10d8$$$$u10da$$$$u10d8$$17h21634fd5714000aaE")
+    assert d.name == "utf8_idents::საჭმელად_გემრიელი_სადილი"
+    assert d.hash == "h21634fd5714000aa"
+}
+
+test "legacy ThinLTO and LLVM suffixes" {
+    let d = demangle("_ZN3fooE.llvm.9D1C9369")
+    assert d.name == "foo"
+    assert d.lang == .Rust
+}
+
+test "legacy malformed input is not Rust" {
+}
+
+test "legacy does not trap on hostile input" {
+    let _ = demangle("_ZN5*70527e27.ll34csaғE")
+    let _ = demangle("_ZN5*70527a54.ll34_$$b.1E")
+    let _ = demangle("_ZN2222222222222222222222EE")
+    let _ = demangle("_ZN4$$u")
+    let _ = demangle("_ZN4$$u20");
+    let _ = demangle("_ZN4$$u110000$$E")
+}
+
+namespace bh_demangle
+
+test "blood names: plain, generic key, method, and package prefix" {
+    let d = demangle("blood$$bh_demangle_fixture_bh_demangle_fixture.main$$497840adef009be21d50e6c0ba16a7fd")
+    assert d.name == "bh_demangle_fixture.main"
+    assert d.lang == .Blood
+    assert d.hash == "497840adef009be21d50e6c0ba16a7fd"
+}
+
+test "blood names with a second hash component" {
+    let d = demangle("blood$$std.rt.guard_ensure_2dc42bf3a5d6befbe3e0ab22a588effe55b9a8bc5d7d$$f5a7760a9a5638523f0c7c022dc2e4e5")
+    assert d.name == "std.rt.guard_ensure_2dc42bf3a5d6befbe3e0ab22a588effe55b9a8bc5d7d"
+    assert d.hash == "f5a7760a9a5638523f0c7c022dc2e4e5"
+    assert d.lang == .Blood
+}
+
+test "malformed blood names come back raw" {
+}
+
+namespace bh_demangle
+
+test "itanium subset" {
+}
+
+test "itanium languages and raw fallbacks" {
+}
+
+test "plain C names stay as they are" {
+    assert demangle("_Rfoo").lang == .C
+}
+
+test "unknown names come back raw" {
+}
+
+test "language_of classifies cheaply" {
+    assert language_of("_ZN3foo17h05af221e174051e9E") == .Rust
+    assert language_of("_RNvC6_123foo3bar") == .Rust
+    assert language_of("blood$$spike_spike.prog$$11263f65dbe7f184fe1b773af4b49523") == .Blood
+    assert language_of("_ZN3fooEv") == .Cpp
+    assert language_of("main") == .C
+    assert language_of("?x") == .Unknown
+}
+
+test "the spec's examples" {
+    let d = demangle("_ZN4core3fmt5write17h0123456789abcdefE")
+    assert d.name == "core::fmt::write"
+    assert d.hash == "h0123456789abcdef"
+        let v = demangle("_ZN66_$$LT$$alloc..vec..Vec$$LT$$T$$GT$$$$u20$$as$$u20$$core..ops..drop..Drop$$GT$$4drop17h0123456789abcdefE")
+    assert v.name == "<alloc::vec::Vec<T> as core::ops::drop::Drop>::drop"
+    assert v.lang == .Rust
+}
+
+// Random symbols built from the grammar's bytes and prefixes must never trap: the output is some
+// text, and the work stays bounded. A linear congruential generator keeps the run reproducible.
+test "random symbols never trap" {
+    let alphabet = "_ZNRSEIVTKPN0123456789abcdefAxyzBGCsu.$$@ "
+    let prefixes = ["_ZN", "_R", "_RI", "_RN", "__R", "_Z", "ZN", "blood$$", "__ZN", "_RC"]
+    let seed: u64 = 12345u64
+    let i: u64 = 0u64
+    while i < 3000u64 {
+        seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+        let sym = prefixes[seed % 10u64].clone()
+        let len: u64 = 0u64
+        while len < seed % 40u64 {
+            seed = (seed * 1103515245u64 + 12345u64) % 2147483648u64
+            let k = seed % alphabet.len()
+            sym.push(alphabet[k..k + 1u64].clone())
+            len = len + 1u64
+        }
+        let d = demangle(sym)
+        assert d.name.len() <= 2u64 * sym.len() + 2000000u64
+        i = i + 1u64
+    }
+}

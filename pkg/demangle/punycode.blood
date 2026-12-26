@@ -1,0 +1,103 @@
+namespace bh_demangle
+
+// Punycode (RFC 3492) for v0 identifiers: the ASCII part first, then the code points the deltas insert.
+// Like rustc-demangle, a result longer than 128 characters, or any malformed delta, is a failure, and
+// the identifier then prints as `punycode{...}`. All arithmetic is bounded by MAX_NUM.
+
+// The code points of an identifier, or a failure.
+pub fn punycode_decode(ascii: str, puny: str) -> Vec<u32> fails { Fault } {
+    let out: Vec<u32> = Vec.new()
+    let a: u64 = 0u64
+    while a < ascii.len() {
+        out.push(byte_at(ascii, a))
+        a = a + 1u64
+    }
+    let n = puny.len()
+    if n == 0u64 { fail .Invalid }
+    let base: u64 = 36u64
+    let t_min: u64 = 1u64
+    let t_max: u64 = 26u64
+    let skew: u64 = 38u64
+    let damp: u64 = 700u64
+    let bias: u64 = 72u64
+    let code: u64 = 128u64
+    let idx: u64 = 0u64
+    let pos: u64 = 0u64
+    while pos < n {
+        let delta: u64 = 0u64
+        let w: u64 = 1u64
+        let k: u64 = 0u64
+        let more = true
+        while more {
+            k = k + base
+            let t: u64 = 1u64
+            if k > bias {
+                t = k - bias
+            }
+            if t < t_min { t = t_min }
+            if t > t_max { t = t_max }
+            if pos >= n { fail .Invalid }
+            let c = byte_at(puny, pos)
+            pos = pos + 1u64
+            let d: u64 = 0u64
+            if c >= 97u32 && c <= 122u32 {
+                d = (c - 97u32).to_u64()
+            } else if c >= 48u32 && c <= 57u32 {
+                d = 26u64 + (c - 48u32).to_u64()
+            } else {
+                fail .Invalid
+            }
+            delta = delta + d * w
+            if delta > MAX_NUM { fail .Invalid }
+            if d < t {
+                more = false
+            } else {
+                if w > MAX_NUM { fail .Invalid }
+                w = w * (base - t)
+            }
+        }
+        let len = out.len() + 1u64
+        idx = idx + delta
+        if idx > MAX_NUM { fail .Invalid }
+        code = code + idx / len
+        if code > 1114111u64 { fail .Invalid }
+        idx = idx % len
+        if !is_scalar(code) { fail .Invalid }
+        out.push(0u32)
+        let j = out.len() - 1u64
+        while j > idx {
+            out[j] = out[j - 1u64]
+            j = j - 1u64
+        }
+        out[idx] = code.to_u32()
+        idx = idx + 1u64
+        if out.len() > 128u64 { fail .Invalid }
+        if pos >= n { return out }
+        delta = delta / damp
+        damp = 2u64
+        delta = delta + delta / len
+        let kk: u64 = 0u64
+        while delta > ((base - t_min) * t_max) / 2u64 {
+            delta = delta / (base - t_min)
+            kk = kk + base
+        }
+        bias = kk + ((base - t_min + 1u64) * delta) / (delta + skew)
+    }
+    out
+}
+
+// The decoded identifier as text, or a failure (the caller then prints the punycode form).
+pub fn punycode_text(ascii: str, puny: str) -> str fails { Fault } {
+    let cps = punycode_decode(ascii, puny)?
+    let b = std.bytes.Bytes.with_capacity(cps.len() * 4u64)
+    let i: u64 = 0u64
+    while i < cps.len() {
+        push_utf8(mut b, cps[i])
+        i = i + 1u64
+    }
+    let r = try b.to_str()
+    match r {
+        .Ok(s) => s,
+        .Err(_) => fail .Invalid,
+    }
+}
