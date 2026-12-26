@@ -19,8 +19,9 @@ mkdir -p "$T" out/bin
 scripts/build-fixtures >/dev/null
 blood build bloodhound.main --release --symbols -o out/bin/bloodhound
 BH=out/bin/bloodhound
-# The prefix for scripts/overhead-bench: observe quietly, pass the target's output through.
-printf '#!/usr/bin/env bash\nexec "$(dirname "$0")/bloodhound" run --quiet -- "$@"\n' > out/bin/bh-quiet
+# The prefix for scripts/overhead-bench: observe quietly, pass the target's output through. A POSIX sh script with
+# no subshell, so the wrapper adds one short exec to the observed time.
+printf '#!/bin/sh\nexec "${0%%/*}/bloodhound" run --quiet -- "$@"\n' > out/bin/bh-quiet
 chmod +x out/bin/bh-quiet
 
 # --- rfx hot and bfx hot: the three spin functions, by self and by total share -------------------------
@@ -47,8 +48,22 @@ ok "rfx self shares: $top $self%, then $second, $third"
 loc=$(jq -r '[.findings[] | select(.code == "cpu.hot_function" and (.subject | contains("hot_spin")))][0].title' "$T/rfx-hot.json")
 case "$loc" in *.rs:[0-9]*) ok "rfx cpu.hot_function location: $loc" ;; *) fail "rfx cpu.hot_function for hot_spin has no file:line: '$loc'" ;; esac
 
+# The user's own line: the cpu.hot_function finding for hot_spin names main.rs (its call site in hot), not core's
+# line; by_physical puts hot_spin first; run.exe is the absolute path of the program.
+uloc=$(sqlite3 "$T/rfx-hot.db" "SELECT user_file || ':' || user_line FROM findings WHERE code = 'cpu.hot_function' AND subject LIKE '%hot_spin%'")
+case "$uloc" in *main.rs:[0-9]*) ok "rfx hot_spin user location: $uloc" ;; *) fail "rfx hot_spin user location is '$uloc', not main.rs:N" ;; esac
+phys=$(jq -r '.by_physical[0].function' "$T/rfx-hot.json")
+case "$phys" in *hot_spin*) ok "rfx by_physical top: $phys" ;; *) fail "rfx by_physical top is '$phys', not hot_spin" ;; esac
+exe=$(sqlite3 "$T/rfx-hot.db" 'SELECT exe FROM run')
+case "$exe" in /*/out/fixtures/rfx) ok "run.exe is $exe" ;; *) fail "run.exe is '$exe'" ;; esac
+
 # bfx: the spin kernel is inlined into hot_spin, so self goes to the innermost inlined frame (bfx.spin). The
 # caller-side (total) shares still split 7 : 2 : 1 by function, which is what this checks.
+bfx_inl=$(jq -r '[.hot_functions[] | select(.function == "bfx.spin")][0].inlined_into' "$T/bfx-hot.json")
+[ "$bfx_inl" = "bfx.hot_spin" ] || fail "bfx.spin inlined_into is '$bfx_inl', not bfx.hot_spin"
+bfx_phys=$(jq -r '.by_physical[0].function' "$T/bfx-hot.json")
+[ "$bfx_phys" = "bfx.hot_spin" ] || fail "bfx by_physical top is '$bfx_phys', not bfx.hot_spin"
+ok "bfx: bfx.spin is inlined into bfx.hot_spin, which tops by_physical"
 sql_total() { sqlite3 "$1" "SELECT function || ' ' || ROUND(total_pct, 1) FROM functions WHERE kind = 'on_cpu' AND function GLOB '*_spin' ORDER BY total_pct DESC"; }
 bfx_totals=$(sql_total "$T/bfx-hot.db")
 echo "$bfx_totals" | head -3
@@ -125,11 +140,58 @@ ok "exit status passes through (3)"
 "$BH" --help | grep -q 'bloodhound run' || fail "--help"
 ok "report, doctor and --help"
 
-# --- overhead: bare target against the same target observed (median of 5) ----------------------------------
+# --- signals: a signal sent to bloodhound by a process reaches the target; bloodhound waits, writes the DB and
+# the summary, and exits with the target's status (128 + signal). The helper runs in the background; bloodhound
+# runs in the foreground, because a background job in a non-interactive shell starts with SIGINT ignored.
+for SIG in INT TERM; do
+    want=130; [ "$SIG" = TERM ] && want=143
+    label="sig-$SIG-probe"
+    ( sleep 0.5; pkill -"$SIG" -f "label $label" ) &
+    set +e
+    s0=$(date +%s%N)
+    "$BH" run --quiet --label "$label" --db "$T/$label.db" --json "$T/$label.json" -- sleep 5
+    rc=$?
+    set -e
+    s1=$(date +%s%N)
+    wait
+    [ "$rc" -eq "$want" ] || fail "SIG$SIG: bloodhound exit $rc, expected $want"
+    ms=$(( (s1 - s0) / 1000000 ))
+    [ "$ms" -lt 2500 ] || fail "SIG$SIG: bloodhound took $ms ms after the signal (expected about 1 s)"
+    jq -e '.run.signalled == true and .run.exit_code == '"$want" "$T/$label.json" >/dev/null \
+        || fail "SIG$SIG: summary does not show signalled and exit $want"
+    off=$(jq -r '.headline.off_cpu_ms' "$T/$label.json")
+    awk -v p="$off" 'BEGIN { exit !(p >= 300) }' || fail "SIG$SIG: off_cpu_ms $off < 300"
+    [ "$(sqlite3 "$T/$label.db" 'PRAGMA integrity_check')" = "ok" ] || fail "SIG$SIG: integrity_check failed"
+    ok "SIG$SIG to bloodhound: exit $rc after $ms ms, summary signalled, off_cpu $off ms"
+done
+
+# --- exec: the program is resolved once, and the child issues exactly one execve for it --------------------
+if command -v strace >/dev/null 2>&1; then
+    strace -f -e trace=execve -o "$T/execve.txt" "$BH" run --quiet --label execve --db "$T/execve.db" \
+        --json "$T/execve.json" -- true
+    n=$(grep -c 'execve("[^"]*/true"' "$T/execve.txt" || true)
+    [ "$n" -eq 1 ] || fail "execve: $n execve calls for true, expected 1 (see $T/execve.txt)"
+    bad=$(grep -c 'execve("[^"]*/true".*= -1' "$T/execve.txt" || true)
+    [ "$bad" -eq 0 ] || fail "execve: $bad failed execve calls for true"
+    exe=$(sqlite3 "$T/execve.db" 'SELECT exe FROM run')
+    case "$exe" in /*/true) ok "execve: one execve for true; run.exe is $exe" ;; *) fail "run.exe is '$exe'" ;; esac
+else
+    echo "cli: strace not found; skipping the execve count"
+fi
+
+# A program that is not on PATH: exit 127, no child.
+set +e
+"$BH" run --quiet --db "$T/missing.db" --json /dev/null -- no-such-program-bh-xyz
+rc=$?
+set -e
+[ "$rc" -eq 127 ] || fail "missing program: exit $rc, expected 127"
+ok "missing program: exit 127"
+
+# --- overhead: bare target against the same target observed (median of 5), under 3 % ----------------------------
 scripts/overhead-bench -n 5 -- out/fixtures/rfx hot > "$T/overhead-plain.json"
 scripts/overhead-bench -n 5 --under out/bin/bh-quiet -- out/fixtures/rfx hot > "$T/overhead.json"
 pct=$(jq -r '.overhead_pct' "$T/overhead.json")
 echo "cli: overhead of observation (rfx hot, median of 5): $pct %"
-awk -v p="$pct" 'BEGIN { exit !(p < 15) }' || fail "overhead $pct % is not under 15 %"
+awk -v p="$pct" 'BEGIN { exit !(p < 3) }' || fail "overhead $pct % is not under 3 %"
 
 echo "cli: all checks passed"

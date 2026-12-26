@@ -25,10 +25,10 @@ Values of u64 fields are stored as SQLite integers, so anything at or above 2^63
 | `frames` | one per symbolized location | `id`, `addr`, `module`, `offset` (in the file), `function` (demangled, "" if unknown), `symbol` (raw), `file`, `line`, `lang` (rust, blood, c, cpp, unknown), `inline_depth` (0 = innermost; callers of inlined code count up) |
 | `stack_frames` | one row per frame of each stack | `stack`, `depth` (0 = leaf, larger = closer to the root), `frame` (= `frames.id`) |
 | `samples` | one per (stack, kind) | `stack`, `kind` (`on_cpu`, `off_cpu`, `page_fault`, `syscall`), `count`, `weight` |
-| `functions` | one per (function, kind) | `function`, `module`, `file`, `line`, `lang`, `kind`, `self_count` (samples whose leaf is here), `total_count` (samples with it anywhere on the stack, once per stack), `self_weight`, `total_weight`, `self_pct`, `total_pct` (of all samples of that kind) |
+| `functions` | one per (function, kind) | `function`, `module`, `file`, `line`, `lang`, `kind`, `self_count` (samples whose leaf is here), `total_count` (samples with it anywhere on the stack, once per stack), `self_weight`, `total_weight`, `self_pct`, `total_pct` (of all samples of that kind), `user_file`, `user_line` (the user-code site, "" and 0 if none), `inlined_into` (the outermost function of the inline chain, "" if none) |
 | `probes` | one per uprobe-traced function (`--probe`) | `function`, `module`, `calls`, `total_ns`, `max_ns`, `hist` (JSON array of 64 log2 counts) |
 | `metrics` | one per metric | `name`, `value`, `unit`, `better` (lower, higher, neither): the flat numbers `--baseline` diffs |
-| `findings` | one per finding | `code` (stable, e.g. `cpu.hot_function`), `severity` (info, low, medium, high), `subject`, `title`, `detail`, `metric`, `value`, `threshold` |
+| `findings` | one per finding | `code` (stable, e.g. `cpu.hot_function`), `severity` (info, low, medium, high), `subject`, `title`, `detail`, `metric`, `value`, `threshold`, `user_file`, `user_line` (set for `cpu.hot_function`; "" and 0 otherwise) |
 | `meta` | fixed keys | `schema` = `bloodhound.db.v1`, `report_schema` (the Report's schema), `summary_json` (the JSON summary this run printed) |
 
 A stack is a row of `stack_frames` per frame: `stack` is the id the `samples` rows refer to.

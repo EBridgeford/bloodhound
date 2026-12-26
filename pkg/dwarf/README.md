@@ -33,7 +33,9 @@ not need may be empty.
   `.debug_aranges` is used when present to find units.
 - Each compilation unit is parsed on first use. `Dwarf.load` only indexes the units.
 - Cross-unit `DW_FORM_ref_addr` abstract origins are resolved by parsing the referenced unit.
-- Units with no root ranges (rustc code-generation units) are indexed on the first address miss.
+- Units with no root ranges (rustc code-generation units) are indexed from their line-program sequences
+  (`sequence_ranges`, via `UnitIndex.stmt_list`), not by parsing the unit. `Dwarf.warm` parses every unit ahead of
+  a lookup; bloodhound calls it from a pool worker while the target runs.
 - Corrupt or truncated input returns a `DwarfError` or yields no frames. It never traps.
 
 ## Limits

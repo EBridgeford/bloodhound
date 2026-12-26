@@ -138,3 +138,31 @@ pub fn load_module(path: str) -> Option<Module> needs { std.sys.Fs } {
     }
     .Some(Module { elf: e, funcs, dwarf: dw })
 }
+
+// A module loaded ahead of symbolize (by a worker while the target runs): the mapping path it was loaded from,
+// and the module, or .None when the file cannot be read as ELF.
+pub struct Warm {
+    pub path: str
+    pub module: Option<Module>
+}
+
+// Loads a module and parses all of its DWARF units up front (see Dwarf.warm).
+pub fn warm_module(path: str) -> Option<Module> needs { std.sys.Fs } {
+    let m = load_module(path)?
+    let Module { elf, funcs, dwarf } = move m
+    let dw: Option<bh_dwarf.Dwarf> = match dwarf {
+        .Some(d) => .Some(bh_dwarf.Dwarf.warm(move d)),
+        .None => .None,
+    }
+    .Some(Module { elf: elf, funcs: funcs, dwarf: dw })
+}
+
+// The modules at the given paths, loaded ahead of time (a worker calls this while the target runs). A path
+// that cannot be read gives a Warm with no module.
+pub fn warm_all(paths: Vec<str>) -> Vec<Warm> needs { std.sys.Fs } {
+    let out = Vec.new<Warm>()
+    for p in paths {
+        out.push(Warm { path: p.clone(), module: warm_module(p) })
+    }
+    out
+}

@@ -31,6 +31,8 @@ pub struct DwarfSections {
 // A compilation unit as indexed at load time: header, root DIE facts and its code ranges.
 pub struct UnitIndex {
     pub hdr: Hdr,
+    // DW_AT_stmt_list of the unit's line program (NONE when absent).
+    pub stmt_list: u64,
     pub name: str,
     pub comp_dir: str,
     pub producer: str,
@@ -39,7 +41,7 @@ pub struct UnitIndex {
 }
 
 pub fn UnitIndex.invalid(h: Hdr) -> UnitIndex {
-    UnitIndex { hdr: h, name: "", comp_dir: "", producer: "", language: NONE, ranges: Vec.new<PcRange>() }
+    UnitIndex { hdr: h, stmt_list: NONE, name: "", comp_dir: "", producer: "", language: NONE, ranges: Vec.new<PcRange>() }
 }
 
 // Indexes one unit's root DIE (abbrevs, name, language, ranges). Fails when the root is unreadable.
@@ -51,7 +53,7 @@ pub fn index_unit(s: DwarfSections, h: Hdr) -> UnitIndex fails { DwarfError } {
     if ranges.len() == 0u64 && root.has_low && root.has_high {
         push_pc(mut ranges, root.low, root.high)
     }
-    UnitIndex { hdr: h, name: root.name.clone(), comp_dir: root.comp_dir.clone(), producer: root.producer.clone(), language: root.language, ranges: ranges }
+    UnitIndex { hdr: h, stmt_list: root.stmt_list, name: root.name.clone(), comp_dir: root.comp_dir.clone(), producer: root.producer.clone(), language: root.language, ranges: ranges }
 }
 
 // The unit containing .debug_info offset `off` (units are sorted by offset), or NONE.
@@ -213,10 +215,18 @@ pub fn Dwarf.index_rangeless(mut d: Dwarf) {
     let added = false
     for u in 0u64..d.units.len() {
         if d.units[u].ranges.len() > 0u64 { continue }
-        Dwarf.ensure(mut d, u)
-        for p in d.cache[u].pcs {
-            d.spans.push(PcRange { lo: p.lo, hi: p.hi, idx: u })
-            added = true
+        let seqs = if d.units[u].stmt_list == NONE { Vec.new<PcRange>() } else { sequence_ranges(d.secs, d.units[u].stmt_list) ?? Vec.new<PcRange>() }
+        if seqs.len() > 0u64 {
+            for p in seqs {
+                d.spans.push(PcRange { lo: p.lo, hi: p.hi, idx: u })
+                added = true
+            }
+        } else {
+            Dwarf.ensure(mut d, u)
+            for p in d.cache[u].pcs {
+                d.spans.push(PcRange { lo: p.lo, hi: p.hi, idx: u })
+                added = true
+            }
         }
     }
     if !added { return }
@@ -228,6 +238,17 @@ pub fn Dwarf.index_rangeless(mut d: Dwarf) {
         span_max.push(run)
     }
     d.span_max = span_max
+}
+
+// Parses every unit now, instead of on the first address that falls in it. A worker runs this while the
+// target runs, so that symbolizing after exit finds each unit already parsed.
+pub fn Dwarf.warm(move d: Dwarf) -> Dwarf {
+    let w = d
+    Dwarf.index_rangeless(mut w)
+    for u in 0u64..w.units.len() {
+        Dwarf.ensure(mut w, u)
+    }
+    w
 }
 
 // Frames of `vaddr`, innermost first. Empty when unknown.

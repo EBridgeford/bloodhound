@@ -19,6 +19,75 @@ pub fn frame_name(f: bh_model.Frame) -> str {
     "${f.module}+0x${hex_u64(f.offset)}"
 }
 
+// Whether a source file is the user's own code. Not user code: the Rust toolchain's library sources
+// (/rustc/<hash>/library/..., and the library/core, std and alloc trees), the Rust registry (dependencies), and
+// Blood's std (the relative std/... directories of Blood's DWARF, and the toolchain's blood-0.x store path).
+// An unknown (empty) file is not user code.
+pub fn is_user_file(path: str) -> bool {
+    if path.is_empty() { return false }
+    if path.contains("/rustc/") || path.contains("/library/core/") || path.contains("/library/std/") { return false }
+    if path.contains("/library/alloc/") || path.contains("/.cargo/registry/") { return false }
+    if path.starts_with("std/") || path.contains("-blood-0.") { return false }
+    true
+}
+
+// Where each frame of a report sits (positions in r.frames). `outer[p]`: the outermost frame of p's inline chain,
+// the physical function (p itself when it is not inlined). `user[p]`: the frame whose file and line stand for p in
+// the user's code, which is p itself or the innermost user-code frame outward in its chain; failing that, the
+// nearest user-code caller of p in a stack that holds it. NO_POS (u64::MAX) when there is none.
+pub struct FrameSites {
+    outer: Vec<u64>
+    user: Vec<u64>
+}
+
+pub fn frame_sites(r: bh_model.Report) -> FrameSites {
+    let n = r.frames.len()
+    let no_pos = std.u64.MAX
+    let outer: Vec<u64> = Vec.filled<u64>(n, no_pos)
+    let user: Vec<u64> = Vec.filled<u64>(n, no_pos)
+    // A chain is a run of frames that starts at a depth-0 frame and continues with its inlined callers.
+    let start: u64 = 0u64
+    let p: u64 = 1u64
+    while p <= n {
+        if p == n || r.frames[p].inline_depth == 0u64 {
+            let last = p - 1u64
+            for q in start..p { outer[q] = last }
+            for q in start..p {
+                let k = q
+                let found = no_pos
+                while k < p && found == no_pos {
+                    if is_user_file(r.frames[k].file) { found = k }
+                    k = k + 1u64
+                }
+                user[q] = found
+            }
+            start = p
+        }
+        p = p + 1u64
+    }
+    // The nearest user-code caller: walk each stack from its outermost frame inward.
+    let pos_of = Map.new<u64, u64>()
+    for q in 0u64..n { pos_of.insert(r.frames[q].id, q) }
+    for st in r.stacks {
+        let seq: Vec<u64> = []
+        for fid in st.frames {
+            match pos_of.lookup(fid) {
+                .Some(fp) => seq.push(fp),
+                .None => {},
+            }
+        }
+        let cur = no_pos
+        let i = seq.len()
+        while i > 0u64 {
+            i = i - 1u64
+            let q = seq[i]
+            if user[q] == no_pos && cur != no_pos { user[q] = cur }
+            if is_user_file(r.frames[q].file) { cur = q }
+        }
+    }
+    FrameSites { outer, user }
+}
+
 // Per function and sample kind. self counts samples whose leaf frame is in the function; total
 // counts samples with it anywhere on the stack, once per stack. Percentages are of all samples of
 // that kind, by count. file:line is the hottest frame of the function (by leaf samples of that kind).
@@ -93,6 +162,7 @@ pub fn build_functions(r: bh_model.Report) -> Vec<bh_model.FunctionStat> {
         fp = fp + 1u64
     }
 
+    let sites = frame_sites(r)
     let all: Vec<bh_model.FunctionStat> = []
     for kn in kind_names() {
         let self_c: Vec<u64> = Vec.filled<u64>(n_keys, 0u64)
@@ -140,6 +210,10 @@ pub fn build_functions(r: bh_model.Report) -> Vec<bh_model.FunctionStat> {
                 let bpos = if best_pos[kk] != no_pos { best_pos[kk] } else { first_pos[kk] }
                 let file = if bpos == no_pos { "" } else { r.frames[bpos].file.clone() }
                 let line = if bpos == no_pos { 0u64 } else { r.frames[bpos].line }
+                let up = if bpos == no_pos { no_pos } else { sites.user[bpos] }
+                let user_file = if up == no_pos { "" } else { r.frames[up].file.clone() }
+                let user_line = if up == no_pos { 0u64 } else { r.frames[up].line }
+                let inlined_into = if bpos == no_pos || sites.outer[bpos] == bpos { "" } else { frame_name(r.frames[sites.outer[bpos]]) }
                 rows.push(bh_model.FunctionStat {
                     function: names[kk].clone(),
                     module: modules[kk].clone(),
@@ -153,6 +227,9 @@ pub fn build_functions(r: bh_model.Report) -> Vec<bh_model.FunctionStat> {
                     total_weight: tot_w[kk],
                     self_pct: pct_of(self_c[kk], kind_c),
                     total_pct: pct_of(tot_c[kk], kind_c),
+                    user_file,
+                    user_line,
+                    inlined_into,
                 })
             }
         }
@@ -162,6 +239,85 @@ pub fn build_functions(r: bh_model.Report) -> Vec<bh_model.FunctionStat> {
         }
     }
     all
+}
+
+// One physical function (an out-of-line function with everything inlined into it) and its share of the on-CPU
+// leaf samples: a leaf in inlined code counts for the function it was inlined into. `user_file`/`user_line` are as
+// in FunctionStat.
+pub struct PhysicalStat {
+    function: str
+    self_count: u64
+    self_pct: f64
+    user_file: str
+    user_line: u64
+}
+
+// The k physical functions with the most on-CPU leaf samples, most first.
+pub fn top_physical(r: bh_model.Report, k: u64) -> Vec<PhysicalStat> {
+    let no_pos = std.u64.MAX
+    let sites = frame_sites(r)
+    let pos_of = Map.new<u64, u64>()
+    for q in 0u64..r.frames.len() { pos_of.insert(r.frames[q].id, q) }
+    let leaf_of = Map.new<u64, u64>()
+    for st in r.stacks {
+        if st.frames.len() > 0u64 {
+            match pos_of.lookup(st.frames[0u64]) {
+                .Some(lp) => {
+                    let _ = leaf_of.insert(st.id, lp)
+                },
+                .None => {},
+            }
+        }
+    }
+    let names: Vec<str> = []
+    let counts: Vec<u64> = []
+    let users: Vec<u64> = []
+    let index = Map.new<str, u64>()
+    let total: u64 = 0u64
+    for s in r.samples {
+        if s.kind == "on_cpu" {
+            total = total + s.count
+            match leaf_of.lookup(s.stack) {
+                .Some(lp) => {
+                    let op = sites.outer[lp]
+                    let name = frame_name(r.frames[op])
+                    let i = match index.lookup(name.clone()) {
+                        .Some(v) => v,
+                        .None => {
+                            let v = names.len()
+                            let _ = index.insert(name.clone(), v)
+                            names.push(name.clone())
+                            counts.push(0u64)
+                            users.push(sites.user[op])
+                            v
+                        },
+                    }
+                    counts[i] = counts[i] + s.count
+                },
+                .None => {},
+            }
+        }
+    }
+    let rows: Vec<PhysicalStat> = []
+    for i in 0u64..names.len() {
+        let up = users[i]
+        rows.push(PhysicalStat {
+            function: names[i].clone(),
+            self_count: counts[i],
+            self_pct: pct_of(counts[i], total),
+            user_file: if up == no_pos { "" } else { r.frames[up].file.clone() },
+            user_line: if up == no_pos { 0u64 } else { r.frames[up].line },
+        })
+    }
+    rows.sort_by { (a: PhysicalStat, b: PhysicalStat) -> std.Ordering => cmp_physical(a, b) }
+    let n = std.num.min(rows.len(), k)
+    rows.slice(0u64, n)
+}
+
+fn cmp_physical(a: PhysicalStat, b: PhysicalStat) -> std.Ordering {
+    if a.self_count > b.self_count { return .Less }
+    if a.self_count < b.self_count { return .Greater }
+    std.text.cmp(a.function, b.function)
 }
 
 // Self samples first, then total, then name: the order functions are reported in.

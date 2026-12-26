@@ -29,7 +29,7 @@ test "a baseline adds a diff section; an unchanged run diffs to same" {
     }
 }
 
-test "a typical perf-tier summary stays within the 4.5 KB budget" {
+test "a typical perf-tier summary stays within the 6 KB budget" {
     let frames: Vec<bh_model.Frame> = []
     let stacks: Vec<bh_model.StackRow> = []
     let samples: Vec<bh_model.SampleRow> = []
@@ -48,5 +48,5 @@ test "a typical perf-tier summary stays within the 4.5 KB budget" {
     }
     derive(mut r)
     let j = summarize(r, "run-1.db", .None).encode()
-    assert j.len() <= 4608u64
+    assert j.len() <= 6144u64
 }

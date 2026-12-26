@@ -37,15 +37,26 @@ pub fn status_of(code: u64) -> u8 {
     if code > 255u64 { 255u8 } else { code.to_u8() }
 }
 
-// The first <label>-<n>.db name in OUT_DIR that is not taken.
+// Whether <label>-<n>.db in OUT_DIR is taken (an error counts as taken).
+priv fn db_taken(label: str, n: u64) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists("${OUT_DIR}/${label}-${n}.db") ?? true
+}
+
+// The first unused <label>-<n>.db name in OUT_DIR. Found by doubling to a free n, then bisecting: about
+// 2 log2(n) existence checks, not n (names are created in order, so the boundary found is the first free one).
 pub fn default_db(label: str) -> str needs { std.sys.Fs } {
-    let n: u64 = 1u64
-    while n < 1000000u64 {
-        let p = "${OUT_DIR}/${label}-${n}.db"
-        if !(std.sys.Fs.exists(p) ?? true) { return p }
-        n = n + 1u64
+    let lo: u64 = 0u64
+    let hi: u64 = 1u64
+    while db_taken(label, hi) {
+        lo = hi
+        hi = hi * 2u64
+        if hi >= 1000000u64 { return "${OUT_DIR}/${label}-overflow.db" }
     }
-    "${OUT_DIR}/${label}-overflow.db"
+    while hi - lo > 1u64 {
+        let mid = lo + (hi - lo) / 2u64
+        if db_taken(label, mid) { lo = mid } else { hi = mid }
+    }
+    "${OUT_DIR}/${label}-${hi}.db"
 }
 
 // The report's syscall rows, from the aggregates.
@@ -78,9 +89,15 @@ priv fn thread_rows(agg: bh_model.Aggregates) -> Vec<bh_model.ThreadStat> {
     out
 }
 
+// The program's path as it was run: the resolved name, made absolute against PWD when it was relative.
+priv fn absolute(p: str) -> str needs { std.sys.Env } {
+    if p.starts_with("/") { return p.clone() }
+    let cwd = std.sys.Env.var("PWD") ?? ""
+    if cwd.is_empty() { p.clone() } else { "${cwd}/${p}" }
+}
+
 // Everything the target did, as the report. bh_analyze.derive fills the derived parts afterwards.
-priv fn build_report(move label: str, move id: str, move argv: Vec<str>, wall_ns: u64, ce: bh_sys.ChildExit, hz: u64, move kernel: str, move g: Gathered, move sym: bh_symbolize.Symbolized) -> bh_model.Report needs { std.sys.Env } {
-    let exe: str = if sym.mappings.len() > 0u64 { sym.mappings[0u64].path.clone() } else { argv[0u64].clone() }
+priv fn build_report(move label: str, move id: str, move argv: Vec<str>, move exe: str, wall_ns: u64, ce: bh_sys.ChildExit, hz: u64, move kernel: str, move g: Gathered, move sym: bh_symbolize.Symbolized) -> bh_model.Report needs { std.sys.Env } {
     let cwd: str = std.sys.Env.var("PWD") ?? ""
     let syscalls = syscall_rows(g.agg)
     let threads = thread_rows(g.agg)
@@ -128,10 +145,39 @@ priv fn load_baseline(a: RunArgs) -> Option<bh_analyze.Summary> needs { std.sys.
     }
 }
 
+// The paths of the shared objects this process has mapped (from /proc/self/maps), in map order.
+priv fn shared_objects() -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    for line in read_or_empty("/proc/self/maps").lines() {
+        let n = line.len()
+        let i: u64 = 0u64
+        while i < n {
+            if line.byte(i) == 47u8 {
+                let p = line[i..n].clone()
+                if p.contains(".so") && !out.contains(p.clone()) { out.push(p) }
+                break
+            }
+            i = i + 1u64
+        }
+    }
+    out
+}
+
 // Runs the target under observation and writes the results. Returns the target's exit status.
 pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let t0 = bh_sys.mono_ns()
-    let child = match try bh_sys.spawn_held(a.cmd.clone()) {
+    // Resolve the program once (PATH search here, not in the child), so the child issues one execve.
+    let exe = match try bh_sys.resolve_exe(a.cmd[0u64].clone()) {
+        .Ok(p) => absolute(p),
+        .Err(_) => {
+            note(a.quiet, "cannot start ${a.cmd[0u64]}: not found")
+            return 127u8
+        },
+    }
+    let argv = Vec.new<str>()
+    argv.push(exe.clone())
+    for i in 1u64..a.cmd.len() { argv.push(a.cmd[i].clone()) }
+    let child = match try bh_sys.spawn_held(argv) {
         .Ok(c) => c,
         .Err(e) => {
             note(a.quiet, "cannot start ${a.cmd[0u64]}: ${e}")
@@ -139,24 +185,39 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
         },
     }
     let pid = child.pid
+    // Ctrl-C reaches the target through the process group already; a signal sent to bloodhound by a process
+    // (kill -TERM, a script) is forwarded to the target. Disarmed as soon as the target is reaped.
+    let _ = bh_sys.forward_signals(pid) ?? ()
     let opts = bh_perf.Options { hz: a.hz, off_cpu: a.offcpu, fault_stacks: a.faults, ..bh_perf.Options.default() }
     let state = std.sync.Atomic.new(0u64)
     let stop = std.sync.Atomic.new(false)
     let t_start = bh_sys.mono_ns()
+    // The target's module (ELF and every DWARF unit) and the shared objects bloodhound itself maps (libc and
+    // friends, which the target usually maps too) are loaded by a worker while the target runs, so symbolize
+    // after exit finds them parsed. Paths are the real paths, which /proc/PID/maps reports.
+    let real = bh_sys.realpath(exe.clone())
+    let warm_paths = Vec.new<str>()
+    warm_paths.push(real.clone())
+    for p in shared_objects() {
+        if p != real && !warm_paths.contains(p.clone()) { warm_paths.push(p.clone()) }
+    }
     let joined = scope {
         let t = fork { gather(pid, opts, state, stop, POLL_MS) }
+        let w = fork { bh_symbolize.warm_all(warm_paths) }
         while state.load(std.sync.Ordering.Acquire) == 0u64 {
             bh_perf.sleep_ms(1i32)
         }
         let _ = bh_sys.HeldChild.release(move child) ?? 0i32
         let t_rel = bh_sys.mono_ns()
         let ce = bh_sys.wait_child(pid, false) ?? .None
+        let _ = bh_sys.forward_signals(0i32) ?? ()
         let t_exit = bh_sys.mono_ns()
         stop.store(true, std.sync.Ordering.Release)
         let g = std.tasks.Task.join_ok(move t)
-        (g, ce, t_rel, t_exit)
+        let warmed = std.tasks.Task.join_ok(move w)
+        (g, ce, t_rel, t_exit, warmed)
     }
-    let (g, ce_opt, t_rel, t_exit) = joined
+    let (g, ce_opt, t_rel, t_exit, warmed) = joined
     let t_wait_done = bh_sys.mono_ns()
     let wall_ns = bh_sys.mono_ns() - t0
     let ce = match ce_opt {
@@ -173,9 +234,9 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
     } else { a.db.clone() }
     let id = "${label}-${t0}"
     let t_sym0 = bh_sys.mono_ns()
-    let sym = bh_symbolize.symbolize(g.agg)
+    let sym = bh_symbolize.symbolize_warm(g.agg, move warmed)
     let t_sym1 = bh_sys.mono_ns()
-    let report = build_report(move label, move id, a.cmd.clone(), wall_ns, ce, a.hz, move kernel, move g, move sym)
+    let report = build_report(move label, move id, a.cmd.clone(), exe, wall_ns, ce, a.hz, move kernel, move g, move sym)
     bh_analyze.derive(mut report)
     let baseline = load_baseline(a)
     let summary = bh_analyze.summarize(report, db, baseline)
@@ -191,11 +252,12 @@ pub fn run_target(a: RunArgs) -> u8 needs { bh_sys.Sys, std.tasks.Tasks, std.sys
     }
     let t_wr = bh_sys.mono_ns()
     let side = "${db}.summary.json"
-    let _ = std.sys.write_text(side, text) ?? ()
+    // A plain write: the summary is best-effort output, and atomic+durable writes cost ~50 ms per run (fsync x2).
+    let _ = std.sys.Fs.write(side, std.bytes.of_str(text)) ?? ()
     if a.json == "-" {
         if !a.quiet { emit(text) }
     } else {
-        let _ = std.sys.write_text(a.json, text) ?? ()
+        let _ = std.sys.Fs.write(a.json, std.bytes.of_str(text)) ?? ()
     }
     note(a.quiet, "wrote ${db} and ${side}")
     if (std.sys.Env.var("BLOODHOUND_TIMING") ?? "").len() > 0u64 {

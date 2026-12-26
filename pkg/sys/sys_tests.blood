@@ -66,3 +66,40 @@ test "mono_ns moves forward" {
         assert a > 0u64
     }
 }
+
+test "resolve_exe searches PATH and keeps a name with a slash as given" {
+    provide { Sys } {
+        let p = resolve_exe("sh")?
+        assert p.starts_with("/")
+        assert p.ends_with("/sh")
+        assert resolve_exe("out/x")? == "out/x"
+    }
+}
+
+test "resolve_exe fails for a missing or empty name" {
+    provide { Sys } {
+        let missing = match try resolve_exe("no-such-program-bh-xyz") {
+            .Ok(_) => false,
+            .Err(_) => true,
+        }
+        assert missing
+        let empty = match try resolve_exe("") {
+            .Ok(_) => false,
+            .Err(_) => true,
+        }
+        assert empty
+    }
+}
+
+test "spawn_held with a missing program fails as ENOENT without a child" {
+    provide { Sys } {
+        let r = match try spawn_held(["no-such-program-bh-xyz"]) {
+            .Ok(c) => {
+                HeldChild.abandon(move c)
+                -1i64
+            },
+            .Err(e) => e.errno,
+        }
+        assert r == ENOENT
+    }
+}

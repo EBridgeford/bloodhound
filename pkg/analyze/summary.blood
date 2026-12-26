@@ -4,6 +4,7 @@ pub const SUMMARY_SCHEMA: str = "bloodhound.summary.v1"
 pub const TOP_SYSCALLS: u64 = 10u64
 pub const TOP_FUNCTIONS: u64 = 10u64
 pub const TOP_OFF_CPU: u64 = 5u64
+pub const TOP_PHYSICAL: u64 = 10u64
 
 @derive(Show, Eq, std.Json)
 pub struct CollectorNote {
@@ -15,6 +16,7 @@ pub struct CollectorNote {
 pub struct RunSummary {
     id: str
     label: str
+    exe: str
     argv: Vec<str>
     exit_code: u64
     signalled: bool
@@ -57,9 +59,22 @@ pub struct SyscallRow {
 pub struct HotRow {
     function: str
     file_line: str
+    // The place in the user's code (see FunctionStat.user_file); "" when unknown.
+    user_location: str
+    // The physical function this one is inlined into; "" when it is not inlined.
+    inlined_into: str
     lang: str
     self_pct: f64
     total_pct: f64
+}
+
+// A physical function (see bh_analyze.top_physical) with its share of on-CPU leaf samples.
+@derive(Show, Eq, std.Json)
+pub struct PhysicalRow {
+    function: str
+    location: str
+    self_count: u64
+    self_pct: f64
 }
 
 @derive(Show, Eq, std.Json)
@@ -91,6 +106,7 @@ pub struct Summary {
     headline: Headline
     top_syscalls: Vec<SyscallRow>
     hot_functions: Vec<HotRow>
+    by_physical: Vec<PhysicalRow>
     off_cpu: Vec<OffRow>
     findings: Vec<FindingRow>
     diff: Option<Vec<MetricDelta>>
@@ -106,6 +122,7 @@ pub fn summarize(r: bh_model.Report, db_path: str, baseline: Option<Summary>) ->
         headline: headline_of(r),
         top_syscalls: top_syscall_rows(r),
         hot_functions: hot_rows(r),
+        by_physical: physical_rows(r),
         off_cpu: off_rows(r),
         findings: finding_rows(r),
         diff: .None,
@@ -132,6 +149,7 @@ fn run_summary(r: bh_model.Report) -> RunSummary {
     RunSummary {
         id: r.run.id.clone(),
         label: r.run.label.clone(),
+        exe: r.run.exe.clone(),
         argv: r.run.argv.clone(),
         exit_code: r.run.exit_code,
         signalled: r.run.signalled,
@@ -212,9 +230,24 @@ fn hot_rows(r: bh_model.Report) -> Vec<HotRow> {
         out.push(HotRow {
             function: f.function.clone(),
             file_line: file_line(f.file, f.line),
+            user_location: file_line(f.user_file, f.user_line),
+            inlined_into: f.inlined_into.clone(),
             lang: f.lang.name(),
             self_pct: round3(f.self_pct),
             total_pct: round3(f.total_pct),
+        })
+    }
+    out
+}
+
+fn physical_rows(r: bh_model.Report) -> Vec<PhysicalRow> {
+    let out: Vec<PhysicalRow> = []
+    for p in top_physical(r, TOP_PHYSICAL) {
+        out.push(PhysicalRow {
+            function: p.function.clone(),
+            location: file_line(p.user_file, p.user_line),
+            self_count: p.self_count,
+            self_pct: round3(p.self_pct),
         })
     }
     out

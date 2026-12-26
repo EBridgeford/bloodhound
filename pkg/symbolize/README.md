@@ -50,14 +50,15 @@ original `addr`.
   cli README.
 - Inline frames exist only where DWARF has `DW_TAG_inlined_subroutine`. The fixture's hot leaf has none.
 - Only the `.symtab`/`.dynsym` function table is used (no `.eh_frame` unwinding).
-- Symbolizing a large module costs a DWARF index build on first use (see the cli README's overhead
-  breakdown).
+- Symbolizing a large module without a warm load costs a DWARF index build on first use (see the cli README's
+  overhead breakdown).
 
 ## Performance
 
-Measured with `BLOODHOUND_TIMING=1` on the release CLI (`rfx hot`, 1 s at 999 Hz, about 1000 samples, 19
-distinct pcs): symbolize 24 to 27 ms (rfx module 4.3 ms to load, its DWARF lookups 18 ms, libc 2.6 ms). The
-1 s budget is met with room to spare.
+Measured with `BLOODHOUND_TIMING=1` on the release CLI (`rfx hot`, 1 s at 999 Hz): symbolize 3 to 5 ms
+(before the warm pass and the line-sequence index: 24 to 27 ms). `warm_all(paths)` runs in a pool worker during the
+run: it loads the target's real path and every `.so` in bloodhound's own map, and parses their DWARF.
+`symbolize_warm(agg, Vec<Warm>)` takes those loads, so a warm module is not loaded twice. See the cli README.
 
 ## Tests
 

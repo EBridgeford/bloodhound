@@ -42,6 +42,16 @@ fn on_cpu_share(r: bh_model.Report) -> f64 {
 }
 
 // "name (file:line)", or the name alone when no file is known.
+// The function's place in the user's code when it has one (its user_file/user_line), else its own file:line.
+pub fn user_site(f: bh_model.FunctionStat) -> str {
+    if f.user_file == "" { site_label(f.function, f.file, f.line) } else { site_label(f.function, f.user_file, f.user_line) }
+}
+
+// The finding with the user location and inlining of the function it is about.
+pub fn with_site(fd: bh_model.Finding, f: bh_model.FunctionStat) -> bh_model.Finding {
+    bh_model.Finding { user_file: f.user_file.clone(), user_line: f.user_line, inlined_into: f.inlined_into.clone(), ..fd.clone() }
+}
+
 pub fn site_label(name: str, file: str, line: u64) -> str {
     if file == "" { name.clone() } else { "${name} (${file}:${line})" }
 }
@@ -138,12 +148,12 @@ fn add_cpu_findings(r: bh_model.Report, mut out: Vec<bh_model.Finding>) {
     let share = on_cpu_share(r)
     for f in r.functions {
         if f.kind == "on_cpu" {
-            let site = site_label(f.function, f.file, f.line)
+            let site = user_site(f.clone())
             if f.self_pct >= HOT_FN_SELF_PCT {
-                out.push(finding("cpu.hot_function", sev_share(f.self_pct / 100.0 * share), f.function, "hot function at ${site}", "${round1(f.self_pct)}% of on-CPU samples have this function as the leaf (total ${round1(f.total_pct)}%). Start with ${site}.", "fn.${f.function}.self_pct", f.self_pct, HOT_FN_SELF_PCT))
+                out.push(with_site(finding("cpu.hot_function", sev_share(f.self_pct / 100.0 * share), f.function, "hot function at ${site}", "${round1(f.self_pct)}% of on-CPU samples have this function as the leaf (total ${round1(f.total_pct)}%). Start with ${site}.", "fn.${f.function}.self_pct", f.self_pct, HOT_FN_SELF_PCT), f.clone()))
             }
             if f.total_pct >= HOT_PATH_MIN_TOTAL_PCT && f.total_pct < HOT_PATH_ROOT_PCT && f.self_pct <= f.total_pct * HOT_PATH_MAX_SELF_RATIO {
-                out.push(finding("cpu.hot_path", sev_share(f.total_pct / 100.0 * share), f.function, "hot call path through ${f.function}", "${round1(f.total_pct)}% of on-CPU samples run under ${f.function}, but only ${round1(f.self_pct)}% are in it. The time is in its callees: look at what it calls.", "fn.${f.function}.total_pct", f.total_pct, HOT_PATH_MIN_TOTAL_PCT))
+                out.push(with_site(finding("cpu.hot_path", sev_share(f.total_pct / 100.0 * share), f.function, "hot call path through ${f.function}", "${round1(f.total_pct)}% of on-CPU samples run under ${f.function}, but only ${round1(f.self_pct)}% are in it. The time is in its callees: look at what it calls.", "fn.${f.function}.total_pct", f.total_pct, HOT_PATH_MIN_TOTAL_PCT), f.clone()))
             }
         }
     }

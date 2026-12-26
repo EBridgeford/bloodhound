@@ -48,29 +48,40 @@ The summary (`bloodhound.summary.v1`) and the DB (`bloodhound.db.v1`) are docume
 
 ## Overhead
 
-Measured on this host (16 CPUs, kernel 7.4, perf_event_paranoid 2), `rfx hot`, release:
+Measured on this host (16 CPUs, kernel 7.4, perf_event_paranoid 2), `rfx hot`, release, `scripts/overhead-bench -n 7`.
+Before and after the polish work, per phase (`BLOODHOUND_TIMING=1` prints them to stderr):
 
-| | median | notes |
+| phase | before | after |
 |---|---|---|
-| bare `rfx hot` | 1027 ms | `scripts/overhead-bench -n 5 -- out/fixtures/rfx hot` |
-| `bloodhound run --quiet` | 1094 ms | `--under out/bin/bh-quiet` (5 runs); overhead **5.98 %** in the last `cli.sh` run |
+| setup (child release to first drain) | 2.5 ms | 2.4 to 2.8 ms (one 8 ms outlier after a build) |
+| target wall time under observation | 1030 ms | 1031 to 1037 ms |
+| collector tail after exit | not timed | 0.4 to 0.8 ms |
+| symbolize, after exit | 24 to 27 ms | 3 to 5 ms |
+| analyze | not timed | 0.12 ms |
+| store and write (DB + summary) | not timed | 0.4 to 0.8 ms |
+| overhead (median of 7, bare vs `run --quiet`) | 5.98 % (cli.sh, 5 runs) | 2.3 to 3.7 % across runs |
 
-Where the ~65 ms goes (`BLOODHOUND_TIMING=1` prints the phases to stderr):
+What changed: the DWARF line-sequence index (`sequence_ranges`) replaces the parse of every rangeless unit, and a
+pool worker loads the target's ELF and DWARF and every `.so` of bloodhound's own map while the target runs
+(`bh_symbolize.warm_all`). Then `symbolize` takes a few ms. The default DB name is found by doubling and
+bisecting (about 2 log2 n existence checks, not n); with 160 old DBs in `out/bloodhound` a default-name run
+took 60 ms, now 28 ms. The summary and `--json` writes are plain writes: the atomic, durable write
+(`fsync` twice) cost about 50 ms per run.
 
-- **Target perturbation: about 3 ms.** The target runs 1030 ms with observation against 1027 ms bare: the
-  999 Hz sampling interrupts and their callchains are cheap.
-- **Setup: 2.5 ms.** From the release of the child to the first drain; the perf rings are mapped then.
-- **Symbolize: 24 to 27 ms, after exit.** Of which about 18 ms is the DWARF lookup of 19 pcs in `rfx`: the first
-  miss in `bh_dwarf` parses every rangeless (code-generation) unit, which rustc puts in most of `rfx`'s
-  code (`index_rangeless`; not instrumented inside `bh_dwarf`, but the timing is in those calls). Loading the
-  rfx ELF and its symbol table is 4.3 ms, libc 2.6 ms.
-- **Fixed cost: about 15 ms.** A trivial target (`true`) takes 16 to 18 ms wall under bloodhound, so the
-  process start, session open and close, store and exit cost about that much.
+**Noise.** The same bench on this host gave 2.3 to 3.7 % in separate runs; one `cli.sh` run measured 5.5 %
+while the host was busy. The 3 % gate in `cli.sh` is therefore close to the noise floor. What is left is
+mostly the 999 Hz sampling itself (`scripts/test.d/perf.sh` measures about 1.8 % for the perf session alone).
+A run that fails the gate should be re-measured before it is read as a regression.
 
-That is above "a few %". The biggest cut is in `bh_dwarf`: a span index that does not parse every rangeless
-unit would take most of the 18 ms (see the requests). Symbolization could also move onto the collector thread
-during the run (the design allows "alongside the run"); that is not done, because it would need the module
-cache to cross the fork.
+## Signals
+
+`run` installs a forwarder (`bh_sys.forward_signals`) for SIGINT, SIGQUIT, SIGTERM and SIGHUP. A signal from
+outside (one with a sender pid) is passed to the held child. bloodhound then keeps collecting until the child
+exits, writes the DB and the summary (`run.signalled = 1`), and exits with 128 + signal: 130 for INT, 143 for
+TERM. Checked by `cli.sh`: `sleep 5` with INT or TERM after 0.5 s exits in about 540 ms with a valid DB and
+about 515 ms of off-CPU time. A signal already ignored when bloodhound starts (a background job) stays ignored.
+
+## Tests
 
 ## Tests
 
@@ -79,7 +90,9 @@ cache to cross the fork.
   `rfx hot` and `bfx hot`, `sleepy 5 40` (off-CPU and voluntary switches), `faults 64` (minor faults), `threads
   4 2000` (five threads), `PRAGMA integrity_check`, every SQL block of `docs/schema.md` against a real run, a
   baseline diff of two `rfx hot` runs (at least 60 % of metrics `same`), exit status 3 from `sh -c 'exit 3'`,
-  `report`, `doctor`, `--help`, and the overhead (gated at 15 %).
+  `report`, `doctor`, `--help`, SIGINT and SIGTERM to bloodhound (exit 130 and 143 within about 1 s), one execve
+  for a PATH program and its `run.exe`, exit 127 for a missing program, the user location and `by_physical` for
+  `rfx hot` and `bfx hot`, and the overhead (median of 5, gated at 3 %).
 
 ## Results against the spec
 
@@ -92,8 +105,6 @@ cache to cross the fork.
 
 ## Limits
 
-- Ctrl-C reaches the target (same process group), but bloodhound has no signal handler, so it dies too and
-  writes nothing. Std cannot set a signal disposition; a `bh_sys` no-op catch is needed (see the requests).
 - `spawn_held` then `release` consumes the child; a failing release leaves the child held forever. Not
   covered; `release` failures are ignored.
 - The perf tier only: no syscall data, no uprobes (`probes` is empty), and off-CPU stacks are approximate.
@@ -102,11 +113,9 @@ cache to cross the fork.
 
 ## Requests (changes to shared files, not made here)
 
-1. **`bh_sys`:** a call to install a no-op handler for SIGINT (and SIGQUIT, SIGTERM) in bloodhound. Handlers reset to
-   the default on exec, so the target still gets the default signal. Needed for "Ctrl-C reaches the target and
-   bloodhound still writes its results".
-2. **`bh_dwarf`:** `index_rangeless` parses every rangeless unit on the first miss: about 18 ms on `rfx`, which is
-   most of bloodhound's overhead. A span index from `.debug_aranges` or a DIE-only scan would avoid it.
+1. **`bh_sys` (done):** `forward_signals` is a signal shim, not a no-op catch. It forwards to the child and waits.
+2. **`bh_dwarf` (partly done):** rangeless units are indexed from their line sequences, and the warm pass runs during
+   the target. A span index from `.debug_aranges` or a DIE-only scan would remove the warm pass's parse entirely.
 3. **`bh_analyze`:** the `file/line` of a function should come from where it is declared (its entry, or
    `DW_AT_decl_file`/`decl_line`) when the hottest frame is inlined library code. Today `rfx::hot_spin` is
    reported at `uint_macros.rs:2747`. Also decide whether self time belongs to the innermost inlined function (as now)

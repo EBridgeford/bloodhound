@@ -108,14 +108,19 @@ priv fn frames_of(module: str, offset: u64, locs: Vec<bh_dwarf.Location>, sym: s
 }
 
 // Resolves every pc of one module file (the slots whose mapping is `path`) into `templates`.
-priv fn resolve_module(path: str, maps: [bh_model.Mapping], table: PcTable, mut templates: Vec<Vec<bh_model.Frame>>) needs { std.sys.Fs } {
+// `pre` is the module already loaded for this path (by warm), when there is one.
+priv fn resolve_module(path: str, maps: [bh_model.Mapping], table: PcTable, mut templates: Vec<Vec<bh_model.Frame>>, move pre: Option<Module>) needs { std.sys.Fs } {
     let members: Vec<u64> = Vec.new<u64>()
     for s in 0u64..table.pcs.len() {
         let mi = table.mapping[s]
         if mi != NO_MAPPING && maps[mi].path == path { members.push(s) }
     }
     if members.len() == 0u64 { return }
-    match load_module(path) {
+    let loaded: Option<Module> = match pre {
+        .Some(m) => .Some(m),
+        .None => load_module(path),
+    }
+    match loaded {
         .None => {
             for s in members {
                 let mi = table.mapping[s]
@@ -172,8 +177,24 @@ priv fn resolve_module(path: str, maps: [bh_model.Mapping], table: PcTable, mut 
 // Symbolizes everything an Aggregates holds. Never fails: an address that cannot be resolved gives a
 // frame with what is known (its module and file offset, or nothing).
 pub fn symbolize(agg: bh_model.Aggregates) -> Symbolized needs { std.sys.Fs } {
+    symbolize_warm(agg, Vec.new<Warm>())
+}
+
+// Symbolizes with the modules that workers loaded ahead of time (Warm, by path); a module not among them
+// loads here as usual.
+pub fn symbolize_warm(agg: bh_model.Aggregates, move ws: Vec<Warm>) -> Symbolized needs { std.sys.Fs } {
     let maps = agg.mappings.view_of()
     let table = PcTable.new()
+    let warm_map = Map.new<str, Module>()
+    Vec.drain_with(move ws) { move w => {
+        let Warm { path: wp, module: wm } = move w
+        match move wm {
+            .Some(m) => {
+                let _ = warm_map.insert(wp, m)
+            },
+            .None => {},
+        }
+    } }
 
     // Every stack position -> pc slot.
     let slots_of: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
@@ -202,7 +223,8 @@ pub fn symbolize(agg: bh_model.Aggregates) -> Symbolized needs { std.sys.Fs } {
         let path = maps[mi].path.clone()
         if seen.contains(path) { continue }
         seen.push(path.clone())
-        resolve_module(path, maps, table, mut templates)
+        let pre: Option<Module> = warm_map.remove(path.clone())
+        resolve_module(path, maps, table, mut templates, move pre)
     }
 
     // Number frames: one id per (addr, pc, inline depth), dense from 0.

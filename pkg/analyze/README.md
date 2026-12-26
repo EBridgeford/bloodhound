@@ -116,10 +116,13 @@ swings in `wall_ns`, `user_ns`, `sys_ns` and `off_cpu_ns` as noise.
 
 ## Size
 
-A typical perf-tier run (13 functions, 4 counters, 4 threads, no syscall data) encodes to 4378 bytes
-(measured). That is above the 2 to 4 KB target: the summary carries every metric as required, and
-the top 10 hot-function rows are the other large part. The budget test (`summary_tests.blood`)
-asserts 4608 bytes for that fixture. Findings in the summary omit `detail`; the database keeps it.
+A typical perf-tier run (13 functions, 4 counters, 4 threads, no syscall data) encodes to 5855 bytes
+(measured) with the physical list. Before the user-location fields and `by_physical` it was 4378 bytes; the
+`by_physical` list (top 10, as requested) is most of the 1.5 KB added, the rest is `user_location` and
+`inlined_into` on the hot rows. That is above the former 2 to 4 KB target. The budget test
+(`summary_tests.blood`) now asserts 6144 bytes. To get back under 4.5 KB, cut `TOP_PHYSICAL` to 5 or drop
+`file_line` from the hot rows (the database keeps all of it). Findings in the summary omit `detail` (the
+database keeps it); their title already names the user location.
 
 ## Limits
 
