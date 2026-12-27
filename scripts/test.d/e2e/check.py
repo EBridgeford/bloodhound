@@ -184,7 +184,8 @@ check("small_writes: syscall.excessive and syscall.small_io fire from eBPF data"
 check("enoent: syscall.errors fires from eBPF data", "syscall.errors" in codes("enoent"), str(codes("enoent")))
 check("fork: syscall.slow fires from eBPF data", "syscall.slow" in codes("fork"), str(codes("fork")))
 
-# --unwind cfi: every sample unwound by CFI on the frame-pointer build; on the build without frame pointers the
+# --unwind cfi: every sample is unwound by CFI on the frame-pointer build, or counted as no_regs (perf gave the sample
+# no user registers, so its callchain stands; the manifest says how many). On the build without frame pointers the
 # stacks reach main, and the frame-pointer walk on the same binary does not (printed, as the contrast).
 def cfi_checks():
     run, man = load("cfi-hot")
@@ -193,11 +194,11 @@ def cfi_checks():
     # (28 of 4093 once). Allow up to 1 % of frames; which pcs lack FDEs is an open question (docs/ebpf.md).
     fp_ok = uw["frames_fp"] * 100 <= uw["frames_cfi"] + uw["frames_fp"]
     check("cfi-hot: mode cfi, every sample unwound, frame-pointer fallback at most 1 % of frames",
-          uw["mode"] == "cfi" and uw["samples"] > 0 and uw["unwound"] == uw["samples"] and fp_ok, str(uw))
+          uw["mode"] == "cfi" and uw["samples"] > 0 and uw["unwound"] + uw["no_regs"] == uw["samples"] and fp_ok, str(uw))
     print(f"INFO cfi-hot: frames by cfi {uw['frames_cfi']}, by frame-pointer fallback {uw['frames_fp']}")
     run, man = load("cfi-nofp")
     uw = man["unwind"]
-    check("cfi-nofp: CFI unwinds every sample of the no-frame-pointer build", uw["unwound"] == uw["samples"] and uw["samples"] > 0 and uw["frames_cfi"] > 0, str(uw))
+    check("cfi-nofp: CFI unwinds every sample with registers of the no-frame-pointer build", uw["unwound"] + uw["no_regs"] == uw["samples"] and uw["samples"] > 0 and uw["frames_cfi"] > 0, str(uw))
     stacks, frames, funcs = trie(run)
     deepest = []
     for r in rows(run, "samples"):

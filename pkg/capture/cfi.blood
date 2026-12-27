@@ -169,8 +169,12 @@ priv fn on_cpu(rec: [u8], weight_ns: u64, mut cfi: Cfi, mut agg: bh_model.Aggreg
         return
     }
     let r = at + 8u64
+    // The header ip is 0 in a few cycles:u samples (about 1 in 80 of the rfx hot runs); the REGS_USER record still
+    // holds the sampled pc in its IP register (perf's x86 index 8, the 4th value after rbx, rbp and rsp), the same
+    // moment's registers, so it stands in for the header ip. Without it the unwind would have no pc to start from.
+    let pc = if ip != 0u64 { ip } else { bh_perf.le64(rec, r + 24u64) }
     let regs = bh_unwind.UserRegs {
-        rip: ip,
+        rip: pc,
         rbx: bh_perf.le64(rec, r),
         rbp: bh_perf.le64(rec, r + 8u64),
         rsp: bh_perf.le64(rec, r + 16u64),
