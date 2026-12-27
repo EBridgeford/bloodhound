@@ -2,9 +2,9 @@ namespace bh_analyze
 
 priv fn mfs(move hash: str, move governor: str) -> Vec<MetaField> {
     let out: Vec<MetaField> = Vec.new()
-    out.push(MetaField { name: "env_hash", value: hash, hard: false })
-    out.push(MetaField { name: "env.governor", value: governor, hard: false })
-    out.push(MetaField { name: "tier", value: "perf", hard: true })
+    out.push(MetaField { name: "env_hash", value: hash })
+    out.push(MetaField { name: "env.governor", value: governor })
+    out.push(MetaField { name: "tier", value: "perf" })
     out
 }
 

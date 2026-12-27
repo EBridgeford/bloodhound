@@ -8,8 +8,8 @@
 #   - in a copy of the shared inputs, a changed file, an added file and a tampered pin are refused, by inputs --check and by
 #     harness --check; creating the inputs again is refused (in the copy, and in the real cache, which is not written);
 #   - workload-a passes on that build for both sets against the reference; a wrong build fails the main set (exit 1);
-#   - measure-a refuses the wrong build (exit 1, verdict refused, no speed judged) and gives a verdict line for the build against
-#     a copy of itself (N=6): not faster, not slower, keep false, under the v3 band and the non-inferiority rule.
+#   - measure-a refuses the wrong build (exit 1, status refused, nothing measured) and prints the facts of the build against a
+#     copy of itself (N=6): the same code, the A/A noise floor recorded, and each metric's facts in both sessions (no judgement).
 # measure-c is not run here (its calibration is in docs/self-optimization.md). Artefacts are under out/selfopt/test/.
 # Exits non-zero on any failure.
 set -euo pipefail
@@ -145,10 +145,10 @@ else
     bad "workload-a: wrong build exit $rc without the top-3 message"
 fi
 
-# 6. measure-a: the wrong build is refused; the build against a copy of itself gets a v3 verdict line, not faster, not slower.
+# 6. measure-a: the wrong build is refused; the build against a copy of itself prints its facts.
 rc=0
 scripts/selfopt/measure-a "$BIN" "$T/wrong-bin" 6 > "$T/measure-refused.json" 2> "$T/measure-refused.err" || rc=$?
-if (( rc == 1 )) && jq -e '.verdict == "refused" and .refused == true' "$T/measure-refused.json" > /dev/null 2>&1; then
+if (( rc == 1 )) && jq -e '.status == "refused" and .lane == "A"' "$T/measure-refused.json" > /dev/null 2>&1; then
     ok "measure-a: refuses the wrong build (exit 1)"
 else
     bad "measure-a: wrong build not refused (exit $rc): $(head -c 300 "$T/measure-refused.json") $(head -c 300 "$T/measure-refused.err")"
@@ -156,10 +156,13 @@ fi
 rc=0
 cp "$BIN" "$T/bloodhound-copy" && chmod 755 "$T/bloodhound-copy"
 scripts/selfopt/measure-a "$BIN" "$T/bloodhound-copy" 6 > "$T/measure.json" 2> "$T/measure.err" || rc=$?
-if (( rc == 0 )) && jq -e '.lane == "A" and .protocol == "v3" and .rule == "noninferior" and .main.band_formula == "max(3 x mde_pct, 0.5)" and .keep == false and .verdict != "faster" and .verdict != "slower"' "$T/measure.json" > /dev/null 2>&1; then
-    ok "measure-a: a build against its copy is not faster or slower, keep false: $(jq -c '{verdict, main: .main.verdict, heldout: .heldout.verdict, main_band: .main.band_pct}' "$T/measure.json")"
+if (( rc == 0 )) && jq -e '.schema == "bloodhound.measure.facts.v1" and .lane == "A" and .n == 6 and .same_code == true and .identical == true
+    and .noise_floor.main.target_wall_ns.rounds == 6 and (.metrics.target_wall_ns.main.ratio_ci | length) == 2
+    and (.metrics.target_wall_ns.main.n_base == 6) and (.metrics.target_wall_ns.heldout.n_current == 6)
+    and (has("keep") | not) and (has("verdict") | not)' "$T/measure.json" > /dev/null 2>&1; then
+    ok "measure-a: the facts of a build against its copy: same code, the A/A floor (target_wall_ns $(jq -c .noise_floor.main.target_wall_ns.ratio_ci "$T/measure.json")), main and held-out facts per metric, no keep: $(jq -c '.metrics.target_wall_ns.main | {time_ratio, ratio_ci, ratio_basis}' "$T/measure.json")"
 else
-    bad "measure-a: no v3 verdict line on the build (exit $rc): $(head -c 300 "$T/measure.json") $(head -c 300 "$T/measure.err")"
+    bad "measure-a: the facts line is not as expected (exit $rc): $(head -c 300 "$T/measure.json") $(head -c 300 "$T/measure.err")"
 fi
 
 if (( fails != 0 )); then

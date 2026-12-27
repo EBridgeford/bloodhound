@@ -38,11 +38,13 @@ pub const USAGE: str = r#"usage: bloodhound <command> [options]
       [--vs CMD2 ARGS...]   (with --abba only)
       Measure CMD N times (default 10, after K warmup runs, default 1), each observed as in run, or with --plain
       unobserved (wall, user, sys, rusage). Writes the set DIR/<set_id>/: set.json and runs/<run_id>/. --abba runs
-      CMD and CMD2 interleaved (A B, B A, ...), writes a set for each and prints their diff.
-  diff BASE CURRENT [--metric NAME] [--force]
-      Compare two sets (or runs; a run is a set of one) with noise-aware verdicts: per metric the medians, the ratio,
-      a 95% interval and better, worse, same or inconclusive{reason}; the primary verdict names the metric it rests
-      on. Exit 2 with the differing fields when the observation settings differ (--force compares anyway, with a warning).
+      CMD and CMD2 interleaved (A B, B A, ...): a session directory with a/, b/, session.json and summary.json (the facts).
+      --aa-rounds N adds an A/A block for the noise floor (off by default).
+  diff BASE CURRENT
+      The facts of two sets (or runs; a run is a set of one), as JSON: for every metric both have, each side's spread
+      (median, IQR, MAD, min, max, n), the ratio of the medians, the bootstrap 95% interval of the time ratio and what it
+      rests on (ratio_basis); the mux ratio of each counter; the comparability (every setting and fingerprint that
+      differs, with both values); same_code; the function and stack facts. Exit 0; 1 when a side cannot be read.
   doctor
       Which observation tiers work here, and why, as JSON.
   --help
@@ -50,11 +52,13 @@ pub const USAGE: str = r#"usage: bloodhound <command> [options]
 
 A run directory: manifest.json, summary.json, tables/*.arrow, sketches/ (docs/tables.md). Privilege tiers and what
 each gives: skill/bloodhound/SKILL.md.
-  verdict MAIN HELDOUT [--rule noninferior|both-faster]
-      Combine two bench sessions (their directories) on one gate: keep (true) only when the main session is faster past
-      its band and the held-out session is not slower (its interval's upper end under 1 + its band). --rule both-faster is
-      the earlier rule (both faster). Refused (exit 2) for different gates or band formulas.
-      e.g. bloodhound verdict runs/main-id runs/heldout-id
+  compare SESSION [SESSION...]
+      The facts of bench sessions (their directories, each with a summary.json) side by side, as JSON: each session's
+      settings, comparability and same_code, and for every metric one cell per session (median ratio, time ratio and its
+      95% interval, n, mux, and the session's A/A noise floor when it had one). No combined judgement: read them.
+      e.g. bloodhound compare runs/session-a runs/session-b
+  verdict SESSION...
+      Removed: it judged sessions with a keep rule. It prints a deprecation note and runs compare.
 "#
 
 // A run argument as a run directory: "last" is the one named in runs/last, anything else is taken as a path.
@@ -327,91 +331,29 @@ pub fn top_cmd(call: TopCall) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     0u8
 }
 
-// The comparability of two sets, as diff reports it. forced: the refused fields were compared anyway (--force).
-@derive(std.Json)
-pub struct Comparable {
-    ok: bool
-    forced: bool
-    refused: Vec<bh_analyze.FieldDiff>
-    warnings: Vec<str>
-}
-
-// The diff's verdict: the primary metric, why it was chosen, and its verdict and interval. reason is NotInBoth when the
-// metric is not in both sets.
-@derive(std.Json)
-pub struct PrimaryOut {
-    metric: str
-    found: bool
-    why: str
-    verdict: str
-    reason: str
-    method: str
-    base: f64
-    current: f64
-    ratio: f64
-    ci_lo: f64
-    ci_hi: f64
-    n_base: u64
-    n_current: u64
-    // The same verdict under its protocol name (item 29): the gate's own verdict, never a fallback's. post_hoc: the metric
-    // was named after the fact (--metric), so this is description, never a gate verdict (reason PostHoc).
-    primary_verdict: str
-    post_hoc: bool
-}
-
-// Two sets (or runs) diffed: the comparability, the primary verdict, every metric's verdict (worst first) and the
-// function verdicts.
+// The facts of two sets (or runs), side by side: every metric both sides have, each with its facts (facts_all: the spread of
+// each side, the ratio of the medians, the bootstrap interval of the time ratio) and its mux ratio; the comparability (every
+// field whose values differ, with both values); the function and stack facts. Nothing is refused and nothing is judged.
 @derive(std.Json)
 pub struct DiffOut {
-    base: str
-    current: str
+    base_session: str
+    current_session: str
     base_runs: u64
     current_runs: u64
-    comparable: Comparable
-    verdict: PrimaryOut
-    deltas: Vec<bh_analyze.MetricVerdict>
-    functions: bh_analyze.FnDiff
-    // The stack diff (bh_analyze.diff_stacks): top stacks by share, paired on hash or path_hash (see stacks_diff.blood).
-    stacks: bh_analyze.StackDiff
-    // Whether both sets are the two sides of one interleaved session (a/ and b/ of one session.json). Timing metrics get no
-    // verdict when they are not (NotInterleaved).
+    same_code: bool
     interleaved: bool
+    comparability: bh_analyze.Comparability
+    warnings: Vec<str>
+    metrics: Map<str, bh_analyze.MetricFacts>
+    functions: bh_analyze.FnDiff
+    stacks: bh_analyze.StackDiff
 }
 
-// A refused diff: the hard fields that differ.
-@derive(std.Json)
-pub struct RefusalOut {
-    error: str
-    base: str
-    current: str
-    fields: Vec<bh_analyze.FieldDiff>
-    hint: str
-}
-
-// What a diff produced: the status (0 ok, 2 refused, 1 failure), the JSON on stdout, and a message for stderr.
+// What a diff produced: the status (0 ok, 1 a side cannot be read), the JSON on stdout and a message for stderr.
 pub struct DiffResult {
     status: u8
     text: str
     err: str
-}
-
-priv fn primary_out(p: bh_analyze.Primary, vs: [bh_analyze.MetricVerdict], post_hoc: bool) -> PrimaryOut {
-    for v in vs {
-        if v.name == p.metric {
-            let verdict = if post_hoc { "inconclusive" } else { v.verdict.clone() }
-            let reason = if post_hoc { "PostHoc" } else { v.reason.clone() }
-            return PrimaryOut {
-                metric: p.metric.clone(), found: p.found, why: p.why.clone(), verdict: verdict.clone(), reason: reason,
-                method: v.method.clone(), base: v.base, current: v.current, ratio: v.ratio, ci_lo: v.ci_lo, ci_hi: v.ci_hi,
-                n_base: v.n_base, n_current: v.n_current, primary_verdict: verdict.clone(), post_hoc: post_hoc,
-            }
-        }
-    }
-    PrimaryOut {
-        metric: p.metric.clone(), found: false, why: p.why.clone(), verdict: "inconclusive", reason: "NotInBoth", method: "none",
-        base: 0.0, current: 0.0, ratio: 0.0, ci_lo: 0.0, ci_hi: 0.0, n_base: 0u64, n_current: 0u64,
-        primary_verdict: "inconclusive", post_hoc: post_hoc,
-    }
 }
 
 // Whether two set or run directories are the two sides of one interleaved session: each sits directly in the same session
@@ -440,9 +382,9 @@ priv fn find_fn(fs: [FnSeries], key: str) -> FnSeries {
     FnSeries { key: key.clone(), name: "", self_pct: Vec.new<f64>(), total_pct: Vec.new<f64>() }
 }
 
-// The function diff of two sets. Paired functions are joined on key (diff_functions). With two single runs the verdict is
-// the noise band of diff; when either side is a set of runs it is the per-run verdict (set_share_verdict).
-priv fn function_verdicts(b: SetView, c: SetView) -> bh_analyze.FnDiff {
+// The function facts of two sets. Paired functions are joined on key (diff_functions). With two single runs the shares are
+// the runs' own; when either side is a set of runs, each side's share is its per-run values (share_facts: medians, ranges).
+priv fn function_facts(b: SetView, c: SetView) -> bh_analyze.FnDiff {
     if b.kind == "plain" || c.kind == "plain" {
         return bh_analyze.function_diff_note("a plain set has no functions table: bench it without --plain")
     }
@@ -461,7 +403,7 @@ priv fn function_verdicts(b: SetView, c: SetView) -> bh_analyze.FnDiff {
         if f.status == "paired" {
             let bf = find_fn(b.functions.view_of(), f.key.clone())
             let cf = find_fn(c.functions.view_of(), f.key.clone())
-            out.push(bh_analyze.set_share_verdict(f, bf.self_pct.view_of(), cf.self_pct.view_of(), bf.total_pct.view_of(), cf.total_pct.view_of()))
+            out.push(bh_analyze.share_facts(f, bf.self_pct.view_of(), cf.self_pct.view_of(), bf.total_pct.view_of(), cf.total_pct.view_of()))
         } else {
             out.push(f)
         }
@@ -469,8 +411,49 @@ priv fn function_verdicts(b: SetView, c: SetView) -> bh_analyze.FnDiff {
     bh_analyze.FnDiff { functions: out, collisions: cols, note: note, unsymbolized_base: fd.unsymbolized_base, unsymbolized_current: fd.unsymbolized_current }
 }
 
-// The diff of two sets (or runs): refused when a hard observation field differs (unless force), otherwise the verdicts.
-pub fn diff_text(base_run: str, cur_run: str, want: str, force: bool) -> DiffResult needs { std.sys.Fs } {
+// Each metric's facts with the mux ratio of its counter: the smaller of the two sides' minimum multiplexing ratios.
+pub fn with_mux(facts: Map<str, bh_analyze.MetricFacts>, b: [bh_analyze.MetricSeries], c: [bh_analyze.MetricSeries]) -> Map<str, bh_analyze.MetricFacts> {
+    let out: Map<str, bh_analyze.MetricFacts> = Map.new<str, bh_analyze.MetricFacts>()
+    for name in facts.keys_view() {
+        match facts.lookup_str(name.clone()) {
+            .Some(f) => {
+                let g = f.clone()
+                g.mux_min = std.f64.min(mux_min(b, name.clone()), mux_min(c, name.clone()))
+                out.insert(name.clone(), g)
+            },
+            .None => {},
+        }
+    }
+    out
+}
+
+// The facts of two sets (or runs) side by side (see DiffOut). The two sides are one interleaved session when they sit in the
+// same session directory: their paired rounds are the pairs; otherwise the sides are unpaired (ratio_basis "unpaired").
+pub fn diff_of_views(b: SetView, c: SetView) -> DiffOut needs { std.sys.Fs } {
+    let interleaved = same_session(b.dir.clone(), c.dir.clone())
+    let facts = bh_analyze.facts_all(b.metrics.view_of(), c.metrics.view_of(), interleaved)
+    let cmp = bh_analyze.compare_meta(meta_fields(b.clone()).view_of(), meta_fields(c.clone()).view_of())
+    let warnings: Vec<str> = Vec.new<str>()
+    for w in bh_analyze.env_warnings(meta_fields(b.clone()).view_of(), meta_fields(c.clone()).view_of()) {
+        warnings.push(w.clone())
+    }
+    if cmp.missing != "" {
+        warnings.push("${cmp.missing}: no run metadata (sealed before the metadata block): settings not compared")
+    }
+    let base_drops = bh_analyze.max_drops(b.metrics.view_of())
+    let cur_drops = bh_analyze.max_drops(c.metrics.view_of())
+    for w in bh_analyze.drop_warnings(base_drops, cur_drops) { warnings.push(w.clone()) }
+    DiffOut {
+        base_session: b.dir.clone(), current_session: c.dir.clone(), base_runs: b.runs, current_runs: c.runs,
+        same_code: bh_capture.same_code(b.meta.clone(), c.meta.clone()), interleaved: interleaved,
+        comparability: cmp, warnings: warnings,
+        metrics: with_mux(facts, b.metrics.view_of(), c.metrics.view_of()),
+        functions: function_facts(b.clone(), c.clone()), stacks: stack_diff_of(b.clone(), c.clone()),
+    }
+}
+
+// diff BASE CURRENT: the facts of two sets or runs, as JSON (see diff_of_views). Exit 0; 1 when a side cannot be read.
+pub fn diff_text(base_run: str, cur_run: str) -> DiffResult needs { std.sys.Fs } {
     let b = match load_view(base_run.clone()) {
         .Some(v) => v,
         .None => return DiffResult { status: 1u8, text: "", err: "bloodhound: no run or set called ${base_run}" },
@@ -479,65 +462,11 @@ pub fn diff_text(base_run: str, cur_run: str, want: str, force: bool) -> DiffRes
         .Some(v) => v,
         .None => return DiffResult { status: 1u8, text: "", err: "bloodhound: no run or set called ${cur_run}" },
     }
-    let cmp = bh_analyze.compare_meta(meta_fields(b.clone()).view_of(), meta_fields(c.clone()).view_of())
-    if cmp.refused.len() > 0u64 && !force {
-        let text = std.json.encode(RefusalOut {
-            error: "not comparable: observation settings differ (these change the metrics); --force diffs them with a warning",
-            base: b.dir.clone(), current: c.dir.clone(), fields: cmp.refused.clone(),
-            hint: "tier, unwind, hz, counter period, off-CPU, fault stacks, events, syscall stacks and probes must match to compare",
-        })
-        return DiffResult { status: 2u8, text: text, err: "" }
-    }
-    let warnings: Vec<str> = Vec.new<str>()
-    for f in cmp.refused {
-        warnings.push("${f.field}: ${f.base} -> ${f.current} (forced)")
-    }
-    for f in cmp.warned {
-        // The environment is warned once, by env_warnings below, which names the fields that differ.
-        if !f.field.starts_with("env.") && f.field != "env_hash" {
-            warnings.push("${f.field}: ${f.base} -> ${f.current}")
-        }
-    }
-    for w in bh_analyze.env_warnings(meta_fields(b.clone()).view_of(), meta_fields(c.clone()).view_of()) {
-        warnings.push(w.clone())
-    }
-    if cmp.missing != "" {
-        warnings.push("${cmp.missing}: no run metadata (sealed before the metadata block): settings not checked")
-    }
-    let base_drops = bh_analyze.max_drops(b.metrics.view_of())
-    let cur_drops = bh_analyze.max_drops(c.metrics.view_of())
-    for w in bh_analyze.drop_warnings(base_drops, cur_drops) { warnings.push(w.clone()) }
-    // Timing is judged only across the two sides of one interleaved session; any other pair is NotInterleaved (protocol).
-    let interleaved = same_session(b.dir.clone(), c.dir.clone())
-    let judged = bh_analyze.judge_all(b.metrics.view_of(), c.metrics.view_of())
-    let vs: Vec<bh_analyze.MetricVerdict> = Vec.new<bh_analyze.MetricVerdict>()
-    for v in move judged {
-        if interleaved {
-            vs.push(v)
-        } else {
-            vs.push(bh_analyze.not_interleaved(move v))
-        }
-    }
-    // The gate is the primary by default (target_wall_ns). A metric named with --metric is post hoc: described, never a gate verdict.
-    let post_hoc = want != ""
-    let gate = if post_hoc { want.clone() } else { bh_analyze.GATE_WALL }
-    let p = bh_analyze.pick_primary(vs.view_of(), gate)
-    let forced = cmp.refused.len() > 0u64
-    let out = DiffOut {
-        base: b.dir.clone(), current: c.dir.clone(), base_runs: b.runs, current_runs: c.runs,
-        comparable: Comparable { ok: true, forced: forced, refused: cmp.refused.clone(), warnings: warnings },
-        verdict: primary_out(p, vs.view_of(), post_hoc),
-        deltas: vs.clone(),
-        functions: function_verdicts(b.clone(), c.clone()),
-        stacks: stack_diff_of(b.clone(), c.clone()),
-        interleaved: interleaved,
-    }
-    DiffResult { status: 0u8, text: std.json.encode(out), err: "" }
+    DiffResult { status: 0u8, text: std.json.encode(diff_of_views(b, c)), err: "" }
 }
 
-// diff BASE CURRENT: the verdicts of two sets or runs, as JSON (see diff_text). Exit 0, or 2 when refused.
 pub fn diff_cmd(a: DiffArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let r = diff_text(a.base.clone(), a.cur.clone(), a.metric.clone(), a.force)
+    let r = diff_text(a.base.clone(), a.cur.clone())
     if r.err != "" { std.sys.Stdio.eprintln(r.err.clone()) }
     if r.text != "" { emit(r.text.clone()) }
     r.status
@@ -591,23 +520,7 @@ pub fn doctor_cmd() -> u8 needs { std.sys.Env, bh_sys.Sys, bh_bpf.Libc, std.sys.
     0u8
 }
 
-// The held-out combination of two sessions: the main session's summary.json and the held-out session's, judged by
-// bh_analyze.combine_heldout under the rule (noninferior by default: keep iff the main is faster and the held-out is not
-// slower; both-faster: the earlier rule). Sessions on different gates or band formulas are refused (exit 2). Exit 0, or 1
-// when a session cannot be read.
-@derive(std.Json)
-pub struct HeldOutOut {
-    main: str
-    held: str
-    main_session: str
-    held_session: str
-    rule: str
-    keep: bool
-    held_ci_hi: f64
-    held_bound: f64
-    verdict: bh_analyze.GateVerdict
-}
-
+// The sessions' summaries (summary.json) as compare reads them.
 priv fn load_session(dir: str) -> Option<SessionSummary> needs { std.sys.Fs } {
     match read_opt("${dir}/summary.json") {
         .Some(t) => {
@@ -620,35 +533,100 @@ priv fn load_session(dir: str) -> Option<SessionSummary> needs { std.sys.Fs } {
     }
 }
 
-pub fn verdict_cmd(main_dir: str, held_dir: str, rule: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let m = match load_session(main_dir.clone()) {
-        .Some(s) => s,
-        .None => {
-            std.sys.Stdio.eprintln("bloodhound: no session summary in ${main_dir}")
-            return 1u8
-        },
-    }
-    let h = match load_session(held_dir.clone()) {
-        .Some(s) => s,
-        .None => {
-            std.sys.Stdio.eprintln("bloodhound: no session summary in ${held_dir}")
-            return 1u8
-        },
-    }
-    if m.verdict.band_formula == "" || h.verdict.band_formula == "" {
-        std.sys.Stdio.eprintln("bloodhound: verdict: a session has no band (it was written before bloodhound.session.v2): run it again")
-        return 2u8
-    }
-    let why = bh_analyze.heldout_refusal(m.verdict.clone(), h.verdict.clone())
-    if why != "" {
-        std.sys.Stdio.eprintln("bloodhound: verdict: ${why}")
-        return 2u8
-    }
-    let j = bh_analyze.combine_heldout(m.verdict.clone(), h.verdict.clone(), rule.clone())
-    emit(std.json.encode(HeldOutOut { main: main_dir.clone(), held: held_dir.clone(), main_session: m.session_id.clone(), held_session: h.session_id.clone(), rule: j.rule.clone(), keep: j.keep, held_ci_hi: j.held_ci_hi, held_bound: j.held_bound, verdict: j.verdict.clone() }))
-    0u8
+// One session's settings and comparability, side by side with the others (compare).
+@derive(std.Json)
+pub struct CompareRow {
+    session_id: str
+    session: str
+    complete: bool
+    rounds: u64
+    aa_rounds: u64
+    same_code: bool
+    same_argv: bool
+    same_inputs: bool
+    identical: bool
+    prior_sessions_of_pair: u64
+    comparability: bh_analyze.Comparability
 }
 
+// One metric's facts in one session, with that session's noise floor for the metric (zero and false when it had no A/A block).
+@derive(std.Json)
+pub struct CompareCell {
+    session_id: str
+    n_base: u64
+    n_current: u64
+    delta_pct: f64
+    median_ratio: f64
+    time_ratio: f64
+    ratio_ci: Vec<f64>
+    ratio_basis: str
+    ci_note: str
+    mux_min: f64
+    noise_floor_pct: f64
+    noise_floor_ci_excludes_one: bool
+}
+
+// The sessions side by side: each session's settings, and for every metric a cell per session in the order given.
+@derive(std.Json)
+pub struct CompareOut {
+    sessions: Vec<CompareRow>
+    metrics: Map<str, Vec<CompareCell>>
+}
+
+// compare SESSION...: each session's facts side by side (its summary.json), with no combined judgement. Exit 0; 1 when a
+// session has no readable summary.
+pub fn compare_cmd(sessions: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let rows: Vec<CompareRow> = Vec.new<CompareRow>()
+    let sums: Vec<SessionSummary> = Vec.new<SessionSummary>()
+    for dir in sessions {
+        match load_session(dir.clone()) {
+            .Some(s) => {
+                rows.push(CompareRow {
+                    session_id: s.session_id.clone(), session: dir.clone(), complete: s.complete, rounds: s.rounds, aa_rounds: s.aa_rounds,
+                    same_code: s.same_code, same_argv: s.same_argv, same_inputs: s.same_inputs, identical: s.identical,
+                    prior_sessions_of_pair: s.prior_sessions_of_pair, comparability: s.comparability.clone(),
+                })
+                sums.push(s)
+            },
+            .None => {
+                std.sys.Stdio.eprintln("bloodhound: no readable session summary in ${dir} (compare takes sessions written by bench --abba)")
+                return 1u8
+            },
+        }
+    }
+    let names: Map<str, u64> = Map.new<str, u64>()
+    for i in 0u64..sums.len() {
+        for name in sums[i].metrics.keys_view() { names.insert(name.clone(), 0u64) }
+    }
+    let metrics: Map<str, Vec<CompareCell>> = Map.new<str, Vec<CompareCell>>()
+    for name in names.keys_view() {
+        let cells: Vec<CompareCell> = Vec.new<CompareCell>()
+        for i in 0u64..sums.len() {
+            match sums[i].metrics.lookup_str(name.clone()) {
+                .Some(f) => {
+                    let floor_pct = 0.0
+                    let floor_excl = false
+                    match sums[i].noise_floor.lookup_str(name.clone()) {
+                        .Some(x) => {
+                            floor_pct = x.pct
+                            floor_excl = x.ci_excludes_one
+                        },
+                        .None => {},
+                    }
+                    cells.push(CompareCell {
+                        session_id: sums[i].session_id.clone(), n_base: f.n_base, n_current: f.n_current, delta_pct: f.delta_pct,
+                        median_ratio: f.median_ratio, time_ratio: f.time_ratio, ratio_ci: f.ratio_ci.clone(), ratio_basis: f.ratio_basis.clone(),
+                        ci_note: f.ci_note.clone(), mux_min: f.mux_min, noise_floor_pct: floor_pct, noise_floor_ci_excludes_one: floor_excl,
+                    })
+                },
+                .None => {},
+            }
+        }
+        metrics.insert(name.clone(), cells)
+    }
+    emit(std.json.encode(CompareOut { sessions: rows, metrics: metrics }))
+    0u8
+}
 // One function across a set's runs (top --set): its self share's median, min, max and spread, and its total share's median.
 @derive(std.Json)
 pub struct SetTopRow {

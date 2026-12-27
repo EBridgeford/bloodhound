@@ -130,7 +130,7 @@ run_under bfx-b "$BFX_B" hot
 run_under bfx-c "$BFX_C" hot
 run_under bfx-d "$BFX_D" hot
 
-# 5. diff pairs on key. Each pair: no key collision, no note, and each expected key appears once, paired with a verdict.
+# 5. diff pairs on key. Each pair: no key collision, no note, and each expected key appears once, paired (its shares are facts).
 pair() {  # label, base run dir, current run dir, then the expected keys
     local label=$1 base=$2 cur=$3; shift 3
     local out="$I/diff-$label.json"
@@ -143,9 +143,9 @@ pair() {  # label, base run dir, current run dir, then the expected keys
     if [[ -z "$note" ]]; then ok "$label: both runs have a keyed functions table"; else bad "$label: $note"; fi
     local key st
     for key in "$@"; do
-        st=$(jq -r --arg k "$key" '[.functions.functions[] | select(.key == $k)] | if length == 1 then .[0].status + "/" + .[0].verdict + " self " + (.[0].base_self_pct|tostring) + " -> " + (.[0].cur_self_pct|tostring) + ", total " + (.[0].base_total_pct|tostring) + " -> " + (.[0].cur_total_pct|tostring) else "missing" end' "$out")
+        st=$(jq -r --arg k "$key" '[.functions.functions[] | select(.key == $k)] | if length == 1 then .[0].status + "/" + (.[0].ranges_overlap|tostring) + " self " + (.[0].base_self_pct|tostring) + " -> " + (.[0].cur_self_pct|tostring) + ", total " + (.[0].base_total_pct|tostring) + " -> " + (.[0].cur_total_pct|tostring) else "missing" end' "$out")
         case "$st" in
-            paired/same*|paired/up*|paired/down*) ok "$label: $key pairs ($st)" ;;
+            paired/*) ok "$label: $key pairs ($st)" ;;
             *) bad "$label: $key does not pair: $st" ;;
         esac
     done

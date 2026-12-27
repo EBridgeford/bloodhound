@@ -19,17 +19,19 @@ summarize(r: Report, dir: str, baseline: Option<Summary>) -> Summary   // call d
 Summary.encode(s) -> str                      // compact JSON for summary.json (metrics left out)
 Summary.encode_metrics(s) -> str              // the metric map, for metrics.json
 Summary.load(text, metrics_text) -> Summary fails { std.json.Bad }   // accepts what encode and encode_metrics write
-diff(base: Summary, cur: Summary) -> Vec<MetricDelta>    // worst regression first (single runs: the noise band)
-judge_metric(name, base: [f64], cur: [f64]) -> MetricVerdict   // one metric over the runs of two sets (verdict.blood)
-judge_all(base: [MetricSeries], cur: [MetricSeries]) -> Vec<MetricVerdict>   // worst first
-pick_primary(verdicts, want) -> Primary                        // the metric the diff's verdict rests on
-compare_meta(base: [MetaField], cur: [MetaField]) -> Comparability   // refused (hard) and warned fields
-set_share_verdict(fd, bself, cself, btot, ctot) -> FnDelta      // a function's per-run verdict
+diff(base: Summary, cur: Summary) -> Vec<MetricDelta>    // the baseline section: each metric's base, current, delta, pct (facts only)
+spread_of(xs) -> Spread                                    // n, median, iqr, mad, min, max of one side (facts.blood)
+metric_facts(name, base, cur, paired) -> MetricFacts       // one metric's facts: spreads, median ratio, time ratio, its 95 % interval and basis
+facts_all(base: [MetricSeries], cur: [MetricSeries], paired) -> Map<str, MetricFacts>   // every shared metric, by name
+noise_floor(metric, aa_cur, aa_base) -> NoiseFloor         // the A/A block's interval as the floor (protocol.blood)
+compare_meta(base: [MetaField], cur: [MetaField]) -> Comparability   // every field whose values differ, both values
+share_facts(fd, bself, cself, btot, ctot) -> FnDelta       // a function's self and total shares over the runs, with ranges
 ```
 
-Verdicts (verdict.blood): a metric's values are judged by std.perf.stats.analyze_ns (the paired-ratio judge) when they
-have spread, exactly when they are counts with none; better and worse follow the metric's direction (better_of), and
-a change inside the 2% band is same. The metric list and the reasons are in docs/tables.md ("Verdicts").
+Facts (facts.blood, protocol.blood, diff.blood): a metric's values give their spreads (median, IQR, MAD, min, max) and the
+ratio of medians; the time ratio and its 95 % interval come from std.perf.stats.analyze_ns (the paired-ratio bootstrap) when
+the values have spread, and are exact when they are counts with none. Nothing here judges a change: no direction, no band, no
+verdict word. The fields are in docs/tables.md ("Facts").
 
 `Summary` has `schema: "bloodhound.summary.v1"`, `run`, `headline`, `top_syscalls`, `hot_functions`,
 `by_physical`, `off_cpu`, `findings`, `findings_total`, `diff` (null without a baseline), `dir`, `next`, and
@@ -59,7 +61,7 @@ informational and always diff as `same`. A metric's direction is a function of i
 | name | unit | better | notes |
 |---|---|---|---|
 | `wall_ns` | ns | lower | the run's wall time, including bloodhound's setup and tail |
-| `target_wall_ns` | ns | lower | the target's own wall time: from its release to its exit. The diff verdict prefers it over `wall_ns` |
+| `target_wall_ns` | ns | lower | the target's own wall time: from its release to its exit. `diff` prefers it over `wall_ns` |
 | `drops` | count | lower | records the run did not keep: perf lost, eBPF ring drops and unreadable stacks |
 | `user_ns`, `sys_ns` | ns | lower | rusage of the process tree |
 | `cpu_util` | ratio | neither | (user + sys) / wall; above 1 when threads overlap |
@@ -122,12 +124,9 @@ What each code means and how to fix it is in `docs/findings.md`. Thresholds live
 
 ## Diff
 
-`diff(base, cur)` compares the metrics both summaries have. A change within
-`max(5% of |base|, floor)` is `same`. The floor depends on the metric: wall, user and sys time 10 ms;
-other times 1 ms; memory 1 MiB; rates 10 per second; `ipc` and `cpu_util` 0.02; percentages 0.5
-points; counts 10. Outside that band the verdict follows the metric's direction: `better` or
-`worse`. Neither-direction metrics are `same`. Results are sorted worst regression first (largest
-relative change first), then `same`, then `better`.
+`diff(base, cur)` gives the facts of the metrics both summaries have (`facts.blood`): each side's spread, the
+ratio of medians, and the time ratio with its 95 % interval when the values have spread. It judges nothing: no direction
+and no band. Read the interval against 1 and against the metric's noise floor (docs/tables.md, "Facts").
 
 Wall-clock metrics are noisy. Compare runs of the same program on an idle machine, and treat small
 swings in `wall_ns`, `target_wall_ns`, `user_ns`, `sys_ns` and `off_cpu_ns` as noise.

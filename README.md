@@ -17,9 +17,9 @@ nix develop -c just test                      # the full gate: blood check, bloo
 nix develop -c just build                     # out/bin/bloodhound
 ```
 
-For agents, the optimization loop (a pre-registered plan, one change, one interleaved session per workload, a verdict that
-must hold on a held-out workload, and the anti-overfitting contract) and the drill-down recipes are in
-`skill/bloodhound/SKILL.md`.
+For agents, the optimization loop (a plan, one change, one interleaved session per workload with its A/A floor, the facts
+read on a held-out workload too, and the traps to avoid) and the drill-down recipes are in `skill/bloodhound/SKILL.md`.
+bloodhound reports facts; the decision is the agent's.
 
 ## Commands
 
@@ -27,31 +27,31 @@ must hold on a held-out workload, and the anti-overfitting contract) and the dri
 bloodhound run [--out DIR] [--label NAME] [--baseline SUMMARY.json] [--hz N] [--counter-ms N]
                [--no-offcpu] [--fault-stacks] [--keep-raw] [--quiet] [--no-ebpf] [--aggregate-only]
                [--syscall-stacks] [--probe F|BIN:F] [--unwind fp|cfi] [--stack-bytes N] -- CMD ARGS...
-bloodhound bench [--runs N] [--warmup K] [--plain] [--abba] [--gate target_wall_ns|counter.cycles] [--out DIR] [--label NAME]
+bloodhound bench [--runs N] [--warmup K] [--plain] [--abba] [--aa-rounds N] [--out DIR] [--label NAME]
                [run options] -- CMD ARGS... [--vs CMD2 ARGS...]
-bloodhound verdict MAIN_SESSION HELDOUT_SESSION
+bloodhound compare SESSION [SESSION...]
 bloodhound top RUN [--kind function|on_cpu|off_cpu|syscall] [--by self|total|count|time] [-n N] [--from-ms MS] [--to-ms MS]
 bloodhound explain RUN STACK_ID [--kind on_cpu|off_cpu]
 bloodhound hot-path RUN [--kind on_cpu|off_cpu] [--min-pct P] [-n N] [--from-ms MS] [--to-ms MS]
 bloodhound hist RUN NAME [--kind syscall|function|phase] [--from-ms MS] [--to-ms MS]
 bloodhound report RUN
-bloodhound diff BASE CURRENT [--metric NAME] [--force]
+bloodhound diff BASE CURRENT
 bloodhound doctor
 ```
 
 - `run`: observes CMD (its output passes through) and writes `DIR/<run_id>/` (DIR defaults to `runs/`). Prints the
   summary unless `--quiet`, and exits with CMD's status. eBPF is on by default when the host allows it.
-- `bench --abba --vs CMD2`: one interleaved session of two commands (A B, B A, ...), with an identical-code probe, an A/A
-  noise floor (`measure.noise_floor`) and a verdict (`faster`, `slower`, `same`, or `inconclusive` with its reason) on one
-  gate (`target_wall_ns`, the default, or `counter.cycles`). It writes `DIR/<session_id>/` (session.json, summary.json,
-  a/, b/, aa/, diff.json) and prints the summary.
+- `bench --abba --vs CMD2`: one interleaved session of two commands (A B, B A, ...). It records whether the two sides are
+  the same code, and with `--aa-rounds N` an A/A block gives each metric's noise floor. It writes `DIR/<session_id>/`
+  (session.json, summary.json: the facts of every metric, a/, b/, aa/, diff.json) and prints the summary.
 - `bench` without `--abba`: measures CMD `--runs` times (default 10, after `--warmup` 1), observed as `run` does, or with
   `--plain` (rusage only). Writes a set directory `DIR/<set_id>/` and prints its path.
-- `verdict MAIN HELDOUT`: combines two sessions on one gate: `faster` only when both are `faster`.
+- `compare SESSION...`: the sessions' facts side by side (ratios, intervals, n, noise floors, comparability), no combined judgement.
+  `verdict` is removed: it prints a deprecation note and runs `compare`.
 - `top`, `explain`, `hot-path`, `hist`, `report`: the drill-down queries on one run (`RUN` is a run directory or `last`).
-- `diff BASE CURRENT`: per-metric verdicts (`better`, `worse`, `same`, `inconclusive`) with 95 % intervals. Timing across two
-  separate sets is `NotInterleaved` (no verdict); exact counts still compare exactly. Exit 2 when the observation settings
-  differ (`--force` compares anyway, for looking only).
+- `diff BASE CURRENT`: the facts of two sets or runs: each metric's spread, ratio and 95 % interval (its basis says whether
+  the sides were paired in one session), the comparability (every setting that differs, both values), and the functions.
+  It exits 0 whenever both sides can be read.
 - `doctor`: which observation tiers work on this host, and why.
 
 Run `bloodhound --help` for the full usage text.
