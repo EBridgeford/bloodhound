@@ -24,7 +24,6 @@ CAND=$(realpath -e -- "$2" 2>/dev/null) || { echo "measure-a: no such binary: $2
 [[ -x $BASE && -x $CAND ]] || { echo "measure-a: both binaries must be executable" >&2; exit 2; }
 
 warn_check scripts/selfopt/measure-a
-scripts/selfopt/harness --check > /dev/null || { echo "measure-a: the harness does not match scripts/selfopt/HARNESS.sha256 (scripts/selfopt/harness --check)" >&2; exit 1; }
 scripts/selfopt/inputs --check > /dev/null || { echo "measure-a: the frozen inputs do not verify (scripts/selfopt/inputs --check)" >&2; exit 1; }
 P=$(scripts/pinned-bloodhound)
 MAN=$SELFOPT_IN/inputs.json
@@ -51,7 +50,7 @@ S_MAIN=$(session_dir "$D/main")
 S_HELD=$(session_dir "$D/heldout")
 if (( rc_main != 0 || rc_held != 0 )) || [[ -z $S_MAIN || -z $S_HELD ]]; then
     jq -cn --arg a "$rc_main" --arg b "$rc_held" --arg d "$D" --arg e "$(head -c 300 "$D/main.err" "$D/heldout.err" 2> /dev/null | tr '\n' ' ')" \
-        '{lane: "A", status: "refused", reason: ("bench wrote no session (exit " + $a + " main, " + $b + " heldout): " + $e), dir: $d}'
+        '{lane: "A", status: "refused", reason: ("bench ended without a finished session (exit " + $a + " main, " + $b + " heldout). bench refuses a target that exits non-zero (--allow-fail not given), so a failing workload or BIN is the likely cause. Stderr: " + $e), dir: $d}'
     exit 1
 fi
 

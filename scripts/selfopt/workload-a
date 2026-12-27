@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Workload A, the analysis side (docs/self-optimization.md, lane A, protocol v3). Run in the devshell.
+# Workload A, the analysis side (docs/self-optimization.md, lane A). Run in the devshell.
 #   scripts/selfopt/workload-a BIN [main|heldout]
-# BIN is the bloodhound under test. SET selects the frozen captures of that set (default main; protocol v2 judges a
-# change on both). For each frozen capture of the set (scripts/selfopt/inputs), it runs BIN seal into a scratch
+# BIN is the bloodhound under test. SET selects the frozen captures of that set (default main; measure-a runs both sets). For each frozen capture of the set (scripts/selfopt/inputs), it runs BIN seal into a scratch
 # directory, then on the sealed run: top, top --kind off_cpu, explain (the top on-CPU stack), hot-path, hist of the
 # target phase, and report. Each command must exit 0. Then one check per input: every output must parse as JSON, the
 # sealed run's table row counts (its manifest) must equal the reference, and its top-3 functions must equal the
