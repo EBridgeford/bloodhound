@@ -254,7 +254,7 @@ priv fn bpf_span_rows(bpf: BpfCapture, trie_of: Map<u64, u64>) -> Vec<SpanRow> n
     out
 }
 
-priv fn write_spans(run_dir: str, phases: [Phase], agg: bh_model.Aggregates, move calls: Vec<SpanRow>, pix: bh_model.ProcIndex, pid_of: Map<u32, u32>) -> TableStat needs { std.sys.Fs } fails { arrow.Error } {
+priv fn write_spans(run_dir: str, phases: [Phase], agg: bh_model.Aggregates, move calls: Vec<SpanRow>, pix: bh_model.ProcIndex, pid_of: Map<u32, u32>) -> Vec<TableStat> needs { std.sys.Fs } fails { arrow.Error } {
     let rows = Vec.new<SpanRow>()
     for p in phases {
         let dur = if p.end_ns > p.begin_ns { p.end_ns - p.begin_ns } else { 0u64 }
@@ -272,6 +272,8 @@ priv fn write_spans(run_dir: str, phases: [Phase], agg: bh_model.Aggregates, mov
     }
     for c in move calls { rows.push(c) }
     std.Vec.sort_by_key(mut rows, |r| (r.tid.to_u64(), r.start))
+    // The futex spans, with the span ids the spans table gets below (index + 1).
+    let fut_spans = futex_spans(rows.view_of())
     let n = rows.len()
     let parent = Vec.filled<u64>(n, 0u64)
     let depth = Vec.filled<u64>(n, 0u64)
@@ -360,7 +362,13 @@ priv fn write_spans(run_dir: str, phases: [Phase], agg: bh_model.Aggregates, mov
         batches.push(arrow.RecordBatch.new(schema.clone(), cols)?)
         stats.push(ts_range(start.view_of(), from, to))
     }
-    finish_table(run_dir, "spans", schema, batches, stats, n)
+    let out = Vec.new<TableStat>()
+    out.push(finish_table(run_dir.clone(), "spans", schema, batches, stats, n))
+    if fut_spans.len() > 0u64 {
+        let more = write_futex_tables(run_dir, bh_model.futex_analyze(mut fut_spans))?
+        for t in move more { out.push(t) }
+    }
+    out
 }
 
 // Syscall totals: the in-kernel counters of each syscall called (exact, whatever the span ring dropped), by number.
@@ -766,7 +774,9 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
         .Err(_) => { failed = failed + 1u64 },
     }
     match try write_spans(run_dir.clone(), phases, agg, calls, pix, pid_of) {
-        .Ok(t) => { rows = rows + t.rows; tables.push(t) },
+        .Ok(ts) => {
+            for t in move ts { rows = rows + t.rows; tables.push(move t) }
+        },
         .Err(_) => { failed = failed + 1u64 },
     }
     if bpf.active {
