@@ -285,3 +285,65 @@ process wall is 2617-2626 ms). A user reading `wall_ms` underestimates `run`'s c
 post-target cost cannot be read from the sketches.
 53. open: the seal of a capture without binaries.txt hashes every mapped binary in full, on each seal (pkg/cli/seal.blood:158-162 calls `record_binaries`; pkg/capture/binaries.blood:28-33 reads and hashes each file). The frozen captures are read-only, so the write of binaries.txt fails and `let _ =` (seal.blood:162) drops the error without a word. Each seal then re-reads and re-hashes the target and its libraries: `xxh64_round` is 2-4 % of workload-a's on-CPU samples. A user sealing a writable old capture pays once; a read-only one pays on every seal, and nothing says so.
 54. open: a sort's cost shows as `std.merge_idx_<hash>`, `std.cmp_long` and `qfnthunk_<hash>` rows at std/slice.blood:240, not at the caller (`pcs.sort_by` at unit.blood:186, `rows.sort_by` at line.blood:196). The caller is only in `top --stacks`. A row for a std helper should name the calling line, as item 46 asks for copies.
+55. open, wrong fact (found in the conclusion measurement): `measure-a` reports `same_code: true` and `identical: true` for two different binaries. Example: `out/selfopt/measure-a/20261227T051121`, START (`bin/base`, build_fingerprint xxh64:2cf3bfb9d11b9fd2) and BASE (`bin/cand`, xxh64:077b34099bcea6f5); the files differ (sha256 differs, `.text` 0x2b0770 vs 0x2b0570 bytes). Cause: `pkg/cli/sets.blood:752` compares the first run of each side with `bh_capture.same_code`, and each side's run records both `--binary` entries (the same list), so the lists match whatever the code is. Any `measure-a` with the two binaries passed as `--binary` reads same_code true. The wall numbers do not depend on the flag, but `identical` must not be read as "no code change" until this is fixed.
+56. open: `measure-c`'s `same_argv` is false by construction, so `identical` can never be true in lane C. The inner observer's `--out` path carries the side's name (`inner/main/base` vs `inner/main/cand`), and `comparability.differing` lists argv for that reason alone (`out/selfopt/measure-c/20261227T051301/line.json`). The out directory should be taken out of the compared argv, as the program path is.
+
+
+## Conclusion of the light loop
+
+The loop ran four lane-A changes and one lane-C change in the light protocol (iterations 5-8), after four v1 iterations. Each
+iteration's log is above; this table is the summary. "Key numbers" are the judged metric's ratio with its interval (candidate
+over base; below 1 is faster) and the session's floor. Iteration 6 is the only change that was kept.
+
+| # | protocol | lane | finding | change | key numbers | decision |
+|---|---|---|---|---|---|---|
+| 1 | v1 | A | not recorded in the v1 table (the change reserves `fns` in `parse_unit`) | `parse_unit` reserves `fns` | instructions 0.992 [0.952, 1.027]; task-clock 0.997 [0.996, 0.998] | reverted |
+| 2 | v1 | A | `fn_totals` clones the tree per node | passes the tree by read (`drill_read.blood`) | instructions 0.643; wall 0.841 [0.839, 0.842]; re-check main 0.865 [0.863, 0.867], held-out 0.999 | kept |
+| 3 | v1 | C | `replay_live` wakes every 1 ms (about 2500 wake-ups a run) | back off while idle | target wall 0.995 [0.994, 0.996]; the observer was pinned, so not comparable | reverted |
+| 4 | v1 | A | not recorded in the v1 table (bounds checks in `fixed`) | check the bounds once | instructions 0.989 [0.971, 1.034] at N=30; 0.966 at N=60 | reverted |
+| 5 | light | A | `read_fn` is rank 1 (9.6-10.1 % self), but its copies are cheap next to the eager DIE walk | `read_fn` moves `av` | wall 1.002 [0.999, 1.004], floor 0.4 %; held-out 1.000 | reverted (not re-measured) |
+| 6 | light | A | `top` clones the whole tree four times per row (memcpy 4-7 % of samples, under `Tree.user_kind`) | `top` and two helpers pass `t` by read | wall 0.978 [0.976, 0.980], floor 0.3 %; held-out 1.001 (floor 0.3 %) | kept |
+| 7 | light | C | the capture side's own CPU is about 1 % of samples; the observed run is about 2.3 % slower than bare | `intern_stack` pre-sizes its key | wall 1.000 [0.999, 1.000]; held-out 1.000 [1.000, 1.001]; A/A offset 1.002 | reverted |
+| 8 | light | A | the sorts in `parse_lines` and `parse_unit` are 8-10 % of samples | skip the sort when the input is in order (committed as 32d677e, then reverted) | wall 1.005 [1.003, 1.008], floor 0.5 %; held-out 1.013 [1.008, 1.017], floor 0.9 % | reverted |
+
+**End-to-end, the loop's own change.** START is `a0c37ef` (the loop's first commit) and BASE is `e00747b` (its last, `Land piece light-4`).
+Their only code difference is iteration 6's change (`git diff --name-only` lists `pkg/cli/commands.blood`, `pkg/cli/drill_read.blood`,
+and this file). Both binaries were built with `scripts/selfopt/build`. `measure-a` ran with N=30 and `measure-c` with N=10, once each.
+
+- `measure-a START BASE 30` (`out/selfopt/measure-a/20261227T051121/line.json`). Main: wall_ns 0.980 [0.979, 0.983], n 30/30,
+  floor 0.3 %; target_wall_ns 0.980 [0.979, 0.983], floor 0.3 %; samples.on_cpu 0.953 [0.933, 0.980]; user_ns 0.948 [0.919, 0.998]
+  (noisy); sys_ns 1.019 [0.960, 1.065] (noisy). Held-out: wall_ns 0.999 [0.998, 1.002], floor 0.8 %; target_wall_ns 1.001
+  [1.000, 1.004], floor 0.7 %; samples.on_cpu 1.018 [0.982, 1.058] (noisy). comparability.differing: argv only.
+  `same_code` and `identical` are reported true, but the binaries differ; that flag is wrong (tooling 55).
+- `measure-c START BASE 10` (`out/selfopt/measure-c/20261227T051301/line.json`). Main: wall_ns 1.000 [0.999, 1.000], floor 0.1 %;
+  target_wall_ns 1.000 [0.999, 1.001], floor 0.0 %. Held-out (`bfx hot 300`): wall_ns 1.000 [1.000, 1.001], floor 0.2 %;
+  target_wall_ns 1.000 [1.000, 1.001], floor 0.1 %. Context, not judged: the bare target is 2559 ms, and each side's overhead is
+  2.18 % of it. `same_code` false, as expected for two observers. `same_argv` false by construction (tooling 56).
+
+My reading (mine, not the tool's): the change is about 2 % faster on the main lane-A workload and shows nothing on the held-out set,
+whose interval sits inside its 0.8 % floor. Iteration 6's single session gave 2.2 %, so this end-to-end number repeats it. Lane C does
+not move, which is expected: the change is on the query path. The held-out result fits the explanation in iteration 6 (held-out runs
+have fewer functions, so the per-row copies cost little there), but no run tested that. Nothing in the loop changed the capture path.
+The larger costs the profiles showed (the eager DIE walk in `parse_unit` and `read_fn`, and the observer's seal after the target
+exits) were not addressed, and the sorts (iteration 8) were a measured loss. The loop ends here. Its next step would be a lazy or
+narrower DIE walk, a larger change than the one-line iterations.
+
+**Open tooling gaps, ranked by how much they got in the way** (each with its example):
+
+1. Attribution: a profile row does not name the line that costs. `read_fn` at `unit.blood:99` (9.6-10.1 %) and the sort rows
+   (`std.merge_idx`, `std.cmp_long`, at `std/slice.blood:240`) did not show the copy or the caller; each was found only through
+   `top --stacks` and the source (items 45, 46, 54). This cost iterations 5, 6 and 8 most of their time.
+2. Wrong facts: `same_code`/`identical` true for different binaries (55). It would pass a code change as no change.
+3. Lane C cannot localize overhead. Iteration 7's outer profile mixes observer and target (49), off-CPU rows name unrelated
+   code (50), `headline.wall_ms` excludes the post-target seal of about 31 ms (51), and `hist` has no seal phase (52).
+4. `same_argv` is always false in lane C (56), so lane C's `identical` is never true.
+5. Silent clones passed to read parameters are costly and need a lint (21). Iteration 6 found four per row by hand; `drill.blood`
+   still clones per node.
+6. The seal rehashes every mapped binary when the capture is read-only and the write of `binaries.txt` fails silently (53):
+   `xxh64_round` is 2-4 % of lane A's samples, and it lands in the profile the loop reads.
+7. `measure-a` lists counters that are zero on both sides with ratio 0.0 and `ci_excludes_one: true` (44, 48). Example:
+   `noise_floor.main.lost` reads 100 % with a 0.0 ratio. Shares (`fn.*.self_pct`) read as regressions when the total shrinks (44).
+8. The pinned observer lacks `top --stacks` (43), so the profile was read with the base build.
+9. The noise floor depends on the target's length (36) and on bash start-up in lane A (39). In iteration 8 the held-out ratio
+   1.013 sat above its 0.9 % floor, so it was read as a loss; a floor measured on a shorter target would have read differently.
+10. `top <out>/last` fails when the run was written with `--out` (42).
