@@ -17,8 +17,9 @@ nix develop -c just test                      # the full gate: blood check, bloo
 nix develop -c just build                     # out/bin/bloodhound
 ```
 
-For agents, the optimization loop (pin a workload, measure a baseline, make one change, keep it only on a significant
-`better`) and the drill-down recipes are in `skill/bloodhound/SKILL.md`.
+For agents, the optimization loop (a pre-registered plan, one change, one interleaved session per workload, a verdict that
+must hold on a held-out workload, and the anti-overfitting contract) and the drill-down recipes are in
+`skill/bloodhound/SKILL.md`.
 
 ## Commands
 
@@ -26,8 +27,9 @@ For agents, the optimization loop (pin a workload, measure a baseline, make one 
 bloodhound run [--out DIR] [--label NAME] [--baseline SUMMARY.json] [--hz N] [--counter-ms N]
                [--no-offcpu] [--fault-stacks] [--keep-raw] [--quiet] [--no-ebpf] [--aggregate-only]
                [--syscall-stacks] [--probe F|BIN:F] [--unwind fp|cfi] [--stack-bytes N] -- CMD ARGS...
-bloodhound bench [--runs N] [--warmup K] [--plain] [--abba] [--out DIR] [--label NAME] [run options]
-               -- CMD ARGS... [--vs CMD2 ARGS...]
+bloodhound bench [--runs N] [--warmup K] [--plain] [--abba] [--gate target_wall_ns|counter.cycles] [--out DIR] [--label NAME]
+               [run options] -- CMD ARGS... [--vs CMD2 ARGS...]
+bloodhound verdict MAIN_SESSION HELDOUT_SESSION
 bloodhound top RUN [--kind function|on_cpu|off_cpu|syscall] [--by self|total|count|time] [-n N] [--from-ms MS] [--to-ms MS]
 bloodhound explain RUN STACK_ID [--kind on_cpu|off_cpu]
 bloodhound hot-path RUN [--kind on_cpu|off_cpu] [--min-pct P] [-n N] [--from-ms MS] [--to-ms MS]
@@ -39,12 +41,17 @@ bloodhound doctor
 
 - `run`: observes CMD (its output passes through) and writes `DIR/<run_id>/` (DIR defaults to `runs/`). Prints the
   summary unless `--quiet`, and exits with CMD's status. eBPF is on by default when the host allows it.
-- `bench`: measures CMD `--runs` times (default 10, after `--warmup` 1), observed as `run` does, or with `--plain`
-  (rusage only). Writes a set directory `DIR/<set_id>/` and prints its path. `--abba --vs CMD2` interleaves two
-  commands and prints their diff.
+- `bench --abba --vs CMD2`: one interleaved session of two commands (A B, B A, ...), with an identical-code probe, an A/A
+  noise floor (`measure.noise_floor`) and a verdict (`faster`, `slower`, `same`, or `inconclusive` with its reason) on one
+  gate (`target_wall_ns`, the default, or `counter.cycles`). It writes `DIR/<session_id>/` (session.json, summary.json,
+  a/, b/, aa/, diff.json) and prints the summary.
+- `bench` without `--abba`: measures CMD `--runs` times (default 10, after `--warmup` 1), observed as `run` does, or with
+  `--plain` (rusage only). Writes a set directory `DIR/<set_id>/` and prints its path.
+- `verdict MAIN HELDOUT`: combines two sessions on one gate: `faster` only when both are `faster`.
 - `top`, `explain`, `hot-path`, `hist`, `report`: the drill-down queries on one run (`RUN` is a run directory or `last`).
-- `diff BASE CURRENT`: verdicts (`better`, `worse`, `same`, `inconclusive`) with 95 % intervals, per metric and for the
-  primary one. Exit 2 when the observation settings differ (`--force` compares anyway, for looking only).
+- `diff BASE CURRENT`: per-metric verdicts (`better`, `worse`, `same`, `inconclusive`) with 95 % intervals. Timing across two
+  separate sets is `NotInterleaved` (no verdict); exact counts still compare exactly. Exit 2 when the observation settings
+  differ (`--force` compares anyway, for looking only).
 - `doctor`: which observation tiers work on this host, and why.
 
 Run `bloodhound --help` for the full usage text.
