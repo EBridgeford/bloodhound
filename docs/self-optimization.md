@@ -4,7 +4,7 @@ The virtuous loop, proven first on bloodhound itself: run bloodhound against a b
 thing, measure it with a noise-aware verdict, keep or revert, repeat. Everything is scripted under `scripts/selfopt/`, so
 a worker follows the same steps every time.
 
-**The current protocol is v2** (below). It was re-based on the corrected, user-approved protocol: a fixed gate per lane,
+**The current protocol is v3** (see "Protocol v3" below; the v2 record and its void iterations come after it). It was re-based on the corrected, user-approved protocol: a fixed gate per lane,
 a held-out workload that must agree, a noise floor from an A/A block in the same session, a pinned harness, and no
 re-measures. The v1 protocol and its four iterations are kept as a record, marked superseded (`## Protocol v1 iterations
 (superseded)`). Two lanes measure different things:
@@ -14,7 +14,107 @@ re-measures. The v1 protocol and its four iterations are kept as a record, marke
 - **Lane C (capture):** the overhead bloodhound's capture adds to a traced program (`run -- rfx hot 300`), on the main
   target and on a held-out target.
 
+## Shared state (harness3)
+
+The frozen inputs and the pinned observer are not per worktree. Every worktree reads the same bytes, and nothing under a
+worktree is frozen state.
+
+- **Frozen inputs:** `~/.cache/bloodhound/selfopt/inputs/<content-sha>/`, read-only (`chmod -R a-w`) once made. The content-sha
+  is the sha256 of the set's `MANIFEST`: **`44eda1f754014131e8708314ed04a20c4d542e5e5fc1941d53b59c1eed0026e9`** (this host).
+  `scripts/selfopt/HARNESS.sha256` pins it on its `frozen-inputs/MANIFEST` line.
+- **MANIFEST:** one `<sha256>  <relative path>` line per file of the set, sorted by path: `bin/{rfx,bfx,rfx-nofp}`,
+  `captures/<name>/*`, `inputs.json`, `reference.json`. It holds no run ids, timestamps or absolute paths. `inputs.json` (the
+  inputs, their sets and args, with run ids as description) and `reference.json` (the correctness check's row counts and top-3
+  functions) are covered by it.
+- **Creation is one-shot.** `scripts/selfopt/inputs` is refused when the pinned set exists (verify it with `--check`), and when
+  the pin names a set this machine lacks. A capture carries this host's run ids, timestamps and timings, so a second creation
+  is different bytes and cannot match the pin. To use the set on another machine, copy its directory.
+- **Staging:** seal needs every binary a capture mapped to exist at its recorded path. So the captures were made under
+  `inputs/.stage`, which is now a symlink to the content directory, and the recorded paths still resolve.
+- **Verification from any worktree:** `scripts/selfopt/harness --check` re-hashes the harness files and the shared set
+  (`MANIFEST` hashes to the pin, every listed file matches, no other file). `scripts/selfopt/inputs --check` does the same for
+  the set. The smoke test (`scripts/test.d/selfopt.sh`) checks the pin from a fresh worktree of HEAD, the read-only state, a
+  changed or added file in a copy of the set, a tampered pin, and the refusal to create again.
+- **Pinned observer:** `~/.cache/bloodhound/pinned/<sha>/bloodhound`, with its source tree beside it at `<sha>/src` (extracted
+  with `git archive`, not a worktree). `scripts/pinned-bloodhound` builds it once, under a flock, and prints the path.
+- **Environment:** `SELFOPT_CACHE` (default `~/.cache/bloodhound/selfopt`) and `BLOODHOUND_PINNED_CACHE` (default
+  `~/.cache/bloodhound/pinned`). `SELFOPT_INPUT` is gone: the set is always the one the pin names.
+
+## Void and cancelled iterations (v2)
+
+- **v2-1 to v2-5: void.** Each was blocked at `scripts/selfopt/harness --check` ("frozen-inputs/inputs.json differs from
+  HARNESS.sha256"), before any measurement or change. The cause: the pin covered an `inputs.json` that embedded run ids,
+  timestamps and per-run capture hashes. That file lived only in the setup worktree's `out/`, which was lost when the worktree
+  was removed. Regenerating it can never reproduce the pinned hash. Nothing was measured, so running these iterations again
+  under v3 is not a re-measure.
+- **v2-6: cancelled** before it measured.
+- **The fix** is in the shared state above: v3 pins the content (a MANIFEST of file hashes, with no run ids), in a directory
+  outside every worktree, and nothing regenerates it.
+
+## Amendment (2026-12-26, harness3): the held-out rule is non-inferiority
+
+Written before any v3 result was read. By the user's decision, the held-out rule changes. It replaces the earlier "both
+faster" rule (protocol v2, item 7, and `verdict --rule both-faster`, which stays available as the earlier rule):
+
+- **Keep** iff the main session is `faster` (its verdict: the time-ratio interval wholly past its band, and beyond its noise
+  floor) **and** the held-out session is not slower: its `ci_hi` lies under `1 + its band`.
+- A held-out `same` or `inconclusive` passes this when its upper bound holds. An unjudged one (UnstableEnvironment,
+  InsufficientSamples, InvalidSamples, Multiplexed, PostHoc) does not.
+
+**Applied to the registered `fn_totals` re-check** (the amendment of protocol v2: BASE' against CAND, N = 30 on both sets).
+The result is not re-run. Its figures are as recorded in the v2 section below:
+
+- Main: ratio 0.865, 95% CI [0.863, 0.867], noise floor 0.3%. Under v3's band (`max(3 x 0.3, 0.5)` = 0.9%) it is `faster`.
+- Held-out: ratio 0.999, CI [0.997, 1.000], noise floor 0.1%. Its band is `max(3 x 0.1, 0.5)` = 0.5%, so the bound is 1.005.
+  `ci_hi` 1.000 lies under 1.005: not slower.
+- **Outcome under the new rule: keep.** The combined verdict is `faster`. Under v2's 2% band, both sessions give the same
+  reading. This supersedes the v2 reading ("not confirmed", `HeldOutDisagrees`), which was the "both faster" rule's answer.
+  The change is already in CAND (`70363f7`) and therefore in the v3 base (`6ad96b4`).
+
+## Protocol v3 (pre-registration)
+
+Written and committed before any v3 measurement. The calibration below is the first, and it runs after this commit. One block
+covers the whole loop session, with no per-change amendments. A change to any item is a new protocol, not a retry.
+
+1. **Version and driver.** Protocol v3. The driver (bench, verdict, and seal in the harness) is the pinned observer
+   `scripts/pinned-bloodhound.rev` = **`6ad96b49056351d6e4e16e323c1c8f93136e080c`**, the verdict3 commit this piece is based on.
+   It writes the session band fields, and its `verdict` has `--rule`. The frozen set was made by the v2 driver (`70363f7`). Its
+   captures and reference are unchanged, and the 6ad96b4 build passes `workload-a` on both sets, so the seals agree.
+2. **Gates.** Lane A: `target_wall_ns` of `workload-a BIN main`. Lane C: `target_wall_ns` of `BIN run --quiet -- taskset -c 2
+   rfx hot 300`. Both are unchanged from v2. The v2 calibration floors were 0.1 to 0.5%, so there is no reason to change them.
+3. **Size and rounds, fixed.** Lane A: N = 30 ABBA rounds and 30 A/A rounds per session. Lane C: N = 10 and 10. Warmup 1. Only
+   the target is pinned (taskset around the target). The A/A block gives each session's noise floor (`mde_pct`).
+4. **Band.** Per session: `band_pct = max(3 x mde_pct, 0.5 %)`, from that session's own A/A floor. No fixed `--band-pct`. The
+   formula is recorded in `session.json` and `summary.json` (`band_formula`).
+5. **Keep rule (non-inferiority, the amendment above).** `bloodhound verdict MAIN HELDOUT --rule noninferior`. Keep iff the
+   combined verdict is `faster`, meaning: the main is `faster` past its band, and the held-out is not slower (`ci_hi` under
+   `1 + its band`). Anything else is a revert: `same`, `slower`, `inconclusive` (`MainNotFaster`, `HeldOutInferior`), and every
+   unjudged verdict. Secondaries are reported, not judged.
+6. **Correctness gate.** Before any keep: `workload-a` passes on both sets (each capture's rows and top-3 match the reference),
+   and the tests pass (`blood test`, `just test`).
+7. **Iterations: 6, fixed.** Lanes in order: A, A, C, A, C, A. One change per iteration, recorded in the template below.
+8. **No re-measures.** A registered comparison runs once. No larger N, no second session of the same pair, no best of several.
+   The smoke test's A/A (N = 6, `scripts/test.d/selfopt.sh`) checks the harness and is not a registered comparison.
+9. **Pinned harness.** `scripts/selfopt/HARNESS.sha256` pins the harness files (`scripts/selfopt/*`, except itself;
+   `scripts/pinned-bloodhound`; `scripts/pinned-bloodhound.rev`) and the frozen set's MANIFEST (the content-sha). Every measure
+   script runs `harness --check` first, which re-hashes the shared set, and refuses on any difference. An iteration branch that
+   changes the harness is rejected.
+10. **Frozen inputs.** Content-sha `44eda1f754014131e8708314ed04a20c4d542e5e5fc1941d53b59c1eed0026e9`. The same seven inputs as
+    v2 item 11 (names, targets, args and unwinds), captured once under harness3. The v2 captures were lost with their worktree,
+    so these are new bytes. Main: `rfx-mixed`, `rfx-threads`, `bfx-mixed`, `rfx-nofp-cfi`. Held-out: `ho-rfx-threads`,
+    `ho-bfx-hot`, `ho-bfx-hot-cfi`. Lane C: main target `rfx hot 300`, held-out target `bfx hot 300`.
+11. **Calibration (registered, after this commit).** One A/A run of each lane, base against base, with `BASE` the pinned observer
+    (`6ad96b4`) copied to two paths (byte-identical; the paths differ, so bench does not take the identical-code path):
+    `measure-a BASE BASE 30` and `measure-c BASE BASE 10`. Each verdict must be `same` or `inconclusive`, never `faster` or
+    `slower`. If one is `faster` or `slower`, stop and report blocked.
+12. **Iteration log.** Each iteration is written in the template in "Iterations (v3)" before its sessions are read: the change
+    (commit), gate, N, the correctness gate, the main and held-out sessions (ratio, CI, band, noise floor, verdict, reason,
+    session path), the combined verdict and `keep`, then the decision.
+
 ## Protocol v2 (pre-registration)
+
+Superseded by v3 where they differ (the band, the held-out rule, the observer and the harness pin). Kept as the record of v2 and its void iterations.
+
 
 Written before the first v2 measurement. The calibration and the one re-check below are the first runs under it. The
 harness probes (three N=6 runs of `measure-a` and `measure-c` against a byte-different copy of the observer, and two
@@ -115,6 +215,8 @@ index 8a3ab81..e1cdbad 100644
 
 ## Harness v2
 
+Superseded for the frozen inputs and the observer: see "Shared state (harness3)". `SELFOPT_INPUT` and `out/selfopt/input` below are v2's and no longer exist.
+
 ```sh
 nix develop -c scripts/selfopt/inputs                          # once: the main and held-out inputs (then verifies them)
 nix develop -c scripts/selfopt/harness --check                 # the harness pin (HARNESS.sha256)
@@ -211,7 +313,7 @@ sessions under `out/selfopt/measure-a/20261227T025051/`. No re-run.
 
 ## Iterations (v2)
 
-No iteration has run under v2 yet. The six are fixed by the protocol: lanes A, A, C, A, C, A, one change each. Every
+No iteration has run under v2 or v3 yet. v2-1 to v2-5 are void and v2-6 was cancelled (see "Void and cancelled iterations (v2)"). The six are fixed by the protocol: lanes A, A, C, A, C, A, one change each. Every
 iteration is recorded here, kept or reverted, and written before its sessions are read.
 
 ```
