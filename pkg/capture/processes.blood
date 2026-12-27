@@ -1,0 +1,94 @@
+namespace bh_capture
+
+// The processes table (docs/tables.md "processes"): one row per process image, from bh_model.build_processes, in
+// start order. exe, comm, the sources and the exit fields are dictionary-encoded; argv is one utf8 JSON array.
+
+priv fn col_utf8(vals: [str], from: u64, to: u64) -> arrow.Array fails { arrow.Error } {
+    let b = arrow.StringBuilder.new()
+    for i in from..to { let _ = b.append(vals[i].clone()) ?? () }
+    b.finish()
+}
+
+pub fn write_processes(run_dir: str, procs: Vec<bh_model.ProcImage>) -> TableStat needs { std.sys.Fs } fails { arrow.Error } {
+    let n = procs.len()
+    let proc_id = Vec.new<u64>()
+    let pid = Vec.new<u32>()
+    let ppid = Vec.new<u32>()
+    let parent = Vec.new<u64>()
+    let seq = Vec.new<u64>()
+    let exe = Vec.new<u64>()
+    let exe_src = Vec.new<u64>()
+    let comm = Vec.new<u64>()
+    let start = Vec.new<u64>()
+    let end = Vec.new<u64>()
+    let code = Vec.new<i64>()
+    let code_src = Vec.new<u64>()
+    let argv = Vec.new<str>()
+    let argv_src = Vec.new<u64>()
+    let d_exe = bh_model.Interner.new()
+    let d_esrc = bh_model.Interner.new()
+    let d_comm = bh_model.Interner.new()
+    let d_csrc = bh_model.Interner.new()
+    let d_asrc = bh_model.Interner.new()
+    for p in procs {
+        proc_id.push(p.proc_id)
+        pid.push(p.pid)
+        ppid.push(p.ppid)
+        parent.push(p.parent_proc_id)
+        seq.push(p.exec_seq)
+        exe.push(d_exe.id(p.exe.clone()))
+        exe_src.push(d_esrc.id(p.exe_source.clone()))
+        comm.push(d_comm.id(p.comm.clone()))
+        start.push(p.start_ns)
+        end.push(p.end_ns)
+        code.push(p.exit_code)
+        code_src.push(d_csrc.id(p.exit_source.clone()))
+        argv.push(p.argv.clone())
+        argv_src.push(d_asrc.id(p.argv_source.clone()))
+    }
+    let fs = Vec.new<arrow.Field>()
+    fs.push(field_u64("proc_id"))
+    fs.push(field_u32("pid"))
+    fs.push(field_u32("ppid"))
+    fs.push(field_u64("parent_proc_id"))
+    fs.push(field_u64("exec_seq"))
+    fs.push(field_dict("exe"))
+    fs.push(field_dict("exe_source"))
+    fs.push(field_dict("comm"))
+    fs.push(field_u64("start_ns"))
+    fs.push(field_u64("end_ns"))
+    fs.push(field_i64("exit_code"))
+    fs.push(field_dict("exit_source"))
+    fs.push(field_utf8("argv"))
+    fs.push(field_dict("argv_source"))
+    let schema = arrow.Schema.new(fs)
+    let batches = Vec.new<arrow.RecordBatch>()
+    let stats = Vec.new<BatchStat>()
+    for b in 0u64..batch_count(n) {
+        let from = batch_from(b)
+        let to = batch_to(b, n)
+        let cols = Vec.new<arrow.Array>()
+        cols.push(col_u64(proc_id.view_of(), from, to))
+        cols.push(col_u32(pid.view_of(), from, to))
+        cols.push(col_u32(ppid.view_of(), from, to))
+        cols.push(col_u64(parent.view_of(), from, to))
+        cols.push(col_u64(seq.view_of(), from, to))
+        cols.push(col_dict(exe.view_of(), from, to, d_exe.clone())?)
+        cols.push(col_dict(exe_src.view_of(), from, to, d_esrc.clone())?)
+        cols.push(col_dict(comm.view_of(), from, to, d_comm.clone())?)
+        cols.push(col_u64(start.view_of(), from, to))
+        cols.push(col_u64(end.view_of(), from, to))
+        cols.push(col_i64(code.view_of(), from, to))
+        cols.push(col_dict(code_src.view_of(), from, to, d_csrc.clone())?)
+        cols.push(col_utf8(argv.view_of(), from, to)?)
+        cols.push(col_dict(argv_src.view_of(), from, to, d_asrc.clone())?)
+        batches.push(arrow.RecordBatch.new(schema.clone(), cols)?)
+        stats.push(ts_range(start.view_of(), from, to))
+    }
+    finish_table(run_dir, "processes", schema, batches, stats, n)
+}
+
+// A utf8 (not dictionary) field.
+pub fn field_utf8(name: str) -> arrow.Field {
+    arrow.Field.new(name, arrow.DataType.Utf8, false)
+}

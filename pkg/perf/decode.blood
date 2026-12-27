@@ -294,6 +294,7 @@ priv fn on_mmap2(rec: [u8], mut agg: bh_model.Aggregates, mut state: DecodeState
         return
     }
     let pgoff = le64(rec, 32u64)
+    agg.add_exe_map(pid, le64(rec, rec.len() - TRAILER + 8u64), name_at(rec, 72u64))
     add_map(pid, start, start + len, pgoff, name_at(rec, 72u64), mut agg, mut state)
 }
 
@@ -348,8 +349,10 @@ priv fn on_thread(rec: [u8], exited: bool, mut agg: bh_model.Aggregates, mut sta
     let time = le64(rec, 24u64)
     if exited {
         state.stats.threads_exited = state.stats.threads_exited + 1u64
+        agg.add_exit_rec(pid, tid, time)
     } else {
         state.stats.threads_started = state.stats.threads_started + 1u64
+        agg.add_fork_rec(le32(rec, 12u64).to_u32(), pid, tid, time)
     }
     agg.add_thread_span(pid, tid, time, exited)
 }

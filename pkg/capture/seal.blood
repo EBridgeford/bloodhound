@@ -765,6 +765,10 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
         .Ok(t) => { rows = rows + t.rows; tables.push(t) },
         .Err(_) => { failed = failed + 1u64 },
     }
+    match try write_processes(run_dir.clone(), bh_model.build_processes(agg.clone())) {
+        .Ok(t) => { rows = rows + t.rows; tables.push(t) },
+        .Err(_) => { failed = failed + 1u64 },
+    }
     match try write_code(run_dir.clone(), sym.frames.clone(), trie, nh, move fns, fst) {
         .Ok(ts) => {
             for t in move ts { rows = rows + t.rows; tables.push(move t) }

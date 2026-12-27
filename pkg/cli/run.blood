@@ -315,6 +315,7 @@ pub fn observe(a: RunArgs) -> Observed needs { bh_sys.Sys, bh_bpf.Libc, std.task
         bh_capture.Phase { name: "target", begin_ns: t_rel, end_ns: t_exit },
     ]
     bh_capture.Capture.write_meta(capture, phases)
+    agg.set_root_exit(ce.pid.to_u32(), ce.exit_code)
     let g = Gathered { ok, error, agg, counters, collectors, capture, bpf, probes, unwind }
 
     let kernel = kernel_release()
