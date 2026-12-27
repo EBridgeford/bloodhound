@@ -168,6 +168,15 @@ pub struct Aggregates {
     last_ns: u64 = 0
 }
 
+// Frees the stacks: their addresses, the hash index over them and their pids. Symbolization is their only reader, so the
+// caller releases them once it has symbolized (symbolize_take does); after that they are not kept.
+pub fn Aggregates.release_stacks(mut a: Aggregates) {
+    a.stacks = []
+    a.stack_pids = []
+    a.stack_next = []
+    a.stack_head = Map.new<u64, u64>()
+}
+
 pub fn Aggregates.new() -> Aggregates {
     Aggregates {
         stack_head: Map.new<u64, u64>(),

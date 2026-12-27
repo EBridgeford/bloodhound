@@ -62,7 +62,7 @@ pub fn put_text(path: str, text: str) -> bool needs { std.sys.Fs } {
 // The run's report and its JSON files (summary.json, metrics.json, findings.json in rd), from the facts, the
 // aggregates and the symbolization. observe and seal both end here, so a re-seal rebuilds a run's summary from its
 // capture.
-pub fn write_run(rd: str, move facts: bh_capture.RunFacts, agg: bh_model.Aggregates, move sym: bh_symbolize.Symbolized, move probes: Vec<bh_model.ProbeStat>, baseline: Option<bh_analyze.Summary>) -> RunFiles needs { std.sys.Fs } {
+pub fn write_run(rd: str, move facts: bh_capture.RunFacts, agg: bh_model.Aggregates, move sym: bh_symbolize.Symbolized, move probes: Vec<bh_model.ProbeStat>, baseline: Option<bh_analyze.Summary>, move nodes: Map<u64, u64>) -> RunFiles needs { std.sys.Fs } {
     let syscalls = syscall_rows(agg)
     let target_ns = facts.target_wall_ns
     let bpf_drops = facts.bpf_drops
@@ -91,7 +91,7 @@ pub fn write_run(rd: str, move facts: bh_capture.RunFacts, agg: bh_model.Aggrega
         stack_losses,
     }
     bh_analyze.derive(mut report)
-    let summary0 = bh_analyze.summarize(report, rd.clone(), baseline)
+    let summary0 = bh_analyze.summarize_nodes(report, rd.clone(), baseline, nodes)
     // The per-process block, read back from the tables this run's seal wrote (procs_top.blood).
     let procs = summary_processes(rd.clone(), PROC_SUMMARY_N)
     let summary = bh_analyze.Summary.with_processes(summary0, procs.0, procs.1)
@@ -179,7 +179,9 @@ priv fn reseal(a0: SealArgs) -> Resealed needs { bh_sys.Sys, std.sys.Fs, std.sys
     agg.mappings = mapped
     // The root's exit status, as observe sets it (run.json keeps the root pid; older captures have none).
     if facts.root_pid != 0u32 { agg.set_root_exit(facts.root_pid, facts.exit_code) }
-    let sym = bh_symbolize.symbolize(agg)
+    let split = bh_capture.symbolize_take(agg, Vec.new<bh_symbolize.Warm>())
+    let sym = split.sym
+    let agg = split.agg
     let label = if a.label.is_empty() { facts.label.clone() } else { a.label.clone() }
     let pid = bh_sys.Sys.getpid().to_i32()
     let id = run_id(label.clone(), bh_sys.Sys.clock_ns(CLOCK_REALTIME).to_u64(), pid)
@@ -197,7 +199,7 @@ priv fn reseal(a0: SealArgs) -> Resealed needs { bh_sys.Sys, std.sys.Fs, std.sys
         wall_ns: facts.wall_ns, target_wall_ns, bpf_drops, stack_losses, exit_code: facts.exit_code, root_pid: facts.root_pid, signalled: facts.signalled, usage: facts.usage,
         kernel: facts.kernel, counters: facts.counters, collectors: facts.collectors, meta: meta,
     }
-    let files = write_run(rd.clone(), fresh, agg, sym, Vec.new<bh_model.ProbeStat>(), .None)
+    let files = write_run(rd.clone(), fresh, agg, sym, Vec.new<bh_model.ProbeStat>(), .None, sealed.nodes)
     if !files.ok { fail bh_capture.SealError.Unsupported("cannot write the summary of ${rd}") }
     // runs/last names the newest run, for `last` in the query commands.
     let _ = put_text("${a.out}/last", "${id}\n")

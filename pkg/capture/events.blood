@@ -58,7 +58,7 @@ pub fn write_events(run_dir: str, agg: bh_model.Aggregates, trie_of: Map<u64, u6
     fs.push(field_u64("a3"))
     fs.push(field_u64("proc_id"))
     let schema = arrow.Schema.new(fs)
-    let batches = Vec.new<arrow.RecordBatch>()
+    let w = file_writer(schema.clone())?
     let stats = Vec.new<BatchStat>()
     for b in 0u64..batch_count(n) {
         let from = batch_from(b)
@@ -73,8 +73,8 @@ pub fn write_events(run_dir: str, agg: bh_model.Aggregates, trie_of: Map<u64, u6
         cols.push(col_u64(zero.view_of(), from, to))
         cols.push(col_u64(zero.view_of(), from, to))
         cols.push(col_u64(proc.view_of(), from, to))
-        batches.push(arrow.RecordBatch.new(schema.clone(), cols)?)
+        arrow.FileWriter.write_batch(mut w, arrow.RecordBatch.new(schema.clone(), cols)?)?
         stats.push(ts_range(ts.view_of(), from, to))
     }
-    finish_table(run_dir, "events", schema, batches, stats, n)
+    finish_stream(run_dir, "events", w, stats, n)
 }
