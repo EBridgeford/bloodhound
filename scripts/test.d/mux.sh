@@ -121,12 +121,9 @@ uv run "$T/check_counters.py" "$D" || fail "the counters table check failed"
 # 5. A/A: the same binary on both sides of bench --abba, N=20, on the fixture. The instruction ratio must be 1 +/- 0.01.
 "$BH" bench --abba --runs 20 --warmup 1 --out "$T/aa" --label mux-aa -- "$RFX" hot 300 --vs "$RFX" hot 300 \
     > "$T/aa.json" 2> "$T/aa.err" || fail "bench --abba exited non-zero (see $T/aa.err)"
-# The session's verdict is on target_wall_ns; counter.instructions is a secondary (descriptive) row.
-read -r ratio verdict < <(jq -r '.secondary[] | select(.name == "counter.instructions") | "\(.ratio) \(.verdict)"' "$T/aa.json")
+# The session's facts for counter.instructions (every metric has its time ratio and interval in summary.json).
+read -r ratio lo hi < <(jq -r '.metrics["counter.instructions"] | "\(.time_ratio) \(.ratio_ci[0]) \(.ratio_ci[1])"' "$T/aa.json")
 awk -v r="$ratio" 'BEGIN { d = r - 1; if (d < 0) d = -d; exit !(d <= 0.01) }' \
-    || fail "A/A counter.instructions ratio $ratio is outside 1 +/- 0.01 ($verdict)"
-case "$verdict" in
-    better|worse) fail "A/A verdict is $verdict with ratio $ratio" ;;
-esac
-ok "A/A counter.instructions ratio $ratio ($verdict), N=20"
+    || fail "A/A counter.instructions ratio $ratio is outside 1 +/- 0.01 (interval $lo..$hi)"
+ok "A/A counter.instructions ratio $ratio, interval [$lo, $hi], N=20"
 echo "mux: ok: all checks passed"

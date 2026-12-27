@@ -145,26 +145,26 @@ ok "last: runs/last names the newest run for top and report"
 "$BH" --help | grep -q 'bloodhound run' || fail "--help"
 ok "report, doctor and --help"
 
-# --- baseline: the second run of the same program against the first. Single runs are noisy: no metric may be better or
-# worse (the noisy ones are inconclusive, the exact counts are exact). The sets and their verdicts are checked in verdict.sh.
+# --- baseline: the second run of the same program against the first. A diff of two single runs reports facts: the
+# metrics of both sides, no interval (one value per side: ratio_basis none), and the comparability (exit 0). Bench sets are
+# checked in bench.sh.
 "$BH" run --quiet --label cur --out "$T/cur" --baseline "$RFX/summary.json" -- out/fixtures/rfx hot
 CUR=$(rundir "$T/cur")
 "$BH" diff "$RFX" "$CUR" > "$T/diff.json" || fail "baseline diff: exit $?"
-nbw=$(jq '[.deltas[] | select(.method == "paired" and (.verdict == "better" or .verdict == "worse"))] | length' "$T/diff.json")
-[ "$nbw" = 0 ] || fail "baseline diff: $nbw noisy metric(s) better or worse between two single runs"
-ok "baseline diff: no noisy metric better or worse between two single runs (primary: $(jq -r .verdict.metric "$T/diff.json"))"
+jq -e '.interleaved == false and (.metrics | has("target_wall_ns")) and .metrics.target_wall_ns.ratio_basis == "none" and (.metrics.target_wall_ns.ci_note | startswith("InsufficientSamples")) and (.comparability.differing | type == "array")' "$T/diff.json" >/dev/null \
+    || fail "baseline diff: not the facts of two single runs (no interval, the comparability listed): $(jq -c '.metrics.target_wall_ns' "$T/diff.json" | cut -c1-200)"
+ok "baseline diff: the facts of two single runs (target_wall_ns: $(jq -r .metrics.target_wall_ns.n_base "$T/diff.json") vs $(jq -r .metrics.target_wall_ns.n_current "$T/diff.json") value, no interval), exit 0"
 
-# diff of a small-writes run against a buffered-writes run: one run each cannot show sys_ns (InsufficientSamples), so
-# it is inconclusive; the significant verdicts are in verdict.sh (bench sets).
+# diff of a small-writes run against a buffered-writes run: one value per side cannot give sys_ns an interval (InsufficientSamples);
+# the intervals of bench sets are checked in bench.sh.
 "$BH" run --quiet --label small --out "$T/small" -- out/fixtures/rfx small-writes
 "$BH" run --quiet --label buffered --out "$T/buffered" -- out/fixtures/rfx buffered-writes
 SMALL=$(rundir "$T/small")
 BUF=$(rundir "$T/buffered")
 "$BH" diff "$SMALL" "$BUF" > "$T/small-vs-buffered.json"
-sysv=$(jq -r '[.deltas[] | select(.name == "sys_ns")][0] | "\(.verdict) \(.reason)"' "$T/small-vs-buffered.json")
-# sys_ns is a timing metric: two runs are not one interleaved session, so it gets no timing verdict (NotInterleaved).
-case "$sysv" in "inconclusive NotInterleaved") ok "diff small-writes vs buffered-writes (one run each): sys_ns $sysv" ;;
-    *) fail "diff small-writes vs buffered-writes: sys_ns is '$sysv', expected inconclusive NotInterleaved" ;;
+sysv=$(jq -r '.metrics.sys_ns | "\(.ratio_basis) \(.ci_note)"' "$T/small-vs-buffered.json")
+case "$sysv" in "none InsufficientSamples"*) ok "diff small-writes vs buffered-writes (one run each): sys_ns $sysv, the values on both sides in the facts" ;;
+    *) fail "diff small-writes vs buffered-writes: sys_ns facts are '$sysv', expected none InsufficientSamples" ;;
 esac
 # --- signals: a signal sent to bloodhound by a process reaches the target; bloodhound waits, writes the run
 # directory and exits with the target's status (128 + signal). The helper runs in the background; bloodhound runs

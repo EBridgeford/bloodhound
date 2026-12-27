@@ -308,8 +308,8 @@ pub fn parse_bench(args: [str]) -> BenchArgs fails { UsageError } {
             fail UsageError { msg: "$x is removed: a session reports every metric's facts (ratio, interval, noise floor); decide with them, not the tool" }
         } else if x == "--aa-rounds" {
             let v = value_after(args, i, x)?
-            let n = std.num.parse_u64(v) ?? 0u64
-            if n == 0u64 || n > 10000u64 { fail UsageError { msg: "--aa-rounds needs a count from 1 to 10000, got $v" } }
+            let n = std.num.parse_u64(v) ?? 10001u64
+            if n > 10000u64 { fail UsageError { msg: "--aa-rounds needs a count from 0 (no A/A block, the default) to 10000, got $v" } }
             aa_rounds = n
             i = i + 2u64
         } else if x == "--allow-fail" {
