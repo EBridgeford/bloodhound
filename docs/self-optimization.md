@@ -1,16 +1,151 @@
 # Self-optimization: bloodhound optimizing bloodhound
 
 The virtuous loop, proven first on bloodhound itself: run bloodhound against a binary, find the hotspots, change one
-thing, measure it with a noise-aware verdict, keep or revert, repeat. Everything is scripted under `scripts/selfopt/`,
-so a worker follows the same steps every time. The observer is pinned (`scripts/pinned-bloodhound.rev`), the inputs are
-frozen with their sha256s, and two lanes measure different things:
+thing, measure it with a noise-aware verdict, keep or revert, repeat. Everything is scripted under `scripts/selfopt/`, so
+a worker follows the same steps every time.
 
-- **Lane A (analysis):** the time bloodhound spends turning a capture into a run directory and answering queries
-  (`seal`, `top`, `explain`, `hot-path`, `hist`, `report`). Judged on its own instructions retired.
-- **Lane C (capture):** the overhead bloodhound's capture adds to the traced program (`run -- rfx hot`). Judged on
-  the wall of the observed run.
+**The current protocol is v2** (below). It was re-based on the corrected, user-approved protocol: a fixed gate per lane,
+a held-out workload that must agree, a noise floor from an A/A block in the same session, a pinned harness, and no
+re-measures. The v1 protocol and its four iterations are kept as a record, marked superseded (`## Protocol v1 iterations
+(superseded)`). Two lanes measure different things:
 
-## How to run it
+- **Lane A (analysis):** the wall of bloodhound turning captures into run directories and answering queries (`seal`,
+  `top`, `explain`, `hot-path`, `hist`, `report`), on the main captures and on the held-out ones.
+- **Lane C (capture):** the overhead bloodhound's capture adds to a traced program (`run -- rfx hot 300`), on the main
+  target and on a held-out target.
+
+## Protocol v2 (pre-registration)
+
+Written before the first v2 measurement. The calibration and the one re-check below are the first runs under it. The
+harness probes (three N=6 runs of `measure-a` and `measure-c` against a byte-different copy of the observer, and two
+`bench --plain` runs of the held-out target's wall spread) were run while the harness was being written; no verdict
+from them was used, and the one choice they informed (the lane C held-out target) is recorded in item 11. A change to
+any item is a new protocol with its own pre-registration; it is not a retry.
+
+1. **Gate, lane A: `target_wall_ns` of `workload-a BIN main`.** This is the wall of the analysis (`seal`, then the
+   queries, on four captures): the time a user waits for. It is the metric v1 showed to be steady: with the workload
+   pinned to one CPU it spread about 0.5% across identical runs (`counter.instructions` carried a 1 to 3% bias between
+   identical sides). `counter.task_clock_ns` counts CPU time, so a change that trades parallel work for serial work can
+   look faster on it. `counter.cycles` is the alternative for a host whose wall is noisy; it is not used here.
+2. **Gate, lane C: `target_wall_ns` of the observed run `BIN run -- taskset -c 2 rfx hot 300`.** The bare target cancels
+   between the two sides, so the gate is what bloodhound adds to the traced program: the traced rfx's wall plus
+   bloodhound's own setup and seal. bench gates on the wall of the command it observes, which is `BIN run`, so the
+   traced target's own wall (its `target_wall_ns` in the inner run's metrics) is context, not the gate. Setup and seal
+   are bloodhound's cost too, so they stay in the gate.
+3. **Instructions are secondary.** `counter.instructions` is reported in every session as a descriptive secondary and
+   never gates. bench refuses it as a gate.
+4. **Size and rounds, fixed.** Lane A: N = 30 ABBA rounds and N = 30 A/A rounds per session. Lane C: N = 10 and N = 10.
+   Warmup 1. Only the target is pinned (`taskset -c 2` around the target, not around the observer). The observer is
+   the pinned base binary, the same for both sides.
+5. **Two sessions per iteration, one decision.** A main session and a held-out session, then
+   `bloodhound verdict MAIN HELDOUT`. Lane A's main is `workload-a BIN main` and its held-out is `workload-a BIN heldout`:
+   the same code paths on other data. Lane C's main target is `rfx hot 300`; its held-out target is `bfx hot 300`, another
+   traced program.
+6. **Iteration count: 6, fixed.** The lanes, in order: A, A, C, A, C, A. One change per iteration.
+7. **Keep rule.** Keep a change only when the correctness gate passes (`workload-a` on both sets, and the tests) and
+   `bloodhound verdict` gives `faster`: both sessions faster on the gate, each interval wholly below 1 past the 2% band,
+   and the point estimate further from 1 than the session's noise floor (`mde_pct`; a closer one is `BelowNoiseFloor`).
+   Anything else is a revert: `same`, `slower`, `HeldOutDisagrees`, and every `inconclusive`. Secondaries are reported,
+   not judged.
+8. **No re-measures.** A session runs once, as registered. No larger N, no second session of the same pair, no best of
+   several. The calibration and the re-check are registered runs, not retries.
+9. **Pinned harness.** `scripts/selfopt/HARNESS.sha256` lists the harness files (`scripts/selfopt/*`, except itself,
+   `scripts/pinned-bloodhound` and `scripts/pinned-bloodhound.rev`) and the frozen inputs' manifest, whose per-input
+   sha256s it covers. Every measure script runs `scripts/selfopt/harness --check` first and refuses on any difference, a
+   file added or removed. The loop orchestrator rejects an iteration branch that touches these files.
+10. **Observer.** `scripts/pinned-bloodhound.rev` is `70363f7f1e5184393ee3aef29f062a2b52f57073`, the base of this piece. It
+    has the protocol v2 tooling (`bench --abba` sessions, `bloodhound verdict`, the bench lock, `--binary` and `--input`
+    fingerprints).
+11. **Inputs, pinned.** Main set (`inputs.json`, `set: main`): `rfx-mixed` (`rfx mixed`), `rfx-threads` (`rfx threads 8 20000`),
+    `bfx-mixed` (`bfx mixed`), `rfx-nofp-cfi` (`rfx-nofp mixed`, unwound with cfi). Held-out set (`set: heldout`):
+    `ho-rfx-threads` (`rfx threads 4 6000`), `ho-bfx-hot` (`bfx hot 100`), `ho-bfx-hot-cfi` (`bfx hot 100`, cfi). Each
+    input's sha256 is in `inputs.json`; each session records them (`--input`). The lane C held-out target `bfx hot 300` was
+    chosen over `rfx threads 4 2000` because the latter's bare wall is 4.6 ms: its probe spread was far too wide to
+    judge. Both probes were before this section was written; the choice was made on the wall spread alone.
+
+**Calibration (registered, run once each, base against base):** `measure-a BASE BASE 30` twice and `measure-c BASE BASE 10`
+twice. The two sides are byte-identical copies of the same build. Their argv differs (each side names its own copy's path),
+so bench does not take the identical-code path: the A/B rounds run, and the A/A block gives the noise floor. This is the
+judged A/A the calibration needs. Each verdict must be `same` or `inconclusive`, never `faster` or `slower`.
+(The identical-code path is not used by the harness. The scripts' test found it not taken for this reason; see tooling
+item 38.)
+
+**Re-check (registered, run once):** iteration 2's kept change, commit `ca1497a` (`fn_totals` passes the tree as a read
+borrow instead of a clone per node), against its parent `ee68c65`. Both are built with `scripts/selfopt/build`, then
+`measure-a` runs once, between them, with N = 30 on both sets. If the v2 verdict is not `faster`, that is reported. The
+change is not reverted automatically: the report decides.
+
+## Harness v2
+
+```sh
+nix develop -c scripts/selfopt/inputs                          # once: the main and held-out inputs (then verifies them)
+nix develop -c scripts/selfopt/harness --check                 # the harness pin (HARNESS.sha256)
+nix develop -c scripts/selfopt/build out/selfopt/cand/bloodhound            # a candidate: the working tree
+nix develop -c scripts/selfopt/build out/selfopt/base/bloodhound <commit>   # or any commit (a scratch worktree)
+nix develop -c scripts/selfopt/workload-a out/selfopt/cand/bloodhound main      # correctness: exit 1 on a mismatch
+nix develop -c scripts/selfopt/workload-a out/selfopt/cand/bloodhound heldout
+nix develop -c scripts/selfopt/measure-a out/selfopt/base/bloodhound out/selfopt/cand/bloodhound 30   # lane A verdict
+nix develop -c scripts/selfopt/measure-c out/selfopt/base/bloodhound out/selfopt/cand/bloodhound 10   # lane C verdict
+nix develop -c bash scripts/test.d/selfopt.sh                  # the harness's smoke test
+```
+
+- `measure-a BASE CAND [N]` and `measure-c BASE CAND [N]` run the two sessions (main, held-out) and then
+  `bloodhound verdict`. Each prints one JSON line: `lane`, `gate`, `base_median`, `cand_median` (ns, the main session's
+  gate), `ratio`, `ci_lo`, `ci_hi` (main), `noise_floor_pct` (main, the A/A block's `mde_pct`), `threshold_pct`,
+  `verdict` `{main, heldout, combined}`, `reason` (when not ``), `heldout` `{ratio, ci_lo, ci_hi, noise_floor_pct,
+  reason}`, `secondary` (`counter.instructions` for each session, descriptive), `sessions`, `keep` (true only for
+  `combined` = `faster`). Lane C adds `context`: the bare target's wall, each side's overhead over it, and each side's
+  inner target wall. A refused session (a target that exits non-zero, or a bench that wrote no finished session) prints
+  `{verdict: "refused", refused: true, reason}` and exits 1.
+- `measure-a` runs `workload-a` on the main set and on the held-out set. `measure-c` runs `BIN run -- taskset -c 2 rfx hot 300`
+  (main) and `BIN run -- taskset -c 2 bfx hot 300` (held-out), with the bare target for context.
+- `workload-a BIN [main|heldout]` is the correctness gate (the reference is the observer's own seal of each capture).
+- `scripts/selfopt/harness --write` writes `HARNESS.sha256`. Run it only after a reviewed change to the harness, and
+  not on an iteration branch. The frozen-inputs line is machine-specific (each host's captures differ): a host that makes
+  its own inputs writes it with the same review, and the checked-in line is this machine's.
+- `SELFOPT_INPUT=<absolute dir>` shares one set of frozen inputs between worktrees; the harness pin then names that
+  manifest. `SELFOPT_CPU=N` pins the target to CPU N (default 2 on three or more CPUs).
+- The lane C context's bare target and the held-out target run under the same pin as the sessions' targets.
+
+## Calibration and re-check (v2)
+
+Results are filled in from the registered runs listed in the protocol. Nothing here is a verdict on a change.
+
+### Calibration (v2)
+
+(to be filled)
+
+### Re-check: iteration 2 (`ee68c65` against `ca1497a`) under v2
+
+(to be filled)
+
+## Iterations (v2)
+
+No iteration has run under v2 yet. The six are fixed by the protocol: lanes A, A, C, A, C, A, one change each. Every
+iteration is recorded here, kept or reverted, and written before its sessions are read.
+
+```
+### Iteration K: <lane A|C>, <kept|reverted>
+- Pre-registration: the change (commit), the gate, N, the main workload, the held-out workload, the correctness gate.
+- Finding: <what bloodhound showed: command, trimmed output, stack_id or function_id>
+- Change: <one change; files; commit>
+- Correctness gate: <workload-a main and heldout; the tests; their results>
+- Main session: ratio, 95% CI [ci_lo, ci_hi], noise floor (mde_pct), verdict (reason), session path
+- Held-out session: ratio, 95% CI, noise floor, verdict (reason), session path
+- Combined (bloodhound verdict): faster | slower | same | inconclusive (reason)
+- Secondary (descriptive): counter.instructions (main, held-out), task-clock, target wall, page faults, maxrss
+- Decision: kept only when the combined verdict is faster; otherwise reverted, and why
+- Tooling feedback: <where bloodhound's output was wrong, missing or hard to act on>
+```
+## Protocol v1 iterations (superseded)
+
+The v1 protocol is superseded by v2 above. Its setup sections (1 to 7) and its four iterations are kept as they were, with
+the v2 verdict each would have given where that is known. Read them as the record, not as the current harness: the
+observer pin (`8d424e0`), the frozen inputs (four, no held-out set), `measure-a` and `measure-c` are v1 and have changed.
+The v1 rules: the verdict on `counter.instructions` with a `task-clock` fallback, one re-measure at a larger N, and
+gating `measure-c` on the whole observed run with the observer pinned (tooling item 24). None of these is v2.
+
+### How to run it (v1)
 
 ```sh
 nix develop -c scripts/selfopt/inputs                       # once: the frozen inputs (then: verifies their sha256s)
@@ -27,7 +162,7 @@ own captures and its own reference, and their numbers are not comparable. Set it
 that runs the loop. `SELFOPT_CPU=N` pins the measured work to CPU N (default 2 on a host with three or more CPUs).
 `SELFOPT_KEEP=1` keeps workload A's scratch runs.
 
-## 1. The profiling build
+### 1. The profiling build
 
 `scripts/selfopt/build BIN_OUT [COMMIT]` builds `bloodhound.main --release --symbols` (the working tree, or a commit in a
 scratch worktree that is removed afterwards). It never builds `--dev`. It then checks the result, and exits 1 if it fails:
@@ -38,13 +173,13 @@ sources. Blood's `--release` does not print its optimization level, so optimized
 subroutines (a `-O0` build has none), not read from the flags. Blood has no `--opt` default to point at, so this is recorded as a finding (below), not
 worked around.
 
-## 2. The observer
+### 2. The observer
 
 `scripts/pinned-bloodhound.rev` is `8d424e0a4838348a5798c990ac8649a2e91c11af`, the base. Its release build is made by
 `scripts/pinned-bloodhound` (about 10 s cold) and is the binary that observes every measured run. The observer is the
 base, not the candidate: a candidate that changes the capture side cannot change how it is observed.
 
-## 3. Frozen inputs
+### 3. Frozen inputs
 
 `scripts/selfopt/inputs` makes them once, with the pinned observer and `run --keep-raw`, under
 `out/selfopt/input/` (or `SELFOPT_INPUT`). The target binaries are copied to `bin/` so that `seal` resolves them. Every
@@ -72,7 +207,7 @@ samples, 60 events, 9 spans; `rfx-threads` top-3 `__syscall_cancel_arch`, `__wri
 `bfx.spin`, `bfx.buffered_writes_<hash>`, `__write`, 919 samples; `rfx-nofp-cfi` top-3 `rfx::hot_spin`, `rfx::warm_spin`,
 `rfx::cold_spin`, 905 samples. The full row counts for every table are in `reference.json`.
 
-## 4. Workload A (analysis side, lane A)
+### 4. Workload A (analysis side, lane A)
 
 `scripts/selfopt/workload-a BIN` runs nothing else. For each frozen capture it runs `BIN seal` into a scratch directory,
 then on the sealed run: `top`, `top --kind off_cpu`, `explain` (the top on-CPU stack), `hot-path`, `hist ... target
@@ -90,7 +225,7 @@ noise to the instruction count (see the calibration).
 need the VM (`scripts/vm-run`). That was not run here. The gap: no counted allocation totals on the perf tier, and no
 command ranks the `page_fault` events that `run --fault-stacks` records (rfx mixed with `--fault-stacks` writes 5549 rows to `events.arrow`, its page-fault events among them).
 
-## 5. Lane A's verdict: `measure-a`
+### 5. Lane A's verdict: `measure-a`
 
 `scripts/selfopt/measure-a BASE CAND [N=30]` copies both binaries into `out/selfopt/measure/<stamp>/`, verifies the inputs,
 and runs `bench --abba --runs N --warmup 1` of `workload-a BASE` against `workload-a CAND` (A B, B A, ...). It then
@@ -148,7 +283,7 @@ What was learned, and what was done:
 
 A `measure-a` at N=30 took well under a minute here (not timed precisely).
 
-## 6. Lane C's verdict: `measure-c`
+### 6. Lane C's verdict: `measure-c`
 
 `scripts/selfopt/measure-c BASE CAND [N=10]` runs `bench --plain --abba --runs N` of `BIN run --quiet -- rfx hot 300` for
 BASE and CAND (interleaved), and `bench --plain --runs N` of bare `rfx hot 300` for context. The metric is `wall_ns`: the
@@ -161,7 +296,7 @@ Calibration, base against base, N=10: run 1 ratio 1.000, [0.963, 1.001], `Overla
 [0.999, 1.001], `same`. Current overhead at the base: the bare `rfx hot 300` wall is 2559 ms; the observed run adds 12.1%
 (setup and the seal are in the wall); the target's own wall is 2646 ms, 3.4% over bare.
 
-## 7. Baseline
+### 7. Baseline
 
 Lane A (`scripts/selfopt/workload-a`), observed by the pinned observer: `bench --runs 10 --warmup 1 --hz 999 -- taskset -c 2
 workload-a BASE`, saved in `out/selfopt/baseline/`. Medians over the ten runs: wall 238 ms, task-clock 220 ms,
@@ -205,7 +340,7 @@ replay threads are almost always blocked. Off-CPU is dominated by `__blood_drop_
 rfx was runnable but not running (preempted, likely by the inner's threads on the same CPU), and the off-CPU view does
 not separate that from blocking. This is unresolved; see the feedback.
 
-## 8. Iterations
+### Iterations (v1, as they were)
 
 Each iteration is one change. A worker fills in one entry (template below), keeps the change only when the correctness
 gate passes and the primary verdict is `better` with its secondaries not worse, and otherwise reverts it. The rule is the
@@ -213,6 +348,8 @@ same for every lane. Lane A's gate is `workload-a CAND` plus `measure-a BASE CAN
 10`, plus `workload-a CAND` to show nothing else broke.
 
 ### Iteration 1: lane A, reverted (`pkg/dwarf/unit.blood`, `parse_unit` reserves `fns`)
+
+> **Under v2:** the gate is target_wall_ns. Its N=30 interval is 0.996 [0.995, 0.997] (\`same\`), so v2 would have said \`same\` (no held-out run was made, and the change was reverted anyway).
 
 - Finding: `bloodhound top RUN --kind on_cpu -n 12` on one `run --hz 999 -- taskset -c 2 scripts/selfopt/workload-a out/selfopt/bin/base` (run `wa-20261227T000320-7d2d`, 137 on-CPU samples), trimmed:
   ```
@@ -236,6 +373,8 @@ same for every lane. Lane A's gate is `workload-a CAND` plus `measure-a BASE CAN
 
 ### Iteration 2: lane A, kept (`pkg/cli/drill_read.blood`, `fn_totals` stops cloning the tree per node)
 
+> **Under v2:** the main session's gate is 0.841 [0.839, 0.842] (\`faster\`), so the main verdict would have been \`faster\`. v2 keeps a change only on a held-out \`faster\` too; that session was not run in v1. The re-check below runs it on this change under v2.
+
 - Finding: `bloodhound run --hz 999 --out out/selfopt/prof -- taskset -c 2 scripts/selfopt/workload-a out/selfopt/bin/base` (run `taskset-20261227T000716-216b`, 135 on-CPU samples), `report` `hot_functions` trimmed:
   ```
   __memcpy_avx512_unaligned_erms  self 8.148%  user_location pkg/cli/drill_read.blood:359  function_id 114  stack_id 162
@@ -258,6 +397,8 @@ same for every lane. Lane A's gate is `workload-a CAND` plus `measure-a BASE CAN
 
 ### Iteration 3: lane C, reverted (`pkg/capture/capture.blood`, `replay_live` backs off while idle)
 
+> **Under v2:** not comparable. This run pinned the observer, which v2 does not (tooling item 24), so its 12.1% overhead is the artifact. The v1 gate (outer wall, N=30) was 0.995 [0.994, 0.996] (\`same\`); v2 would have said \`same\` for it, with the target pinned, the lane C numbers differ.
+
 - Finding: the observer profiles the base's capture. `scripts/pinned-bloodhound run --hz 999 --quiet --out out/selfopt/prof-c/outer -- out/selfopt/bin/base run --hz 999 --quiet --out out/selfopt/prof-c/inner -- rfx hot 300` (outer run `base-20261227T001101-1f06`). `top --kind off_cpu -n 400 --by count` names the live replayer's wait, trimmed:
   ```
   bh_capture.replay_live_31ff7d4f2c1b8b91fde7a029519780  off-CPU 2383.1 ms  capture.blood:221  function_id 100  stack_id 142
@@ -279,6 +420,8 @@ same for every lane. Lane A's gate is `workload-a CAND` plus `measure-a BASE CAN
   - **The judge's threshold is not stated.** A 0.6% effect with a CI wholly below 1 is `BelowThreshold` at N=10 and `same` at N=30; the reason does not say what the threshold is. Request: print the threshold with the verdict.
 
 ### Iteration 4: lane A, reverted (`pkg/dwarf/reader.blood`, `fixed` checks the bounds once, not per byte)
+
+> **Under v2:** the main session's gate (target_wall_ns) is 0.969 to 0.971 (\`faster\`); instructions are not the gate. v2 keeps the change only with a held-out \`faster\`, which v1 did not run, so this would have been a held-out check, not a keep.
 
 - Finding: `bloodhound run --hz 999 --quiet --out out/selfopt/prof4 -- taskset -c 2 scripts/selfopt/workload-a out/selfopt/bin/base`, repeated ten times (`out/selfopt/prof4/set/`). One run has about 49 on-CPU samples at this size (a 2% row is one sample), so the ten runs were aggregated with `jq` over `top --kind on_cpu -n 400` (mean self % per function; tooling item 1). Trimmed, set-wide mean:
   ```
@@ -316,12 +459,15 @@ same for every lane. Lane A's gate is `workload-a CAND` plus `measure-a BASE CAN
 - Tooling feedback: <where bloodhound's output was wrong, missing or hard to act on>
 ```
 
-## 9. Tooling feedback
+
+## Tooling feedback (one running list)
+
+Items are numbered as in v1. An item marked fixed was fixed after v1; the mark says where. Items 33 and on are from v2.
 
 Everything below was seen while building this harness. Nothing is worked around silently; each item is either a
 request for bloodhound or a limit recorded here.
 
-1. **A single run's profile is too thin to act on.** A run of workload A at `--hz 999` has about 120 on-CPU samples,
+1. **[fixed: `top --set`, verdict2]** **A single run's profile is too thin to act on.** A run of workload A at `--hz 999` has about 120 on-CPU samples,
    so a row at 0.8% is one sample. The bench set has per-run shares for every function, but no command aggregates them.
    The set-wide median was computed here with `jq` over `set.json`. Request: `top --set SET` (median and spread per
    function across the runs).
@@ -329,7 +475,7 @@ request for bloodhound or a limit recorded here.
    `priv._own.s81e3e8…`. A `diff` joins functions on their key,
    so any optimization that changes code can change a name and break the join. Request: a key that survives a rebuild
    (the demangled name without the hash), or a `diff` that reports unmatched functions.
-3. **`user_location` points at a deleted tree.** The pinned observer is built in a scratch worktree that is removed after
+3. **[fixed here for bloodhound's own sources: `scripts/pinned-bloodhound` keeps `out/pinned/<sha>/src` beside the binary, and 6 of the 8 `user_location` files of a self-profile exist. The 2 missing are Blood std (`src/std/slice.blood`, `text.blood`), which the toolchain supplies and the worktree does not contain]** **`user_location` points at a deleted tree.** The pinned observer is built in a scratch worktree that is removed after
    the build, so every source path in the report is `out/pinned/.src-<sha>.XXXXXX/pkg/...`, and none of them exists. The
    fix is in `scripts/pinned-bloodhound` (not this piece): keep the source tree next to the binary, or strip the prefix.
 4. **Off-CPU leaves name the wrong function.** Workload A's largest off-CPU row is bash's `check_read_timeout`. `strace`
@@ -337,14 +483,14 @@ request for bloodhound or a limit recorded here.
    Request: the blocking syscall (or the leaf's module offset) on off-CPU rows.
 5. **Preempted and blocked time are the same off-CPU row.** The outer observer lists `rfx::warm_spin` (663 ms) off-CPU
    for a CPU-bound target. That is preemption, not blocking. Request: split runnable (`prev_state` R) from sleeping.
-6. **`counter.instructions` is multiplexed and biased.** The counters are opened together and scaled (`pkg/perf`). The
+6. **[partly fixed: the gate refuses a multiplexed counter (`Multiplexed`); instructions remain a biased secondary]** **`counter.instructions` is multiplexed and biased.** The counters are opened together and scaled (`pkg/perf`). The
    same binary on both sides gives a 1 to 3% ratio bias, and about ±5% spread per run. The task-clock does not show it.
    Request: open instructions in its own group, or report `time_running / time_enabled` per counter so the judge can
    refuse a multiplexed value.
-7. **bench does not refuse a failing target.** A target that exits non-zero is recorded and still counted, so a wrong
+7. **[fixed: bench refuses a non-zero exit unless `--allow-fail`]** **bench does not refuse a failing target.** A target that exits non-zero is recorded and still counted, so a wrong
    result gets a speed verdict. `measure-a` and `measure-c` check each set's `exit_code` themselves. Request: bench
    refuses non-zero exits unless `--allow-fail` is given.
-8. **`bench --abba` mixes the workload's own output into the stdout** that carries the diff (the diff is the last line).
+8. **[fixed: bench's stdout carries only the summary]** **`bench --abba` mixes the workload's own output into the stdout** that carries the diff (the diff is the last line).
    Its diff picks the default metric by a fixed order (`counter.instructions` first, then `syscalls.calls`, `minflt`, ...). `measure-a` re-runs `diff --metric` on the two sets instead of trusting the default.
 9. **`seal` on the run directory gives a misleading error.** `seal RUN_DIR` reports "the capture is incomplete:
    run.json is missing"; the usage line says CAPTURE is the `capture/` directory. Say so in the error.
@@ -366,22 +512,30 @@ request for bloodhound or a limit recorded here.
 17. **Runtime helpers are located at their caller.** `top` gives `std.rt.str_alloc`, `std.rt.str_pop_charge` and `std.rt.buf_free_bytes` the same location, `pkg/cli/drill_read.blood:359`, the innermost Blood call line. Request: label it as a call site, or give the definition's location.
 18. **A row's stacks are not listed.** `top` aggregates a function over its stacks, and `explain` takes one stack_id. Request: `top --stacks FUNC`, or `explain FUNC` listing its top stacks.
 19. **The test gate can be cached.** `scripts/test.d/trace.sh` runs `blood test` without `BLOOD_NO_VERDICT_CACHE=1`, so some checks are cached verdicts. Tooling, not bloodhound.
-20. **Degenerate CIs for the page-fault secondaries.** `measure-a`'s `counter.page_faults` and `minflt` have `ci_lo == ci_hi`; a `better` there rests on one ratio.
+20. **[fixed: a zero-width interval is `ZeroWidthCi`, not decisive]** **Degenerate CIs for the page-fault secondaries.** `measure-a`'s `counter.page_faults` and `minflt` have `ci_lo == ci_hi`; a `better` there rests on one ratio.
 21. **A clone of a read-borrowed tree is silent and costly.** `Tree.function_id(t.clone(), i)` in a loop deep-copies the tree each time, and the profile shows only `__memcpy` under clone glue (iteration 2). Request: a check or lint that flags `.clone()` passed to a read parameter; or `explain` showing the clone's source line.
-22. **Zero-width secondary CIs get a decisive verdict.** `measure-a` prints `worse` for `minflt` and `counter.page_faults` with `ci_lo == ci_hi` (iteration 2: 1.001). Request: a zero-width interval is not decisive, or report the count difference alongside the ratio.
+22. **[fixed: a zero-width interval is `ZeroWidthCi`, not decisive]** **Zero-width secondary CIs get a decisive verdict.** `measure-a` prints `worse` for `minflt` and `counter.page_faults` with `ci_lo == ci_hi` (iteration 2: 1.001). Request: a zero-width interval is not decisive, or report the count difference alongside the ratio.
 23. **Row aggregation hides which stack holds the samples.** Iteration 2's 8.1% row was 11 samples over several stacks; `explain` on the one listed stack had 1. (Item 18, measured.)
 
-24. **measure-c pins bloodhound, not only the target.** `taskset` wraps the observer, so its pool runs on one CPU: setup is 204 to 410 ms (`BLOODHOUND_TIMING`), and the observed run is 12.1% over bare, against 2.3 to 2.8% with the target alone pinned (iteration 3). Request: pin only the target, or report the setup in the context.
+24. **[fixed here: measure-c and measure-a pin only the target]** **measure-c pins bloodhound, not only the target.** `taskset` wraps the observer, so its pool runs on one CPU: setup is 204 to 410 ms (`BLOODHOUND_TIMING`), and the observed run is 12.1% over bare, against 2.3 to 2.8% with the target alone pinned (iteration 3). Request: pin only the target, or report the setup in the context.
 25. **The setup phase is not in `report` or `hist`.** `phase.setup` ends before the collector opens its sessions; the wait for them (up to 205 ms when pinned) is in no phase. Request: an "attach" phase.
 26. **Off-CPU leaves name the call that returned.** `replay_live`'s sleep (base line 226) is reported at line 221, the decode call. Request: the sleep's own line, or the blocking call (as item 4).
 27. **Voluntary switches have no owner.** `report` gives `ctx_switches_voluntary` 2524 for the process; no command gives the thread or site that causes them. Request: per-site wake-ups.
-28. **The judge's threshold is not printed.** `BelowThreshold` at N=10 for a 0.6% effect; the threshold is not in the output or the doc.
-29. **measure-a's headline verdict can be the fallback's.** Iteration 4: the single line says `verdict: better` (task-clock) with `primary: counter.instructions`, which is `inconclusive`. The primary's own verdict is only inside `secondary`. Request: a `primary_verdict` field.
-30. **The instruction verdict's reason changes between sizes.** Iteration 4: the same two binaries gave `OverlappingCi` at N=30 and `Noisy` at N=60, with the ratio at 0.989 and 0.966 (item 6).
+28. **[fixed: `threshold_pct` is in the summary]** **The judge's threshold is not printed.** `BelowThreshold` at N=10 for a 0.6% effect; the threshold is not in the output or the doc.
+29. **[fixed: v2 has no fallback metric; the gate is fixed]** **measure-a's headline verdict can be the fallback's.** Iteration 4: the single line says `verdict: better` (task-clock) with `primary: counter.instructions`, which is `inconclusive`. The primary's own verdict is only inside `secondary`. Request: a `primary_verdict` field.
+30. **[moot: instructions are no longer judged]** **The instruction verdict's reason changes between sizes.** Iteration 4: the same two binaries gave `OverlappingCi` at N=30 and `Noisy` at N=60, with the ratio at 0.989 and 0.966 (item 6).
 31. **Inlined callees get line 0.** `top` gives `bh_dwarf.byte_at` (inlined into `fixed`) `reader.blood:0`. Request: the callee's line, or the caller's when it has none.
 32. **`top` row fields are undocumented.** They are `rank`, `name`, `value`, `metric`, `user_location`, `function_id` and `stack_id`. Request: the JSON fields in docs/ or the command's help.
 
-## 10. Requests in shared files (not edited here)
+33. **`verdict`'s JSON names its session paths `main` and `held`, and the verdict is under `verdict`.** The probe read `{main: <path>, held: <path>, verdict: {primary_verdict, ...}}`, so `.main` looks like the main verdict and is a directory. Request: `main_verdict` and `held_verdict` next to the paths, or name the paths `main_session`, `held_session`.
+34. **A summary's `secondary` is an array of objects, not a map by name.** A consumer has to select by `name` (the harness does). Request: document the shape next to `verdict` in the session schema.
+35. **A session's `session.json` is written before its first run (the pre-registration).** A session that does not finish can leave a `session.json` with no `summary.json`. The harness treats a session as finished only with its `summary.json`. Request: say in the bench output which of the two a refusal left.
+36. **Multi-threaded short targets are noisy when pinned to one CPU.** `rfx threads 4 2000` (4.6 ms observed) had a noise floor of 81.9% in a session. The held-out lane C target is `bfx hot 300` (2.56 s, about 0.1% spread). This is a workload fact, not a bloodhound bug, but the noise floor should be read against the target's length: a floor this large is the target's, and the session says so only as a number.
+37. **`verdict` exits 0 on an inconclusive result.** It exits 1 only when a session cannot be read. The harness reads `primary_verdict`, so this is fine; a reader who checks the exit code alone would call an inconclusive pair a success.
+38. **Identical-code detection needs identical argv, and the workload's argv names the binary.** `measure-a BIN BIN` copies the binary to two paths, and `workload-a` takes the path as its argument, so bench sees two different commands and judges them (the smoke test found `identical: false`). That is the right behaviour for an A/A calibration, but `identical: true` (`no change (identical code)`) is never reached from the harness. Request: an identical-code match on the binary fingerprints and the argv with the binary path replaced by its role.
+39. **Lane A's gate is the analysis wall of a shell script (`workload-a`).** The target is a bash script that runs bloodhound children, so bench's observed target is the shell. Its `target_wall_ns` includes the bash process starts (tooling item 14). The gate is still the wall the user waits for, but the bash starts are in it, and the noise floor includes them.
+
+## Requests in shared files (one running list)
 
 - `scripts/pinned-bloodhound` (tool, not this piece): keep the scratch source tree next to the built binary, so the
   DWARF paths resolve (item 3).
