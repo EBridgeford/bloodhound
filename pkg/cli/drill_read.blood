@@ -37,13 +37,17 @@ pub struct Tree {
     depth: Vec<u64>
     self_on: Vec<u64>
     self_off: Vec<u64>
+    // The part of self_off that was preempted (event off_cpu_preempted); blocked is self_off - self_pre.
+    self_pre: Vec<u64>
     sub_on: Vec<u64>
     sub_off: Vec<u64>
+    sub_pre: Vec<u64>
     frames: Map<u64, FrameRow>
     fn_names: Vec<str>
     by_level: Map<str, u64>
     total_on: u64
     total_off: u64
+    total_pre: u64
 }
 
 // The values of a u64 column of a record batch.
@@ -205,6 +209,7 @@ priv fn load_tree_or_fail(dir: str, w: Window) -> Tree needs { std.sys.Fs } fail
     let n = parent.len()
     let self_on = zeros_u64(n)
     let self_off = zeros_u64(n)
+    let self_pre = zeros_u64(n)
     for b in table_batches(dir.clone(), "samples", w.clone())? {
         let ts = u64_col(b.clone(), "ts_ns")?
         let st = u64_col(b.clone(), "stack_id")?
@@ -217,24 +222,28 @@ priv fn load_tree_or_fail(dir: str, w: Window) -> Tree needs { std.sys.Fs } fail
                     self_on[st[i]] = self_on[st[i]] + 1u64
                 } else if ev[i].starts_with("off_cpu") {
                     self_off[st[i]] = self_off[st[i]] + wt[i]
+                    if ev[i] == "off_cpu_preempted" { self_pre[st[i]] = self_pre[st[i]] + wt[i] }
                 }
             }
         }
     }
-    build_tree(parent, frame, depth, self_on, self_off, frames, fn_names, by_level)
+    build_tree(parent, frame, depth, self_on, self_off, self_pre, frames, fn_names, by_level)
 }
 
 // The tree with its subtree counts and totals. Every node's parent comes before it (the trie's invariant), so one
 // backward pass adds each subtree into its parent.
-pub fn build_tree(move parent: Vec<u64>, move frame: Vec<u64>, move depth: Vec<u64>, move self_on: Vec<u64>, move self_off: Vec<u64>, move frames: Map<u64, FrameRow>, move fn_names: Vec<str>, move by_level: Map<str, u64>) -> Tree {
+pub fn build_tree(move parent: Vec<u64>, move frame: Vec<u64>, move depth: Vec<u64>, move self_on: Vec<u64>, move self_off: Vec<u64>, move self_pre: Vec<u64>, move frames: Map<u64, FrameRow>, move fn_names: Vec<str>, move by_level: Map<str, u64>) -> Tree {
     let n = parent.len()
     let sub_on = self_on.clone()
     let sub_off = self_off.clone()
+    let sub_pre = self_pre.clone()
     let total_on: u64 = 0u64
     let total_off: u64 = 0u64
+    let total_pre: u64 = 0u64
     for i in 0u64..n {
         total_on = total_on + self_on[i]
         total_off = total_off + self_off[i]
+        total_pre = total_pre + self_pre[i]
     }
     let i = n
     while i > 1u64 {
@@ -242,8 +251,9 @@ pub fn build_tree(move parent: Vec<u64>, move frame: Vec<u64>, move depth: Vec<u
         let p = parent[i]
         sub_on[p] = sub_on[p] + sub_on[i]
         sub_off[p] = sub_off[p] + sub_off[i]
+        sub_pre[p] = sub_pre[p] + sub_pre[i]
     }
-    Tree { parent, frame, depth, self_on, self_off, sub_on, sub_off, frames, fn_names, by_level, total_on, total_off }
+    Tree { parent, frame, depth, self_on, self_off, self_pre, sub_on, sub_off, sub_pre, frames, fn_names, by_level, total_on, total_off, total_pre }
 }
 
 // The number of nodes (node ids are 0 .. n-1).
@@ -337,6 +347,9 @@ pub struct FnTotals {
     total_on: u64
     self_off: u64
     total_off: u64
+    // The preempted part of the off-CPU counts (the same leaf and total rules).
+    self_pre: u64
+    total_pre: u64
     best_on: u64
     best_off: u64
 }
@@ -346,7 +359,7 @@ pub fn fn_totals(t: Tree) -> Vec<FnTotals> {
     let nf = t.fn_names.len()
     let out = Vec.new<FnTotals>()
     for f in 0u64..nf {
-        out.push(FnTotals { self_on: 0u64, total_on: 0u64, self_off: 0u64, total_off: 0u64, best_on: 0u64, best_off: 0u64 })
+        out.push(FnTotals { self_on: 0u64, total_on: 0u64, self_off: 0u64, total_off: 0u64, self_pre: 0u64, total_pre: 0u64, best_on: 0u64, best_off: 0u64 })
     }
     let n = t.parent.len()
     for i in 1u64..n {
@@ -363,7 +376,8 @@ pub fn fn_totals(t: Tree) -> Vec<FnTotals> {
             let off = if outermost { row.total_off + t.sub_off[i] } else { row.total_off }
             let bon = if row.best_on == 0u64 || t.sub_on[i] > t.sub_on[row.best_on] { i } else { row.best_on }
             let boff = if row.best_off == 0u64 || t.sub_off[i] > t.sub_off[row.best_off] { i } else { row.best_off }
-            out[fid] = FnTotals { self_on: row.self_on + t.self_on[i], total_on: on, self_off: row.self_off + t.self_off[i], total_off: off, best_on: bon, best_off: boff }
+            let pre = if outermost { row.total_pre + t.sub_pre[i] } else { row.total_pre }
+            out[fid] = FnTotals { self_on: row.self_on + t.self_on[i], total_on: on, self_off: row.self_off + t.self_off[i], total_off: off, self_pre: row.self_pre + t.self_pre[i], total_pre: pre, best_on: bon, best_off: boff }
         }
     }
     out

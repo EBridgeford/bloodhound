@@ -170,10 +170,13 @@ pub fn build_functions(r: bh_model.Report) -> Vec<bh_model.FunctionStat> {
         let tot_c: Vec<u64> = Vec.filled<u64>(n_keys, 0u64)
         let self_w: Vec<u64> = Vec.filled<u64>(n_keys, 0u64)
         let tot_w: Vec<u64> = Vec.filled<u64>(n_keys, 0u64)
+        // The preempted part of the off-CPU self weight (the off_cpu kind also takes off_cpu_preempted samples).
+        let self_pw: Vec<u64> = Vec.filled<u64>(n_keys, 0u64)
         let frame_self: Vec<u64> = Vec.filled<u64>(frame_count, 0u64)
         let kind_c = 0u64
         for s in r.samples {
-            if s.kind == kn {
+            let is_pre = kn == "off_cpu" && s.kind == "off_cpu_preempted"
+            if s.kind == kn || is_pre {
                 kind_c = kind_c + s.count
                 match stack_pos.lookup(s.stack) {
                     .Some(sp) => {
@@ -186,6 +189,7 @@ pub fn build_functions(r: bh_model.Report) -> Vec<bh_model.FunctionStat> {
                             let lk = pos_key[lp]
                             self_c[lk] = self_c[lk] + s.count
                             self_w[lk] = self_w[lk] + s.weight
+                            if is_pre { self_pw[lk] = self_pw[lk] + s.weight }
                             frame_self[lp] = frame_self[lp] + s.count
                         }
                     }
@@ -215,6 +219,7 @@ pub fn build_functions(r: bh_model.Report) -> Vec<bh_model.FunctionStat> {
                 let user_file = if up == no_pos { "" } else { r.frames[up].file.clone() }
                 let user_line = if up == no_pos { 0u64 } else { r.frames[up].line }
                 let inlined_into = if bpos == no_pos || sites.outer[bpos] == bpos { "" } else { frame_name(r.frames[sites.outer[bpos]]) }
+                let offset = if bpos == no_pos { 0u64 } else { r.frames[bpos].offset }
                 rows.push(bh_model.FunctionStat {
                     function_id: key_fid[kk],
                     function: names[kk].clone(),
@@ -232,6 +237,8 @@ pub fn build_functions(r: bh_model.Report) -> Vec<bh_model.FunctionStat> {
                     user_file,
                     user_line,
                     inlined_into,
+                    self_preempted_weight: self_pw[kk],
+                    offset,
                 })
             }
         }

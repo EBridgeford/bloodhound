@@ -119,6 +119,10 @@ pub struct TopRow {
     function_id: u64
     // The trie node of the row's heaviest stack (explain takes it); 0 when the row has none.
     stack_id: u64
+    // Off-CPU rows only: the row's time split into preempted (runnable, switched out by the kernel) and blocked
+    // (waiting). Both are in ms, for the same self/total basis as value; 0 for other kinds.
+    preempted_ms: f64 = 0.0
+    blocked_ms: f64 = 0.0
 }
 
 @derive(std.Json)
@@ -246,7 +250,7 @@ pub fn top_cmd(call: TopCall) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             for s in span_totals(dir.clone(), "syscall", w.clone()) {
                 let v = if a.by == "count" { s.calls.to_f64() } else { s.total_ns.to_f64() / 1000000.0 }
                 let m = if a.by == "count" { "calls" } else { "total_ms" }
-                rows.push(TopRow { rank: 0u64, name: s.name.clone(), value: v, metric: m.clone(), user_location: "", function_id: std.u64.MAX, stack_id: s.best_stack })
+                rows.push(TopRow { rank: 0u64, name: s.name.clone(), value: v, metric: m.clone(), user_location: "", function_id: std.u64.MAX, stack_id: s.best_stack, preempted_ms: 0.0, blocked_ms: 0.0 })
             }
         } else {
             let s = match load_summary(dir.clone()) {
@@ -260,7 +264,7 @@ pub fn top_cmd(call: TopCall) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             for r in s.top_syscalls.clone() {
                 let v = if a.by == "count" { r.calls.to_f64() } else { r.total_ms }
                 let m = if a.by == "count" { "calls" } else { "total_ms" }
-                rows.push(TopRow { rank: 0u64, name: r.name.clone(), value: v, metric: m.clone(), user_location: "", function_id: std.u64.MAX, stack_id: stack_named(spans.clone(), r.name.clone()) })
+                rows.push(TopRow { rank: 0u64, name: r.name.clone(), value: v, metric: m.clone(), user_location: "", function_id: std.u64.MAX, stack_id: stack_named(spans.clone(), r.name.clone()), preempted_ms: 0.0, blocked_ms: 0.0 })
             }
         }
     } else {
@@ -277,12 +281,13 @@ pub fn top_cmd(call: TopCall) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         let totals = fn_totals(t.clone())
         for fid in 0u64..totals.len() {
             let f = totals[fid].clone()
+            // Off-CPU: the split is preempted (self_pre/total_pre) and blocked (the rest); --off picks which one ranks.
+            let all_ns = if a.by == "self" { f.self_off } else { f.total_off }
+            let pre_ns = if a.by == "self" { f.self_pre } else { f.total_pre }
+            let blk_ns = if all_ns > pre_ns { all_ns - pre_ns } else { 0u64 }
+            let pick_ns = if a.off == "preempted" { pre_ns } else if a.off == "blocked" { blk_ns } else { all_ns }
             let (v, m) = if off {
-                if a.by == "self" {
-                    (f.self_off.to_f64() / 1000000.0, "self_off_cpu_ms")
-                } else {
-                    (f.total_off.to_f64() / 1000000.0, "total_off_cpu_ms")
-                }
+                (pick_ns.to_f64() / 1000000.0, if a.by == "self" { "self_off_cpu_ms" } else { "total_off_cpu_ms" })
             } else {
                 if a.by == "total" {
                     (100.0 * f.total_on.to_f64() / base_f, "total_pct")
@@ -293,7 +298,9 @@ pub fn top_cmd(call: TopCall) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             if v > 0.0 {
                 let node = if off { f.best_off } else { f.best_on }
                 let (uf, ul) = Tree.user_at(t.clone(), node)
-                rows.push(TopRow { rank: 0u64, name: Tree.function_name(t.clone(), fid), value: v, metric: m.clone(), user_location: place(uf, ul), function_id: fid, stack_id: node })
+                let pm = if off { pre_ns.to_f64() / 1000000.0 } else { 0.0 }
+                let bm = if off { blk_ns.to_f64() / 1000000.0 } else { 0.0 }
+                rows.push(TopRow { rank: 0u64, name: Tree.function_name(t.clone(), fid), value: v, metric: m.clone(), user_location: place(uf, ul), function_id: fid, stack_id: node, preempted_ms: pm, blocked_ms: bm })
             }
         }
     }
@@ -303,7 +310,7 @@ pub fn top_cmd(call: TopCall) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     for r in sorted {
         if k < a.n {
             k = k + 1u64
-            out.push(TopRow { rank: k, name: r.name.clone(), value: r.value, metric: r.metric.clone(), user_location: r.user_location.clone(), function_id: r.function_id, stack_id: r.stack_id })
+            out.push(TopRow { rank: k, name: r.name.clone(), value: r.value, metric: r.metric.clone(), user_location: r.user_location.clone(), function_id: r.function_id, stack_id: r.stack_id, preempted_ms: r.preempted_ms, blocked_ms: r.blocked_ms })
         }
     }
     emit(std.json.encode(TopOut { run: dir.clone(), kind: a.kind.clone(), by: a.by.clone(), rows: out }))

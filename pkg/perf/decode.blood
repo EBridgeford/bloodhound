@@ -228,7 +228,8 @@ priv fn settle(tid: u32, move p: OffPend, mut agg: bh_model.Aggregates, mut stat
         let weight = if w > WEIGHT_MAX { WEIGHT_MAX } else { w }
         let ips = if p.has_stack { agg.stacks[p.stack].clone() } else { Vec.new<u64>() }
         if !p.has_stack { state.stats.off_cpu_without_stack = state.stats.off_cpu_without_stack + 1u64 }
-        agg.add_sample(p.pid, tid, in_ns, bh_model.SampleKind.OffCpu, weight, ips.view_of())
+        let kind = if p.preempted { bh_model.SampleKind.OffCpuPreempted } else { bh_model.SampleKind.OffCpu }
+        agg.add_sample(p.pid, tid, in_ns, kind, weight, ips.view_of())
         let _ = state.pend.remove(tid)
         state.stats.off_cpu_spans = state.stats.off_cpu_spans + 1u64
     } else {

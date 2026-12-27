@@ -101,6 +101,19 @@ pub struct OffRow {
     function: str
     self_ms: f64
     total_ms: f64
+    // The leaf's module (the binary or a shared object) and its offset in that file: the site, checkable in a
+    // disassembler. The leaf is the switch-out's stack leaf (eBPF: the blocking call; perf: the thread's last on-CPU
+    // stack, see docs/tables.md "samples").
+    module: str
+    offset: u64
+    // Switch-outs with this function as the leaf (count of off-CPU spans).
+    switches: u64
+    // self_ms split: preempted (runnable) and blocked. blocked_ms = self_ms - preempted_ms.
+    preempted_ms: f64
+    blocked_ms: f64
+    // The syscall in flight at the switch-out: "unknown" when the tier does not record it (perf: SWITCH records carry
+    // no registers; eBPF: not yet, see docs/tables.md).
+    blocking_syscall: str
 }
 
 // A finding as the summary shows it. `function_id` is set for cpu.* findings, `nr` for syscall.* findings (0
@@ -208,7 +221,7 @@ fn headline_of(r: bh_model.Report) -> Headline {
     let off_w = 0u64
     for s in r.samples {
         if s.kind == "on_cpu" { on_n = on_n + s.count }
-        if s.kind == "off_cpu" { off_w = off_w + s.weight }
+        if s.kind == "off_cpu" || s.kind == "off_cpu_preempted" { off_w = off_w + s.weight }
     }
     let busy = r.usage.user_ns + r.usage.sys_ns
     let ipc: Option<f64> = match pair_rate(r.clone(), "instructions", "cycles") {
@@ -303,11 +316,18 @@ fn physical_rows(r: bh_model.Report) -> Vec<PhysicalRow> {
 fn off_rows(r: bh_model.Report) -> Vec<OffRow> {
     let out: Vec<OffRow> = []
     for f in top_by_weight(r, "off_cpu", TOP_OFF_CPU) {
+        let blocked = if f.self_weight > f.self_preempted_weight { f.self_weight - f.self_preempted_weight } else { 0u64 }
         out.push(OffRow {
             function_id: f.function_id,
             function: f.function.clone(),
             self_ms: round3(ms(f.self_weight)),
             total_ms: round3(ms(f.total_weight)),
+            module: f.module.clone(),
+            offset: f.offset,
+            switches: f.self_count,
+            preempted_ms: round3(ms(f.self_preempted_weight)),
+            blocked_ms: round3(ms(blocked)),
+            blocking_syscall: "unknown",
         })
     }
     out

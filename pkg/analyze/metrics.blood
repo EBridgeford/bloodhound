@@ -145,7 +145,7 @@ fn sample_metrics(r: bh_model.Report, mut out: Vec<bh_model.Metric>) {
     let off_w = 0u64
     for s in r.samples {
         if s.kind == "on_cpu" { on_n = on_n + s.count }
-        if s.kind == "off_cpu" {
+        if s.kind == "off_cpu" || s.kind == "off_cpu_preempted" {
             off_n = off_n + s.count
             off_w = off_w + s.weight
         }

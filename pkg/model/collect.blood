@@ -16,6 +16,10 @@ pub enum SampleKind {
     PageFault
     // A syscall entry stack (eBPF sys_enter with user stacks). weight = ns in the syscall.
     Syscall
+    // perf sched switch-out with PERF_RECORD_MISC_SWITCH_OUT_PREEMPT: the thread was still runnable (preempted by
+    // another task, not waiting for anything). Same unit as OffCpu. Kept apart so blocked time and runnable time
+    // are not one row (docs/tables.md "samples": event off_cpu_preempted).
+    OffCpuPreempted
 }
 
 pub fn SampleKind.index(k: SampleKind) -> u64 {
@@ -24,6 +28,7 @@ pub fn SampleKind.index(k: SampleKind) -> u64 {
         .OffCpu => 1u64,
         .PageFault => 2u64,
         .Syscall => 3u64,
+        .OffCpuPreempted => 4u64,
     }
 }
 
@@ -33,10 +38,20 @@ pub fn SampleKind.name(k: SampleKind) -> str {
         .OffCpu => "off_cpu",
         .PageFault => "page_fault",
         .Syscall => "syscall",
+        .OffCpuPreempted => "off_cpu_preempted",
     }
 }
 
-pub const SAMPLE_KINDS: u64 = 4u64
+// True for the two off-CPU kinds (blocked and preempted): both are off-CPU time, with one split between them.
+pub fn SampleKind.is_off(k: SampleKind) -> bool {
+    match k {
+        .OffCpu => true,
+        .OffCpuPreempted => true,
+        _ => false,
+    }
+}
+
+pub const SAMPLE_KINDS: u64 = 5u64
 
 // An executable mapping of a traced process (perf PERF_RECORD_MMAP2, or /proc/PID/maps at attach).
 // Runtime address a maps to file offset `a - start + pgoff` in `path`.
@@ -200,6 +215,7 @@ pub fn Aggregates.add_sample(mut a: Aggregates, pid: u32, tid: u32, time_ns: u64
     let t2 = match kind {
         .OnCpu => ThreadAgg { samples: t.samples + 1u64, on_cpu_ns: t.on_cpu_ns + weight, ..t },
         .OffCpu => ThreadAgg { off_cpu_ns: t.off_cpu_ns + weight, ..t },
+        .OffCpuPreempted => ThreadAgg { off_cpu_ns: t.off_cpu_ns + weight, ..t },
         _ => t,
     }
     a.threads.insert(tid, t2)
