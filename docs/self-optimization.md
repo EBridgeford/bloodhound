@@ -234,6 +234,28 @@ same for every lane. Lane A's gate is `workload-a CAND` plus `measure-a BASE CAN
   - New (20): `measure-a`'s `counter.page_faults` and `minflt` secondaries have a degenerate CI (`ci_lo == ci_hi`), so a `better` there rests on one ratio. Not judged, but it should not be read as a confidence interval.
 
 
+### Iteration 2: lane A, kept (`pkg/cli/drill_read.blood`, `fn_totals` stops cloning the tree per node)
+
+- Finding: `bloodhound run --hz 999 --out out/selfopt/prof -- taskset -c 2 scripts/selfopt/workload-a out/selfopt/bin/base` (run `taskset-20261227T000716-216b`, 135 on-CPU samples), `report` `hot_functions` trimmed:
+  ```
+  __memcpy_avx512_unaligned_erms  self 8.148%  user_location pkg/cli/drill_read.blood:359  function_id 114  stack_id 162
+  bh_dwarf.read_fn                self 6.667%  unit.blood:97                              function_id 38   stack_id 58
+  bh_dwarf.fixed                  self 6.667%  reader.blood:70                            function_id 25   stack_id 51
+  ```
+  `explain RUN 162` (chain, root first): `_start` → `__libc_start_main` → `main` → `bloodhound.main` → `dispatch` → `bloodhound.top_cmd` → `bloodhound.fn_totals` (drill_read.blood:359) → `__blood_retain_t_Map_Str_f64` → `__blood_retain_t_Buf_Str` → `__memcpy`. The 8.1% row is 11 samples over several stacks; stack 162 alone is 1 sample (0.74%), so the row was read from its callers, not from this stack (tooling item 18). The `top` command's own loop is the hotspot: `top --kind on_cpu` and `top --kind function` both go through `fn_totals`.
+- Hypothesis and change: `fn_totals` calls `Tree.function_id(t.clone(), i)` and `Tree.function_id(t.clone(), up)` for every node (and every ancestor, in the outermost walk). `Tree.function_id` takes `t: Tree` as a read parameter, so the clone is not needed; in Blood there is no refcount, so `.clone()` copies the seven `Vec`s, the `Map` and the name `Vec` of the whole tree each time, which is O(nodes × tree size) of memcpy. Change: pass `t` (the read borrow). Output unchanged. Files: `pkg/cli/drill_read.blood` (+2/-2); the same pattern in `commands.blood` (`Tree.function_name(t.clone(), fid)`, `Tree.user_at(t.clone(), node)` per function) is left for another iteration. Commit: this entry and the code in the same commit.
+- Correctness gate: `blood check` ok; `BLOOD_NO_VERDICT_CACHE=1 blood test` 243 of 243 passed; candidate build 3669 FUNC symbols, 18320 inlined subroutines, 8075 line rows (base 3668, 18321, 8075); `scripts/selfopt/workload-a out/selfopt/bin/cand` ok on all four inputs (exit 0); `BLOOD_NO_VERDICT_CACHE=1 bash scripts/test.d/{cli,trace,drill,reseal}.sh` all exit 0 (trace.sh 9 of 9 executed). Output equality beyond the reference: each of rfx-mixed and bfx-mixed sealed with base and cand, then `top` (`--kind function --by self`, `--by total`, `--kind on_cpu`, `--kind off_cpu`, all rows) and `hot-path -n 50` compared with `cmp`: identical in all 10 pairs.
+- Metric: `counter.instructions` (primary; `measure-a BASE CAND 30`, ABBA, pinned to CPU 2); base median 2 023.9 M, cand median 1 301.9 M; ratio 0.643; 95% CI [0.615, 0.670]; `better` (decisive, not the fallback).
+- Secondary: `counter.task_clock_ns` 0.832 [0.831, 0.833] `better`; `target_wall_ns` 0.841 [0.839, 0.842] `better`; `maxrss_kb` 1.000 `same`; `minflt` 1.001 and `counter.page_faults` 1.001 are judged `worse`, with CIs of zero width ([1.001, 1.001]): about 30 more faults on 32 654. Not a material change; it is recorded here, not read as a regression (tooling item 22).
+- Profile after (one run, `taskset-…` in `out/selfopt/prof-cand/`, 108 on-CPU samples against 135): `__memcpy_avx512_unaligned_erms` 3.70% (was 8.15%). One run; it supports the verdict, it is not one.
+- Decision: **kept.** The primary is `better` at 0.643 with its CI wholly below 1, the fallback is not needed, and no secondary is worse except the zero-width page-fault pair, which is 0.1%.
+- Tooling feedback:
+  - The 8.1% row's leaf line (`drill_read.blood:359`) was the innermost Blood line, the call that made the copy, and `explain` showed the clone glue (`__blood_retain_t_…`) under it. That was enough to find the cause. A clone-site label on those rows would make it obvious (tooling item 17 again).
+  - `explain` takes one stack; the row aggregates 11 samples across several stacks, and the one stack that was explained holds 1 (item 18, now measured).
+  - `measure-a` gave `worse` to two secondaries with zero-width CIs (item 20). A decisive `worse` on a zero-width interval should not be printed as one.
+  - The `explain` JSON names its counts `self_count`, `total_count` and `self_pct`, not the `own`/`subtree` the first attempt used. The docs do not give the field names.
+  - `docs/self-optimization.md` section 3 gives rfx-threads' top-3 as `__syscall_cancel_arch`, `__write`; the frozen `reference.json` has `rfx::small_writes` as the third (the workload passes on it). The doc omits the third name.
+
 ```
 ### Iteration K: <lane A|C>, <kept|reverted>
 - Finding: <what bloodhound showed: command + trimmed output + stack_id/function_id>
@@ -296,6 +318,9 @@ request for bloodhound or a limit recorded here.
 18. **A row's stacks are not listed.** `top` aggregates a function over its stacks, and `explain` takes one stack_id. Request: `top --stacks FUNC`, or `explain FUNC` listing its top stacks.
 19. **The test gate can be cached.** `scripts/test.d/trace.sh` runs `blood test` without `BLOOD_NO_VERDICT_CACHE=1`, so some checks are cached verdicts. Tooling, not bloodhound.
 20. **Degenerate CIs for the page-fault secondaries.** `measure-a`'s `counter.page_faults` and `minflt` have `ci_lo == ci_hi`; a `better` there rests on one ratio.
+21. **A clone of a read-borrowed tree is silent and costly.** `Tree.function_id(t.clone(), i)` in a loop deep-copies the tree each time, and the profile shows only `__memcpy` under clone glue (iteration 2). Request: a check or lint that flags `.clone()` passed to a read parameter; or `explain` showing the clone's source line.
+22. **Zero-width secondary CIs get a decisive verdict.** `measure-a` prints `worse` for `minflt` and `counter.page_faults` with `ci_lo == ci_hi` (iteration 2: 1.001). Request: a zero-width interval is not decisive, or report the count difference alongside the ratio.
+23. **Row aggregation hides which stack holds the samples.** Iteration 2's 8.1% row was 11 samples over several stacks; `explain` on the one listed stack had 1. (Item 18, measured.)
 
 ## 10. Requests in shared files (not edited here)
 

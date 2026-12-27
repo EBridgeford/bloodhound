@@ -78,3 +78,4 @@ Blood 0.0.23. Entries are written as they were hit; the symbolize entries apply 
     `tables` object, which is keyed by table name; that is why the reader walks `Value`.
 20. **`[a, b].to_vec()` is the way to build a `Vec` from an array in a test** (`[1u64, 2u64]` is `[u64; 2]`, and
     passing it where `Vec<u64>` is expected is `type_mismatch`).
+21. **`.clone()` passed to a read parameter copies silently.** `fn f(t: Tree)` borrows its argument, so `f(t.clone())` in a loop deep-copies `t` (here: seven `Vec`s, a `Map` and a `Vec<str>`) on every call, with no warning; the cost showed as `__memcpy` under `__blood_retain_t_Map_…` in a profile. Blood 0.0.23. Repro: `let t = big_tree(); for i in 0u64..n { let x = Tree.function_id(t.clone(), i) }`, against `Tree.function_id(t, i)`: the first is O(n × size). Pass the value and let the read borrow do its job.

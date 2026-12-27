@@ -350,13 +350,13 @@ pub fn fn_totals(t: Tree) -> Vec<FnTotals> {
     }
     let n = t.parent.len()
     for i in 1u64..n {
-        let fid = Tree.function_id(t.clone(), i)
+        let fid = Tree.function_id(t, i)
         if fid < nf {
             let row = out[fid].clone()
             let outermost = true
             let up = t.parent[i]
             while up != 0u64 {
-                if Tree.function_id(t.clone(), up) == fid { outermost = false }
+                if Tree.function_id(t, up) == fid { outermost = false }
                 up = t.parent[up]
             }
             let on = if outermost { row.total_on + t.sub_on[i] } else { row.total_on }
