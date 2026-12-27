@@ -44,11 +44,15 @@ pub struct ExplainArgs {
     run: str = ""
     node: u64 = 0u64
     kind: str = "on_cpu"
+    win: WindowArgs = WindowArgs { active: false, from_ms: 0u64, to_ms: std.u64.MAX }
 }
 
-// explain RUN STACK_ID [--kind on_cpu|off_cpu]
-pub fn parse_explain(args: [str]) -> ExplainArgs fails { UsageError } {
+// explain RUN STACK_ID [--kind on_cpu|off_cpu] [--pid N] [--exe SUBSTR] [--from-ms MS] [--to-ms MS]
+pub fn parse_explain(input: [str]) -> ExplainArgs fails { UsageError } {
+    let taken = take_window(input)?
+    let args = taken.1
     let a = ExplainArgs {}
+    a.win = taken.0
     let ops = Vec.new<str>()
     let i: u64 = 0u64
     while i < args.len() {

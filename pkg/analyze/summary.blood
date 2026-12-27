@@ -160,6 +160,9 @@ pub struct Summary {
     hot_functions: Vec<HotRow>
     by_physical: Vec<PhysicalRow>
     off_cpu: Vec<OffRow>
+    // The per-process block (procs.blood): the process images with the most on-CPU time, and how many the run has.
+    processes: Vec<ProcRow> = []
+    process_images: u64 = 0u64
     findings: Vec<FindingRow>
     // Every finding, for findings.json (left out of summary.json: see Summary.encode_findings).
     all_findings: Vec<FindingRow> = []
@@ -170,6 +173,9 @@ pub struct Summary {
     dir: str
     next: Vec<str>
     metrics: Map<str, f64>
+    // The top-down level 1 block (pkg/analyze/topdown.blood): level1, fallback (cycles, instructions, IPC) or absent, with the reason.
+    // None only in a summary written before this block existed (so an older baseline still loads).
+    topdown: Option<TopdownNote>
 }
 
 // Builds the summary of a derived report (call derive first). `dir` is the run directory. `baseline` adds a diff
@@ -185,12 +191,15 @@ pub fn summarize(r: bh_model.Report, dir: str, baseline: Option<Summary>) -> Sum
         hot_functions: hot_rows(r, nodes, picks),
         by_physical: physical_rows(r),
         off_cpu: off_rows(r),
+        processes: [],
+        process_images: 0u64,
         findings: finding_rows(r, dir.clone(), TOP_FINDINGS, false, nodes, picks),
         all_findings: finding_rows(r, dir.clone(), r.findings.len(), true, nodes, picks),
         findings_total: r.findings.len(),
         diff: .None,
         dir: dir.clone(),
         next: next_hints(dir.clone()),
+        topdown: Option.Some(topdown_of(r.clone())),
         metrics: metric_rows(r),
     }
     match baseline {
@@ -451,6 +460,10 @@ pub fn Summary.encode(s: Summary) -> str {
     }
     while out.len() > SUMMARY_BUDGET && t.off_cpu.len() > 1u64 {
         let _: Option<OffRow> = try t.off_cpu.pop()
+        out = std.json.encode(t.clone())
+    }
+    while out.len() > SUMMARY_BUDGET && t.processes.len() > 1u64 {
+        let _: Option<ProcRow> = try t.processes.pop()
         out = std.json.encode(t.clone())
     }
     out

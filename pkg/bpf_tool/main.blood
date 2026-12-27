@@ -131,13 +131,26 @@ fn jspans(spans: Vec<bh_bpf.SyscallSpan>, drops: u64) -> str {
     cat(["{\"count\":${spans.len()},\"drops\":${drops},\"per_syscall\":[", join(parts), "]}"])
 }
 
+// The JSON of one off-CPU key: its state, the syscall it was in (null when none), the blocked ns and the stack.
+fn jdetail(d: bh_bpf.OffCpuDetail) -> str {
+    let nm = if d.blocking_nr < 0i64 { "null" } else { jstr(bh_model.syscall_name(d.blocking_nr.to_u64())) }
+    let ips = Vec.new<str>()
+    let k: u64 = 0u64
+    while k < d.stack.len() {
+        ips.push("${d.stack[k]}")
+        k = k + 1u64
+    }
+    cat(["{\"tid\":${d.tid},\"state\":", jstr(d.state), ",\"blocking_syscall\":", nm, ",\"blocking_nr\":${d.blocking_nr},\"ns\":${d.ns},\"stack\":[", join(ips), "]}"])
+}
+
 // The whole report.
-fn report(exit_code: u64, collectors: Vec<str>, syscalls: Vec<str>, offcpu: Vec<str>, probes: Vec<str>, spans: str) -> str {
+fn report(exit_code: u64, collectors: Vec<str>, syscalls: Vec<str>, offcpu: Vec<str>, detail: Vec<str>, probes: Vec<str>, spans: str) -> str {
     let c = join(collectors)
     let s = join(syscalls)
     let o = join(offcpu)
+    let d = join(detail)
     let p = join(probes)
-    cat(["{\"exit_code\":${exit_code},\"collectors\":[", c, "],\"syscalls\":[", s, "],\"offcpu\":[", o, "],\"probes\":[", p, "],\"spans\":", spans.clone(), "}"])
+    cat(["{\"exit_code\":${exit_code},\"collectors\":[", c, "],\"syscalls\":[", s, "],\"offcpu\":[", o, "],\"offcpu_detail\":[", d, "],\"probes\":[", p, "],\"spans\":", spans.clone(), "}"])
 }
 
 // An executable regular file (or a symlink, which execve follows) at path: the candidates execvp tries.
@@ -244,14 +257,24 @@ fn run(argv: Vec<str>, offcpu: bool, probes: Vec<bh_bpf.ProbeSpec>, aggregate: b
                         r = r + 1u64
                     }
                     let spans_json = jspans(watched.1, drops)
+                    let det = match try bh_bpf.BpfSession.offcpu_detail(s.clone()) {
+                        .Ok(v) => v,
+                        .Err(_) => Vec.new<bh_bpf.OffCpuDetail>(),
+                    }
+                    let dj = Vec.new<str>()
+                    let q: u64 = 0u64
+                    while q < det.len() {
+                        dj.push(jdetail(det[q].clone()))
+                        q = q + 1u64
+                    }
                     bh_bpf.BpfSession.close(s)
-                    report(code, cols, sy, joffcpu(agg), pr, spans_json)
+                    report(code, cols, sy, joffcpu(agg), dj, pr, spans_json)
                 }
                 .Err(e) => {
                     bh_bpf.BpfSession.close(s)
                     let detail = jstr(bh_bpf.BpfError.message(e))
                     cols.push(cat(["{\"name\":\"ebpf.finish\",\"active\":false,\"detail\":", detail, "}"]))
-                    report(code, cols, Vec.new<str>(), Vec.new<str>(), Vec.new<str>(), jspans(watched.1, drops))
+                    report(code, cols, Vec.new<str>(), Vec.new<str>(), Vec.new<str>(), Vec.new<str>(), jspans(watched.1, drops))
                 }
             }
         }
@@ -266,7 +289,7 @@ fn run(argv: Vec<str>, offcpu: bool, probes: Vec<bh_bpf.ProbeSpec>, aggregate: b
                 .Some(c) => c.exit_code,
                 .None => 0u64,
             }
-            report(code, cols, Vec.new<str>(), Vec.new<str>(), Vec.new<str>(), jspans(Vec.new<bh_bpf.SyscallSpan>(), 0u64))
+            report(code, cols, Vec.new<str>(), Vec.new<str>(), Vec.new<str>(), Vec.new<str>(), jspans(Vec.new<bh_bpf.SyscallSpan>(), 0u64))
         }
     }
 }

@@ -14,6 +14,8 @@ pub struct RunArgs {
     offcpu: bool = true
     // --cpu-clock: sample cpu-clock:u (time) instead of cycles:u (the PMU's user cycles, the default when available).
     cpu_clock: bool = false
+    // --topdown: count the top-down level 1 group (one PMU group, 5 events; needs the PMCs, so sampling is cpu-clock:u). docs/topdown.md.
+    topdown: bool = false
     faults: bool = false
     quiet: bool = false
     keep_raw: bool = false
@@ -93,6 +95,9 @@ pub fn parse_run(args: [str]) -> RunArgs fails { UsageError } {
         } else if x == "--no-offcpu" {
             a.offcpu = false
             i = i + 1u64
+        } else if x == "--topdown" {
+            a.topdown = true
+            i = i + 1u64
         } else if x == "--cpu-clock" {
             a.cpu_clock = true
             i = i + 1u64
@@ -152,7 +157,7 @@ pub fn parse_run(args: [str]) -> RunArgs fails { UsageError } {
 
 // Whether x is a bloodhound option name (the ones the parsers read before --).
 priv fn is_bh_option(x: str) -> bool {
-    for n in ["--out", "--baseline", "--label", "--hz", "--counter-ms", "--no-offcpu", "--cpu-clock", "--fault-stacks", "--keep-raw", "--quiet", "--unwind", "--stack-bytes", "--no-ebpf", "--aggregate-only", "--syscall-stacks", "--binary", "--input", "--probe", "--runs", "--warmup", "--plain", "--abba", "--aa-rounds", "--allow-fail", "--skip-identical", "--no-wait", "--cpus", "--set", "--kind", "--by", "--min-pct", "--from-ms", "--to-ms"] {
+    for n in ["--out", "--baseline", "--label", "--hz", "--counter-ms", "--no-offcpu", "--cpu-clock", "--topdown", "--fault-stacks", "--keep-raw", "--quiet", "--unwind", "--stack-bytes", "--no-ebpf", "--aggregate-only", "--syscall-stacks", "--binary", "--input", "--probe", "--runs", "--warmup", "--plain", "--abba", "--aa-rounds", "--allow-fail", "--skip-identical", "--no-wait", "--cpus", "--set", "--kind", "--by", "--min-pct", "--from-ms", "--to-ms"] {
         if n == x { return true }
     }
     false

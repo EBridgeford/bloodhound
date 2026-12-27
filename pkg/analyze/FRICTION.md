@@ -77,3 +77,11 @@ bh_analyze.judge_metric checks `VerdictConfig.min_samples` itself before calling
 8. A method that writes its struct argument (`pub fn LineTable.add(mut t: LineTable, ...)`) needs `mut` at the call site as well
    as in the signature: `LineTable.add(lt, file, line, 0u64, c)` is refused with `convention_mismatch: takes argument 1 by mut,
    but this argument is a view`. Write `LineTable.add(mut lt, ...)`. Found in `lines.blood`.
+
+## Moved read parameters in a spread literal (procs2)
+
+Blood 0.0.23. `pub fn Summary.with_processes(s: Summary, rows: Vec<ProcRow>, images: u64) -> Summary { Summary { processes: rows, process_images: images, ..s } }`
+is refused with `moved_read_param: cannot move out of read parameter rows`: a read parameter that goes into a struct
+literal counts as a move. The fix is `move rows` on the parameter. Not a bug, but the message points at the call site, not the
+literal, so it reads as a caller error. Also: `std.str` offers no byte slicing that I could find (`blood map 'std.str.*' --sig` lists
+none), so short argv is built by whole arguments instead of cut at a byte count.

@@ -17,6 +17,7 @@ BpfSession.collectors(s) -> Vec<bh_model.Collector>    one per program or probe:
 BpfSession.fds(s) -> Vec<i32>                          the events ring's fd, for the collector's poll (empty without spans)
 BpfSession.drain(mut s) -> Vec<SyscallSpan>            the spans in the ring since the last call
     needs { bh_sys.Sys } (a failing read is an empty result)
+BpfSession.offcpu_detail(s) -> Vec<OffCpuDetail>      per key: tgid, tid, state, blocking_nr (-1 none), ns, stack (offcpu.blood)
 BpfSession.drops(s) -> u64                             spans the ring could not take, summed over CPUs
 BpfSession.finish(s, mut agg) -> Vec<ProbeRow>         the final map reads into agg (see below)
 BpfSession.close(move s)                               unmaps the ring, closes the attachment fds
@@ -47,9 +48,11 @@ flags as immediates. The verifier checks the result at load.
 - **Lazy lineage** (sys_enter, when the tid's record is missing or belongs to another tgid): a tgid
   not in `targets` reads `current->real_parent->tgid`; if that is a target, the tgid becomes one. A
   tgid whose parent is not a target goes in `negcache` with its task pointer.
-- **sched_switch** (off-CPU): the switch-out time and user stack per target thread, and at switch-in the
-  blocked time is added to (tgid, tid, stack) in `offcpu`. The next task's pid and tgid are read at the
-  BTF offsets.
+- **sched_switch** (off-CPU): at switch-out, the time, the user stack, the raw state (prev_state, with the preempt flag
+  above bit 32) and the blocking syscall (the thread's in-flight record, when its state is 1; else -1) go in
+  `bh_offcpu_start`. At switch-in the blocked time is added to (tgid, tid, stack, raw state, blocking syscall) in
+  `offcpu`. The next task's pid and tgid are read at the BTF offsets. A preempted switch (still runnable) is
+  reported as `off_cpu_preempted`, a blocked one as `off_cpu`.
 - **Uprobes**: entry stores the time per thread; return adds the duration to the probe's row in `ustats`
   (per CPU, the cookie is the probe's index).
 
@@ -65,13 +68,30 @@ flags as immediates. The verifier checks the result at load.
 | bh_drops | percpu array | u32 0 | u64 | reserve failures |
 | bh_stacks | stack trace | u32 id | 127 frames | user stacks (off-CPU, and syscalls with `syscall_stacks`) |
 | bh_stacks2 | stack trace | u32 id | 127 frames | the same walk when bh_stacks refused it with -EEXIST (its id is tagged with `STACK_TAG2`, 2^20) |
-| bh_offcpu_start | hash | u64 tid | 16 bytes | switch-out time and stack |
-| bh_offcpu | hash | (tgid, tid, stack) 24 bytes | u64 ns | blocked time |
+| bh_offcpu_start | hash | u64 tid | 32 bytes | switch-out time, stack, raw state, blocking syscall |
+| bh_offcpu | hash | (tgid, tid, stack, raw state, blocking syscall) 40 bytes | u64 ns | blocked time |
 | bh_uentry | hash | u64 tid | u64 ns | uprobe entry time |
 | bh_ustats | percpu array | u32 probe | 536 bytes | calls, total, max, 64 buckets |
 
 The programs use only the maps their session created (a map that was not created has fd 0 and is not
 referenced). A session creates `bh_events` and `bh_drops` only in events mode.
+
+## Off-CPU state and the blocking syscall
+
+The raw state packs the kernel's preempt flag (bit 32) and prev_state (the low 32 bits). `offcpu.blood` names it:
+
+| state | raw | kind in the samples | meaning |
+|---|---|---|---|
+| `preempted` | preempt flag, or prev_state 0 | `off_cpu_preempted` | still runnable (another task ran) |
+| `interruptible` | prev_state bit 0 (S) | `off_cpu` | sleeping: nanosleep, futex, a read on an empty pipe |
+| `uninterruptible` | prev_state bit 1 (D) | `off_cpu` | waiting for I/O (a killable wait counts here too) |
+| `other` | anything else | `off_cpu` | stopped, traced, dead, parked |
+
+`blocking_syscall` is the number the thread was in when it switched out (`bh_inflight`, state 1), named by
+`bh_model.syscall_name`; `null` when none (the switch-out was not in a syscall). The sealed tables do not carry the
+state or the syscall yet: `bh_bpf_tool --offcpu` prints them per key in `offcpu_detail`. scripts/test.d/sched.sh
+checks each wait kind in the VM (nanosleep, a pipe read, a futex, fsync) and sets the blocked time beside
+`strace -f -T` of the same command.
 
 ## The span record (ringbuf, 80 bytes)
 
@@ -114,7 +134,7 @@ stack id at 24, a0..a3 at 32..56 (events only), tgid at 64.
 ## BTF
 
 `/sys/kernel/btf/vmlinux` is parsed in Blood (`btf.blood`): the `task_struct` members `pid`, `tgid` and
-`real_parent` and their byte offsets. They become immediates in the programs.
+`real_parent` and `__state` (prev_state) and their byte offsets; a kernel without `__state` (or `state`) is a BTF refusal. They become immediates in the programs.
 
 ## Limits
 
