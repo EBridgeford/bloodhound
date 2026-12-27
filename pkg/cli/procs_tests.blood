@@ -1,0 +1,19 @@
+namespace bloodhound
+
+test "take_window takes --pid and --exe out of any position" {
+    let taken = take_window(["--pid", "7", "x", "--exe", "clang"])?
+    assert taken.0.pid == 7u64
+    assert taken.0.exe == "clang"
+    assert !taken.0.active
+    assert taken.1.len() == 1u64
+    assert taken.1[0u64] == "x"
+}
+
+test "take_window refuses a --pid that is not a pid" {
+    let zero = try take_window(["--pid", "0"])
+    assert zero.is_err()
+    let word = try take_window(["--pid", "clang"])
+    assert word.is_err()
+    let missing = try take_window(["--exe"])
+    assert missing.is_err()
+}

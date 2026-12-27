@@ -128,3 +128,19 @@ the loop variable is a view, and `Vec.push` takes its argument by `move`. Instea
 31. An array literal is not a `Vec` parameter. `heaviest([1u64, 2u64], counts, 3u64)` with `picks: Vec<u64>` is refused with `type_mismatch: expected std.Vec<u64>, found [u64; 2]`. Build the `Vec` with `Vec.new<u64>()` and `push` (faults_tests.blood). Blood 0.0.23.
 
 32. No directory listing in `std.sys.Fs`. `blood map 'std.sys.Fs.*' --sig` lists reads, writes and locks, and no directory reader; `std.os.list_dir` needs `std.os.Libc`, a service the query commands do not otherwise need (not tried); `std.fs_ops.walk_dir(root)` (fails `std.sys.IoError`, returns the entries with `path` and `is_dir`) is the one that works here. Used by hist's sketch listing and by `seal --binaries`. Blood 0.0.23.
+
+
+## procs (per-process attribution, Blood 0.0.23)
+
+1. A u64 reader on a uint32 column traps at run time, not at compile time: `PrimitiveArray.u64_at` requires
+   `byte_width == 8`, so `u64_col(batch, "pid")` on a UInt32 column aborts the query with `requires_violation`
+   (blood trap in arrow's array.blood). Workaround: `int_col` (procs_top.blood) reads `u32_at` when `byte_width() == 4`.
+   Repro: a table with a `field_u32("pid")` column, then `u64_col` on it, then `top --kind processes`.
+2. `try` wraps exactly one failure: `match try f()` where `f` fails with two types is refused (`type_mismatch`).
+   Workaround: `let found: Option<T> = try { Option.Some(f()?) } catch { _ => Option.None }` (the form load_tree uses).
+3. `Map.get` raises `std.NotFound` on a missing key, so `m.get(k)` in a loop is refused (`unhandled_failure`) unless it
+   is `m.get(k) ?? default`. Used the sentinel `?? std.u64.MAX` for "no row".
+4. A by-value struct parameter that is returned unchanged is refused (`moved_read_param`): `fn f(w: Window) -> Window { if c { return w } ... }`
+   needs `move w: Window` at the definition and at the call.
+5. `fork` must sit inside `scope { ... }` in a function that needs `std.tasks.Tasks` (`service_wiring`). The collector's loop
+   moved into `collect_all` and `collect` opens the scope around it, forks the argv scanner and joins it.

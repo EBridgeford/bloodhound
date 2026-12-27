@@ -38,6 +38,13 @@ pub struct Capture {
     spool_files: u64
     spool_bytes: u64
     write_errors: u64
+    // The argv scan (procscan.blood): the snapshot lines, the last cmdline per pid, and the scan's counts.
+    procs: std.bytes.Bytes
+    procs_seen: Map<u32, str>
+    scan_count: u64
+    scan_pids: u64
+    scan_gone: u64
+    scan_snaps: u64
 }
 
 pub fn Capture.new(move dir: str, pid: i32) -> Capture {
@@ -52,6 +59,12 @@ pub fn Capture.new(move dir: str, pid: i32) -> Capture {
         spool_files: 0u64,
         spool_bytes: 0u64,
         write_errors: 0u64,
+        procs: std.bytes.Bytes.new(),
+        procs_seen: Map.new<u32, str>(),
+        scan_count: 0u64,
+        scan_pids: 0u64,
+        scan_gone: 0u64,
+        scan_snaps: 0u64,
     }
 }
 
@@ -309,7 +322,23 @@ pub struct Collected {
 // produced is lost, flushes the spools, writes the counter log and reads each perf session's final counters before
 // closing it. The eBPF sessions come back open: the caller reads their totals and closes them after the run.
 // Never fails: a write error is counted in the capture's meta.
-pub fn collect(move sessions: Vec<bh_perf.Session>, move bpf: Vec<bh_bpf.BpfSession>, move bcap: BpfCapture, move cap: Capture, stop: std.sync.Atomic<bool>, flushed: std.sync.Atomic<u64>, poll_ms: i32, counter_ms: u64, sig_fd: i32, pid: i32) -> Collected needs { bh_sys.Sys, std.sys.Fs } {
+// The collector loop with the argv scanner beside it: the scanner (procscan.blood) is its own forked process, a scan every
+// millisecond, so it sees short-lived processes and the loop is not held up. It stops, and writes its files, once the
+// loop has taken the target's last records.
+pub fn collect(move sessions: Vec<bh_perf.Session>, move bpf: Vec<bh_bpf.BpfSession>, move bcap: BpfCapture, move cap: Capture, stop: std.sync.Atomic<bool>, flushed: std.sync.Atomic<u64>, poll_ms: i32, counter_ms: u64, sig_fd: i32, pid: i32) -> Collected needs { bh_sys.Sys, std.sys.Fs, std.tasks.Tasks } {
+    let scan_dir = cap.dir.clone()
+    let scan_stop = std.sync.Atomic.new(false)
+    let done = scope {
+        let scanner = fork { argv_scan_loop(pid, scan_dir.clone(), scan_stop) }
+        let done = collect_all(move sessions, move bpf, move bcap, move cap, stop, flushed, poll_ms, counter_ms, sig_fd, pid)
+        scan_stop.store(true, std.sync.Ordering.Release)
+        let _ = std.tasks.Task.join_ok(move scanner)
+        done
+    }
+    done
+}
+
+priv fn collect_all(move sessions: Vec<bh_perf.Session>, move bpf: Vec<bh_bpf.BpfSession>, move bcap: BpfCapture, move cap: Capture, stop: std.sync.Atomic<bool>, flushed: std.sync.Atomic<u64>, poll_ms: i32, counter_ms: u64, sig_fd: i32, pid: i32) -> Collected needs { bh_sys.Sys, std.sys.Fs } {
     let ss = sessions
     let c = cap
     let bs = bpf

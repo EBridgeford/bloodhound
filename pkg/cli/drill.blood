@@ -275,7 +275,7 @@ pub fn hot_path_cmd(run: str, kind: str, min_pct: f64, fanout: u64, win: WindowA
             return 1u8
         },
     }
-    let w = resolve_window(win, run_origin(dir.clone()))
+    let w = with_procs(resolve_window(win.clone(), run_origin(dir.clone())), dir.clone(), win)
     let t = match load_tree(dir.clone(), w) {
         .Some(x) => x,
         .None => {

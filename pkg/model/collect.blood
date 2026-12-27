@@ -134,6 +134,15 @@ pub struct Aggregates {
     recs: Vec<SampleRec> = []
     // Switch-outs, forks, exits and execs, in arrival order (the events table, sorted at seal).
     events: Vec<EventRec> = []
+    // The process-tree facts (procs.blood): forks, execs, exits and executable mappings, in arrival order.
+    forks: Vec<ForkRec> = []
+    execs: Vec<ExecRec> = []
+    exits: Vec<ExitRec> = []
+    exe_maps: Vec<ExeMapRec> = []
+    // The traced root and its exit status, when the observer waited for it (set_root_exit).
+    root_pid: u32 = 0u32
+    root_exit: u64 = 0u64
+    root_exit_known: bool = false
     // Interned user stacks: runtime instruction addresses, leaf first. A stack belongs to one process (stack_pids,
     // pid 0 when the kernel did not say): the same addresses in two processes are two stacks, since they may name
     // code in different images (see Aggregates.intern_stack).
@@ -164,6 +173,13 @@ pub fn Aggregates.new() -> Aggregates {
         threads: Map.new<u32, ThreadAgg>(),
         recs: [],
         events: [],
+        forks: [],
+        execs: [],
+        exits: [],
+        exe_maps: [],
+        root_pid: 0u32,
+        root_exit: 0u64,
+        root_exit_known: false,
         mappings: [],
         syscalls: Map.new<u64, SyscallAgg>(),
     }
@@ -258,6 +274,7 @@ pub fn Aggregates.add_exec(mut a: Aggregates, pid: u32, tid: u32, time_ns: u64) 
     a.seen(time_ns)
     a.thread(pid, tid)
     a.events.push(EventRec { ts: time_ns, tid, kind: "exec", a0: 0u64 })
+    a.execs.push(ExecRec { ts: time_ns, pid, tid })
 }
 
 pub fn hist_bucket(d_ns: u64) -> u64 {

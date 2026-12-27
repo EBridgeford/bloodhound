@@ -26,7 +26,7 @@ priv fn event_rows(agg: bh_model.Aggregates, trie_of: Map<u64, u64>) -> Vec<Even
 }
 
 // The events table: one IPC file, a0..a3 are uint64 (a1..a3 are zero for now), kind is dictionary-encoded.
-pub fn write_events(run_dir: str, agg: bh_model.Aggregates, trie_of: Map<u64, u64>) -> TableStat needs { std.sys.Fs } fails { arrow.Error } {
+pub fn write_events(run_dir: str, agg: bh_model.Aggregates, trie_of: Map<u64, u64>, pix: bh_model.ProcIndex, pid_of: Map<u32, u32>) -> TableStat needs { std.sys.Fs } fails { arrow.Error } {
     let rows = event_rows(agg, trie_of)
     std.Vec.sort_by_key(mut rows, |r| (r.tid.to_u64(), r.ts))
     let n = rows.len()
@@ -36,6 +36,7 @@ pub fn write_events(run_dir: str, agg: bh_model.Aggregates, trie_of: Map<u64, u6
     let stack = Vec.with_capacity<u64>(n)
     let a0 = Vec.with_capacity<u64>(n)
     let zero = Vec.with_capacity<u64>(n)
+    let proc = Vec.with_capacity<u64>(n)
     let kinds = bh_model.Interner.new()
     for r in rows {
         ts.push(r.ts)
@@ -43,6 +44,7 @@ pub fn write_events(run_dir: str, agg: bh_model.Aggregates, trie_of: Map<u64, u6
         kind.push(kinds.id(r.kind.clone()))
         stack.push(r.stack)
         a0.push(r.a0)
+        proc.push(pix.at(pid_of.get(r.tid) ?? 0u32, r.ts))
         zero.push(0u64)
     }
     let fs = Vec.new<arrow.Field>()
@@ -54,6 +56,7 @@ pub fn write_events(run_dir: str, agg: bh_model.Aggregates, trie_of: Map<u64, u6
     fs.push(field_u64("a1"))
     fs.push(field_u64("a2"))
     fs.push(field_u64("a3"))
+    fs.push(field_u64("proc_id"))
     let schema = arrow.Schema.new(fs)
     let batches = Vec.new<arrow.RecordBatch>()
     let stats = Vec.new<BatchStat>()
@@ -69,6 +72,7 @@ pub fn write_events(run_dir: str, agg: bh_model.Aggregates, trie_of: Map<u64, u6
         cols.push(col_u64(zero.view_of(), from, to))
         cols.push(col_u64(zero.view_of(), from, to))
         cols.push(col_u64(zero.view_of(), from, to))
+        cols.push(col_u64(proc.view_of(), from, to))
         batches.push(arrow.RecordBatch.new(schema.clone(), cols)?)
         stats.push(ts_range(ts.view_of(), from, to))
     }

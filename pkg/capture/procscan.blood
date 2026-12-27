@@ -1,0 +1,121 @@
+namespace bh_capture
+
+// The argv of the target's processes, read from /proc while the run goes (passive: bloodhound reads the target's
+// procfs files; the target does no work). Each scan walks the target's process tree through the children file of
+// each process's main task (no directory listing is needed) and reads its cmdline. A process whose cmdline changed
+// since the last scan (an exec, or its first sight) gets a snapshot line in capture/procs.jsonl. A process that
+// starts and ends between two scans gets none. Scan counts go to capture/procscan.json.
+
+pub const PROCS_LOG: str = "procs.jsonl"
+pub const PROCS_STATS: str = "procscan.json"
+const MAX_SCAN_PIDS: u64 = 4096u64
+
+// The arguments of a NUL-separated cmdline. Each NUL ends an argument, so the trailing NUL adds none.
+pub fn split_cmdline(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        if text.byte(i) == 0u8 {
+            out.push(text[start..i].clone())
+            start = i + 1u64
+        }
+        i = i + 1u64
+    }
+    if start < text.len() { out.push(text[start..text.len()].clone()) }
+    out
+}
+
+// A decimal pid from a token (the digits it has, 0 when none).
+pub fn parse_pid(s: str) -> u32 {
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 { v = v * 10u64 + (b.to_u64() - 48u64) }
+        i = i + 1u64
+    }
+    v.to_u32()
+}
+
+// One scan of the target's process tree at ts. A process that is gone (empty cmdline) counts as a gone read.
+pub fn scan_procs(mut c: Capture, ts: u64) needs { std.sys.Fs } {
+    c.scan_count = c.scan_count + 1u64
+    let root = c.pid.to_u32()
+    let queue = Vec.new<u32>()
+    let parent = Map.new<u32, u32>()
+    queue.push(root)
+    parent.insert(root, 0u32)
+    let qi: u64 = 0u64
+    while qi < queue.len() && qi < MAX_SCAN_PIDS {
+        let p = queue[qi]
+        qi = qi + 1u64
+        let text = std.sys.Fs.read_text("/proc/${p}/cmdline") ?? ""
+        if text.len() == 0u64 {
+            c.scan_gone = c.scan_gone + 1u64
+        } else {
+            let first = !c.procs_seen.contains(p)
+            let old = c.procs_seen.get(p) ?? ""
+            if first { c.scan_pids = c.scan_pids + 1u64 }
+            if first || old != text {
+                c.procs_seen.insert(p, text.clone())
+                let snap = bh_model.ProcSnap { ts, pid: p, ppid: parent.get(p) ?? 0u32, argv: split_cmdline(text.clone()) }
+                c.procs.push_str(std.json.encode(snap))
+                c.procs.push_str("\n")
+                c.scan_snaps = c.scan_snaps + 1u64
+            }
+        }
+        let kids = std.sys.Fs.read_text("/proc/${p}/task/${p}/children") ?? ""
+        for tok in split_fields(kids) {
+            let k = parse_pid(tok)
+            if k > 0u32 && !parent.contains(k) {
+                parent.insert(k, p)
+                queue.push(k)
+            }
+        }
+    }
+}
+
+// The argv scanner's loop, run as its own forked process until stop: a scan every millisecond, one more after the stop
+// (the target has exited by then), then the files.
+pub fn argv_scan_loop(pid: i32, move dir: str, stop: std.sync.Atomic<bool>) needs { bh_sys.Sys, std.sys.Fs } {
+    let c = Capture.new(dir, pid)
+    while !stop.load(std.sync.Ordering.Acquire) {
+        scan_procs(mut c, bh_sys.mono_ns())
+        bh_perf.sleep_ms(1i32)
+    }
+    scan_procs(mut c, bh_sys.mono_ns())
+    Capture.finish_procs(c)
+}
+
+// Writes the snapshot lines and the scan counts (no-op files when nothing was seen; the counts are always written).
+pub fn Capture.finish_procs(c: Capture) needs { std.sys.Fs } {
+    if c.procs.len() > 0u64 { let _ = write_file("${c.dir}/${PROCS_LOG}", c.procs.view_of()) }
+    let st = bh_model.ScanStats { scans: c.scan_count, pids: c.scan_pids, gone: c.scan_gone, snapshots: c.scan_snaps }
+    let b = std.bytes.Bytes.new()
+    b.push_str(std.json.encode(st))
+    let _ = write_file("${c.dir}/${PROCS_STATS}", b.view_of())
+}
+
+// The snapshots of a capture, in file order (scan order). A line that does not parse is skipped.
+pub fn read_snaps(dir: str) -> Vec<bh_model.ProcSnap> needs { std.sys.Fs } {
+    let out = Vec.new<bh_model.ProcSnap>()
+    let text = std.sys.Fs.read_text("${dir}/${PROCS_LOG}") ?? ""
+    for line in text.lines() {
+        if line.len() == 0u64 { continue }
+        match try std.json.decode<bh_model.ProcSnap>(line) {
+            .Ok(s) => out.push(s),
+            .Err(_) => {},
+        }
+    }
+    out
+}
+
+// The scan counts of a capture; zeros when there is none (a capture from before the argv scan).
+pub fn read_scan_stats(dir: str) -> bh_model.ScanStats needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${dir}/${PROCS_STATS}") ?? ""
+    match try std.json.decode<bh_model.ScanStats>(text) {
+        .Ok(s) => s,
+        .Err(_) => bh_model.ScanStats { scans: 0u64, pids: 0u64, gone: 0u64, snapshots: 0u64 },
+    }
+}
