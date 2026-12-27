@@ -53,3 +53,7 @@ the repro shown.
    pub fn dollar_in_string() -> str { "a$LT$b" }
    ```
    Result: `unbound_name: `$LT` in a string interpolates LT: write $$ for a literal $`.
+
+8. A `$` in a string literal interpolates the name after it: `"blood$bfx_bfx.warm_spin$94565…"` is refused
+   (`unbound_name: $bfx_bfx in a string interpolates bfx_bfx: write $$ for a literal $`). Write `$$` for each
+   literal `$` in a symbol name in a test. Found in `identity_tests.blood`.

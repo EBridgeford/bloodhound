@@ -1,0 +1,68 @@
+namespace bh_model
+
+// FNV-1a 64 test vectors (the empty string and "a").
+test "hash_str is FNV-1a 64 and separates strings" {
+    assert hash_str("") == 0xcbf29ce484222325u64
+    assert hash_str("a") == 0xaf63dc4c8601ec8cu64
+    assert hash_str("rfx!rfx::hot_spin") == hash_str("rfx!rfx::hot_spin")
+    assert hash_str("rfx!rfx::hot_spin") != hash_str("rfx!rfx::warm_spin")
+}
+
+test "mix is deterministic and order-sensitive" {
+    assert mix(1u64, 2u64) == mix(1u64, 2u64)
+    assert mix(1u64, 2u64) != mix(2u64, 1u64)
+    assert mix(0u64, 7u64) != 0u64
+}
+
+test "hex16 writes 16 lowercase digits" {
+    assert hex16(0u64) == "0000000000000000"
+    assert hex16(0xaf63dc4c8601ec8cu64) == "af63dc4c8601ec8c"
+    assert hex16(255u64) == "00000000000000ff"
+}
+
+// Two tries that intern the same identities through different frame ids (as two runs number them) give equal hashes.
+// A different offset in one frame moves that node's hash and not its path_hash.
+test "node hashes depend on identity, not on frame ids" {
+    let t1 = StackTrie.new()
+    let a1 = StackTrie.intern_leaf_first(mut t1, [11u64, 12u64])
+    let t2 = StackTrie.new()
+    let a2 = StackTrie.intern_leaf_first(mut t2, [21u64, 22u64])
+    let h2 = Map.new<u64, u64>()
+    let p2 = Map.new<u64, u64>()
+    let h1 = Map.new<u64, u64>()
+    let p1 = Map.new<u64, u64>()
+    h1.insert(11u64, 100u64)
+    h1.insert(12u64, 101u64)
+    p1.insert(11u64, 1000u64)
+    p1.insert(12u64, 1001u64)
+    h2.insert(21u64, 100u64)
+    h2.insert(22u64, 101u64)
+    p2.insert(21u64, 1000u64)
+    p2.insert(22u64, 1001u64)
+    let n1 = t1.hashes(h1.clone(), p1.clone())
+    let n2 = t2.hashes(h2.clone(), p2.clone())
+    assert n1.hash[a1] == n2.hash[a2]
+    assert n1.path_hash[a1] == n2.path_hash[a2]
+    assert n1.hash[a1] != 0u64
+    let h3 = Map.new<u64, u64>()
+    h3.insert(21u64, 100u64)
+    h3.insert(22u64, 999u64)
+    let n3 = t2.hashes(h3.clone(), p2.clone())
+    assert n3.hash[a2] != n2.hash[a2]
+    assert n3.path_hash[a2] == n2.path_hash[a2]
+}
+
+// A node's hash is its parent's combined with its own frame: the root is 0, and one frame under a different caller
+// hashes differently.
+test "the root is zero and a frame's hash depends on its caller" {
+    let t = StackTrie.new()
+    let leaf = StackTrie.intern_leaf_first(mut t, [5u64])
+    let other = StackTrie.intern_leaf_first(mut t, [6u64, 5u64])
+    let fh = Map.new<u64, u64>()
+    fh.insert(5u64, 42u64)
+    fh.insert(6u64, 43u64)
+    let n = t.hashes(fh.clone(), fh.clone())
+    assert n.hash[0u64] == 0u64
+    assert n.hash[leaf] == mix(0u64, 42u64)
+    assert n.hash[other] != n.hash[leaf]
+}

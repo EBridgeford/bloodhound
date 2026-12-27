@@ -414,7 +414,7 @@ priv fn zero_i64(n: u64) -> Vec<i64> {
 
 // Functions, frames and stacks: the symbolized code locations and the stack prefix trie built from them.
 // Frames keep their frame id (the trie's frame_id); functions are interned by demangled name.
-priv fn write_code(run_dir: str, frames: Vec<bh_model.Frame>, trie: bh_model.StackTrie, move fns: bh_model.Interner, fst: FnStats) -> Vec<TableStat> needs { std.sys.Fs } fails { arrow.Error } {
+priv fn write_code(run_dir: str, frames: Vec<bh_model.Frame>, trie: bh_model.StackTrie, nh: bh_model.NodeHashes, move fns: bh_model.Interner, fst: FnStats) -> Vec<TableStat> needs { std.sys.Fs } fails { arrow.Error } {
     let mods = bh_model.Interner.new()
     let files = bh_model.Interner.new()
     let fn_of = Vec.new<u64>()
@@ -500,17 +500,23 @@ priv fn write_code(run_dir: str, frames: Vec<bh_model.Frame>, trie: bh_model.Sta
     let par = Vec.new<u64>()
     let frm = Vec.new<u64>()
     let dep = Vec.new<u64>()
+    let hsh = Vec.new<u64>()
+    let phs = Vec.new<u64>()
     for i in 0u64..nn {
         sid.push(i)
         par.push(trie.nodes[i].parent_id)
         frm.push(trie.nodes[i].frame_id)
         dep.push(trie.nodes[i].depth)
+        hsh.push(nh.hash[i])
+        phs.push(nh.path_hash[i])
     }
     let fs3 = Vec.new<arrow.Field>()
     fs3.push(field_u64("stack_id"))
     fs3.push(field_u64("parent_id"))
     fs3.push(field_u64("frame_id"))
     fs3.push(field_u64("depth"))
+    fs3.push(field_u64("hash"))
+    fs3.push(field_u64("path_hash"))
     let schema3 = arrow.Schema.new(fs3)
     let b3 = Vec.new<arrow.RecordBatch>()
     let c3 = Vec.new<arrow.Array>()
@@ -518,9 +524,22 @@ priv fn write_code(run_dir: str, frames: Vec<bh_model.Frame>, trie: bh_model.Sta
     c3.push(col_u64(par.view_of(), 0u64, nn))
     c3.push(col_u64(frm.view_of(), 0u64, nn))
     c3.push(col_u64(dep.view_of(), 0u64, nn))
+    c3.push(col_u64(hsh.view_of(), 0u64, nn))
+    c3.push(col_u64(phs.view_of(), 0u64, nn))
     b3.push(arrow.RecordBatch.new(schema3.clone(), c3)?)
     out.push(finish_table(run_dir, "stacks", schema3, b3, no_ts_batches(nn), nn))
     out
+}
+
+// A frame's identity for the stack hashes (bh_model.StackTrie.hashes): hash mixes the module base name, the stable
+// function name and the module-relative offset (a file offset, so ASLR does not move it); path is the function key alone
+// (module base name and stable name), so it is the same across builds that move the code.
+priv fn frame_identity(f: bh_model.Frame) -> (u64, u64) {
+    let base = bh_demangle.module_base(f.module.clone())
+    let name = bh_demangle.stable_key_name(f.symbol.clone(), f.function.clone())
+    let h = bh_model.mix(bh_model.mix(bh_model.hash_str(base), bh_model.hash_str(name)), f.offset)
+    let key = bh_demangle.function_key(f.module.clone(), f.symbol.clone(), f.function.clone())
+    (h, bh_model.hash_str(key))
 }
 
 // Per-function counts, indexed by function id: on-CPU samples with the function as the leaf (self) or anywhere on the
@@ -639,6 +658,15 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
     let frame_fn = Map.new<u64, u64>()
     for f in sym.frames { frame_fn.insert(f.id, fns.id(bh_model.frame_label(f.clone()))) }
     let fst = function_stats(fns.len(), frame_fn, trie, recs, trie_of.clone())
+    // The stack hashes: each frame's identity by frame id, then every node's hash down the trie.
+    let frame_h = Map.new<u64, u64>()
+    let frame_p = Map.new<u64, u64>()
+    for f in sym.frames {
+        let (h, p) = frame_identity(f.clone())
+        frame_h.insert(f.id, h)
+        frame_p.insert(f.id, p)
+    }
+    let nh = trie.hashes(frame_h.clone(), frame_p.clone())
     let tables = Vec.new<TableStat>()
     let failed: u64 = 0u64
     let rows: u64 = 0u64
@@ -682,7 +710,7 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
         .Ok(t) => { rows = rows + t.rows; tables.push(t) },
         .Err(_) => { failed = failed + 1u64 },
     }
-    match try write_code(run_dir.clone(), sym.frames.clone(), trie, move fns, fst) {
+    match try write_code(run_dir.clone(), sym.frames.clone(), trie, nh, move fns, fst) {
         .Ok(ts) => {
             for t in move ts { rows = rows + t.rows; tables.push(move t) }
         },
