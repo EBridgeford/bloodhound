@@ -10,6 +10,23 @@ out/bin/bloodhound run --label quick -- out/fixtures/rfx hot 100 > /dev/null
 out/bin/bloodhound top last --by total -n 5 | jq -c '.rows[] | {name, value}'
 ```
 
+## Features
+
+- **Observation:** on-CPU and off-CPU stacks (perf tier, unprivileged), counters, rusage, memory and scheduling; with the
+  eBPF tier (root or CAP_BPF and CAP_PERFMON) every syscall as a span with the exact in-kernel totals, true blocked stacks,
+  process lineage and block I/O. The tiers and their limits: docs/design.md, "Tiers".
+- **Blocking:** futex contention per lock word and the wake links between waits (`top --kind locks`, the `locks` and `links`
+  tables); the wait state and the blocking syscall of each off-CPU sample.
+- **Code:** per-line and per-address self samples (`lines`), machine code with its samples (`disasm`), inline chains,
+  and a top-down level 1 block from the PMU (`run --topdown`, `topdown`).
+- **Binaries:** identity, hardening and debug facts (`binary`), and the size accounting of one build or two (`size`, `size-diff`).
+- **Agents:** the query commands return compact JSON with evidence ids that `explain` resolves (`on_cpu:N`,
+  `finding:CODE:SUBJECT`), as MCP tools through `bloodhound mcp`. The facts only: no verdicts.
+- **Comparison:** `bench --abba` runs two commands interleaved, with an A/A noise floor when asked; `diff` and `compare`
+  report spreads, ratios, 95 % intervals and what differs between the sides.
+- **Export:** pprof, speedscope and Chrome trace JSON (`export`, docs/export.md).
+- **Overhead:** what observing costs, by tier and scenario, with intervals: docs/overhead.md.
+
 Build and gate (in the devshell, `nix develop`):
 
 ```text
@@ -27,17 +44,25 @@ The Blood compiler as a target (four frozen workloads, what bloodhound adds over
 
 ```text
 bloodhound run [--out DIR] [--label NAME] [--baseline SUMMARY.json] [--hz N] [--counter-ms N]
-               [--no-offcpu] [--fault-stacks] [--keep-raw] [--quiet] [--no-ebpf] [--aggregate-only]
+               [--no-offcpu] [--cpu-clock] [--topdown] [--fault-stacks] [--keep-raw] [--quiet] [--no-ebpf] [--aggregate-only]
                [--syscall-stacks] [--probe F|BIN:F] [--unwind fp|cfi] [--stack-bytes N] -- CMD ARGS...
+bloodhound seal CAPTURE [--out DIR] [--label NAME] [--binaries DIR]    # re-seal a capture kept with run --keep-raw
 bloodhound bench [--runs N] [--warmup K] [--plain] [--abba] [--aa-rounds N] [--out DIR] [--label NAME]
-               [run options] -- CMD ARGS... [--vs CMD2 ARGS...]
+               [run options] -- CMD ARGS [--vs CMD2 ARGS...]
 bloodhound compare SESSION [SESSION...]
-bloodhound top RUN [--kind function|on_cpu|off_cpu|syscall] [--by self|total|count|time] [-n N] [--from-ms MS] [--to-ms MS]
-bloodhound explain RUN STACK_ID [--kind on_cpu|off_cpu]
+bloodhound top RUN [--kind function|on_cpu|off_cpu|syscall|fault|processes|locks|io] [--by self|total|count|time|syscall|syscall_stack]
+               [--pid N] [--exe SUBSTR] [--stacks FUNCTION] [-n N] [--from-ms MS] [--to-ms MS]
+bloodhound explain RUN ID [--kind on_cpu|off_cpu]      # ID: a stack_id, or an evidence id (on_cpu:N, off_cpu:N, syscall:N, finding:CODE:SUBJECT)
+bloodhound lines RUN FUNCTION [--kind on_cpu|off_cpu] [-n N]    # a function's self samples by source line and address
+bloodhound disasm RUN FUNCTION [--kind on_cpu|off_cpu] [--text] # a function's machine code, with its samples per address
 bloodhound hot-path RUN [--kind on_cpu|off_cpu] [--min-pct P] [-n N] [--from-ms MS] [--to-ms MS]
 bloodhound hist RUN NAME [--kind syscall|function|phase] [--from-ms MS] [--to-ms MS]
-bloodhound report RUN
+bloodhound report RUN [--pid N] [--exe SUBSTR]
+bloodhound topdown RUN                 # the top-down level 1 block (needs run --topdown)
 bloodhound diff BASE CURRENT
+bloodhound binary FILE                 # a binary's facts: identity, hardening, debug info, CFI coverage
+bloodhound size RUN | size-diff BASE CURRENT   # the section and symbol accounting of a build
+bloodhound export RUN --format pprof|speedscope|chrome [--kind on_cpu|off_cpu|all] [--pid N] -o FILE
 bloodhound doctor
 bloodhound mcp                         # the query commands as MCP tools over stdio (see MCP)
 ```
@@ -51,7 +76,8 @@ bloodhound mcp                         # the query commands as MCP tools over st
   `--plain` (rusage only). Writes a set directory `DIR/<set_id>/` and prints its path.
 - `compare SESSION...`: the sessions' facts side by side (ratios, intervals, n, noise floors, comparability), no combined judgement.
   `verdict` is removed: it prints a deprecation note and runs `compare`.
-- `top`, `explain`, `hot-path`, `hist`, `report`: the drill-down queries on one run (`RUN` is a run directory or `last`).
+- `top`, `explain`, `lines`, `disasm`, `hot-path`, `hist`, `report`, `topdown`, `binary`, `size`: the query commands on one
+  run (`RUN` is a run directory or `last`); each prints compact JSON.
 - `diff BASE CURRENT`: the facts of two sets or runs: each metric's spread, ratio and 95 % interval (its basis says whether
   the sides were paired in one session), the comparability (every setting that differs, both values), and the functions.
   It exits 0 whenever both sides can be read.
@@ -112,5 +138,5 @@ evidence ids (`on_cpu:N`, `finding:CODE:SUBJECT`) that `top` and `summary.json` 
 ## Tests
 
 `just test` runs `blood check` and `blood test`, then every `scripts/test.d/*.sh`. `skill.sh` runs the runnable blocks
-of this README, the skill and the docs as written (see the convention in `skill/bloodhound/SKILL.md`). `e2e.sh` runs the
+of this README, the skill and the docs as written (see the convention in `skill/bloodhound/SKILL.md`). `docs.sh` checks docs/tables.md, docs/design.md and this README against the code. `e2e.sh` runs the
 eBPF scenarios in the KVM test VM (docs/vm.md) and needs `/dev/kvm`; it skips that part without it.

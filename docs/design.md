@@ -38,7 +38,7 @@ excessive syscalls and unexpected behaviour, change the code, and rerun to compa
 
 Default eBPF mode records every syscall as a span (ringbuf) **and** keeps the in-kernel per-CPU totals, so
 counts stay exact even when the ring drops events. Drops are reported in the manifest. `--aggregate-only`
-skips per-event capture for the lowest overhead. Per-syscall costs are measured in docs/ebpf.md.
+skips per-event capture for the lowest overhead. Per-syscall costs are measured in docs/ebpf.md; the observer's own overhead, by tier, is in docs/overhead.md.
 
 Notes from building the tiers:
 - Perf tier off-CPU: exact blocked durations come from PERF_RECORD_SWITCH pairs, but the stack is the
@@ -47,6 +47,32 @@ Notes from building the tiers:
 - NixOS has no `/bin/true`. bloodhound resolves the executable itself and execs it exactly once, keeping argv[0].
 - eBPF tests run as root in a KVM VM: `scripts/vm-run -- CMD` (docs/vm.md). Host privileges are never needed
   for tests.
+
+## Features
+
+What the tiers add, and where each is described (docs/tables.md has every column):
+
+- **Syscalls:** per-call spans and the exact in-kernel totals (eBPF); latency sketches for `hist`; the wait each blocked
+  thread was in (the state, and the blocking syscall with its first two arguments).
+- **Stacks:** on-CPU samples (perf, frame pointers or CFI with `--unwind cfi`) and off-CPU stacks (true blocked stacks with
+  eBPF); `lines` gives a function's self samples by source line and by address, `disasm` its machine code, with the samples
+  at each address.
+- **Locks and causality:** futex spans feed `locks` (contention per lock word) and `links` (which release woke which
+  wait); `top --kind locks` ranks them. Blocked time with no release is `unlinked`.
+- **Block I/O:** the eBPF tier's block requests (`blockio`), with their latency sketch; `top --kind io`.
+- **Processes:** process images with their exec, fork and exit lineage (`processes`); `top --kind processes`, and `--pid`/`--exe`
+  filters on every query.
+- **Top-down level 1:** `run --topdown` counts one PMU group (docs/topdown.md); `topdown` prints the four fractions with
+  their formulas and mux ratios.
+- **Binary facts:** `binary FILE` (identity, hardening, debug info, the frame-pointer and CFI coverage), `size` and
+  `size-diff` (the section and symbol accounting of two builds).
+- **Evidence and agents:** `explain` takes evidence ids (on_cpu:N, off_cpu:N, syscall:N, finding:CODE:SUBJECT) and
+  returns the hashes, the reproduce commands and the lines and disasm views; `bloodhound mcp` serves the query commands
+  as MCP tools (README.md, "MCP").
+- **Exporters:** `export` writes pprof, speedscope or Chrome trace JSON (docs/export.md), read only.
+- **Re-seal:** `seal CAPTURE` seals a capture kept with `--keep-raw` again, with the same content as the run's own seal.
+- **Facts across runs:** `bench --abba` interleaves two commands (with an A/A block for the noise floor when asked);
+  `diff` and `compare` report each metric's spread, ratio, interval and comparability.
 
 ## Data model: a columnar star schema
 
@@ -98,8 +124,8 @@ runs/<run_id>/
 Agents query through bloodhound's commands, each returning compact JSON:
 - `bench`: N measured runs of a command as a set (per-run metric vectors and per-function shares);
 - `top`: hot functions, syscalls and off-CPU, with filters and time windows;
-- `diff`: two runs or sets, joined on stable keys (`functions.key`), with noise-aware verdicts, and a refusal when the
-  observation settings differ;
+- `diff`: two runs or sets, joined on stable keys (`functions.key`), with each metric's spread, ratio and 95 % interval and
+  the comparability (every setting that differs, with both values). It reports facts and decides nothing;
 - `explain <stack_id>`: a stack as frames, with file:line and user-code location;
 - `hist`: a latency distribution from the KLL sketches;
 - `hot-path`: the dominant subtree;
@@ -124,7 +150,16 @@ tables natively (DuckDB through its Arrow extension). There is no database: the 
 | bpf | bh_bpf | Probes assembled in memory with bh_bpfasm (no ELF, no llc), maps, BTF offsets, attach, ringbuf syscall spans + exact per-CPU totals | done |
 | capture | bh_capture | Raw append logs per source, and the seal pipeline to the Arrow tables, manifest and sketches | done: replaces sqlite + store |
 | symbolize | bh_symbolize | Address → frames with elf + dwarf + demangle, per-module caches | kept; mappings are keyed by address alone (a per-process gap, docs/self-observation.md) |
-| analyze | bh_analyze | Metrics, findings (stable codes), summary, verdicts (diff, bench sets) | done |
+| analyze | bh_analyze | Metrics, findings (stable codes), summary, the facts of diffs, sessions and bench sets, never a judgement | done |
+| binfacts | bh_binfacts | Binary facts and size accounting (`binary`, `size`, `size-diff`) over bh_elf and bh_demangle; reads only the file | done |
+| disasm | bh_disasm | x86-64 text for `disasm`: the CLI hands it the bytes, DWARF gives the source lines; no capabilities | done |
+| bpf_tool | bh_bpf_tool | developer CLI over its package (`out/bpf-tool`), not part of bloodhound | tool |
+| elf_tool | bh_elf_tool | developer CLI over its package (`out/elf-tool`), not part of bloodhound | tool |
+| dwarf_tool | bh_dwarf_tool | developer CLI over its package (`out/dwarf-tool`), not part of bloodhound | tool |
+| demangle_tool | bh_demangle_tool | developer CLI over its package (`out/demangle-tool`), not part of bloodhound | tool |
+| unwind_tool | bh_unwind_tool | developer CLI over its package (`out/unwind-tool`), not part of bloodhound | tool |
+| dwarf_fixture | bh_dwarf_fixture | the sources the dwarf tests read (built by the scripts, not a package API) | fixture |
+| demangle_fixture | bh_demangle_fixture | the sources the demangle tests read (built by the scripts, not a package API) | fixture |
 | cli | bloodhound | `run`, `bench`, `top`, `explain`, `hot-path`, `hist`, `report`, `diff`, `doctor` | done; the agent loop is in skill/bloodhound/SKILL.md |
 
 Fixtures: `fixtures/rust` (rfx) and `fixtures/blood/bfx` share scenario names and have strace-measured
