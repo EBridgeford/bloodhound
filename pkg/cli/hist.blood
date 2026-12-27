@@ -176,6 +176,10 @@ pub fn hist_cmd(run: str, name: str, kind: str, win: WindowArgs) -> u8 needs { s
     }
     if name.is_empty() { return hist_list_cmd(dir) }
     let (kind2, n) = split_kind(kind.clone(), name.clone())
+    if win.pid > 0u64 || !win.exe.is_empty() {
+        std.sys.Stdio.eprintln("bloodhound: hist has no per-process sketches, so --pid and --exe do not apply (top --kind processes, top with --pid, and hot-path do)")
+        return 2u8
+    }
     let w = resolve_window(win, run_origin(dir.clone()))
     for k in hist_kinds(kind2.clone()) {
         let found = if w.active { window_stats(dir.clone(), k.clone(), n.clone(), w.clone()) } else { sketch_file_stats(dir.clone(), k.clone(), n.clone()) }

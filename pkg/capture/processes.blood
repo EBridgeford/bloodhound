@@ -92,3 +92,15 @@ pub fn write_processes(run_dir: str, procs: Vec<bh_model.ProcImage>) -> TableSta
 pub fn field_utf8(name: str) -> arrow.Field {
     arrow.Field.new(name, arrow.DataType.Utf8, false)
 }
+
+// The pid of each thread (tid -> pid), from the threads the aggregates saw.
+pub fn tid_pids(agg: bh_model.Aggregates) -> Map<u32, u32> {
+    let m = Map.new<u32, u32>()
+    for tid in agg.threads.keys() {
+        match agg.threads.get_view(tid) {
+            .Some(t) => m.insert(tid, t.pid),
+            .None => {},
+        }
+    }
+    m
+}

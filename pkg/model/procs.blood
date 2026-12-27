@@ -218,3 +218,38 @@ pub fn processes_block(rows: [ProcImage], scan: ScanStats) -> str {
     }
     "{\"images\": ${rows.len()}, \"exe\": {\"perf_mmap\": ${perf_exe}, \"fork\": ${fork_exe}, \"none\": ${none_exe}}, \"argv\": {\"procfs\": ${argv_proc}, \"none\": ${argv_none}}, \"scans\": ${scan.scans}, \"pids_seen\": ${scan.pids}, \"reads_gone\": ${scan.gone}, \"snapshots\": ${scan.snapshots}}"
 }
+
+// Finds the process image of a pid at a time: the last image of the pid that started at or before ts (0 when the pid
+// has none yet). Built from the processes table's rows, whose ids are 1-based.
+pub struct ProcIndex {
+    lists: Map<u32, Vec<u64>>
+    starts: Vec<u64>
+}
+
+pub fn ProcIndex.new(rows: [ProcImage]) -> ProcIndex {
+    let lists = Map.new<u32, Vec<u64>>()
+    let starts = Vec.new<u64>()
+    for r in rows {
+        starts.push(r.start_ns)
+        let ids = lists.get(r.pid) ?? Vec.new<u64>()
+        ids.push(r.proc_id)
+        lists.insert(r.pid, ids)
+    }
+    ProcIndex { lists, starts }
+}
+
+pub fn ProcIndex.at(ix: ProcIndex, pid: u32, ts: u64) -> u64 {
+    match ix.lists.get_view(pid) {
+        .Some(ids) => {
+            // Binary search for the last image whose start is <= ts; the ids of a pid are in start order.
+            let lo: u64 = 0u64
+            let hi: u64 = ids.len()
+            while lo < hi {
+                let mid = (lo + hi) / 2u64
+                if ix.starts[ids[mid] - 1u64] <= ts { lo = mid + 1u64 } else { hi = mid }
+            }
+            if lo == 0u64 { 0u64 } else { ids[lo - 1u64] }
+        },
+        .None => 0u64,
+    }
+}

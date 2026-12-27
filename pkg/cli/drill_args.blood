@@ -19,6 +19,18 @@ pub fn take_window(args: [str]) -> (WindowArgs, Vec<str>) fails { UsageError } {
             w.active = true
             if x == "--from-ms" { w.from_ms = ms } else { w.to_ms = ms }
             i = i + 2u64
+        } else if x == "--pid" || x == "--exe" {
+            if i + 1u64 >= args.len() { fail UsageError { msg: "$x needs a value (a pid, or part of the executable's path)" } }
+            let v = args[i + 1u64].clone()
+            if x == "--exe" {
+                if v.is_empty() { fail UsageError { msg: "--exe needs part of an executable's path" } }
+                w.exe = v
+            } else {
+                let p = std.num.parse_u64(v.clone()) ?? 0u64
+                if p == 0u64 { fail UsageError { msg: "--pid needs a pid (a whole number above 0), got $v" } }
+                w.pid = p
+            }
+            i = i + 2u64
         } else {
             rest.push(x.clone())
             i = i + 1u64

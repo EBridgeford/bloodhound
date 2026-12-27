@@ -40,6 +40,7 @@ Instants, one row each, sorted by (tid, ts). Built at seal from the perf tier's 
 | `stack_id` | uint64 | the trie node of the faulting stack (`page_fault` with `--fault-stacks`); 0 otherwise |
 | `a0` | uint64 | `switch_out`: 1 when the thread was preempted (still runnable), 0 when it blocked; `fork` and `exit`: the pid; else 0 |
 | `a1`..`a3` | uint64 | zero (reserved for the eBPF events) |
+| `proc_id` | uint64 | the process image (`processes`) of the thread's pid at `ts_ns`; 0 when the pid had none yet |
 
 - `switch_out` is perf's context-switch record for a thread leaving a CPU (the preempt flag is the kernel's MISC bit). Off-CPU
   time is in samples (`off_cpu`); this table says when and why a thread left.
@@ -74,6 +75,7 @@ spans with no stack at all are counted in the headline and not in the rows (`off
 | `stack_id` | uint64 | node of the stack trie (`stacks`); 0 is the empty stack |
 | `weight` | uint64 | ns for on-CPU samples (the sample period), ns off CPU, 1 per fault |
 | `event` | dictionary<utf8> | `on_cpu`, `off_cpu` (`off_cpu_bpf` with the eBPF tier), `off_cpu_preempted` (perf tier: the thread was switched out while still runnable), `page_fault` (with `--fault-stacks`) |
+| `proc_id` | uint64 | the process image (`processes`) the thread was in at `ts_ns`: the last exec of its pid before the sample (a fork without an exec keeps its parent's image); 0 when none |
 
 ### counters
 
@@ -123,6 +125,50 @@ function). `stack_id` is the call's trie node (0 without a stack). `parent_span_
 | `last_ns` | uint64 | last event (exit, or last seen) |
 | `switches_voluntary` | uint64 | switch-outs where the thread was not runnable (it blocked or yielded): switches minus the preempted ones |
 | `switches_involuntary` | uint64 | switch-outs where the thread was preempted while runnable (perf tier; the kernel's `MISC_SWITCH_OUT_PREEMPT`) |
+
+### processes
+
+One row per process image, sorted by `proc_id`, which is the order the images started in (1-based; 0 means none). An
+exec starts a new image in the same pid, with `exec_seq` counting the execs of the pid (0 for the image a fork gave, which
+keeps its parent's exe and argv until it execs). A thread that is only a thread (a clone that shares its pid) has no image of
+its own: its samples and events carry the image of its pid.
+
+| column | type | meaning |
+|---|---|---|
+| `proc_id` | uint64 | the image's id, 1-based, in start order |
+| `pid` | uint32 | the process id (the thread group) |
+| `ppid` | uint32 | the parent's pid; 0 for the traced root (its parent is bloodhound, which is not traced) |
+| `parent_proc_id` | uint64 | the image that was current in the parent when this process was forked (for an exec, its predecessor's parent); 0 for none |
+| `exec_seq` | uint64 | 0 for a fork image (no exec yet), else the number of execs of the pid up to this image |
+| `exe` | dictionary<utf8> | the image's executable, absolute path; "" when unknown |
+| `exe_source` | dictionary<utf8> | `perf_mmap` (the first executable file mapping after the exec), `fork` (inherited from the parent image at the fork), or `none` |
+| `comm` | dictionary<utf8> | the pid's thread name from its last COMM record (per pid, so an earlier image can show a later name) |
+| `start_ns` | uint64 | the fork record's time (fork image) or the exec's COMM time (exec image); the perf clock, as in samples |
+| `end_ns` | uint64 | the next exec's time in the pid, else the pid's last thread EXIT; 0 when the run has no EXIT for it |
+| `exit_code` | int64 | the wait4 status of the traced root (its last image); -1 when unknown |
+| `exit_source` | dictionary<utf8> | `wait4` (the root's exit status) or `none` |
+| `argv` | utf8 | the arguments as one JSON array of strings (`["clang","-c","x.c"]`); "[]" when unknown |
+| `argv_source` | dictionary<utf8> | `procfs` (a cmdline snapshot inside the image's window) or `none` |
+
+**Sources and what they miss.** All passive: the perf records (FORK, EXIT, COMM with the exec flag, MMAP2 of r-x files)
+and bloodhound's own reads of `/proc` (the target does no work). A scanner process, forked by the collector, walks the
+target's tree every millisecond (through each process's `task/<pid>/children` file, since std has no directory listing)
+and reads `/proc/PID/cmdline`; it writes a snapshot when a process's cmdline changes (an exec, or its first sight).
+- `exe` is exact when the first r-x file mapping after an exec is the program; the kernel maps the program before its
+  interpreter, so it is in practice. A pid whose exec mapping was dropped reads `none`.
+- `argv` is exact text for an image whose cmdline was seen while the image lived. It is missed (`none`) when the process
+  lived less than a scan (about 1 ms), when it changed image between two scans so that the first image's snapshot never
+  came, when it is a fork that execs before any scan (a fork image takes its parent's argv and is `none` if never seen),
+  or when the cmdline is not valid UTF-8 (`read_text` fails, counted as `reads_gone`). A later exec that keeps the same
+  argv, seen by no scan of its own, is `none` as well.
+- `exit_code` is known only for the traced root. Children's exit statuses are not in the perf tier.
+- The `processes` block of `manifest.json` counts the misses: `images`, `exe` by source, `argv` (`procfs`, `none`), and the
+  scanner's `scans`, `pids_seen`, `reads_gone` and `snapshots`.
+- The eBPF tier's exec probe (`sys_enter_execve` copying the filename and argv) is not in this stage: its argv would be exact
+  and would cover the misses above. Until then the perf tier is the source.
+
+The per-process queries are in `top --kind processes` (below). Samples and events carry `proc_id`; spans do not yet
+(their syscall spans are eBPF-only), so syscall counts and times are not attributed to a process.
 
 ### functions
 
@@ -240,6 +286,9 @@ Runs sealed before `hash` and `path_hash` existed have the first four columns on
 - `spool`: capture files, bytes, and failed writes during capture (a failed write means the run is incomplete).
 - `failed_tables`: tables that did not write (their entry is absent); the run is not complete if this is not 0.
 - `probes` (eBPF uprobes: calls, total and max ns) and `meta` (what the run's numbers depend on, below).
+
+The `processes` block of manifest.json counts the process images by source (`exe`, `argv`) and the argv scanner's
+counts (`scans`, `pids_seen`, `reads_gone`, `snapshots`). Its meaning is under `processes` above.
 
 ## sketches
 
@@ -449,6 +498,22 @@ unknown function is refused, naming the function.
 `top --set SET` (no RUN) prints `SetTopOut`: `set`, `kind`, `runs`, and `rows` (`SetTopRow`: `key`, `name`, `runs`,
 `self_median_pct`, `self_min_pct`, `self_max_pct`, `spread_pct`, `total_median_pct`), each function's median and spread
 over the set's runs (a run that did not see a function counts it as 0).
+
+### top --kind processes
+
+`top RUN --kind processes [-n N] [--from-ms MS] [--to-ms MS] [--pid N] [--exe SUBSTR]` prints `ProcTopOut`: `run`, `kind`
+(`processes`), `by` (`on_cpu`), `total_on_cpu_ms` (the on-CPU total of the window and filter), and `rows`, one per process
+image, largest on-CPU first. Each row: `rank`, `proc_id`, `pid`, `ppid`, `parent_proc_id`, `exec_seq`, `exe`, `exe_source`,
+`comm`, `argv` (the JSON array), `argv_source`, `start_ms` and `end_ms` (from the run's origin; `end_ms` 0 when unknown),
+`on_cpu_ms` (and `on_cpu_ns`), `off_blocked_ms` and `off_preempted_ms` (the samples' off-CPU time, split as in `top`),
+`faults` (the page-fault samples of the image, with `--fault-stacks`), and `threads` (the threads of its pid, counted on the
+pid's first image; the later images of the pid show 0). The sum of `on_cpu_ns` over all rows is the run's on-CPU total.
+Syscall counts and times per process are not attributed yet (the spans carry no `proc_id`): `top --kind syscall` with
+`--pid` or `--exe` is refused with that reason.
+
+`--pid N` keeps the samples of the image(s) whose pid is N; `--exe SUBSTR` keeps those whose exe contains SUBSTR. Both
+apply to `top` (function, on_cpu, off_cpu, processes) and `hot-path`, whose percentages are then of the selected samples.
+`hist` has no per-process sketches, so it refuses them. `explain` and `report` do not take them yet.
 
 ### explain
 

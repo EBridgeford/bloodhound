@@ -61,7 +61,7 @@ pub fn finish_table(run_dir: str, name: str, schema: arrow.Schema, batches: Vec<
 }
 
 // Samples: one row per sample, sorted by (tid, ts). stack_id is the trie node (see write_stacks).
-priv fn write_samples(run_dir: str, move recs: Vec<bh_model.SampleRec>, trie_of: Map<u64, u64>, bpf_off: bool) -> TableStat needs { std.sys.Fs } fails { arrow.Error } {
+priv fn write_samples(run_dir: str, move recs: Vec<bh_model.SampleRec>, trie_of: Map<u64, u64>, bpf_off: bool, pix: bh_model.ProcIndex, pid_of: Map<u32, u32>) -> TableStat needs { std.sys.Fs } fails { arrow.Error } {
     let n = recs.len()
     let ts = Vec.with_capacity<u64>(n)
     let tid = Vec.with_capacity<u32>(n)
@@ -69,8 +69,10 @@ priv fn write_samples(run_dir: str, move recs: Vec<bh_model.SampleRec>, trie_of:
     let weight = Vec.with_capacity<u64>(n)
     let kind = Vec.with_capacity<u64>(n)
     let kinds = bh_model.Interner.new()
+    let proc = Vec.with_capacity<u64>(n)
     for r in recs {
         ts.push(r.ts)
+        proc.push(pix.at(pid_of.get(r.tid) ?? 0u32, r.ts))
         tid.push(r.tid)
         stack.push(trie_of.get(r.stack) ?? 0u64)
         weight.push(r.weight)
@@ -86,6 +88,7 @@ priv fn write_samples(run_dir: str, move recs: Vec<bh_model.SampleRec>, trie_of:
     fs.push(field_u64("stack_id"))
     fs.push(field_u64("weight"))
     fs.push(field_dict("event"))
+    fs.push(field_u64("proc_id"))
     let schema = arrow.Schema.new(fs)
     let batches = Vec.new<arrow.RecordBatch>()
     let stats = Vec.new<BatchStat>()
@@ -98,6 +101,7 @@ priv fn write_samples(run_dir: str, move recs: Vec<bh_model.SampleRec>, trie_of:
         cols.push(col_u64(stack.view_of(), from, to))
         cols.push(col_u64(weight.view_of(), from, to))
         cols.push(col_dict(kind.view_of(), from, to, kinds.clone())?)
+        cols.push(col_u64(proc.view_of(), from, to))
         batches.push(arrow.RecordBatch.new(schema.clone(), cols)?)
         stats.push(ts_range(ts.view_of(), from, to))
     }
@@ -702,6 +706,12 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
     }
     let recs = agg.recs.clone()
     std.Vec.sort_by_key(mut recs, |r| (r.tid.to_u64(), r.ts))
+    let snaps = read_snaps(capture.dir.clone())
+    let scan = read_scan_stats(capture.dir.clone())
+    let proc_rows = bh_model.build_processes(agg.clone(), snaps.view_of())
+    let pix = bh_model.ProcIndex.new(proc_rows.view_of())
+    let pid_of = tid_pids(agg.clone())
+    let pblock = bh_model.processes_block(proc_rows.view_of(), scan)
     // Functions: interned in frame order, so the ids here are the ids write_code gives the functions table.
     let fns = bh_model.Interner.new()
     let frame_fn = Map.new<u64, u64>()
@@ -724,11 +734,11 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
     let origin = phase_origin(phases)
     let sk = sketch_inputs(phases, calls.view_of())
     let sk_tally = write_sketches(run_dir.clone(), sk.kinds.view_of(), sk.names.view_of(), sk.durs.view_of())
-    match try write_samples(run_dir.clone(), move recs, trie_of.clone(), bpf.offcpu) {
+    match try write_samples(run_dir.clone(), move recs, trie_of.clone(), bpf.offcpu, pix.clone(), pid_of.clone()) {
         .Ok(t) => { rows = rows + t.rows; tables.push(t) },
         .Err(_) => { failed = failed + 1u64 },
     }
-    match try write_events(run_dir.clone(), agg.clone(), trie_of.clone()) {
+    match try write_events(run_dir.clone(), agg.clone(), trie_of.clone(), pix.clone(), pid_of.clone()) {
         .Ok(t) => { rows = rows + t.rows; tables.push(t) },
         .Err(_) => { failed = failed + 1u64 },
     }
@@ -765,10 +775,6 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
         .Ok(t) => { rows = rows + t.rows; tables.push(t) },
         .Err(_) => { failed = failed + 1u64 },
     }
-    let snaps = read_snaps(capture.dir.clone())
-    let scan = read_scan_stats(capture.dir.clone())
-    let proc_rows = bh_model.build_processes(agg.clone(), snaps.view_of())
-    let pblock = bh_model.processes_block(proc_rows.view_of(), scan)
     match try write_processes(run_dir.clone(), proc_rows) {
         .Ok(t) => { rows = rows + t.rows; tables.push(t) },
         .Err(_) => { failed = failed + 1u64 },
