@@ -598,6 +598,33 @@ The query commands print one JSON document on stdout (compact, one line), and th
 and `--to-ms` count from the run's origin (the start of the `target` phase, manifest `origin_ns`). Field names below are
 the JSON names; `u64::MAX` (18446744073709551615) stands for "none" where a row names no function.
 
+
+### Evidence ids
+
+Every hot row names the evidence behind its number, and `explain RUN ID` takes the id:
+
+- a stack-backed row (a `top` row, a summary `hot_functions` row) has `evidence_id` = `<kind>:<stack_id>`: `on_cpu:N` for on-CPU rows, `off_cpu:N` for off-CPU rows, `syscall:N` for a syscall row (the trie node of its heaviest span stack). The node is the row's `stack_id`, so the id is stable for that run;
+- a summary finding (`findings`) has `evidence_id` = `finding:<code>:<subject>` (the code and the subject as the finding names them);
+- a bare integer is a stack id (the first form of `explain`).
+
+`explain RUN on_cpu:N` (or `off_cpu:N`, `syscall:N`) prints `StackEvidence`: `id`, `run`, `kind`, `stack_id`, `hash` and `path_hash`
+(the stacks table's hashes: `hash` joins one build, `path_hash` joins builds; 0 when the run predates them), `window` and `unit`
+(samples, or ns of blocked time for off_cpu), `self_count` (the node's own count in the window and filter), `time` (`first_ms` and
+`last_ms` of its own samples, from the run's start), `threads` (per `tid`: its own count and `pct_of_self`, the base being
+`self_count`), `procs` (per `proc_id`, the processes table's row: its own count and `pct_of_self`), `explain` (the `explain` object: frames, the run's and the filter's counts with their bases), `ci` (the basis of any
+interval: a single run has none; a bench session's directory is named when the run sits in one), `reproduce` (the exact commands that
+reproduce each number: the explain, the function's `top --stacks`, `lines` and `disasm`), `links` (`leaf_function`, its `lines` and
+`disasm` commands, the `locks` command when the run has a locks table, and `links_table` when it has one) and `notes`.
+`explain RUN finding:CODE:SUBJECT` prints `FindingEvidence`: the finding's row (`code`, `severity`, `subject`, `title`, `value`,
+`threshold`, `function_id`, `nr`, `stack_id`, `next`), `reproduce` (its `next` command) and `stack` (the `StackEvidence` of its
+hottest stack, or null when `stack_id` is 0). Refusals (a missing stack, finding or id) are on stderr with exit 1; an id that is
+not evidence is a usage error (exit 2).
+
+`top` rows also carry `run_pct` and `filter_pct`: the row's share of the run's total and of the filter's total, for the same
+metric as `value` (self or total, of the kind's total). Without --pid or --exe they are equal. `TopOut.pct_base` names the base of
+`value` (`filter` under --pid or --exe, else `run`); `run_pct` is always of the run. `top --kind locks` stack rows (scope stack)
+carry `frame` (the leaf function's name) and `user_location` (file:line of the leaf's user frame; "" when none).
+
 ### top
 
 `top RUN [--kind function|on_cpu|off_cpu|syscall|fault] [--by self|total|count|time|syscall|syscall_stack] [-n N] [--from-ms MS] [--to-ms MS]`

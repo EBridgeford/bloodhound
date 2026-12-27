@@ -39,6 +39,7 @@ bloodhound hist RUN NAME [--kind syscall|function|phase] [--from-ms MS] [--to-ms
 bloodhound report RUN
 bloodhound diff BASE CURRENT
 bloodhound doctor
+bloodhound mcp                         # the query commands as MCP tools over stdio (see MCP)
 ```
 
 - `run`: observes CMD (its output passes through) and writes `DIR/<run_id>/` (DIR defaults to `runs/`). Prints the
@@ -80,6 +81,33 @@ The perf tier (on-CPU stacks, counters, off-CPU durations) works unprivileged. T
 true off-CPU stacks, uprobes) needs CAP_BPF and CAP_PERFMON, or root. Without them it reports inactive with EPERM in the
 run's summary, and the command still runs. `bloodhound doctor` says which tiers work here. This host is unprivileged;
 the eBPF tests run in a KVM test VM (docs/vm.md).
+
+## MCP
+
+`bloodhound mcp` serves the query commands to an MCP client over stdio (JSON-RPC 2.0, one message per line; methods
+`initialize`, `ping`, `tools/list` and `tools/call`). There is one tool per query command (`bloodhound_top`, `bloodhound_explain`,
+`bloodhound_lines`, `bloodhound_disasm`, `bloodhound_hot_path`, `bloodhound_hist`, `bloodhound_report`, `bloodhound_topdown`,
+`bloodhound_diff`, `bloodhound_compare`, `bloodhound_doctor`, `bloodhound_binary`, `bloodhound_size`, `bloodhound_size_diff`). Its
+description is the command's USAGE line, its arguments are the command's operands and options, and its result is the command's
+JSON. `run`, `bench`, `seal` and `export` are not tools: they start programs or write files.
+
+Configure it in an MCP client as a stdio server. The runs are read from `runs/` under the server's working directory, so set
+the working directory to the project (or pass run directories by path). For Claude Code, in `.mcp.json` at the project root:
+
+```json
+{
+  "mcpServers": {
+    "bloodhound": {
+      "command": "/path/to/bloodhound/out/bin/bloodhound",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Build the binary first (`just build`). Any MCP client that starts a stdio server takes the same command and arguments. The
+evidence ids (`on_cpu:N`, `finding:CODE:SUBJECT`) that `top` and `summary.json` print are arguments of `bloodhound_explain`
+(docs/tables.md, "Evidence ids"). `scripts/test.d/mcp.sh` drives the server with a scripted session and checks the answers.
 
 ## Tests
 

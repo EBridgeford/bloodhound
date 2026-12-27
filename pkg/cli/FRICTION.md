@@ -162,3 +162,22 @@ the loop variable is a view, and `Vec.push` takes its argument by `move`. Instea
 6. Building a per-node key by string concatenation in a loop (`key = "${key}${id},"` for each frame of a deep stack) is
    O(depth²) bytes per node; a key of (first frame id, count) is O(1) per frame. Not a checker issue: a cost to watch
    in hot loops.
+
+12. `?` on an `Option` in a `test` body fails the check: "x? returns the empty or error variant early, so the function must
+   return the same enum". Write `find_tool(name) ?? no_tool()` (a stand-in value that fails the assertions) instead.
+   Repro: `test "t" { let s = find_tool("x")? }` with `fn find_tool(...) -> Option<ToolSpec>`.
+13. A `.None` in an `if`/`else` branch or in a `try { } catch { }` arm needs the enum named (`Option.None`), and a
+   `try { ... } catch` that yields a value needs its `let` annotated (`let got: Option<bool> = try {...}`), or the checker
+   reports "this target takes 1 type argument, but 0 were written". Repro: `let got = try { Option.Some(true) } catch { _ => Option.None }`.
+14. A `fails` clause must follow `needs` (`needs { ... } fails { ... }`): the other order is a syntax error at the clause.
+15. A read parameter cannot be moved into a struct literal (`moved_read_param`): `fn with_frame(r: LocksTop, ...) -> LocksTop
+   { LocksTop { ..r } }` needs `move r: LocksTop` and `with_frame(move r, ...)` at the call. A `for t in v` element returned
+   from the loop is a borrow (`view_escapes`): return `t.clone()`.
+16. Two `priv fn`s with one name in one package collide across files. `pkg/cli` had `rel_ms` in commands.blood; a new
+   `priv fn rel_ms` in evidence.blood made the build fail with the duplicate's source line shown (the `blood build`
+   output went to a `tail` that hid the checker's message), and `out/bin/bloodhound` stayed the previous build. Prefix
+   file-local helpers (`ev_rel_ms`). Repro: two files each with `priv fn rel_ms(ts: u64, origin: u64) -> f64`.
+17. Stdio can be captured in memory for an in-process call: `provide { std.sys.Stdio.Capture } { dispatch(argv) }` gives the CLI's
+   `emit` (stdout) and `eprintln` (stderr) to the caller (`std.sys.Stdio.Capture.stdout_bytes()`), which is how `bloodhound mcp`
+   runs each query without a child process (bh_sys has no dup2, so a child's stdout could not be captured). Worked on 0.0.23;
+   the layer comes from std/test/layers.blood, so it is a test layer used in a binary.

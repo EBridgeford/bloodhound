@@ -485,3 +485,13 @@ time is too noisy for the host, and say in the log which one you read first.
 - The summary's findings list is capped at five; read `findings.json` for the rest.
 - The interval is a 95 % bootstrap interval from the paired rounds, not a p-value. Read the interval; a point estimate alone says little.
 - Sessions on this host are one at a time (the bench lock, `/tmp/bloodhound-UID/bench.lock`). Each pair measured on the host is recorded in `pairs.txt` in the lock directory.
+
+## 8. Evidence ids and the MCP adapter
+
+- Every hot row (`top`, `summary.json` hot_functions) has an `evidence_id`: `on_cpu:N`, `off_cpu:N` or `syscall:N`. Every
+  finding has `finding:CODE:SUBJECT`. `bloodhound explain RUN ID` prints the evidence behind it: hashes, the time range and
+  per-thread split of its own samples, the commands that reproduce each number, and the lines and disasm views of its leaf.
+  Read `reproduce` before quoting a number, and read `ci`: a single run has no interval.
+- `top` under `--pid`/`--exe` carries `run_pct` and `filter_pct` on every row; `pct_base` names the base of `value`.
+- An agent with MCP support calls the same commands as tools: `bloodhound mcp` (README.md, "MCP") offers `bloodhound_top`,
+  `bloodhound_explain` and the rest. Their results are the commands' JSON. Run and bench are not tools: run them in the shell.
