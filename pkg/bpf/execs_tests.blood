@@ -1,0 +1,59 @@
+namespace bh_bpf
+
+// A record as the probe writes it (body at offset 4, the length prefix before it): header, then the argv slots.
+priv fn exec_record(a0: str, a1: str, argc: u32, flags: u32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.zeroed(4u64 + EXEC_BYTES)
+    b.put_u32_le(0u64, EXEC_BYTES.to_u32())
+    b.put_u32_le(4u64, 1234u32)
+    b.put_u32_le(8u64, 4324u32)
+    b.put_u32_le(12u64, 59u32)
+    b.put_u32_le(16u64, 3u32)
+    b.put_u64_le(20u64, 999u64)
+    b.put_u32_le(4u64 + 24u64, argc)
+    b.put_u32_le(4u64 + 28u64, flags)
+    b.copy_from_str(4u64 + EXEC_HDR_BYTES, a0, 0u64, a0.len())
+    b.copy_from_str(4u64 + EXEC_HDR_BYTES + EXEC_ARG_BYTES, a1, 0u64, a1.len())
+    b
+}
+
+test "an exec record decodes its header and argv" {
+    let b = exec_record("/bin/true", "a", 2u32, 0u32)
+    let out = decode_execs(b.view_of(), b.len())
+    assert(out.len() == 1u64)
+    assert(out[0].tid == 1234u32)
+    assert(out[0].pid == 4324u32)
+    assert(out[0].nr == 59u32)
+    assert(out[0].cpu == 3u32)
+    assert(out[0].start_ns == 999u64)
+    assert(out[0].argc == 2u64)
+    assert(!out[0].truncated)
+    assert(!out[0].unreadable)
+    assert(out[0].argv.len() == 2u64)
+    assert(out[0].argv[0] == "/bin/true")
+    assert(out[0].argv[1] == "a")
+}
+
+test "a flagged exec record is truncated, and its argv stops at the slots" {
+    let b = exec_record("x", "", 9u32, 2u32)
+    let out = decode_execs(b.view_of(), b.len())
+    assert(out.len() == 1u64)
+    assert(out[0].truncated)
+    assert(out[0].unreadable)
+    assert(out[0].argc == 9u64)
+    assert(out[0].argv.len() == 8u64)
+}
+
+test "span records are skipped by the exec decoder" {
+    let b = std.bytes.Bytes.zeroed(88u64)
+    b.put_u32_le(0u64, 80u32)
+    b.put_u32_le(4u64, 1u32)
+    let out = decode_execs(b.view_of(), 84u64)
+    assert(out.len() == 0u64)
+}
+
+test "the exec program assembles to whole instructions" {
+    let f = Fds { targets: 1u64, inflight: 2u64, stats: 3u64, stacks: 4u64, stacks2: 5u64, events: 6u64, drops: 7u64, offcpu_start: 8u64, offcpu: 9u64, uentry: 10u64, ustats: 11u64, negcache: 12u64 }
+    let insns = sys_enter_exec_prog(f)?
+    assert(insns.len() > 0u64)
+    assert(insns.len() % 8u64 == 0u64)
+}

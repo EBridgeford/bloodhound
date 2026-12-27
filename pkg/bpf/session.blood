@@ -282,7 +282,7 @@ pub fn BpfSession.open(target_pid: i32, options: BpfOptions) -> BpfSession needs
     }
     if events {
         Maps.ensure(mut maps, "bh_events", MAP_RINGBUF, 0u32, 0u32, RING_BYTES.to_u32(), 0u32)?
-        Maps.ensure(mut maps, "bh_drops", MAP_PERCPU_ARRAY, 4u32, 8u32, 1u32, 0u32)?
+        Maps.ensure(mut maps, "bh_drops", MAP_PERCPU_ARRAY, 4u32, 8u32, 2u32, 0u32)?
     }
     if want_sched || stacks_on {
         Maps.ensure(mut maps, "bh_stacks", MAP_STACK_TRACE, 4u32, STACK_VALUE.to_u32(), 4096u32, 0u32)?
@@ -320,6 +320,9 @@ pub fn BpfSession.open(target_pid: i32, options: BpfOptions) -> BpfSession needs
         loaded.push(load_one("bh_sys_enter", PROG_RAW_TRACEPOINT, sys_enter_prog(f.clone(), tg.clone(), stacks_on, events)?)?)
         loaded.push(load_one("bh_sys_exit", PROG_RAW_TRACEPOINT, sys_exit_prog(f.clone(), events)?)?)
         loaded.push(load_one("bh_task_newtask", PROG_RAW_TRACEPOINT, task_newtask_prog(f.clone(), tg.clone())?)?)
+        if events {
+            loaded.push(load_one("bh_sys_enter_exec", PROG_RAW_TRACEPOINT, sys_enter_exec_prog(f.clone())?)?)
+        }
     }
     if want_sched {
         loaded.push(load_one("bh_sched_switch", PROG_RAW_TRACEPOINT, sched_switch_prog(f.clone(), tg.clone(), true)?)?)
@@ -336,6 +339,11 @@ pub fn BpfSession.open(target_pid: i32, options: BpfOptions) -> BpfSession needs
     let ring_fd: u64 = 0u64
     if want_sys {
         let a = attach_raw(loaded.clone(), "ebpf.syscalls", [("bh_sys_enter", "sys_enter"), ("bh_sys_exit", "sys_exit"), ("bh_task_newtask", "task_newtask")])
+        collect.push(a.report)
+        extend_fds(mut fds, a.fds)
+    }
+    if events {
+        let a = attach_raw(loaded.clone(), "ebpf.exec", [("bh_sys_enter_exec", "sys_enter")])
         collect.push(a.report)
         extend_fds(mut fds, a.fds)
     }

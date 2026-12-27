@@ -1,0 +1,258 @@
+namespace bh_bpf
+
+// The execve argv probe: a raw sys_enter program that copies the argv of a target's execve (59) or
+// execveat (322) into one ringbuf record of EXEC_BYTES (layout in README.md). It runs at the call, before the
+// kernel replaces the image, so the argv is what the process was started with, even for a process that lives
+// for a microsecond (the procfs scan misses those). A reserve that fails counts in bh_drops[1] (exec_drops),
+// never in the span drops. Each string slot is EXEC_ARG_BYTES; a string of EXEC_ARG_BYTES - 1 bytes or more is
+// flagged truncated (the helper returns the full buffer for it, so a string of exactly that length is flagged too).
+
+pub const EXEC_ARGS: u64 = 8u64
+pub const EXEC_ARG_BYTES: u64 = 64u64
+pub const EXEC_HDR_BYTES: u64 = 32u64
+pub const EXEC_BYTES: u64 = 544u64
+pub const SYS_EXECVE: i64 = 59i64
+pub const SYS_EXECVEAT: i64 = 322i64
+pub const EXEC_FLAG_TRUNCATED: i64 = 1i64
+pub const EXEC_FLAG_UNREADABLE: i64 = 2i64
+
+// One exec of a target, as the probe recorded it: the calling thread and process, the syscall, the CPU, the start
+// time (CLOCK_MONOTONIC), the number of argv entries read (argc), whether the argv was cut short (truncated: more
+// than EXEC_ARGS entries, or a string at the slot limit) and whether a user read failed (unreadable). argv holds the
+// first min(argc, EXEC_ARGS) strings.
+pub struct ExecArgs {
+    tid: u32
+    pid: u32
+    nr: u32
+    cpu: u32
+    start_ns: u64
+    argc: u64
+    truncated: bool
+    unreadable: bool
+    argv: Vec<str>
+}
+
+// The NUL-terminated text of at most cap bytes of d from offset at (an argv slot).
+priv fn slot_text(d: [u8], at: u64, cap: u64) -> str {
+    let k: u64 = 0u64
+    while k < cap && d[at + k] != 0u8 { k = k + 1u64 }
+    let out = std.bytes.Bytes.zeroed(k)
+    out.copy_from_slice(0u64, d, at, k)
+    std.bytes.Bytes.into_str_lossy(move out)
+}
+
+// One EXEC_BYTES record body at body (its header and argv slots).
+priv fn decode_body(d: [u8], body: u64) -> ExecArgs {
+    let argc = std.bytes.load_u32_le(d, body + 24u64).to_u64()
+    let flags = std.bytes.load_u32_le(d, body + 28u64)
+    let keep = if argc < EXEC_ARGS { argc } else { EXEC_ARGS }
+    let argv = Vec.new<str>()
+    let k: u64 = 0u64
+    while k < keep {
+        argv.push(slot_text(d, body + EXEC_HDR_BYTES + k * EXEC_ARG_BYTES, EXEC_ARG_BYTES))
+        k = k + 1u64
+    }
+    ExecArgs {
+        tid: std.bytes.load_u32_le(d, body),
+        pid: std.bytes.load_u32_le(d, body + 4u64),
+        nr: std.bytes.load_u32_le(d, body + 8u64),
+        cpu: std.bytes.load_u32_le(d, body + 12u64),
+        start_ns: std.bytes.load_u64_le(d, body + 16u64),
+        argc,
+        truncated: (flags & 1u32) != 0u32 || argc > EXEC_ARGS,
+        unreadable: (flags & 2u32) != 0u32,
+        argv,
+    }
+}
+
+// The exec records of a spool read: n bytes of ring framing (as BpfSession.drain_raw wrote them). Other lengths are
+// skipped, span records included.
+pub fn decode_execs(d: [u8], n: u64) -> Vec<ExecArgs> {
+    let out = Vec.new<ExecArgs>()
+    let pos: u64 = 0u64
+    while pos + 4u64 <= n {
+        let len = std.bytes.load_u32_le(d, pos).to_u64()
+        let body = pos + 4u64
+        if body + len > n { break }
+        if len == EXEC_BYTES { out.push(decode_body(d, body)) }
+        pos = pos + (4u64 + len + 7u64) / 8u64 * 8u64
+    }
+    out
+}
+
+// The probe's refusal of an assembled program, as an object error.
+priv fn exec_finish(a: bh_bpfasm.Asm) -> Vec<u8> fails { BpfError } {
+    match try bh_bpfasm.Asm.encode(a) {
+        .Ok(v) => v,
+        .Err(e) => fail BpfError.Object { what: bh_bpfasm.AsmError.message(e) },
+    }
+}
+
+// Sets bit in the record's flags (a u32 at offset 28 of the body); r6 is the record, r1 is scratch.
+priv fn set_flag(mut a: bh_bpfasm.Asm, bit: i64) {
+    a.ldx(.W, bh_bpfasm.r1(), bh_bpfasm.r6(), 28i64)
+    a.alu64_imm(.Or, bh_bpfasm.r1(), bit)
+    a.stx(.W, bh_bpfasm.r6(), 28i64, bh_bpfasm.r1())
+}
+
+// raw_tracepoint/sys_enter for a target's execve and execveat (args[0] = pt_regs, args[1] = syscall number). The
+// argv pointer is pt_regs' rsi (execve) or rdx (execveat), read at the call. Other syscalls and other processes
+// return at once. The record is reserved, its header set (tid, tgid, nr, cpu, time), its argv slots zeroed, then each
+// of the first EXEC_ARGS strings is read with bpf_probe_read_user_str. The reads never leave the record unsubmitted:
+// every path after the reserve reaches the submit.
+pub fn sys_enter_exec_prog(f: Fds) -> Vec<u8> fails { BpfError } {
+    let a = bh_bpfasm.Asm.new()
+    let s_nr = a.slot(8u64)
+    let s_tgid = a.slot(8u64)
+    let s_regs = a.slot(16u64)
+    let s_argv = a.slot(8u64)
+    let s_ptr = a.slot(8u64)
+    let s_key = a.slot(8u64)
+    let done = a.label()
+    let ok_nr = a.label()
+    let have_rdx = a.label()
+    let have = a.label()
+    let dropped = a.label()
+    let fin = a.label()
+    let bad = a.label()
+
+    a.mov64_reg(bh_bpfasm.r7(), bh_bpfasm.r1())
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r7(), 8i64)
+    a.stx(.DW, bh_bpfasm.r10(), s_nr, bh_bpfasm.r1())
+    a.jmp_imm(.Jeq, bh_bpfasm.r1(), SYS_EXECVE, ok_nr)
+    a.jmp_imm(.Jne, bh_bpfasm.r1(), SYS_EXECVEAT, done)
+    a.bind(ok_nr)
+
+    // Only a target: its tgid is in bh_targets (the tracked processes and their children).
+    a.call_helper("get_current_pid_tgid")
+    a.mov64_reg(bh_bpfasm.r8(), bh_bpfasm.r0())
+    a.rsh64_imm(bh_bpfasm.r8(), 32i64)
+    a.stx(.DW, bh_bpfasm.r10(), s_tgid, bh_bpfasm.r8())
+    a.lookup_or_jump(f.targets, s_tgid, done)
+
+    // rdx (offset 96) and rsi (offset 104) of pt_regs in one read.
+    a.ldx(.DW, bh_bpfasm.r3(), bh_bpfasm.r7(), 0i64)
+    a.add64_imm(bh_bpfasm.r3(), 96i64)
+    a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r10())
+    a.add64_imm(bh_bpfasm.r1(), s_regs)
+    a.mov64_imm(bh_bpfasm.r2(), 16i64)
+    a.call_helper("probe_read_kernel")
+    a.jmp_imm(.Jne, bh_bpfasm.r0(), 0i64, done)
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_nr)
+    a.jmp_imm(.Jne, bh_bpfasm.r1(), SYS_EXECVE, have_rdx)
+    a.ldx(.DW, bh_bpfasm.r2(), bh_bpfasm.r10(), s_regs + 8i64)
+    a.ja(have)
+    a.bind(have_rdx)
+    a.ldx(.DW, bh_bpfasm.r2(), bh_bpfasm.r10(), s_regs)
+    a.bind(have)
+    a.stx(.DW, bh_bpfasm.r10(), s_argv, bh_bpfasm.r2())
+
+    a.ld_map_fd(bh_bpfasm.r1(), f.events)
+    a.mov64_imm(bh_bpfasm.r2(), EXEC_BYTES.to_i64())
+    a.mov64_imm(bh_bpfasm.r3(), 0i64)
+    a.call_helper("ringbuf_reserve")
+    a.jmp_imm(.Jeq, bh_bpfasm.r0(), 0i64, dropped)
+    a.mov64_reg(bh_bpfasm.r6(), bh_bpfasm.r0())
+
+    // Header: tid (low 32 bits of pid_tgid), tgid, nr, cpu, start, argc 0, flags 0.
+    a.call_helper("get_current_pid_tgid")
+    a.mov64_reg(bh_bpfasm.r8(), bh_bpfasm.r0())
+    a.stx(.W, bh_bpfasm.r6(), 0i64, bh_bpfasm.r8())
+    a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r8())
+    a.rsh64_imm(bh_bpfasm.r1(), 32i64)
+    a.stx(.W, bh_bpfasm.r6(), 4i64, bh_bpfasm.r1())
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_nr)
+    a.stx(.W, bh_bpfasm.r6(), 8i64, bh_bpfasm.r1())
+    a.call_helper("get_smp_processor_id")
+    a.stx(.W, bh_bpfasm.r6(), 12i64, bh_bpfasm.r0())
+    a.call_helper("ktime_get_ns")
+    a.stx(.DW, bh_bpfasm.r6(), 16i64, bh_bpfasm.r0())
+    a.st_imm(.W, bh_bpfasm.r6(), 24i64, 0i64)
+    a.st_imm(.W, bh_bpfasm.r6(), 28i64, 0i64)
+
+    // The argv slots start zeroed: a string the helper does not reach is not left as stale ringbuf bytes.
+    let z: i64 = 0i64
+    while z < (EXEC_BYTES - EXEC_HDR_BYTES).to_i64() {
+        a.st_imm(.DW, bh_bpfasm.r6(), EXEC_HDR_BYTES.to_i64() + z, 0i64)
+        z = z + 8i64
+    }
+
+    // The first EXEC_ARGS pointers, unrolled. A null pointer ends the argv (argc is the count so far).
+    let i: u64 = 0u64
+    while i < EXEC_ARGS {
+        a.ldx(.DW, bh_bpfasm.r3(), bh_bpfasm.r10(), s_argv)
+        a.add64_imm(bh_bpfasm.r3(), 8i64 * i.to_i64())
+        a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r10())
+        a.add64_imm(bh_bpfasm.r1(), s_ptr)
+        a.mov64_imm(bh_bpfasm.r2(), 8i64)
+        a.call_helper("probe_read_user")
+        a.jmp_imm(.Jne, bh_bpfasm.r0(), 0i64, bad)
+        a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_ptr)
+        a.jmp_imm(.Jeq, bh_bpfasm.r1(), 0i64, fin)
+        let counted = a.label()
+        a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r6())
+        a.add64_imm(bh_bpfasm.r1(), EXEC_HDR_BYTES.to_i64() + i.to_i64() * EXEC_ARG_BYTES.to_i64())
+        a.mov64_imm(bh_bpfasm.r2(), EXEC_ARG_BYTES.to_i64())
+        a.ldx(.DW, bh_bpfasm.r3(), bh_bpfasm.r10(), s_ptr)
+        a.call_helper("probe_read_user_str")
+        a.jmp_imm(.Jslt, bh_bpfasm.r0(), 0i64, bad)
+        a.jmp_imm(.Jne, bh_bpfasm.r0(), EXEC_ARG_BYTES.to_i64(), counted)
+        set_flag(mut a, EXEC_FLAG_TRUNCATED)
+        a.bind(counted)
+        a.st_imm(.W, bh_bpfasm.r6(), 24i64, (i + 1u64).to_i64())
+        i = i + 1u64
+    }
+
+    // More than EXEC_ARGS entries: the entry after the last one is not null.
+    a.ldx(.DW, bh_bpfasm.r3(), bh_bpfasm.r10(), s_argv)
+    a.add64_imm(bh_bpfasm.r3(), 8i64 * EXEC_ARGS.to_i64())
+    a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r10())
+    a.add64_imm(bh_bpfasm.r1(), s_ptr)
+    a.mov64_imm(bh_bpfasm.r2(), 8i64)
+    a.call_helper("probe_read_user")
+    a.jmp_imm(.Jne, bh_bpfasm.r0(), 0i64, fin)
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_ptr)
+    a.jmp_imm(.Jeq, bh_bpfasm.r1(), 0i64, fin)
+    set_flag(mut a, EXEC_FLAG_TRUNCATED)
+    a.ja(fin)
+
+    a.bind(bad)
+    set_flag(mut a, EXEC_FLAG_UNREADABLE)
+
+    a.bind(fin)
+    a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r6())
+    a.mov64_imm(bh_bpfasm.r2(), 0i64)
+    a.call_helper("ringbuf_submit")
+    a.ja(done)
+
+    a.bind(dropped)
+    a.st_imm(.DW, bh_bpfasm.r10(), s_key, 1i64)
+    a.lookup(f.drops, s_key)
+    a.jmp_imm(.Jeq, bh_bpfasm.r0(), 0i64, done)
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r0(), 0i64)
+    a.add64_imm(bh_bpfasm.r1(), 1i64)
+    a.stx(.DW, bh_bpfasm.r0(), 0i64, bh_bpfasm.r1())
+
+    a.bind(done)
+    a.mov64_imm(bh_bpfasm.r0(), 0i64)
+    a.exit()
+    exec_finish(a)?
+}
+
+// The reserve failures of the exec probe (bh_drops index 1), summed over CPUs; 0 without events.
+pub fn BpfSession.exec_drops(s: BpfSession) -> u64 needs { bh_sys.Sys, Libc } fails { BpfError } {
+    if !s.events { return 0u64 }
+    let fd = Maps.fd(s.maps.clone(), "bh_drops")?
+    let key = std.bytes.Bytes.zeroed(4u64)
+    key.put_u32_le(0u64, 1u32)
+    let v = std.bytes.Bytes.zeroed(s.ncpu * 8u64)
+    if !map_lookup(fd, mut key, mut v)? { return 0u64 }
+    let view = v.view_of()
+    let total: u64 = 0u64
+    let c: u64 = 0u64
+    while c < s.ncpu {
+        total = total + std.bytes.load_u64_le(view, c * 8u64)
+        c = c + 1u64
+    }
+    total
+}

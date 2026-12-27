@@ -18,6 +18,8 @@ pub struct BpfCapture {
     spool_bytes: u64
     write_errors: u64
     drops: u64
+    // Exec records the probe could not take (bh_drops[1]); their argv is then procfs or none.
+    exec_drops: u64
     // Stacks lost beyond the expected EFAULT walks (see cli.collect.finish_ebpf): the drops of the summary.
     stack_losses: u64
     stacks: Map<i64, u64>
@@ -28,7 +30,7 @@ pub fn BpfCapture.new(move dir: str, active: bool, spans: bool, offcpu: bool) ->
     BpfCapture {
         dir, active, spans, offcpu,
         buf: std.bytes.Bytes.with_capacity(BPF_SPOOL_BYTES + 262144u64),
-        files: 0u64, spool_bytes: 0u64, write_errors: 0u64, drops: 0u64, stack_losses: 0u64,
+        files: 0u64, spool_bytes: 0u64, write_errors: 0u64, drops: 0u64, exec_drops: 0u64, stack_losses: 0u64,
         stacks: Map.new<i64, u64>(),
         probes: Vec.new<bh_model.ProbeStat>(),
     }
