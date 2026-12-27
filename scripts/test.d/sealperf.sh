@@ -60,9 +60,10 @@ awk -v w="$WALL" -v m="$SEAL_MAX_S" 'BEGIN { exit !(w <= m) }' || fail "seal too
 [ "$RSS" -le "$SEAL_MAX_KB" ] || fail "seal peak RSS ${RSS} KB, over ${SEAL_MAX_KB} KB"
 SEALED=$(ls -td "$S"/*/ | head -1)
 [ -f "$SEALED/manifest.json" ] && [ -f "$SEALED/summary.json" ] || fail "the seal wrote no manifest/summary"
-for t in samples events stacks functions; do
+for t in samples events stacks functions stack_totals; do
     [ -f "$SEALED/tables/$t.arrow" ] || fail "the seal wrote no tables/$t.arrow"
 done
+uv run --quiet "$ROOT/scripts/test.d/stack_totals_check.py" "$SEALED" || fail "stack_totals does not match the samples and stacks tables"
 ok "seal: ${WALL}s, ${RSS} KB, $(jq '.tables | length' "$SEALED/manifest.json") tables"
 
 # 3. Every query returns in time, with exit 0 and JSON. The fault query is the one that did not finish before.

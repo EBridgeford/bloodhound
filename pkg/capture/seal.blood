@@ -60,6 +60,12 @@ pub fn finish_table(run_dir: str, name: str, schema: arrow.Schema, batches: Vec<
     if ok { TableStat { name: name.clone(), rows, batches: stats } } else { TableStat { name: name.clone(), rows: 0u64, batches: Vec.new<BatchStat>() } }
 }
 
+// Finishes a streamed table (its batches written through file_writer): tables/<name>.arrow. Its manifest entry as finish_table's.
+pub fn finish_stream(run_dir: str, name: str, move w: arrow.FileWriter, move stats: Vec<BatchStat>, rows: u64) -> TableStat needs { std.sys.Fs } {
+    let ok = finish_file("${run_dir}/tables/${name}.arrow", w)
+    if ok { TableStat { name: name.clone(), rows, batches: stats } } else { TableStat { name: name.clone(), rows: 0u64, batches: Vec.new<BatchStat>() } }
+}
+
 // Samples: one row per sample, sorted by (tid, ts). stack_id is the trie node (see write_stacks).
 priv fn write_samples(run_dir: str, move recs: Vec<bh_model.SampleRec>, trie_of: Map<u64, u64>, bpf_off: bool, pix: bh_model.ProcIndex, pid_of: Map<u32, u32>) -> TableStat needs { std.sys.Fs } fails { arrow.Error } {
     let n = recs.len()
@@ -90,7 +96,7 @@ priv fn write_samples(run_dir: str, move recs: Vec<bh_model.SampleRec>, trie_of:
     fs.push(field_dict("event"))
     fs.push(field_u64("proc_id"))
     let schema = arrow.Schema.new(fs)
-    let batches = Vec.new<arrow.RecordBatch>()
+    let w = file_writer(schema.clone())?
     let stats = Vec.new<BatchStat>()
     for b in 0u64..batch_count(n) {
         let from = batch_from(b)
@@ -102,10 +108,10 @@ priv fn write_samples(run_dir: str, move recs: Vec<bh_model.SampleRec>, trie_of:
         cols.push(col_u64(weight.view_of(), from, to))
         cols.push(col_dict(kind.view_of(), from, to, kinds.clone())?)
         cols.push(col_u64(proc.view_of(), from, to))
-        batches.push(arrow.RecordBatch.new(schema.clone(), cols)?)
+        arrow.FileWriter.write_batch(mut w, arrow.RecordBatch.new(schema.clone(), cols)?)?
         stats.push(ts_range(ts.view_of(), from, to))
     }
-    finish_table(run_dir, "samples", schema, batches, stats, n)
+    finish_stream(run_dir, "samples", w, stats, n)
 }
 
 // Counters: the time series of the counter log (perf reads and RSS polls), sorted by (counter, ts).
@@ -137,7 +143,7 @@ priv fn write_counters(run_dir: str, move reads: Vec<bh_model.CounterRead>, name
     fs.push(field_u64("time_enabled_ns"))
     fs.push(field_u64("time_running_ns"))
     let schema = arrow.Schema.new(fs)
-    let batches = Vec.new<arrow.RecordBatch>()
+    let w = file_writer(schema.clone())?
     let stats = Vec.new<BatchStat>()
     for b in 0u64..batch_count(n) {
         let from = batch_from(b)
@@ -149,10 +155,10 @@ priv fn write_counters(run_dir: str, move reads: Vec<bh_model.CounterRead>, name
         cols.push(col_u64(val.view_of(), from, to))
         cols.push(col_u64(en.view_of(), from, to))
         cols.push(col_u64(run.view_of(), from, to))
-        batches.push(arrow.RecordBatch.new(schema.clone(), cols)?)
+        arrow.FileWriter.write_batch(mut w, arrow.RecordBatch.new(schema.clone(), cols)?)?
         stats.push(ts_range(ts.view_of(), from, to))
     }
-    finish_table(run_dir, "counters", schema, batches, stats, n)
+    finish_stream(run_dir, "counters", w, stats, n)
 }
 
 // Threads: one row per thread seen, with its comm (dictionary) and first and last event times.
@@ -338,7 +344,7 @@ priv fn write_spans(run_dir: str, phases: [Phase], agg: bh_model.Aggregates, mov
     fs.push(field_i64("ret"))
     fs.push(field_u64("proc_id"))
     let schema = arrow.Schema.new(fs)
-    let batches = Vec.new<arrow.RecordBatch>()
+    let w = file_writer(schema.clone())?
     let stats = Vec.new<BatchStat>()
     for b in 0u64..batch_count(n) {
         let from = batch_from(b)
@@ -359,11 +365,11 @@ priv fn write_spans(run_dir: str, phases: [Phase], agg: bh_model.Aggregates, mov
         cols.push(col_u64(a3.view_of(), from, to))
         cols.push(col_i64(ret.view_of(), from, to))
         cols.push(col_u64(proc.view_of(), from, to))
-        batches.push(arrow.RecordBatch.new(schema.clone(), cols)?)
+        arrow.FileWriter.write_batch(mut w, arrow.RecordBatch.new(schema.clone(), cols)?)?
         stats.push(ts_range(start.view_of(), from, to))
     }
     let out = Vec.new<TableStat>()
-    out.push(finish_table(run_dir.clone(), "spans", schema, batches, stats, n))
+    out.push(finish_stream(run_dir.clone(), "spans", w, stats, n))
     if fut_spans.len() > 0u64 {
         let more = write_futex_tables(run_dir, bh_model.futex_analyze(mut fut_spans))?
         for t in move more { out.push(t) }
@@ -697,6 +703,8 @@ pub struct Sealed {
     tables: u64
     rows: u64
     failed: u64
+    // The trie node of each aggregate stack (the ids the summary and explain use): write_run takes it, so no second trie is built.
+    nodes: Map<u64, u64>
 }
 
 // The manifest.json schema (its top-level schema_version): bloodhound.manifest.v1. Its meta has META_SCHEMA.
@@ -817,6 +825,11 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
         },
         .Err(_) => { failed = failed + 1u64 },
     }
+    // The per-stack aggregates: counts and weights per trie node and kind, self and total (docs/tables.md "stack_totals").
+    match try write_stack_totals(run_dir.clone(), agg, trie, trie_of) {
+        .Ok(t) => { rows = rows + t.rows; tables.push(t) },
+        .Err(_) => { failed = failed + 1u64 },
+    }
     let ntables = tables.len()
     let body = "{\n  \"schema_version\": \"${MANIFEST_SCHEMA}\",\n  \"schema\": \"${TABLES_SCHEMA}\",\n  \"tables\": {\n"
     let i: u64 = 0u64
@@ -846,7 +859,7 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
     let out = std.bytes.Bytes.new()
     out.push_str(body)
     let wrote = write_file("${run_dir}/manifest.json", out.view_of())
-    Sealed { ok: wrote && failed == 0u64, tables: ntables, rows, failed }
+    Sealed { ok: wrote && failed == 0u64, tables: ntables, rows, failed, nodes: trie_of }
 }
 
 

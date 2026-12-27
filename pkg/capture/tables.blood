@@ -79,3 +79,18 @@ pub fn write_table(path: str, schema: arrow.Schema, batches: [arrow.RecordBatch]
 pub fn batch_count(n: u64) -> u64 {
     (n + ROWS_PER_BATCH - 1u64) / ROWS_PER_BATCH
 }
+
+// The IPC writer of one table file: each record batch goes in as it is built (arrow.FileWriter.write_batch), so a table's
+// batches do not all live at once. finish_file writes the file. The bytes are those write_table gives for the same batches.
+pub fn file_writer(move schema: arrow.Schema) -> arrow.FileWriter fails { arrow.Error } {
+    let opts = arrow.IpcWriteOptions { alignment: 8u64, compression: arrow.IpcCompression.Zstd }
+    arrow.FileWriter.with_options(schema, opts)?
+}
+
+// Finishes a streamed table: its file at path. False on any failure (as write_table).
+pub fn finish_file(path: str, move w: arrow.FileWriter) -> bool needs { std.sys.Fs } {
+    match try arrow.FileWriter.finish(w) {
+        .Ok(bytes) => write_file(path, bytes.view_of()),
+        .Err(_) => false,
+    }
+}

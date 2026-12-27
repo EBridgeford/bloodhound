@@ -1,0 +1,16 @@
+namespace bh_capture
+
+// The symbolization, and the aggregates that remain once it is done (without their stacks, see symbolize_take).
+pub struct SymSplit {
+    sym: bh_symbolize.Symbolized
+    agg: bh_model.Aggregates
+}
+
+// Symbolizes an Aggregates it takes by move, and gives back the rest: symbolize reads the stacks (the addresses) and nothing
+// after it does, so they are freed here, before the caller writes its tables. The tables read the samples, events and threads.
+pub fn symbolize_take(move agg: bh_model.Aggregates, move ws: Vec<bh_symbolize.Warm>) -> SymSplit needs { std.sys.Fs } {
+    let rest = agg
+    let sym = bh_symbolize.symbolize_warm(rest, move ws)
+    rest.release_stacks()
+    SymSplit { sym, agg: rest }
+}

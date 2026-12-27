@@ -65,3 +65,14 @@ Blood 0.0.23, `arrow` 0.1.0 (f3fc22cb0bea), `sketch` 0.1.0 (not used yet).
    scanner's fields were added to `Capture.new` (reopen goes through it).
 4. `scope { }`: a `fork` inside the collector needs the collector to be a function with `needs { std.tasks.Tasks }` (see
    pkg/cli/FRICTION.md, procs 5).
+
+## seal-perf2 (Blood 0.0.23)
+
+1. `arrow.FileWriter` streams the batches (`write_batch`), but `finish` returns the whole file's bytes (`std.bytes.Bytes`), so
+   the output of a table is held in memory until it is written. Streaming bounds the batch arrays a table holds, not the
+   file. A writer that flushes each batch to the file as it is written would bound both. (pkg/capture/tables.blood
+   `file_writer`, `finish_file`; the samples, events, counters, spans and stack_totals writers stream.)
+2. Peak RSS of `bloodhound seal` on the frozen-scale W3 capture (1.55 M samples, 375 k stacks) is set in symbolize, not in the
+   writers: RSS is 231 MB after the replay, 858 MB at the end of symbolize_warm, and 644 to 720 MB after it. The table
+   writers do not raise the peak. Inside symbolize_warm the module loads (resolve_module, one module at a time) and the per-slot templates and frame rows are the
+   candidates; this piece did not split them further (pkg/symbolize, pkg/dwarf are not in its ownership).
