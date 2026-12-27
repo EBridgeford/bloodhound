@@ -10,11 +10,15 @@
 #  4. a byte-identical copy of sh (a rebuild with the same bytes) is identical code: no change, no timing rounds;
 #  5. two different builds (sh and sh with one byte appended, the same work) are judged, not identical;
 #  6. --gate counter.instructions is refused (exit 2, the reason named);
-#  7. the held-out combine of two sessions (verdict): slower when either is slower; same when both are same;
+#  7. the held-out rule (verdict, noninferior by default): keep only when the main is faster and the held-out is not slower;
+#     a faster main with a same held-out is kept; with a slower held-out it is not; refused for different gates or band formulas;
 #  8. the bench lock: a second session with --no-wait fails while one runs; without it, it waits, and records the wait;
 #  9. diff: a/ and b/ of one session are interleaved (timing judged); two sessions' sets are NotInterleaved (no timing
 #     verdict); --metric is post hoc (never a gate verdict); a non-zero run is refused unless --allow-fail;
-# 10. the diff of rfx against itself (exact counts identical, no better or worse). Artefacts under out/verdict/.
+# 10. the diff of rfx against itself (exact counts identical, no better or worse);
+# 11. the band (verdict3): recorded in session.json and summary.json (max(3 x mde_pct, 0.5) from the A/A floor), a fixed
+#     --band-pct is recorded as fixed, and a bloodhound option after -- is warned about on stderr, not refused.
+# Artefacts under out/verdict/.
 # Exits non-zero on the first failure. Run in the devshell (just test-scripts does this).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -74,6 +78,11 @@ jq -e '[.findings[] | select(.code == "measure.noise_floor")] | length == 1 and 
     || fail "A/A: no measure.noise_floor finding with 8 rounds in summary.json"
 jq -e '.noise_floor.rounds == 8 and (.noise_floor.mde_pct >= 0)' "$AA/summary.json" >/dev/null || fail "A/A: no noise floor"
 [ "$(jq '.runs | length' "$AA/aa/a/set.json")" = 8 ] && [ "$(jq '.runs | length' "$AA/aa/b/set.json")" = 8 ] || fail "A/A: the A/A block is not two 8-run sets"
+jq -e '.verdict.band_formula == "max(3 x mde_pct, 0.5)" and .verdict.band_pct >= 0.5 and .verdict.band_pct >= 3 * .verdict.mde_pct - 0.002 and .verdict.threshold_pct == .verdict.band_pct' "$AA/summary.json" >/dev/null \
+    || fail "A/A: the band is not max(3 x mde_pct, 0.5): $(jq -c .verdict "$AA/summary.json")"
+jq -e --slurpfile s "$AA/summary.json" '.schema == "bloodhound.session.v2" and .band_formula == "max(3 x mde_pct, 0.5)" and .band_mult == 3 and .band_min_pct == 0.5 and .band_pct == $s[0].verdict.band_pct and .mde_pct == $s[0].verdict.mde_pct' "$AA/session.json" >/dev/null \
+    || fail "A/A: session.json does not record the band formula, its inputs and the measured band: $(jq -c '{schema, band_formula, band_mult, band_min_pct, band_pct, mde_pct}' "$AA/session.json")"
+ok "the band is recorded: max(3 x mde_pct, 0.5) = $(jq .verdict.band_pct "$AA/summary.json")% from mde $(jq .verdict.mde_pct "$AA/summary.json")% (session.json and summary.json agree)"
 ok "A/A session of rfx hot: no change (identical code), the A/A block (8+8 runs) and measure.noise_floor (mde $(jq .noise_floor.mde_pct "$AA/summary.json")%) recorded"
 
 # --- 2. small-writes against buffered-writes: one binary, other argv: judged ---------------------------------------------
@@ -127,14 +136,55 @@ set -e
 grep -q "not a gate" "$T/refused.err" || fail "--gate counter.instructions: the refusal does not say why"
 ok "--gate counter.instructions is refused (exit 2): $(head -1 "$T/refused.err" | cut -c1-120)"
 
-# --- 7. held-out: verdict combines two sessions -----------------------------------------------------------------------
+# --- 7. held-out: the non-inferiority rule ---------------------------------------------------------------------------
+# A session that is the same code as its copy (AA) is "same" with a CI of 1; SLOW is slower; FAST is faster.
+FAST=$(session fast -- "$SH" -c "$SPIN3" --vs "$SH" -c "$SPIN")
+jq -e '.verdict.primary_verdict == "faster"' "$T/fast.json" >/dev/null \
+    || fail "the reversed session (SPIN3 against SPIN) is not faster: $(jq -c .verdict "$T/fast.json")"
+"$BH" verdict "$FAST" "$AA" > "$T/ho-keep.json" || fail "verdict: faster main with a same held-out failed"
+jq -e '.keep == true and .verdict.primary_verdict == "faster" and .rule == "noninferior" and .held_ci_hi < .held_bound' "$T/ho-keep.json" >/dev/null \
+    || fail "faster main + same held-out: not kept: $(jq -c '{keep, rule, held_ci_hi, held_bound, verdict: .verdict.primary_verdict}' "$T/ho-keep.json")"
+"$BH" verdict "$FAST" "$SLOW" > "$T/ho-slower.json" || fail "verdict: faster main with a slower held-out failed"
+jq -e '.keep == false and .verdict.primary_verdict == "slower"' "$T/ho-slower.json" >/dev/null \
+    || fail "faster main + slower held-out: kept, or not slower: $(jq -c '{keep, verdict: .verdict.primary_verdict}' "$T/ho-slower.json")"
+ok "held-out: a faster main with a same held-out is kept (keep true, held-out CI upper $(jq .held_ci_hi "$T/ho-keep.json") under $(jq .held_bound "$T/ho-keep.json")); with a slower held-out it is not (keep false, slower)"
 "$BH" verdict "$SLOW" "$SLOW" > "$T/ho1.json" || fail "verdict: slower with slower failed"
-jq -e '.verdict.primary_verdict == "slower"' "$T/ho1.json" >/dev/null || fail "held-out slower + slower: $(jq -c .verdict "$T/ho1.json")"
+jq -e '.verdict.primary_verdict == "slower" and .keep == false' "$T/ho1.json" >/dev/null || fail "held-out slower + slower: $(jq -c .verdict "$T/ho1.json")"
 "$BH" verdict "$SLOW" "$SAME" > "$T/ho2.json" || fail "verdict: slower with same failed"
-jq -e '.verdict.primary_verdict == "slower"' "$T/ho2.json" >/dev/null || fail "held-out: slower if either is slower: $(jq -c .verdict "$T/ho2.json")"
+jq -e '.verdict.primary_verdict == "slower" and .keep == false' "$T/ho2.json" >/dev/null || fail "held-out: slower if either is slower: $(jq -c .verdict "$T/ho2.json")"
 "$BH" verdict "$SAME" "$SAME" > "$T/ho3.json" || fail "verdict: same with same failed"
-jq -e '.verdict.primary_verdict == "same"' "$T/ho3.json" >/dev/null || fail "held-out: same with same: $(jq -c .verdict "$T/ho3.json")"
-ok "held-out verdict: slower when either session is slower, same when both are same"
+jq -e '.verdict.primary_verdict == "inconclusive" and .verdict.reason == "MainNotFaster" and .keep == false' "$T/ho3.json" >/dev/null \
+    || fail "held-out: a same main is never kept (MainNotFaster): $(jq -c .verdict "$T/ho3.json")"
+"$BH" verdict --rule both-faster "$FAST" "$AA" > "$T/ho-both.json" || fail "verdict --rule both-faster failed"
+jq -e '.keep == false and .rule == "both-faster" and .verdict.reason == "HeldOutDisagrees"' "$T/ho-both.json" >/dev/null \
+    || fail "--rule both-faster: the old rule did not hold (a same held-out is not both faster): $(jq -c '{keep, verdict: .verdict.reason}' "$T/ho-both.json")"
+ok "held-out: slower when either is slower, a same main is MainNotFaster, and --rule both-faster keeps the earlier rule"
+
+# Refusals (exit 2): a session with another gate or another band formula is not combined. The copies are the AA summary edited.
+mkdir -p "$T/fake-gate" "$T/fake-band"
+jq '.verdict.gate = "counter.cycles"' "$AA/summary.json" > "$T/fake-gate/summary.json"
+jq '.verdict.band_formula = "fixed"' "$AA/summary.json" > "$T/fake-band/summary.json"
+set +e
+"$BH" verdict "$FAST" "$T/fake-gate" > "$T/refuse-gate.out" 2> "$T/refuse-gate.err"; st1=$?
+"$BH" verdict "$FAST" "$T/fake-band" > "$T/refuse-band.out" 2> "$T/refuse-band.err"; st2=$?
+set -e
+[ "$st1" = 2 ] && grep -q "different gates" "$T/refuse-gate.err" || fail "different gates: exit $st1, expected 2 with the reason: $(cat "$T/refuse-gate.err")"
+[ "$st2" = 2 ] && grep -q "different band formulas" "$T/refuse-band.err" || fail "different band formulas: exit $st2, expected 2 with the reason: $(cat "$T/refuse-band.err")"
+ok "verdict refuses (exit 2, the reason named) sessions on different gates or with different band formulas"
+
+# A fixed band (--band-pct) is recorded as fixed. Identical code: the band is recorded on the same path.
+FIX=$(session fixed --runs 2 --aa-rounds 2 --band-pct 1.5 -- "$RFX" hot --vs "$RFX" hot)
+jq -e '.verdict.band_formula == "fixed" and .verdict.band_pct == 1.5 and .verdict.threshold_pct == 1.5' "$FIX/summary.json" >/dev/null \
+    || fail "--band-pct 1.5: the band is not recorded as fixed: $(jq -c .verdict "$FIX/summary.json")"
+jq -e '.band_formula == "fixed" and .band_fixed_pct == 1.5 and .band_pct == 1.5' "$FIX/session.json" >/dev/null \
+    || fail "--band-pct 1.5: session.json does not record it: $(jq -c '{band_formula, band_fixed_pct, band_pct}' "$FIX/session.json")"
+ok "--band-pct 1.5: the band is recorded as fixed (band_formula fixed, band_pct 1.5) in session.json and summary.json"
+
+# --- 11. a bloodhound option after -- is passed to the target and warned about (not refused) -------------------------
+"$BH" run --quiet --label after --out "$R/after" -- "$SH" -c 'exit 0' --input pins.txt > /dev/null 2> "$T/after.err" \
+    || fail "a bloodhound option after -- refused the run (it must only warn): $(cat "$T/after.err")"
+grep -qF -- "--input after --" "$T/after.err" || fail "no warning naming --input after --: $(cat "$T/after.err")"
+ok "a bloodhound option after -- (--input) is passed to the target and named in a warning: $(head -1 "$T/after.err" | cut -c1-100)"
 
 # The same pair measured again on this host: a warning names the earlier sessions (no best-of-N).
 SLOW2=$(session slow2 -- "$SH" -c "$SPIN" --vs "$SH" -c "$SPIN3")

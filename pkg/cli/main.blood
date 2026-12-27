@@ -9,6 +9,13 @@ pub fn main() -> u8 {
     }
 }
 
+// Prints the command line's warnings on stderr (they do not refuse the command).
+priv fn warn_all(ws: [str]) needs { std.sys.Stdio } {
+    for w in ws {
+        std.sys.Stdio.eprintln(w.clone())
+    }
+}
+
 priv fn dispatch(argv: Vec<str>) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals } {
     if argv.len() == 0u64 {
         std.sys.Stdio.eprintln(USAGE)
@@ -22,7 +29,10 @@ priv fn dispatch(argv: Vec<str>) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.task
     }
     if cmd == "run" {
         match try parse_run(rest) {
-            .Ok(a) => return run_target(a),
+            .Ok(a) => {
+                warn_all(a.warnings.view_of())
+                return run_target(a)
+            },
             .Err(e) => {
                 std.sys.Stdio.eprintln("bloodhound: ${e.msg}")
                 std.sys.Stdio.eprintln(USAGE)
@@ -99,7 +109,10 @@ priv fn dispatch(argv: Vec<str>) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.task
     }
     if cmd == "bench" {
         match try parse_bench(rest) {
-            .Ok(a) => return bench_cmd(a),
+            .Ok(a) => {
+                warn_all(a.run.warnings.view_of())
+                return bench_cmd(a)
+            },
             .Err(e) => {
                 std.sys.Stdio.eprintln("bloodhound: ${e.msg}")
                 std.sys.Stdio.eprintln(USAGE)
@@ -108,11 +121,14 @@ priv fn dispatch(argv: Vec<str>) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.task
         }
     }
     if cmd == "verdict" {
-        if rest.len() != 2u64 {
-            std.sys.Stdio.eprintln("bloodhound: verdict takes MAIN_SESSION HELDOUT_SESSION (two session directories)")
-            return 2u8
+        match try parse_verdict(rest) {
+            .Ok(v) => return verdict_cmd(v.main.clone(), v.held.clone(), v.rule.clone()),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bloodhound: ${e.msg}")
+                std.sys.Stdio.eprintln(USAGE)
+                return 2u8
+            },
         }
-        return verdict_cmd(rest[0u64].clone(), rest[1u64].clone())
     }
     if cmd == "doctor" { return doctor_cmd() }
     std.sys.Stdio.eprintln("bloodhound: unknown command ${cmd}")

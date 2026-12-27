@@ -117,9 +117,10 @@ host:               <hostname, tier (perf or eBPF), bloodhound build-id from doc
 7. **Measure, twice, both registered.** One session on the main workload and one on the held-out workload, each
    `bloodhound bench --abba --runs N --binary BASE --binary CANDIDATE -- BASE MAIN_ARGS --vs CANDIDATE MAIN_ARGS` (and the
    same with the held-out arguments). The bench lock holds one session at a time: a second one waits.
-8. **Decide.** `bloodhound verdict MAIN_SESSION HELDOUT_SESSION`. Keep the change only when the result is `faster`
-   (both sessions faster on the gate, each interval wholly below 1 past the 2 % band). Anything else is a revert:
-   `same`, `slower`, and every `inconclusive`. A larger N is allowed only if the pre-registration planned it. Never
+8. **Decide.** `bloodhound verdict MAIN_SESSION HELDOUT_SESSION`. Keep the change only when its `keep` is `true`: the main
+    session is `faster` (its interval wholly below 1, past its band), and the held-out session is not slower (its interval's
+    upper end is under 1 plus its band: `same` and `inconclusive` there pass, `slower` does not). Anything else is a revert:
+    a `same` or `inconclusive` main, and every `slower`. A larger N is allowed only if the pre-registration planned it. Never
    re-run a session hoping for a better result.
 9. **Record** the iteration, kept or reverted, then start the next iteration from the kept build (or the old base after a
    revert) at step 3:
@@ -152,8 +153,9 @@ one way of getting a lucky result:
   that was pre-registered, not the fastest one.
 - **No picking the best of many.** Of several findings, several runs or several sessions, none is singled out for being
   significant. The finding is chosen by rule (step 4), and the rest are logged.
-- **The verdict must hold on the held-out workload.** A keep needs `faster` on the main and on the held-out session. A
-  change that wins only on the workload it was tuned on is an overfit, and it is reverted.
+- **The verdict must hold on the held-out workload.** A keep needs the main `faster` and the held-out session not slower
+  (`keep: true`). A change that wins only on the workload it was tuned on is an overfit: its held-out session is then
+  slower, or its interval reaches past the bound, and it is reverted.
 - **One session at a time on a host.** The bench lock enforces it. Do not run a build, a test or another workload on the
   same host while a session runs; they are the noise the session measures.
 - **Instructions are never the gate.** `counter.instructions` counts work, not time: it is refused as a gate and is a
@@ -168,8 +170,9 @@ one way of getting a lucky result:
 
 A session's `summary.json` has `verdict.primary_verdict`, one of `faster`, `slower`, `same` or `inconclusive`, with
 `ratio` (time B over A: below 1, B is faster), its 95 % interval `ci_lo`..`ci_hi`, `mde_pct` (the noise floor) and
-`threshold_pct` (2 %, the practical effect). The verdict comes from the interval only. `faster` or `slower` needs the whole
-interval on one side of 1, past the 2 % band; `same` needs the whole interval inside the band. The reason of an
+`band_pct` (the practical band: `max(3 x mde_pct, 0.5)` %, or the fixed `--band-pct`; `band_formula` says which). The verdict
+comes from the interval only. `faster` or `slower` needs the whole interval on one side of 1, past the band; `same` needs
+the whole interval inside the band. The reason of an
 `inconclusive` verdict and what to do with it:
 
 | `reason` | what it means | what to do |
@@ -177,7 +180,7 @@ interval on one side of 1, past the 2 % band; `same` needs the whole interval in
 | `InsufficientSamples` | fewer than six runs on a side, or a noisy metric in a single run | plan N of at least 6. A revert if the plan did not have it |
 | `InvalidSamples` | a zero in a paired metric, so there is no ratio (common for `user_ns`, `majflt`, `sys_ns` in short runs) | the gate is not zero in a sound run; if it is, the workload is too short. That is a new pre-registration, not a retry |
 | `OverlappingCi` | the interval reaches across 1 (or across the band): the difference is not established | revert |
-| `BelowThreshold` | the effect, even if it is real, is inside the 2 % band | revert: it is too small to keep |
+| `BelowThreshold` | the effect, even if it is real, is inside the band (`band_pct`) | revert: it is too small to keep |
 | `BelowNoiseFloor` | the point estimate is closer to 1 than the A/A noise floor (`mde_pct`) | revert: this host cannot show a difference that small |
 | `ZeroWidthCi` | every paired ratio is the same, so the interval has no width and says nothing | revert; a deterministic run needs no statistics, so check the workload is what you think |
 | `Noisy` | the pairs are dispersed (MAD and IQR gates) | the host is not quiet: look at `loadavg` in `session.json` and at other load. The session is void; a new session is a new registration (section 5) |
@@ -186,12 +189,16 @@ interval on one side of 1, past the 2 % band; `same` needs the whole interval in
 | `Multiplexed` | the counter gate was multiplexed (the PMU had too few slots); its values are not exact | gate on `target_wall_ns`, or raise `--counter-ms`, in the pre-registration |
 | `NotInterleaved` | a timing metric across two sets (`diff` of two separate benches), not one session | measure the two commands in one `bench --abba` session (section 10 shows why) |
 | `PostHoc` | `diff --metric NAME` named a primary after the fact | never a decision: the metric's row is description only |
-| `HeldOutDisagrees` | `bloodhound verdict`: the held-out session does not agree with the main session | revert |
+| `MainNotFaster` | `bloodhound verdict`: the main session is not `faster`, so nothing is kept | revert |
+| `HeldOutInferior` | `bloodhound verdict`: the held-out session's interval reaches past its bound (1 + its band), or it has no judged interval | revert |
+| `HeldOutDisagrees` | `bloodhound verdict --rule both-faster`: the held-out session does not agree with the main session | revert |
 | `NoDirection` | the metric has no better side (not a gate) | none: it is descriptive |
 
-`bloodhound verdict MAIN HELDOUT` takes two session directories (or their `summary.json`), on one gate: `faster` only when
-both are `faster`; `slower` when either is `slower`; `same` when both are `same`; otherwise the main session's reason
-or `HeldOutDisagrees`. It exits 1 when a session cannot be read.
+`bloodhound verdict MAIN HELDOUT` takes two session directories, on one gate, under the rule `noninferior` (the default):
+`keep` is true only when the main is `faster` and the held-out interval's upper end is under its bound (1 + its band). The
+combined verdict is `faster` when kept, `slower` when either session is `slower`, otherwise `inconclusive` (`MainNotFaster`
+or `HeldOutInferior`). `--rule both-faster` is the earlier rule: `faster` only when both are. Sessions on different gates or
+with different band formulas are refused (exit 2). It exits 1 when a session cannot be read.
 
 Counts are judged differently from times. `syscalls.calls`, bytes, errors and faults are **exact** when every run on
 each side reports the same value (`method: exact`): equal is `same`, otherwise `better` or `worse`. When a side's
@@ -420,7 +427,7 @@ held-out:   rfx small-writes 100000     vs   rfx buffered-writes 100000
 gate:       target_wall_ns (default)
 runs:       8 ABBA rounds, 8 A/A rounds, warmup 1; eBPF tier (the VM)
 guard:      syscalls.calls, judged exactly (method exact), read from the main session's diff
-decision:   keep only if the verdict is faster on main and on held-out (bloodhound verdict)
+decision:   keep only if bloodhound verdict says keep: true (main faster, held-out not slower)
 ```
 
 The main and held-out sessions, and the combined verdict. This block runs in the VM so that the syscall counts are exact:
@@ -429,7 +436,7 @@ The main and held-out sessions, and the combined verdict. This block runs in the
 M=$(bloodhound bench --abba --runs 8 --label main --binary out/fixtures/rfx -- out/fixtures/rfx small-writes 200000 --vs out/fixtures/rfx buffered-writes 200000 | jq -r .dir)
 H=$(bloodhound bench --abba --runs 8 --label heldout --binary out/fixtures/rfx -- out/fixtures/rfx small-writes 100000 --vs out/fixtures/rfx buffered-writes 100000 | jq -r .dir)
 jq -c '.verdict | {primary_verdict, ratio, ci_lo, ci_hi, mde_pct}' "$M/summary.json" "$H/summary.json"
-bloodhound verdict "$M" "$H" | jq -c '.verdict | {primary_verdict, reason, basis}'
+bloodhound verdict "$M" "$H" | jq -c '{keep, rule, primary_verdict: .verdict.primary_verdict, reason: .verdict.reason}'
 jq -c '.deltas[] | select(.name == "syscalls.calls") | {name, method, base, current, verdict}' "$M/diff.json"
 # expect: "primary_verdict":"faster"
 # expect: "method":"exact"
@@ -462,7 +469,7 @@ The output of the main and held-out sessions, from the run of this skill's test 
 ```text
 {"primary_verdict":"faster","ratio":0.08,"ci_lo":0.068,"ci_hi":0.099,"mde_pct":7.4}
 {"primary_verdict":"faster","ratio":0.157,"ci_lo":0.143,"ci_hi":0.187,"mde_pct":10.4}
-{"primary_verdict":"faster","reason":"","basis":"held-out: main and held-out sessions"}
+{"keep":true,"rule":"noninferior","primary_verdict":"faster","reason":""}
 {"name":"syscalls.calls","method":"exact","base":200090.0,"current":115.0,"verdict":"better"}
 ```
 
@@ -476,7 +483,8 @@ The output of the separate benches (the count line is the same as the guard abov
 {"name":"syscalls.calls","method":"exact","base":200090.0,"current":115.0,"verdict":"better"}
 ```
 
-The decision for a real change would be: keep only if the main and the held-out verdicts are both `faster`. Here the sessions
+The decision for a real change would be: keep only if `keep` is true (the main is `faster`, and the held-out session is not
+slower). Here the sessions
 are the stand-in, so the example ends at the protocol: the number of the scenario is not a claim about a code change.
 
 Host gate note: on the perf tier, the same comparison with `--gate counter.cycles` is judged on cycles instead of wall time:

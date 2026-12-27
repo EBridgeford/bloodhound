@@ -25,6 +25,8 @@ pub struct BenchArgs {
     allow_fail: bool = false
     skip_identical: bool = false
     no_wait: bool = false
+    // The fixed band in percent (--band-pct); 0 derives it from the A/A floor (bh_analyze.band_pct_of).
+    band_pct: f64 = 0.0
 }
 
 // One measured run: its id and directory (plain runs: "" and "plain-N"), its exit status, and the plain runs' rusage
@@ -511,7 +513,7 @@ priv fn make_set_dirs(dir: str, warmup: u64) needs { std.sys.Fs } fails { BenchE
 // The session writes session.json (what was pre-registered and measured), diff.json and summary.json, and prints only
 // summary.json's verdict on stdout. The session holds the host's bench lock for its whole length (session_text).
 
-pub const SESSION_SCHEMA: str = "bloodhound.session.v1"
+pub const SESSION_SCHEMA: str = "bloodhound.session.v2"
 
 // The pre-registration and the facts of a session (session.json): fixed before the first run, plus what was measured.
 @derive(std.Json)
@@ -533,6 +535,13 @@ pub struct SessionFile {
     allow_fail: bool
     skip_identical: bool
     sets: Vec<str>
+    // The band (verdict3): its formula and inputs are pre-registered here; band_pct and mde_pct are measured and written at the end.
+    band_formula: str
+    band_fixed_pct: f64
+    band_mult: f64
+    band_min_pct: f64
+    band_pct: f64
+    mde_pct: f64
 }
 
 // A secondary metric's judgement: descriptive only, never the session's verdict.
@@ -718,6 +727,8 @@ priv fn session_locked(a: BenchArgs, wait_ms: f64) -> str needs { bh_sys.Sys, bh
         aa_rounds: n, command_a: ra.cmd.clone(), command_b: rb.cmd.clone(), inputs: ra.inputs.clone(), session_seq: seq,
         lock_path: "${lock_dir()}/bench.lock", lock_wait_ms: wait_ms, loadavg: loadavg(), identical: false,
         allow_fail: a.allow_fail, skip_identical: a.skip_identical, sets: pre_sets.clone(),
+        band_formula: bh_analyze.band_formula_of(a.band_pct), band_fixed_pct: a.band_pct, band_mult: bh_analyze.BAND_MULT,
+        band_min_pct: bh_analyze.BAND_MIN_PCT, band_pct: 0.0, mde_pct: 0.0,
     }
     if !write_text_file("${dir}/session.json", std.json.encode(pre)) { fail BenchError { msg: "cannot write ${dir}/session.json" } }
     let shots_a: Vec<Shot> = Vec.new<Shot>()
@@ -773,12 +784,6 @@ priv fn session_locked(a: BenchArgs, wait_ms: f64) -> str needs { bh_sys.Sys, bh
     sets.push("${dir}/b")
     sets.push("${dir}/aa/a")
     sets.push("${dir}/aa/b")
-    let file = SessionFile {
-        schema: SESSION_SCHEMA, session_id: session_id.clone(), gate: a.gate.clone(), planned_comparisons: 1u64, rounds: a.runs,
-        aa_rounds: n, command_a: ra.cmd.clone(), command_b: rb.cmd.clone(), inputs: ra.inputs.clone(), session_seq: seq,
-        lock_path: "${lock_dir()}/bench.lock", lock_wait_ms: wait_ms, loadavg: loadavg(), identical: identical,
-        allow_fail: a.allow_fail, skip_identical: a.skip_identical, sets: sets.clone(),
-    }
     if !a.plain {
         let dirs: Vec<str> = Vec.new<str>()
         for r in fa.runs { dirs.push(r.dir.clone()) }
@@ -787,6 +792,14 @@ priv fn session_locked(a: BenchArgs, wait_ms: f64) -> str needs { bh_sys.Sys, bh
         let _ = check_session_env(dirs.view_of())?
     }
     let summary = judge_session(a.clone(), session_id.clone(), dir.clone(), fa.clone(), fb.clone(), aa_a.clone(), aa_b.clone(), identical, seq, wait_ms)
+    let file = SessionFile {
+        schema: SESSION_SCHEMA, session_id: session_id.clone(), gate: a.gate.clone(), planned_comparisons: 1u64, rounds: a.runs,
+        aa_rounds: n, command_a: ra.cmd.clone(), command_b: rb.cmd.clone(), inputs: ra.inputs.clone(), session_seq: seq,
+        lock_path: "${lock_dir()}/bench.lock", lock_wait_ms: wait_ms, loadavg: loadavg(), identical: identical,
+        allow_fail: a.allow_fail, skip_identical: a.skip_identical, sets: sets.clone(),
+        band_formula: bh_analyze.band_formula_of(a.band_pct), band_fixed_pct: a.band_pct, band_mult: bh_analyze.BAND_MULT,
+        band_min_pct: bh_analyze.BAND_MIN_PCT, band_pct: summary.verdict.band_pct, mde_pct: summary.noise_floor.mde_pct,
+    }
     // The pair registry (host-wide, under the bench lock): how many sessions measured this pair (gate, base and candidate
     // binary fingerprints) before this one. More than one is a warning: report the session you pre-registered, not the best.
     let fpa = if fa.runs.len() > 0u64 { binaries_text(manifest_or_plain(fa.runs[0u64].dir.clone()).binaries.clone()) } else { "" }
@@ -894,13 +907,14 @@ priv fn judge_session(a: BenchArgs, session_id: str, dir: str, fa: SetFile, fb: 
     let vb = to_u64s(bh_analyze.series_of(fb.metrics.view_of(), gm.clone()))
     let floor = bh_analyze.noise_floor(gm.clone(), to_u64s(bh_analyze.series_of(aa_b, gm.clone())).view_of(), to_u64s(bh_analyze.series_of(aa_a, gm.clone())).view_of())
     let mux = std.f64.min(mux_min(fa.metrics.view_of(), gm.clone()), mux_min(fb.metrics.view_of(), gm.clone()))
+    let band = bh_analyze.band_pct_of(floor.mde_pct, a.band_pct)
     let gv = if identical {
         bh_analyze.GateVerdict {
             gate: a.gate.clone(), primary_verdict: "same", reason: "", ratio: 1.0, ci_lo: 1.0, ci_hi: 1.0, mde_pct: floor.mde_pct,
-            threshold_pct: bh_analyze.EFFECT * 100.0, rounds: va.len(), basis: "identical code", post_hoc: false,
+            band_pct: band, band_formula: bh_analyze.band_formula_of(a.band_pct), threshold_pct: band, rounds: va.len(), basis: "identical code", post_hoc: false,
         }
     } else {
-        bh_analyze.gate_verdict(a.gate.clone(), vb.view_of(), va.view_of(), floor.clone(), bh_analyze.multiplexed_counter(false, mux), false)
+        bh_analyze.gate_verdict(a.gate.clone(), vb.view_of(), va.view_of(), floor.clone(), a.band_pct, bh_analyze.multiplexed_counter(false, mux), false)
     }
     let names: Vec<str> = Vec.new<str>()
     names.push("counter.instructions")
@@ -917,7 +931,7 @@ priv fn judge_session(a: BenchArgs, session_id: str, dir: str, fa: SetFile, fb: 
         let bv = to_u64s(bh_analyze.series_of(fa.metrics.view_of(), name.clone()))
         let cv = to_u64s(bh_analyze.series_of(fb.metrics.view_of(), name.clone()))
         if bv.len() == 0u64 || cv.len() == 0u64 { continue }
-        let rv = bh_analyze.judge_rounds(cv.view_of(), bv.view_of(), 0.0)
+        let rv = bh_analyze.judge_rounds(cv.view_of(), bv.view_of(), 0.0, band / 100.0)
         let muxed = name.starts_with("counter.") && bh_analyze.multiplexed_counter(false, std.f64.min(mux_min(fa.metrics.view_of(), name.clone()), mux_min(fb.metrics.view_of(), name.clone())))
         secondary.push(SecondaryRow {
             name: name.clone(), verdict: if muxed { "inconclusive" } else { rv.verdict.clone() }, reason: if muxed { "Multiplexed" } else { rv.reason.clone() },
