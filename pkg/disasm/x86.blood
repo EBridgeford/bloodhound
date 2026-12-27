@@ -808,6 +808,9 @@ priv fn known_vex(code: [u8], at: u64, base: u64) -> Insn {
     let none = Insn { offset: at, len: 0u64, decoded: false, bad: false, len_mismatch: false, mnemonic: "", operands: "", flow: "", target_kind: "", target: 0u64 }
     let gsz: u64 = if w { 8u64 } else { 4u64 }
     if vmap == 1u64 {
+        // 41..4B and 90..93, 98..99 are the AVX-512 mask instructions (kmovd, kortest, ...) under VEX, not cmov or setcc:
+        // no text here.
+        if (opc >= 0x41u64 && opc <= 0x4Bu64) || (opc >= 0x90u64 && opc <= 0x93u64) || opc == 0x98u64 || opc == 0x99u64 { return none }
         if opc == 0x77u64 && pp == 0u64 {
             return Insn { offset: at, len: p - at, decoded: true, bad: false, len_mismatch: false, mnemonic: if l == 1u64 { "vzeroall" } else { "vzeroupper" }, operands: "", flow: "", target_kind: "", target: 0u64 }
         }

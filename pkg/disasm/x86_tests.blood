@@ -48,6 +48,9 @@ test "disasm: VEX map 0F, a BMI2 form and vzeroupper; an EVEX form is not decode
     let z = [0xC5u8, 0xF8u8, 0x77u8]
     let c = decode_text(z, 0u64, 0u64)
     assert c.decoded && c.mnemonic == "vzeroupper" && c.len == 3u64
+    let k = [0xC5u8, 0xFBu8, 0x93u8, 0xC9u8]
+    let f2 = decode_text(k, 0u64, 0u64)
+    assert !f2.decoded && f2.mnemonic == "(unknown)" && f2.len == 4u64
     let e = [0x62u8, 0xE1u8, 0xFEu8, 0x48u8, 0x6Fu8, 0x06u8]
     let d = decode_text(e, 0u64, 0u64)
     assert !d.decoded && d.mnemonic == "(unknown)" && d.len == 6u64

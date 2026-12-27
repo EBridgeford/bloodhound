@@ -787,6 +787,21 @@ Example: `bloodhound lines last bfx.spin -n 2` on bfx's `hot` gives line 74 (the
 has no self line but its `call_site` line 81 and `inlined_own` line 74, since `spin` is inlined into it. perf and llvm-symbolizer
 agree on the shares within the run-to-run spread (`scripts/test.d/lines.sh`).
 
+### disasm (`bloodhound disasm RUN FUNCTION`)
+
+One function's machine code, as JSON (`--text`: one line per instruction). `function` is named as top prints it; the code
+is the ELF symbol that holds the function's frames (its `symbol`, with `addr` and `end`, the vaddr range; `size` its size).
+Each instruction in `insns` has `addr` (the vaddr), `offset` (from `addr`), `bytes` (hex), `mnemonic`, `operands`, `decoded`
+(false: no text here, see `bad` and `len_mismatch`), `flow`, `target_kind` and `target` (absolute, for a direct branch or a rip-relative
+operand), `target_symbol`, `target_in_symbol`, `file` and `line` (DWARF, the innermost), `samples` (the leaves at that address) and `pct`
+(base: `samples`, the symbol's own samples, named in `pct_base`). `samples` is the on-CPU count of the leaves whose address is in
+the symbol's code (inlined code included, as `lines` counts a body); `samples_pct` is of the run's `kind_total` (`samples_pct_base`).
+`skid` says how a count relates to its instruction: a sample is taken at the instruction after the one that stalled.
+Counts: `instructions`, `decoded`, `unknown` (no text), `bad` (bytes binfmt cannot decode) and `len_mismatch`.
+Its module is the file the frames name (`module`): a shared object's code is read from that file. A function with no sized
+symbol in its module (a stripped build) is refused with exit 1. Frames need the frames table's `offset` column, so a run
+sealed before it must be sealed again. The length is binfmt's; the text is `pkg/disasm` (its README lists what it decodes).
+
 ### binary
 
 `bloodhound binary FILE` prints one object, facts only. `path`, `readable`, `size`, `file_hash`, `build_id`,
