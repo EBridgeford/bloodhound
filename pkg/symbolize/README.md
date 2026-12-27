@@ -67,3 +67,11 @@ run: it loads the target's real path and every `.so` in bloodhound's own map, an
 offset kept), dedup of frame ids, and `hot_spin` in `out/fixtures/rfx` resolved through its file offset to
 `main.rs` (the test builds the fixtures first, else it returns early). `scripts/test.d/cli.sh` checks the
 end-to-end symbolization of `rfx` and `bfx`.
+
+## Cost (seal)
+
+- A mapping is found through the index of its pid (`MapIndex`): the mappings of one process, latest first. The answer is the
+  same as a scan of every mapping, which took half of the W3 seal's time.
+- A slot's frame template depends only on its image and file offset, so the slots of one image at one offset (the same code
+  mapped by several processes) share one template: `rep_of` names each slot's template, and only those are resolved.
+  The output is unchanged (the frames table is the same bytes).

@@ -152,3 +152,8 @@ What moved out: the metric map (metrics.json), `file_line`/`lang` and `avg_*` on
 - Error findings carry counts only: the errno is not in the report (use `strace -e trace=NAME`).
 - A missing collector means its metrics are absent, not zero; `diff` skips metrics one side lacks.
 - Summary `next` hints name bloodhound's own commands (`top`, `report`); the summary's `dir` is the run directory.
+## Cost
+
+- `summarize` takes the report by borrow and computes the hottest sample of each kind and leaf in one pass (`hottest_table`,
+  with `HotPick`); each finding's stack is a lookup, not a scan of the samples.
+- `frame_sites` tests each frame's user-code file once and indexes frames by id, so the stack walk is linear in the stacks.
