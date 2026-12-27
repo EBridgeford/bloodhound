@@ -70,6 +70,16 @@ priv fn dispatch(argv: Vec<str>) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.task
             },
         }
     }
+    if cmd == "lines" {
+        match try parse_lines(rest) {
+            .Ok(a) => return lines_cmd(a),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bloodhound: ${e.msg}")
+                std.sys.Stdio.eprintln(USAGE)
+                return 2u8
+            },
+        }
+    }
     if cmd == "hot-path" {
         match try parse_hot_path(rest) {
             .Ok(a) => return hot_path_cmd(a.run.clone(), a.kind.clone(), a.min_pct, a.n, a.win.clone()),

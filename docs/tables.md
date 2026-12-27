@@ -753,6 +753,40 @@ Each entry of `frames`:
 | `user_location_kind` | str | `definition` (the frame is in the program's sources) or `call_site` (the location is an outer frame's); `""` when none |
 | `def_location` | str | this frame's function declaration as `file:line`; `""` when DWARF has none |
 
+### lines (`bloodhound lines RUN FUNCTION`)
+
+One function's self samples by source line and by instruction address, from the stack trie (read only, nothing is
+stored). `--kind on_cpu|off_cpu`, `-n N` (lines kept, default 20, 0 for all) and the window and process options
+of `top`. The unit is the kind's (samples, or ns of blocked time for off_cpu). `bh_analyze.function_lines` counts; the
+walk over the trie is in `pkg/cli/lines_cmd.blood`. Field by field:
+
+- A **leaf** is a sample's innermost frame. Its **physical** frame is the out-of-line function the address sits in: the
+  outermost frame of the leaf's inline chain (walking outward while the parent is the next inline level).
+- `self_count`: samples whose leaf is the function (its `top` self row, the same count). `lines[].self_count` sums to it.
+- `inlined_count`: samples whose leaf is in code inlined into the function (physical frame is the function, leaf is another
+  function). `physical_count`: the samples in the function's own body (its leaves and the inlined ones). `kind_total`: all
+  samples of the kind, the base of `self_of_kind_pct` and `physical_of_kind_pct`.
+- `lines[]`, one per file:line, sorted by the larger of `self_count + call_site_count` and `inlined_own_count`, then file and
+  line. Three counts per line, each with its own percentage base:
+  - `self_count` (base `self_count`): the function's own leaves at this line.
+  - `call_site_count` (base `inlined_count`): the inlined leaves whose call into the function is this line. The call line is
+    in the function's file, so it is that file's line.
+  - `inlined_own_count` (base `inlined_count`): the same inlined leaves at their own file:line (the callee's source). Both
+    `call_site` and `inlined_own` sum to `inlined_count`.
+  - `source`: the line's text when the file is readable, "" otherwise. `lines_total` counts the lines before the `-n` cut.
+- `pcs[]`: the instruction addresses of the function's leaves (a leaf whose own function is the function, or whose physical
+  frame is), by address. `addr` is the run's runtime address (ASLR: compare within one run only), `count`, `pct` (base
+  `pc_count`, the sum of the `pcs` counts, `pc_count` at the top), `file`/`line` (the innermost line at the address),
+  `leaf_function` (the innermost level: the function, or an inlined callee) and `phys_function` (the out-of-line body the
+  address sits in). An inlined function's addresses are in its caller's body (`phys_function`). This is the per-address
+  aggregate for disassembly (the `disasm` query reuses it). The frames table has no module offset, so an address maps to
+  the file through the run's mapping, not yet through this query.
+- `bases` names each percentage's base as text.
+
+Example: `bloodhound lines last bfx.spin -n 2` on bfx's `hot` gives line 74 (the LCG step) and line 73 (the loop); `bfx.hot_spin`
+has no self line but its `call_site` line 81 and `inlined_own` line 74, since `spin` is inlined into it. perf and llvm-symbolizer
+agree on the shares within the run-to-run spread (`scripts/test.d/lines.sh`).
+
 ### binary
 
 `bloodhound binary FILE` prints one object, facts only. `path`, `readable`, `size`, `file_hash`, `build_id`,

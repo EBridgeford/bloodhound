@@ -1,0 +1,284 @@
+namespace bh_analyze
+
+// The `lines` query: a function's self samples by source line and by instruction address. Facts only: every count is in
+// the kind's unit (samples, or ns of off-CPU time) and every percentage names its base in `bases`.
+//
+// A leaf is a sample's innermost frame (inline depth 0). Its physical frame is the outermost frame of its inline chain:
+// the out-of-line function the code was compiled into. For the function F that is queried:
+//   self          leaves whose own function is F, at their own file:line. Summed over the lines, this is F's self row.
+//   call_site     leaves in code inlined into F (physical F, own function other than F), at the line in F where the
+//                 inlined code was called. Sums to inlined_count.
+//   inlined_own   the same leaves, at their own file:line (the inlined callee's source). Sums to inlined_count too.
+// pcs are the instruction addresses of F's leaves (a leaf whose own function is F, or whose physical frame is F), by
+// runtime address (one run's addresses), with count and the physical frame each address sits in. A function inlined
+// into another has its addresses in the caller's body: phys_function names that body.
+
+// One leaf group: a sample's leaf frame and the physical frame its inline chain ends in. count is in the kind's unit.
+pub struct LeafRow {
+    leaf_function: str
+    leaf_file: str
+    leaf_line: u64
+    addr: u64
+    phys_function: str
+    phys_file: str
+    phys_line: u64
+    count: u64
+}
+
+// One source line of the function. source is the line's text when the query could read the file ("" otherwise).
+@derive(std.Json)
+pub struct LineRow {
+    file: str
+    line: u64
+    source: str
+    self_count: u64
+    self_pct: f64
+    call_site_count: u64
+    call_site_pct: f64
+    inlined_own_count: u64
+    inlined_own_pct: f64
+}
+
+// One instruction address of the function: its count, the innermost source line there and the function of that level
+// (the function itself, or an inlined callee).
+@derive(std.Json)
+pub struct PcRow {
+    addr: u64
+    count: u64
+    pct: f64
+    file: str
+    line: u64
+    leaf_function: str
+    // The out-of-line function whose body holds this address (the function itself, or the one it was inlined into).
+    phys_function: str
+}
+
+// The base of each percentage, as text.
+@derive(std.Json)
+pub struct LinesBases {
+    self_pct: str
+    call_site_pct: str
+    inlined_own_pct: str
+    pc_pct: str
+}
+
+@derive(std.Json)
+pub struct LinesOut {
+    run: str
+    function: str
+    kind: str
+    unit: str
+    self_count: u64
+    inlined_count: u64
+    physical_count: u64
+    kind_total: u64
+    self_of_kind_pct: f64
+    physical_of_kind_pct: f64
+    inlined_pct: f64
+    lines_total: u64
+    lines: Vec<LineRow>
+    pcs: Vec<PcRow>
+    pc_count: u64
+    bases: LinesBases
+}
+
+// The lines of one function, keyed by file and line, with the three counts in parallel arrays.
+pub struct LineTable {
+    index: Map<str, u64>
+    files: Vec<str>
+    lines: Vec<u64>
+    self_n: Vec<u64>
+    call_n: Vec<u64>
+    own_n: Vec<u64>
+}
+
+pub fn LineTable.new() -> LineTable {
+    LineTable { index: Map.new<str, u64>(), files: Vec.new<str>(), lines: Vec.new<u64>(), self_n: Vec.new<u64>(), call_n: Vec.new<u64>(), own_n: Vec.new<u64>() }
+}
+
+// Adds c to the role's count of file:line (role 0 self, 1 call_site, 2 inlined_own).
+pub fn LineTable.add(mut t: LineTable, file: str, line: u64, role: u64, c: u64) {
+    let k = "${file}\n${line}"
+    let s: u64 = match t.index.lookup(k.clone()) {
+        .Some(i) => i,
+        .None => {
+            let i = t.files.len()
+            t.index.insert(k.clone(), i)
+            t.files.push(file.clone())
+            t.lines.push(line)
+            t.self_n.push(0u64)
+            t.call_n.push(0u64)
+            t.own_n.push(0u64)
+            i
+        },
+    }
+    if role == 0u64 {
+        t.self_n[s] = t.self_n[s] + c
+    } else if role == 1u64 {
+        t.call_n[s] = t.call_n[s] + c
+    } else {
+        t.own_n[s] = t.own_n[s] + c
+    }
+}
+
+// The instruction addresses of the function's leaves, with the count of each.
+pub struct PcTable {
+    index: Map<u64, u64>
+    addrs: Vec<u64>
+    counts: Vec<u64>
+    files: Vec<str>
+    lines: Vec<u64>
+    fns: Vec<str>
+    phys: Vec<str>
+}
+
+pub fn PcTable.new() -> PcTable {
+    PcTable { index: Map.new<u64, u64>(), addrs: Vec.new<u64>(), counts: Vec.new<u64>(), files: Vec.new<str>(), lines: Vec.new<u64>(), fns: Vec.new<str>(), phys: Vec.new<str>() }
+}
+
+pub fn PcTable.add(mut t: PcTable, addr: u64, file: str, line: u64, fname: str, pname: str, c: u64) {
+    let s: u64 = match t.index.lookup(addr) {
+        .Some(i) => i,
+        .None => {
+            let i = t.addrs.len()
+            t.index.insert(addr, i)
+            t.addrs.push(addr)
+            t.counts.push(0u64)
+            t.files.push(file.clone())
+            t.lines.push(line)
+            t.fns.push(fname.clone())
+            t.phys.push(pname.clone())
+            i
+        },
+    }
+    t.counts[s] = t.counts[s] + c
+}
+
+// Heaviest line first: its larger of self plus call_site (the function's own code) and inlined_own (the callee's
+// source), then file and line.
+fn line_weight(r: LineRow) -> u64 {
+    let own_side = r.self_count + r.call_site_count
+    if own_side > r.inlined_own_count { own_side } else { r.inlined_own_count }
+}
+
+fn cmp_line(a: LineRow, b: LineRow) -> std.Ordering {
+    let wa = line_weight(a.clone())
+    let wb = line_weight(b.clone())
+    if wa > wb { return .Less }
+    if wa < wb { return .Greater }
+    match std.text.cmp(a.file.clone(), b.file.clone()) {
+        .Equal => {
+            if a.line < b.line { .Less } else if a.line > b.line { .Greater } else { .Equal }
+        },
+        o => o,
+    }
+}
+
+fn cmp_pc(a: PcRow, b: PcRow) -> std.Ordering {
+    if a.addr < b.addr { .Less } else if a.addr > b.addr { .Greater } else { .Equal }
+}
+
+// The lines and addresses of one function from its leaf groups. kind_total is the kind's count over the whole selection
+// (the base of self_of_kind_pct and physical_of_kind_pct). n keeps the n heaviest lines (0 for all); pcs are all of them,
+// by address. run, kind and unit are left "" for the caller to fill.
+pub fn function_lines(function: str, move rows: Vec<LeafRow>, kind_total: u64, n: u64) -> LinesOut {
+    let lt = LineTable.new()
+    let pt = PcTable.new()
+    let self_count: u64 = 0u64
+    let inlined_count: u64 = 0u64
+    let physical_count: u64 = 0u64
+    let pc_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < rows.len() {
+        let c = rows[i].count
+        let is_self = rows[i].leaf_function == function
+        let in_phys = rows[i].phys_function == function
+        if is_self {
+            self_count = self_count + c
+            LineTable.add(mut lt, rows[i].leaf_file.clone(), rows[i].leaf_line, 0u64, c)
+        }
+        if is_self || in_phys {
+            pc_count = pc_count + c
+            PcTable.add(mut pt, rows[i].addr, rows[i].leaf_file.clone(), rows[i].leaf_line, rows[i].leaf_function.clone(), rows[i].phys_function.clone(), c)
+        }
+        if in_phys {
+            physical_count = physical_count + c
+            if !is_self {
+                inlined_count = inlined_count + c
+                LineTable.add(mut lt, rows[i].phys_file.clone(), rows[i].phys_line, 1u64, c)
+                LineTable.add(mut lt, rows[i].leaf_file.clone(), rows[i].leaf_line, 2u64, c)
+            }
+        }
+        i = i + 1u64
+    }
+
+    let all_lines: Vec<LineRow> = Vec.new<LineRow>()
+    let s: u64 = 0u64
+    while s < lt.files.len() {
+        let sc = lt.self_n[s]
+        let cc = lt.call_n[s]
+        let oc = lt.own_n[s]
+        if sc + cc + oc > 0u64 {
+            all_lines.push(LineRow {
+                file: lt.files[s].clone(),
+                line: lt.lines[s],
+                source: "",
+                self_count: sc,
+                self_pct: pct_of(sc, self_count),
+                call_site_count: cc,
+                call_site_pct: pct_of(cc, inlined_count),
+                inlined_own_count: oc,
+                inlined_own_pct: pct_of(oc, inlined_count),
+            })
+        }
+        s = s + 1u64
+    }
+    let lines_total = all_lines.len()
+    all_lines.sort_by { (a: LineRow, b: LineRow) -> std.Ordering => cmp_line(a, b) }
+    let kept: Vec<LineRow> = Vec.new<LineRow>()
+    let k: u64 = 0u64
+    while k < all_lines.len() && (n == 0u64 || k < n) {
+        kept.push(all_lines[k].clone())
+        k = k + 1u64
+    }
+
+    let pcs: Vec<PcRow> = Vec.new<PcRow>()
+    let p: u64 = 0u64
+    while p < pt.addrs.len() {
+        pcs.push(PcRow {
+            addr: pt.addrs[p],
+            count: pt.counts[p],
+            pct: pct_of(pt.counts[p], pc_count),
+            file: pt.files[p].clone(),
+            line: pt.lines[p],
+            leaf_function: pt.fns[p].clone(),
+            phys_function: pt.phys[p].clone(),
+        })
+        p = p + 1u64
+    }
+    pcs.sort_by { (a: PcRow, b: PcRow) -> std.Ordering => cmp_pc(a, b) }
+
+    LinesOut {
+        run: "",
+        function: function.clone(),
+        kind: "",
+        unit: "",
+        self_count,
+        inlined_count,
+        physical_count,
+        kind_total,
+        self_of_kind_pct: pct_of(self_count, kind_total),
+        physical_of_kind_pct: pct_of(physical_count, kind_total),
+        inlined_pct: pct_of(inlined_count, physical_count),
+        lines_total,
+        lines: kept,
+        pcs,
+        pc_count,
+        bases: LinesBases {
+            self_pct: "self_count",
+            call_site_pct: "inlined_count",
+            inlined_own_pct: "inlined_count",
+            pc_pct: "pc_count",
+        },
+    }
+}

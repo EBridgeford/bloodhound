@@ -24,6 +24,11 @@ pub const USAGE: str = r#"usage: bloodhound <command> [options]
       the node's own and subtree counts with their shares of the kind's total. With --pid/--exe the counts are the
       filter's and pct_base says so; self_pct_run and total_pct_run stay of the run. STACK_ID comes from top or hot-path.
       e.g. bloodhound explain last 42
+  lines RUN FUNCTION [--kind on_cpu|off_cpu] [-n N] [--from-ms MS] [--to-ms MS] [--pid N] [--exe SUBSTR]
+      A function's self samples by source line and by instruction address, as JSON (docs/tables.md, "Query output:
+      lines"). self: its own leaves, at their own line (its self row, by line); call_site and inlined_own: leaves in
+      code inlined into it, at the call line in it and at their own line. pcs: its own instructions, by address.
+      -n N keeps N lines (default 20; 0 for all). e.g. bloodhound lines last hot_spin -n 5
   hot-path RUN [--kind on_cpu|off_cpu] [--min-pct P] [-n N] [--from-ms MS] [--to-ms MS]
       Where the time goes, as JSON: from the root, follow the heaviest child while it keeps at least P % (default 80)
       of its parent, then list the N heaviest children (default 5) of the node where it stops.
