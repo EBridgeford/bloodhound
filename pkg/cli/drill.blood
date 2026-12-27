@@ -53,23 +53,23 @@ pub fn is_off_kind(kind: str) -> bool {
 
 // The frame of a node as an output row (depth is the node's depth in the trie).
 priv fn frame_out(t: Tree, node: u64) -> FrameOut {
-    let (uf, ul) = Tree.user_at(t.clone(), node)
-    let uk = Tree.user_kind(t.clone(), node)
-    match Tree.frame_row(t.clone(), node) {
+    let (uf, ul) = Tree.user_at(t, node)
+    let uk = Tree.user_kind(t, node)
+    match Tree.frame_row(t, node) {
         .Some(f) => FrameOut {
             depth: t.depth[node],
             stack_id: node,
-            function: Tree.function_name(t.clone(), f.function_id),
+            function: Tree.function_name(t, f.function_id),
             module: f.module.clone(),
             file: f.file.clone(),
             line: f.line,
             inline_depth: f.inline_depth,
-            inlined_into: Tree.inlined_into(t.clone(), node),
+            inlined_into: Tree.inlined_into(t, node),
             user_file: uf,
             user_line: ul,
             line_approx: f.line_approx,
             user_location_kind: uk,
-            def_location: Tree.def_place(t.clone(), f.function_id),
+            def_location: Tree.def_place(t, f.function_id),
         },
         .None => FrameOut {
             depth: t.depth[node],
@@ -123,28 +123,28 @@ pub fn explain_cmd(run: str, node: u64, kind: str) -> u8 needs { std.sys.Fs, std
             return 1u8
         },
     }
-    let n = Tree.len(t.clone())
+    let n = Tree.len(t)
     if node >= n {
         std.sys.Stdio.eprintln("bloodhound: no stack ${node} in ${dir} (stack ids run 0 to ${n - 1u64})")
         return 1u8
     }
     let off = is_off_kind(kind.clone())
-    let total = Tree.total_count(t.clone(), off)
+    let total = Tree.total_count(t, off)
     let frames = Vec.new<FrameOut>()
-    for nd in chain_to(t.clone(), node) {
-        frames.push(frame_out(t.clone(), nd))
+    for nd in chain_to(t, node) {
+        frames.push(frame_out(t, nd))
     }
-    let (uf, ul) = Tree.user_at(t.clone(), node)
+    let (uf, ul) = Tree.user_at(t, node)
     let out = ExplainOut {
-        user_location_kind: Tree.user_kind(t.clone(), node),
+        user_location_kind: Tree.user_kind(t, node),
         run: dir.clone(),
         stack_id: node,
         kind: kind.clone(),
         unit: kind_unit(off).clone(),
-        self_count: Tree.self_count(t.clone(), node, off),
-        total_count: Tree.sub_count(t.clone(), node, off),
-        self_pct: pct_of(Tree.self_count(t.clone(), node, off), total),
-        total_pct: pct_of(Tree.sub_count(t.clone(), node, off), total),
+        self_count: Tree.self_count(t, node, off),
+        total_count: Tree.sub_count(t, node, off),
+        self_pct: pct_of(Tree.self_count(t, node, off), total),
+        total_pct: pct_of(Tree.sub_count(t, node, off), total),
         user_file: uf,
         user_line: ul,
         frames,
@@ -208,20 +208,20 @@ priv fn marks(t: Tree, frontier: [u64]) -> Vec<bool> {
 
 // The children of the frontier, grouped by function (in the order the groups are first seen).
 priv fn groups_below(t: Tree, frontier: [u64], off: bool) -> Vec<Group> {
-    let mark = marks(t.clone(), frontier)
-    let n = Tree.len(t.clone())
+    let mark = marks(t, frontier)
+    let n = Tree.len(t)
     let groups = Vec.new<Group>()
     for i in 1u64..n {
         if mark[t.parent[i]] {
-            let fid = Tree.function_id(t.clone(), i)
-            let c = Tree.sub_count(t.clone(), i, off)
+            let fid = Tree.function_id(t, i)
+            let c = Tree.sub_count(t, i, off)
             let k = group_index(groups.view_of(), fid)
             if k == groups.len() {
                 groups.push(Group { fid, count: c, head: i, nodes: 1u64 })
             } else {
                 groups[k].count = groups[k].count + c
                 groups[k].nodes = groups[k].nodes + 1u64
-                if c > Tree.sub_count(t.clone(), groups[k].head, off) { groups[k].head = i }
+                if c > Tree.sub_count(t, groups[k].head, off) { groups[k].head = i }
             }
         }
     }
@@ -230,21 +230,21 @@ priv fn groups_below(t: Tree, frontier: [u64], off: bool) -> Vec<Group> {
 
 // The nodes below the frontier that belong to one function.
 priv fn members_below(t: Tree, frontier: [u64], fid: u64) -> Vec<u64> {
-    let mark = marks(t.clone(), frontier)
+    let mark = marks(t, frontier)
     let out = Vec.new<u64>()
-    for i in 1u64..Tree.len(t.clone()) {
-        if mark[t.parent[i]] && Tree.function_id(t.clone(), i) == fid { out.push(i) }
+    for i in 1u64..Tree.len(t) {
+        if mark[t.parent[i]] && Tree.function_id(t, i) == fid { out.push(i) }
     }
     out
 }
 
 priv fn group_out(t: Tree, g: Group, parent_count: u64, total: u64, off: bool) -> PathOut {
-    let (uf, ul) = Tree.user_at(t.clone(), g.head)
-    let fr = frame_out(t.clone(), g.head)
+    let (uf, ul) = Tree.user_at(t, g.head)
+    let fr = frame_out(t, g.head)
     PathOut {
         stack_id: g.head,
         depth: t.depth[g.head],
-        function: Tree.function_name(t.clone(), g.fid),
+        function: Tree.function_name(t, g.fid),
         location: place(fr.file.clone(), fr.line),
         user_location: place(uf, ul),
         total_count: g.count,
@@ -284,25 +284,25 @@ pub fn hot_path_cmd(run: str, kind: str, min_pct: f64, fanout: u64, win: WindowA
         },
     }
     let off = is_off_kind(kind.clone())
-    let total = Tree.total_count(t.clone(), off)
+    let total = Tree.total_count(t, off)
     let path = Vec.new<PathOut>()
     let frontier = Vec.new<u64>()
     frontier.push(0u64)
     let parent_count = total
     let go = total > 0u64
     while go {
-        let gs = groups_below(t.clone(), frontier.view_of(), off)
+        let gs = groups_below(t, frontier.view_of(), off)
         if gs.len() == 0u64 { break }
         let top = heaviest_groups(gs, 1u64)
         let g = top[0u64].clone()
         if !(pct_of(g.count, parent_count) >= min_pct) { break }
-        path.push(group_out(t.clone(), g.clone(), parent_count, total, off))
-        frontier = members_below(t.clone(), frontier.view_of(), g.fid)
+        path.push(group_out(t, g.clone(), parent_count, total, off))
+        frontier = members_below(t, frontier.view_of(), g.fid)
         parent_count = g.count
     }
     let kids = Vec.new<PathOut>()
-    for g in heaviest_groups(groups_below(t.clone(), frontier.view_of(), off), fanout) {
-        kids.push(group_out(t.clone(), g, parent_count, total, off))
+    for g in heaviest_groups(groups_below(t, frontier.view_of(), off), fanout) {
+        kids.push(group_out(t, g, parent_count, total, off))
     }
     let stop = if frontier.len() > 0u64 { frontier[0u64] } else { 0u64 }
     let out = HotPathOut {

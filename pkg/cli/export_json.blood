@@ -1,0 +1,353 @@
+namespace bloodhound
+
+// speedscope and Chrome trace JSON for export.blood (docs/export.md), built as text from the run's tables.
+// speedscope: a sampled profile per thread and kind (on-CPU, off-CPU). Its samples are the thread's stacks, aggregated:
+// each distinct stack once, weighted by its ns, so the order in time is not kept. Each frame carries its function name,
+// file and line. Chrome trace: the phases and the thread spans (phases on tid 0), the eBPF syscall and function spans,
+// the counters, and the off-CPU intervals (start = switch-in minus the blocked ns, duration = the ns) on a lane of their
+// own, tid + OFF_CPU_LANE, so they never nest into a span. Times are microseconds with three decimals: exact ns.
+
+pub const OFF_CPU_LANE: u64 = 1000000000u64
+
+// The body of one export: its bytes and its JSON detail (the summary's fields).
+pub fn json_put(mut out: std.bytes.Bytes, s: str) {
+    let d = std.bytes.of_str(s)
+    let i: u64 = 0u64
+    while i < d.len() {
+        let c = d[i]
+        if c == 34u8 {
+            out.push_str("\\\"")
+        } else if c == 92u8 {
+            out.push_str("\\\\")
+        } else if c < 32u8 {
+            out.push_byte(63u8)
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1u64
+    }
+}
+
+// A string as a JSON string body (no quotes): quotes and backslashes escaped; control bytes written as '?'.
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    json_put(mut out, s)
+    out.into_str_lossy()
+}
+
+// A nanosecond count as microseconds with three decimals, exact: 1234 is "1.234", 5 is "0.005".
+pub fn us_text(ns: u64) -> str {
+    let r = ns % 1000u64
+    let f = if r < 10u64 { "00${r}" } else if r < 100u64 { "0${r}" } else { "${r}" }
+    "${ns / 1000u64}.${f}"
+}
+
+// One thread's accumulators for the current thread: per node the on-CPU ns and the off-CPU ns, the marks, and the
+// nodes touched (so a flush and the reset touch only those).
+pub struct ExThread {
+    on: Vec<u64>
+    off: Vec<u64>
+    mark: Vec<bool>
+    touched: Vec<u64>
+}
+
+// The speedscope output so far: the shared frames (JSON objects, comma-separated) with their index map, and the
+// profiles (JSON objects, comma-separated).
+pub struct SsOut {
+    frames: std.bytes.Bytes
+    nframes: u64
+    fidx: Map<u64, u64>
+    profs: std.bytes.Bytes
+    nprof: u64
+}
+
+// The index of a frame in speedscope's shared frames; adds it when new.
+pub fn ss_frame(mut ss: SsOut, t: Tree, node: u64) -> u64 {
+    let fid = t.frame[node]
+    let known = ss.fidx.get(fid) ?? std.u64.MAX
+    if known != std.u64.MAX { return known }
+    let idx = ss.nframes
+    if idx > 0u64 { ss.frames.push_byte(44u8) }
+    ss.frames.push_str("{\"name\":\"")
+    match Tree.frame_row(t, node) {
+        .Some(r) => {
+            json_put(mut ss.frames, Tree.function_name(t, r.function_id))
+            ss.frames.push_str("\"")
+            if r.file != "" {
+                ss.frames.push_str(",\"file\":\"")
+                json_put(mut ss.frames, r.file.clone())
+                ss.frames.push_str("\"")
+            }
+            if r.line != 0u64 { ss.frames.push_str(",\"line\":${r.line}") }
+        },
+        .None => {
+            ss.frames.push_str("?\"")
+        },
+    }
+    ss.frames.push_str("}")
+    ss.nframes = idx + 1u64
+    ss.fidx.insert(fid, idx)
+    idx
+}
+
+// A stack node's frames as speedscope indexes, root first.
+pub fn ss_stack(mut ss: SsOut, t: Tree, node: u64) -> Vec<u64> {
+    let chain = Vec.new<u64>()
+    let c = node
+    while c != 0u64 {
+        chain.push(c)
+        c = t.parent[c]
+    }
+    let out = Vec.new<u64>()
+    let i = chain.len()
+    while i > 0u64 {
+        i = i - 1u64
+        out.push(ss_frame(mut ss, t, chain[i]))
+    }
+    out
+}
+
+// One sampled profile: its samples are the stacks of nodes, weighted by w (ns), in the given order.
+pub fn ss_profile(mut ss: SsOut, t: Tree, label: str, nodes: Vec<u64>, w: Vec<u64>) {
+    if ss.nprof > 0u64 { ss.profs.push_byte(44u8) }
+    ss.nprof = ss.nprof + 1u64
+    let total: u64 = 0u64
+    let samples = std.bytes.Bytes.new()
+    let weights = std.bytes.Bytes.new()
+    for j in 0u64..nodes.len() {
+        if j > 0u64 {
+            samples.push_byte(44u8)
+            weights.push_byte(44u8)
+        }
+        samples.push_byte(91u8)
+        let st = ss_stack(mut ss, t, nodes[j])
+        for k in 0u64..st.len() {
+            if k > 0u64 { samples.push_byte(44u8) }
+            samples.push_str(ex_num(st[k]))
+        }
+        samples.push_byte(93u8)
+        weights.push_str(ex_num(w[j]))
+        total = total + w[j]
+    }
+    ss.profs.push_str("{\"type\":\"sampled\",\"name\":\"")
+    json_put(mut ss.profs, label)
+    ss.profs.push_str("\",\"unit\":\"nanoseconds\",\"startValue\":0,\"endValue\":")
+    ss.profs.push_str(ex_num(total))
+    ss.profs.push_str(",\"samples\":[")
+    ss.profs.push_bytes(samples.view_of())
+    ss.profs.push_str("],\"weights\":[")
+    ss.profs.push_bytes(weights.view_of())
+    ss.profs.push_str("]}")
+}
+
+// The label of a thread: "tid N comm".
+pub fn ex_label(names: Map<u64, str>, tid: u64) -> str {
+    let c = names.get(tid) ?? ""
+    "tid ${tid} ${c}"
+}
+
+// Emits the profiles of the thread that just ended (its on-CPU profile, then its off-CPU profile, each when the kind
+// is selected and the thread has any), then clears the accumulators for the next thread.
+pub fn ss_flush(mut th: ExThread, mut ss: SsOut, t: Tree, f: ExFilter, label: str) {
+    if f.on {
+        let nodes = Vec.new<u64>()
+        let w = Vec.new<u64>()
+        for j in 0u64..th.touched.len() {
+            let nd = th.touched[j]
+            if th.on[nd] != 0u64 {
+                nodes.push(nd)
+                w.push(th.on[nd])
+            }
+        }
+        if nodes.len() > 0u64 { ss_profile(mut ss, t, "${label} on-CPU", nodes, w) }
+    }
+    if f.off {
+        let nodes = Vec.new<u64>()
+        let w = Vec.new<u64>()
+        for j in 0u64..th.touched.len() {
+            let nd = th.touched[j]
+            if th.off[nd] != 0u64 {
+                nodes.push(nd)
+                w.push(th.off[nd])
+            }
+        }
+        if nodes.len() > 0u64 { ss_profile(mut ss, t, "${label} off-CPU", nodes, w) }
+    }
+    for j in 0u64..th.touched.len() {
+        let nd = th.touched[j]
+        th.on[nd] = 0u64
+        th.off[nd] = 0u64
+        th.mark[nd] = false
+    }
+    th.touched = Vec.new<u64>()
+}
+
+// speedscope file (https://www.speedscope.app/file-format-schema.json): the samples are sorted by thread (the samples
+// table's order), one profile per thread and kind. The samples are the thread's stacks, aggregated.
+pub fn speedscope_body(dir: str, t: Tree, n: u64, f: ExFilter, name: str) -> ExportBody needs { std.sys.Fs } fails { std.sys.IoError, arrow.Error } {
+    let names = thread_names(dir.clone())?
+    let ss = SsOut { frames: std.bytes.Bytes.new(), nframes: 0u64, fidx: Map.new<u64, u64>(), profs: std.bytes.Bytes.new(), nprof: 0u64 }
+    let th = ExThread { on: ex_zeros(n), off: ex_zeros(n), mark: ex_bools(n), touched: Vec.new<u64>() }
+    let have = false
+    let cur: u64 = 0u64
+    for b in table_batches(dir.clone(), "samples", whole_run())? {
+        let tids = int_col(b.clone(), "tid")?
+        let st = u64_col(b.clone(), "stack_id")?
+        let wt = u64_col(b.clone(), "weight")?
+        let ev = dict_col(b.clone(), "event")?
+        let pr = opt_u64_col(b.clone(), "proc_id", st.len())?
+        for i in 0u64..st.len() {
+            let on = f.on && ev[i] == "on_cpu"
+            let off = f.off && ev[i].starts_with("off_cpu")
+            if (on || off) && st[i] < n && ex_keep(f, pr[i]) {
+                if !have || tids[i] != cur {
+                    if have { ss_flush(mut th, mut ss, t, f, ex_label(names, cur)) }
+                    cur = tids[i]
+                    have = true
+                }
+                if !th.mark[st[i]] {
+                    th.mark[st[i]] = true
+                    th.touched.push(st[i])
+                }
+                if on {
+                    th.on[st[i]] = th.on[st[i]] + wt[i]
+                } else {
+                    th.off[st[i]] = th.off[st[i]] + wt[i]
+                }
+            }
+        }
+    }
+    if have { ss_flush(mut th, mut ss, t, f, ex_label(names, cur)) }
+    if ss.nprof == 0u64 {
+        ss_profile(mut ss, t, "no samples", Vec.new<u64>(), Vec.new<u64>())
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"$$schema\":\"https://www.speedscope.app/file-format-schema.json\",\"exporter\":\"bloodhound export\",\"name\":\"")
+    json_put(mut out, name)
+    out.push_str("\",\"activeProfileIndex\":0,\"shared\":{\"frames\":[")
+    out.push_bytes(ss.frames.view_of())
+    out.push_str("]},\"profiles\":[")
+    out.push_bytes(ss.profs.view_of())
+    out.push_str("]}\n")
+    let nprof = ss.nprof
+    let nframes = ss.nframes
+    ExportBody { bytes: out.into_vec(), detail: "\"profiles\":${nprof},\"frames\":${nframes}" }
+}
+
+// The Chrome trace events so far, comma-separated, and their count.
+pub struct ChromeOut {
+    out: std.bytes.Bytes
+    n: u64
+}
+
+// Starts an event: a comma before every event but the first.
+pub fn ch_sep(mut c: ChromeOut) {
+    if c.n > 0u64 { c.out.push_byte(44u8) }
+    c.n = c.n + 1u64
+}
+
+// A complete event ("X") on pid and tid: its name and category, start and duration in ns (written as us), and its stack.
+pub fn ch_x(mut c: ChromeOut, name: str, cat: str, ts_ns: u64, dur_ns: u64, pid: u64, tid: u64, stack: u64) {
+    ch_sep(mut c)
+    c.out.push_str("{\"name\":\"")
+    json_put(mut c.out, name)
+    c.out.push_str("\",\"cat\":\"")
+    json_put(mut c.out, cat)
+    c.out.push_str("\",\"ph\":\"X\",\"ts\":")
+    c.out.push_str(us_text(ts_ns))
+    c.out.push_str(",\"dur\":")
+    c.out.push_str(us_text(dur_ns))
+    c.out.push_str(",\"pid\":${pid},\"tid\":${tid},\"args\":{\"stack_id\":${stack}}}")
+}
+
+// A metadata event naming a process or a thread (kind is process_name or thread_name).
+pub fn ch_meta(mut c: ChromeOut, kind: str, pid: u64, tid: u64, name: str) {
+    ch_sep(mut c)
+    c.out.push_str("{\"name\":\"${kind}\",\"ph\":\"M\",\"pid\":${pid},\"tid\":${tid},\"args\":{\"name\":\"")
+    json_put(mut c.out, name)
+    c.out.push_str("\"}}")
+}
+
+// A counter sample ("C") of a named counter, at ts_ns.
+pub fn ch_counter(mut c: ChromeOut, name: str, ts_ns: u64, v: u64) {
+    ch_sep(mut c)
+    c.out.push_str("{\"name\":\"")
+    json_put(mut c.out, name)
+    c.out.push_str("\",\"ph\":\"C\",\"ts\":")
+    c.out.push_str(us_text(ts_ns))
+    c.out.push_str(",\"pid\":0,\"tid\":0,\"args\":{\"value\":${v}}}")
+}
+
+// Chrome trace JSON (the trace event format): metadata for processes and threads (each thread's off-CPU lane too),
+// the spans, the counters, and the off-CPU intervals of the samples the filter keeps.
+pub fn chrome_body(dir: str, t: Tree, origin: u64, f: ExFilter, n: u64) -> ExportBody needs { std.sys.Fs } fails { std.sys.IoError, arrow.Error } {
+    let c = ChromeOut { out: std.bytes.Bytes.new(), n: 0u64 }
+    let pid_of = Map.new<u64, u64>()
+    for b in table_batches(dir.clone(), "threads", whole_run())? {
+        let tids = int_col(b.clone(), "tid")?
+        let pids = int_col(b.clone(), "pid")?
+        let comms = dict_col(b.clone(), "comm")?
+        for i in 0u64..tids.len() {
+            pid_of.insert(tids[i], pids[i])
+            let comm = comms[i].clone()
+            ch_meta(mut c, "thread_name", pids[i], tids[i], comm.clone())
+            ch_meta(mut c, "thread_name", pids[i], tids[i] + OFF_CPU_LANE, "${comm} (off-CPU)")
+        }
+    }
+    let named = Map.new<u64, bool>()
+    for b in table_batches(dir.clone(), "processes", whole_run())? {
+        let pids = int_col(b.clone(), "pid")?
+        let exes = dict_col(b.clone(), "exe")?
+        for i in 0u64..pids.len() {
+            if exes[i] != "" && !named.contains(pids[i]) {
+                named.insert(pids[i], true)
+                ch_meta(mut c, "process_name", pids[i], 0u64, exes[i].clone())
+            }
+        }
+    }
+    for b in table_batches(dir.clone(), "spans", whole_run())? {
+        let tids = int_col(b.clone(), "tid")?
+        let starts = u64_col(b.clone(), "start_ns")?
+        let durs = u64_col(b.clone(), "dur_ns")?
+        let kinds = dict_col(b.clone(), "kind")?
+        let names = dict_col(b.clone(), "name")?
+        let stacks = u64_col(b.clone(), "stack_id")?
+        for i in 0u64..tids.len() {
+            let pid = pid_of.get(tids[i]) ?? 0u64
+            ch_x(mut c, names[i].clone(), kinds[i].clone(), ex_rel(starts[i], origin), durs[i], pid, tids[i], stacks[i])
+        }
+    }
+    for b in table_batches(dir.clone(), "counters", whole_run())? {
+        let ts = u64_col(b.clone(), "ts_ns")?
+        let names = dict_col(b.clone(), "name")?
+        let vals = u64_col(b.clone(), "value")?
+        for i in 0u64..ts.len() {
+            ch_counter(mut c, names[i].clone(), ex_rel(ts[i], origin), vals[i])
+        }
+    }
+    if f.off {
+        for b in table_batches(dir.clone(), "samples", whole_run())? {
+            let tids = int_col(b.clone(), "tid")?
+            let ts = u64_col(b.clone(), "ts_ns")?
+            let st = u64_col(b.clone(), "stack_id")?
+            let wt = u64_col(b.clone(), "weight")?
+            let ev = dict_col(b.clone(), "event")?
+            let pr = opt_u64_col(b.clone(), "proc_id", ts.len())?
+            for i in 0u64..ts.len() {
+                if ev[i].starts_with("off_cpu") && st[i] < n && ex_keep(f, pr[i]) {
+                    let start = if ts[i] > wt[i] { ts[i] - wt[i] } else { 0u64 }
+                    let nm = Tree.node_function(t, st[i])
+                    let name = if nm == "" { "off-CPU" } else { nm }
+                    let pid = pid_of.get(tids[i]) ?? 0u64
+                    ch_x(mut c, name, ev[i].clone(), ex_rel(start, origin), wt[i], pid, tids[i] + OFF_CPU_LANE, st[i])
+                }
+            }
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"displayTimeUnit\":\"ns\",\"otherData\":{\"exporter\":\"bloodhound export\"},\"traceEvents\":[")
+    out.push_bytes(c.out.view_of())
+    out.push_str("]}\n")
+    let count = c.n
+    ExportBody { bytes: out.into_vec(), detail: "\"events\":${count}" }
+}

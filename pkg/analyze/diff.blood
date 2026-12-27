@@ -135,7 +135,7 @@ pub fn diff_functions(base_all: [FnRecord], cur_all: [FnRecord]) -> FnDiff {
     let functions = Vec.new<FnDelta>()
     for i in 0u64..base.len() {
         let k = base[i].key.clone()
-        if count_of(bcount.clone(), k.clone()) > 1u64 || count_of(ccount.clone(), k.clone()) > 1u64 { continue }
+        if count_of(bcount, k.clone()) > 1u64 || count_of(ccount, k.clone()) > 1u64 { continue }
         match cfirst.lookup_str(k.clone()) {
             .Some(j) => functions.push(paired(base[i].clone(), cur[j].clone(), bsum, csum)),
             .None => functions.push(lone(base[i].clone(), "removed", bsum)),
@@ -143,7 +143,7 @@ pub fn diff_functions(base_all: [FnRecord], cur_all: [FnRecord]) -> FnDiff {
     }
     for j in 0u64..cur.len() {
         let k = cur[j].key.clone()
-        if count_of(bcount.clone(), k.clone()) > 1u64 || count_of(ccount.clone(), k.clone()) > 1u64 { continue }
+        if count_of(bcount, k.clone()) > 1u64 || count_of(ccount, k.clone()) > 1u64 { continue }
         if !bfirst.contains_str(k.clone()) { functions.push(lone(cur[j].clone(), "added", csum)) }
     }
     functions.sort_by { (a: FnDelta, b: FnDelta) -> std.Ordering => cmp_fn(a, b) }
@@ -189,15 +189,21 @@ priv fn self_sum(recs: [FnRecord]) -> u64 {
 
 // One collision per key that is carried more than once, reported at its first row.
 priv fn collisions_of(recs: [FnRecord], move count: Map<str, u64>, move first: Map<str, u64>, move side: str) -> Vec<KeyCollision> {
+    // One entry per colliding key (at its first record), then the names of every record in one pass: a record's name goes
+    // to its key's entry (slot), in record order.
     let out = Vec.new<KeyCollision>()
+    let slot = Map.new<str, u64>()
     for i in 0u64..recs.len() {
         let k = recs[i].key.clone()
-        if count_of(count.clone(), k.clone()) > 1u64 && first_of(first.clone(), k.clone()) == i {
-            let names = Vec.new<str>()
-            for j in 0u64..recs.len() {
-                if recs[j].key == k { names.push(recs[j].name.clone()) }
-            }
-            out.push(KeyCollision { key: k.clone(), side: side.clone(), names })
+        if count_of(count, k.clone()) > 1u64 && first_of(first, k.clone()) == i {
+            let _ = slot.insert(k.clone(), out.len())
+            out.push(KeyCollision { key: k.clone(), side: side.clone(), names: Vec.new<str>() })
+        }
+    }
+    for j in 0u64..recs.len() {
+        match try slot.get(recs[j].key.clone()) {
+            .Ok(e) => out[e].names.push(recs[j].name.clone()),
+            .Err(_) => {},
         }
     }
     out

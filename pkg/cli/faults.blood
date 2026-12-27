@@ -50,7 +50,7 @@ priv fn fault_functions(t: Tree, counts: Vec<u64>) -> Vec<FaultFn> {
     for i in 1u64..counts.len() {
         let c = counts[i]
         if c > 0u64 {
-            let fid = Tree.function_id(t.clone(), i)
+            let fid = Tree.function_id(t, i)
             if fid < nf {
                 count[fid] = count[fid] + c
                 if c > best_count[fid] {
@@ -103,7 +103,7 @@ pub fn fault_top_cmd(dir: str, w: Window, n: u64) -> u8 needs { std.sys.Fs, std.
             return 1u8
         },
     }
-    let counts = match fault_counts(dir.clone(), Tree.len(t.clone()), w.clone()) {
+    let counts = match fault_counts(dir.clone(), Tree.len(t), w.clone()) {
         .Some(c) => c,
         .None => {
             std.sys.Stdio.eprintln("bloodhound: cannot read the samples of ${dir}")
@@ -111,9 +111,9 @@ pub fn fault_top_cmd(dir: str, w: Window, n: u64) -> u8 needs { std.sys.Fs, std.
         },
     }
     let rows = Vec.new<TopRow>()
-    for f in fault_functions(t.clone(), counts) {
-        let (uf, ul) = Tree.user_at(t.clone(), f.best)
-        rows.push(TopRow { rank: 0u64, name: Tree.function_name(t.clone(), f.fid), value: f.count.to_f64(), metric: "faults", user_location: place(uf, ul), user_location_kind: Tree.user_kind(t.clone(), f.best), def_location: Tree.def_place(t.clone(), f.fid), function_id: f.fid, stack_id: f.best, preempted_ms: 0.0, blocked_ms: 0.0 })
+    for f in fault_functions(t, counts) {
+        let (uf, ul) = Tree.user_at(t, f.best)
+        rows.push(TopRow { rank: 0u64, name: Tree.function_name(t, f.fid), value: f.count.to_f64(), metric: "faults", user_location: place(uf, ul), user_location_kind: Tree.user_kind(t, f.best), def_location: Tree.def_place(t, f.fid), function_id: f.fid, stack_id: f.best, preempted_ms: 0.0, blocked_ms: 0.0 })
     }
     let sorted = sort_desc(rows)
     let out = Vec.new<TopRow>()
@@ -133,7 +133,7 @@ pub fn fault_top_cmd(dir: str, w: Window, n: u64) -> u8 needs { std.sys.Fs, std.
 priv fn kind_counts(dir: str, t: Tree, w: Window, kind: str) -> Option<Vec<u64>> needs { std.sys.Fs } {
     if kind == "off_cpu" { return .Some(t.self_off.clone()) }
     if kind == "fault" {
-        return fault_counts(dir.clone(), Tree.len(t.clone()), w.clone())
+        return fault_counts(dir.clone(), Tree.len(t), w.clone())
     }
     .Some(t.self_on.clone())
 }
@@ -159,7 +159,7 @@ priv fn names_from_root(t: Tree, node: u64) -> Vec<str> {
     let rev = Vec.new<str>()
     let cur = node
     while cur != 0u64 {
-        rev.push(Tree.function_name(t.clone(), Tree.function_id(t.clone(), cur)))
+        rev.push(Tree.function_name(t, Tree.function_id(t, cur)))
         cur = t.parent[cur]
     }
     let out = Vec.new<str>()
@@ -222,13 +222,13 @@ pub fn stacks_cmd(dir: str, w: Window, name: str, kind: str, n: u64) -> u8 needs
     let nf = t.fn_names.len()
     let fid = nf
     for f in 0u64..nf {
-        if fid == nf && Tree.function_name(t.clone(), f) == name { fid = f }
+        if fid == nf && Tree.function_name(t, f) == name { fid = f }
     }
     if fid == nf {
         std.sys.Stdio.eprintln("bloodhound: no function named ${name} in ${dir} (top lists the names)")
         return 1u8
     }
-    let counts = match kind_counts(dir.clone(), t.clone(), w.clone(), kind.clone()) {
+    let counts = match kind_counts(dir.clone(), t, w.clone(), kind.clone()) {
         .Some(c) => c,
         .None => {
             std.sys.Stdio.eprintln("bloodhound: cannot read the samples of ${dir}")
@@ -245,7 +245,7 @@ pub fn stacks_cmd(dir: str, w: Window, name: str, kind: str, n: u64) -> u8 needs
     let picks = Vec.new<u64>()
     let total: u64 = 0u64
     for i in 1u64..counts.len() {
-        if counts[i] > 0u64 && Tree.function_id(t.clone(), i) == fid {
+        if counts[i] > 0u64 && Tree.function_id(t, i) == fid {
             picks.push(i)
             total = total + counts[i]
         }
@@ -259,7 +259,7 @@ pub fn stacks_cmd(dir: str, w: Window, name: str, kind: str, n: u64) -> u8 needs
         let h = if node < hs.len() { hs[node] } else { 0u64 }
         let p = if node < ps.len() { ps[node] } else { 0u64 }
         let share = if total == 0u64 { 0.0 } else { 100.0 * counts[node].to_f64() / total.to_f64() }
-        rows.push(StackRow { rank: rank, stack_id: node, hash: h, path_hash: p, count: counts[node], share_pct: share, path: names_from_root(t.clone(), node) })
+        rows.push(StackRow { rank: rank, stack_id: node, hash: h, path_hash: p, count: counts[node], share_pct: share, path: names_from_root(t, node) })
     }
     emit(std.json.encode(StacksOut { run: dir.clone(), function: name.clone(), kind: kind.clone(), total: total, stacks: rows }))
     0u8

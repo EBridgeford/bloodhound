@@ -14,7 +14,7 @@ BpfOptions.default()      syscalls, off_cpu and events on; aggregate_only and sy
 BpfOptions.events_on(o)   events && !aggregate_only: whether the per-event spans are captured
 ProbeSpec { binary: str, symbol: str }        binary: the ELF file (absolute path is safest)
 BpfSession.collectors(s) -> Vec<bh_model.Collector>    one per program or probe: active, or why not
-BpfSession.fds(s) -> Vec<i32>                          none (the ring is drained, not polled; see below)
+BpfSession.fds(s) -> Vec<i32>                          the events ring's fd, for the collector's poll (empty without spans)
 BpfSession.drain(mut s) -> Vec<SyscallSpan>            the spans in the ring since the last call
     needs { bh_sys.Sys } (a failing read is an empty result)
 BpfSession.drops(s) -> u64                             spans the ring could not take, summed over CPUs
@@ -123,7 +123,8 @@ stack id at 24, a0..a3 at 32..56 (events only), tgid at 64.
   off-CPU programs follow children.
 - Targets are never removed from `targets`, so a pid reused after its process exits is followed. The
   in-flight record is not deleted at exit, so a reused tid is matched by its tgid (a tgid reuse is not).
-- `fds()` is empty: nothing is polled. The ring is drained by the caller.
+- `fds()` is the ring's fd: the collector polls it (the kernel wakes a poller when a record lands in an empty ring)
+  and drains with `drain_raw`. The caller drains; nothing is pushed.
 - `finish` reads the totals; the spans must be drained while the target runs, or the ring drops them
   (counted in `drops`).
 - `close` closes the attachment fds and unmaps the ring; map and program fds stay open until the process exits.
