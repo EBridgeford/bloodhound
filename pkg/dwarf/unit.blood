@@ -145,8 +145,13 @@ pub fn UnitCode.empty() -> UnitCode {
 }
 
 // Parses one unit's DIE tree and line program. Any structural failure fails the whole unit.
-@overflow(wrap) pub fn parse_unit(s: DwarfSections, h: Hdr) -> UnitCode fails { DwarfError } {
+pub fn parse_unit(s: DwarfSections, h: Hdr) -> UnitCode fails { DwarfError } {
     let t = parse_abbrevs(s.abbrev, h.abbrev_off)?
+    parse_unit_with(s, h, t)?
+}
+
+// parse_unit with the unit's abbreviation table already parsed (`t` is the table at h.abbrev_off).
+@overflow(wrap) pub fn parse_unit_with(s: DwarfSections, h: Hdr, t: [Abbrev]) -> UnitCode fails { DwarfError } {
     let root = read_root(s, h, t)?
     let base = if root.has_low { root.low } else { 0u64 }
     let cx = Ctx { version: h.version, addr_size: h.addr_size, cu_off: h.off }
