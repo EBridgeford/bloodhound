@@ -56,13 +56,14 @@ while read -r name cap_rel; do
     step "$dir/report.json" "$BIN" report "$run" || continue
 
     # One jq for the whole check: the outputs parse (--slurpfile fails on bad JSON), the table rows and the top-3 equal
-    # the reference. It prints ok, or the first difference.
+    # the reference. Only the reference's tables are compared: a table added after the freeze (processes) is not in it,
+    # and a reference table that is missing still differs. It prints ok, or the first difference.
     res=$(jq -r -n --arg name "$name" \
         --slurpfile ref "$REF" --slurpfile man "$run/manifest.json" --slurpfile top "$dir/top.json" \
         --slurpfile off "$dir/off_cpu.json" --slurpfile ex "$dir/explain.json" --slurpfile hp "$dir/hot_path.json" \
         --slurpfile hi "$dir/hist.json" --slurpfile rep "$dir/report.json" '
         ($ref[0][$name]) as $want
-        | ($man[0].tables | map_values(.rows)) as $rows
+        | ($man[0].tables | map_values(.rows) | with_entries(select(.key as $k | $want.rows | has($k)))) as $rows
         | ([$top[0].rows[0:3][].name]) as $top3
         | if $rows != $want.rows then "table rows \($rows), reference \($want.rows)"
           elif $top3 != $want.top3 then "top-3 functions \($top3), reference \($want.top3)"
