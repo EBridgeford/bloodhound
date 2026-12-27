@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# W2: a warm `blood check` after a one-line edit. Run in the devshell.
+#   scripts/bloodc/w2 [options] prep DIR   a fresh scratch as W1, one unobserved check (it fills the incremental state), then
+#                                          the edit: w2/edit.patch (one line, in_range in pkg/elf/elf.blood), applied with patch
+#   scripts/bloodc/w2 [options] run DIR    exec: BLOODC_BIN --db DB check, the second check. The one observed command.
+# Cache state (warm): the BLOOD_CACHE_DIR workspace state of the prep check is kept; objs, db and the package cache as W1.
+# --dry: prep checks the patch applies (patch --dry-run) and runs no compiler.
+set -euo pipefail
+source "$(dirname "$0")/common.sh"
+bc_parse "$@"
+case $BC_VERB in
+    prep)
+        bc_frozen
+        bc_make_scratch "$BC_DIR"
+        bc_write_env "$BC_DIR" w2
+        if [[ $BC_DRY == 1 ]]; then
+            patch -p1 --dry-run --no-backup-if-mismatch -d "$BC_DIR/src" -i "$BC_IN/w2/edit.patch"
+        else
+            (bc_run_env "$BC_DIR"; cd "$BLOODC_SRC" && "$BLOODC_BIN" --db "$BLOODC_DB" check) > "$BC_DIR/prep-check.log" 2>&1 ||
+                { cat "$BC_DIR/prep-check.log" >&2; echo "w2: the unobserved prep check failed" >&2; exit 1; }
+            patch -p1 --no-backup-if-mismatch -d "$BC_DIR/src" -i "$BC_IN/w2/edit.patch"
+        fi
+        ;;
+    run)
+        bc_run_env "$BC_DIR"
+        argv=("$BLOODC_BIN" --db "$BLOODC_DB" check)
+        if [[ $BC_PRINT == 1 ]]; then echo "${argv[*]}"; exit 0; fi
+        cd "$BLOODC_SRC"
+        exec "${argv[@]}"
+        ;;
+esac
