@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Workload A, the analysis side (docs/self-optimization.md, lane A). Run in the devshell.
-#   scripts/selfopt/workload-a BIN
-# BIN is the bloodhound under test. For each frozen capture (scripts/selfopt/inputs), it runs BIN seal into a scratch
+#   scripts/selfopt/workload-a BIN [main|heldout]
+# BIN is the bloodhound under test. SET selects the frozen captures of that set (default main; protocol v2 judges a
+# change on both). For each frozen capture of the set (scripts/selfopt/inputs), it runs BIN seal into a scratch
 # directory, then on the sealed run: top, top --kind off_cpu, explain (the top on-CPU stack), hot-path, hist of the
 # target phase, and report. Each command must exit 0. Then one check per input: every output must parse as JSON, the
 # sealed run's table row counts (its manifest) must equal the reference, and its top-3 functions must equal the
@@ -12,10 +13,12 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 cd "$ROOT"
 
-if [[ $# -ne 1 ]]; then
-    echo "usage: scripts/selfopt/workload-a BIN" >&2
+if [[ $# -lt 1 || $# -gt 2 ]]; then
+    echo "usage: scripts/selfopt/workload-a BIN [main|heldout]" >&2
     exit 2
 fi
+SET=${2:-main}
+case "$SET" in main | heldout) ;; *) echo "workload-a: SET must be main or heldout, got $SET" >&2; exit 2 ;; esac
 BIN=$(realpath -e -- "$1" 2>/dev/null) || { echo "workload-a: no such binary: $1" >&2; exit 2; }
 [[ -x $BIN ]] || { echo "workload-a: not executable: $BIN" >&2; exit 2; }
 
@@ -69,10 +72,10 @@ while read -r name cap_rel; do
     else
         fail "$name: $res"
     fi
-done < <(jq -r '.inputs[] | "\(.name) \(.capture)"' "$IN/inputs.json")
+done < <(jq -r --arg set "$SET" '.inputs[] | select((.set // "main") == $set) | "\(.name) \(.capture)"' "$IN/inputs.json")
 
 if (( fails > 0 )); then
     echo "workload-a: $fails failure(s) for $BIN" >&2
     exit 1
 fi
-echo "workload-a: ok for $BIN"
+echo "workload-a: ok for $BIN ($SET set)"

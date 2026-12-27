@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 # The pinned observer: prints the path of a release bloodhound built from one commit, as
-# out/pinned/<sha>/bloodhound, for the self-optimization loop (docs/self-observation.md).
+# out/pinned/<sha>/bloodhound, for the self-optimization loop (docs/self-observation.md, docs/self-optimization.md).
 #   scripts/pinned-bloodhound [COMMIT]     COMMIT defaults to scripts/pinned-bloodhound.rev
-# The build is idempotent: an existing out/pinned/<sha>/bloodhound is reused. Otherwise the commit is checked
-# out detached into a scratch worktree under out/pinned/, built there (--release --symbols), copied and the
-# worktree removed. Run in the devshell (blood on PATH). Progress goes to stderr; the path is the only stdout.
+# The build is idempotent: an existing out/pinned/<sha>/bloodhound is reused. Otherwise the commit is checked out
+# detached into out/pinned/<sha>/src, built there (--release --symbols) and copied to out/pinned/<sha>/bloodhound.
+# The source tree is kept beside the binary, so the source paths in its DWARF (user_location) exist (tooling item 3).
+# Run in the devshell (blood on PATH). Progress goes to stderr; the path is the only stdout.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$ROOT"
@@ -23,22 +24,21 @@ if [[ -z "$sha" ]]; then
     exit 2
 fi
 
-dest="out/pinned/$sha/bloodhound"
+dir="out/pinned/$sha"
+dest="$dir/bloodhound"
+src="$dir/src"
 if [[ -x "$dest" ]]; then
     echo "$ROOT/$dest"
     exit 0
 fi
 
-mkdir -p "out/pinned/$sha"
-src="$(mktemp -d "$ROOT/out/pinned/.src-$sha.XXXXXX")"
-cleanup() {
-    git worktree remove --force "$src" > /dev/null 2>&1 || rm -rf "$src"
-    git worktree prune > /dev/null 2>&1 || true
-}
-trap cleanup EXIT
-rmdir "$src"
-echo "pinned-bloodhound: building $sha in a scratch worktree" >&2
-git worktree add --detach --quiet "$src" "$sha" >&2
+mkdir -p "$dir"
+if [[ ! -e "$src/.git" ]]; then
+    rm -rf "$src"
+    echo "pinned-bloodhound: checking $sha out to $dir/src" >&2
+    git worktree add --detach --quiet "$src" "$sha" >&2
+fi
+echo "pinned-bloodhound: building $sha" >&2
 (
     cd "$src"
     mkdir -p out/bin
