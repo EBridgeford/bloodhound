@@ -1,243 +1,63 @@
 namespace bh_analyze
 
-fn rvals(xs: [u64]) -> Vec<u64> {
-    let out: Vec<u64> = Vec.new<u64>()
+fn pvals(xs: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new<f64>()
     for x in xs { out.push(x) }
     out
 }
 
-fn gv(gate: str, verdict: str, reason: str) -> GateVerdict {
-    GateVerdict {
-        gate: gate.clone(), primary_verdict: verdict.clone(), reason: reason.clone(), ratio: 1.0, ci_lo: 1.0, ci_hi: 1.0,
-        mde_pct: 0.0, band_pct: 2.0, band_formula: BAND_FORMULA, threshold_pct: 2.0, rounds: 10u64, basis: "paired rounds", post_hoc: false,
-    }
+fn pmf(name: str, value: str) -> MetaField {
+    MetaField { name: name.clone(), value: value.clone() }
 }
 
-fn quiet_floor(mde: f64) -> NoiseFloor {
-    NoiseFloor { metric: "target_wall_ns", mde_pct: mde, rounds: 10u64, verdict: "same", reason: "", unstable: false }
-}
-
-test "gate: instructions is refused with the reason, wall and cycles are the gates" {
-    assert gate_refusal("counter.instructions") != ""
-    assert gate_refusal("target_wall_ns") == ""
-    assert gate_refusal("counter.cycles") == ""
-    assert gate_refusal("minflt") != ""
-}
-
-test "paired rounds: a clear 9% speed-up is faster with the interval below 1" {
-    let base = rvals([100u64, 102u64, 98u64, 101u64, 99u64, 100u64, 103u64, 97u64])
-    let cur = rvals([91u64, 93u64, 89u64, 92u64, 90u64, 91u64, 94u64, 88u64])
-    let v = judge_rounds(cur.view_of(), base.view_of(), 0.0, 0.02)
-    assert v.verdict == "faster"
-    assert v.ratio < 1.0
-    assert v.ci_hi < 1.0
-    assert v.rounds == 8u64
-}
-
-test "paired rounds: noisy equal rounds are not faster or slower" {
-    let base = rvals([100u64, 110u64, 90u64, 105u64, 95u64, 120u64, 85u64, 100u64])
-    let cur = rvals([101u64, 108u64, 92u64, 104u64, 97u64, 115u64, 88u64, 99u64])
-    let v = judge_rounds(cur.view_of(), base.view_of(), 0.0, 0.02)
-    assert v.verdict != "faster"
-    assert v.verdict != "slower"
-}
-
-test "paired rounds: too few rounds is InsufficientSamples, never a verdict" {
-    let v = judge_rounds(rvals([50u64, 50u64]).view_of(), rvals([100u64, 100u64]).view_of(), 0.0, 0.02)
-    assert v.verdict == "inconclusive"
-    assert v.reason == "InsufficientSamples"
-}
-
-test "paired rounds: a zero-width interval is not decisive (ZeroWidthCi)" {
-    let base = rvals([100u64, 100u64, 100u64, 100u64, 100u64, 100u64, 100u64, 100u64])
-    let cur = rvals([50u64, 50u64, 50u64, 50u64, 50u64, 50u64, 50u64, 50u64])
-    let v = judge_rounds(cur.view_of(), base.view_of(), 0.0, 0.02)
-    assert v.verdict == "inconclusive"
-    assert v.reason == "ZeroWidthCi"
-}
-
-test "BelowNoiseFloor: a 10% speed-up under a 20% noise floor is not a verdict" {
-    let base = rvals([100u64, 102u64, 98u64, 101u64, 99u64, 100u64, 103u64, 97u64])
-    let cur = rvals([91u64, 93u64, 89u64, 92u64, 90u64, 91u64, 94u64, 88u64])
-    let v = judge_rounds(cur.view_of(), base.view_of(), 0.2, 0.02)
-    assert v.verdict == "inconclusive"
-    assert v.reason == "BelowNoiseFloor"
-}
-
-test "noise floor: an A/A block of equal rounds gives a small floor and is stable" {
-    let a = rvals([100u64, 102u64, 98u64, 101u64, 99u64, 100u64, 103u64, 97u64])
-    let b = rvals([101u64, 100u64, 99u64, 102u64, 98u64, 100u64, 101u64, 99u64])
+test "the noise floor of an A/A block of one code stays near 1 and its interval does not exclude 1" {
+    let a = fseries_p(1000.0, 1.0, 20u64)
+    let b: Vec<f64> = Vec.new<f64>()
+    for i in 0u64..20u64 { b.push(1000.0 + ((i * 7u64) % 20u64).to_f64()) }
     let f = noise_floor("target_wall_ns", b.view_of(), a.view_of())
-    assert !f.unstable
-    assert f.rounds == 8u64
-    assert f.mde_pct >= 0.0
-    assert f.mde_pct < 10.0
+    assert f.rounds == 20u64
+    assert f.ratio_basis == "paired-rounds"
+    assert f.pct < 5.0
+    assert f.ci_excludes_one == false
 }
 
-test "noise floor: an A/A block that says faster makes the session unstable" {
-    let a = rvals([100u64, 102u64, 98u64, 101u64, 99u64, 100u64, 103u64, 97u64])
-    let fast = rvals([91u64, 93u64, 89u64, 92u64, 90u64, 91u64, 94u64, 88u64])
-    let f = noise_floor("target_wall_ns", fast.view_of(), a.view_of())
-    assert f.unstable
-    let g = gate_verdict("target_wall_ns", fast.view_of(), a.view_of(), f, 0.0, false, false)
-    assert g.primary_verdict == "inconclusive"
-    assert g.reason == "UnstableEnvironment"
+test "an A/A block whose second side is twice as slow has a floor far past 1, and its interval excludes 1" {
+    let a = fseries_p(1000.0, 1.0, 20u64)
+    let b = fseries_p(2000.0, 1.0, 20u64)
+    let f = noise_floor("target_wall_ns", b.view_of(), a.view_of())
+    assert f.pct > 50.0
+    assert f.ci_excludes_one
 }
 
-test "gate verdict: multiplexed gate counter and post-hoc naming are never gate verdicts" {
-    let base = rvals([100u64, 102u64, 98u64, 101u64, 99u64, 100u64, 103u64, 97u64])
-    let cur = rvals([91u64, 93u64, 89u64, 92u64, 90u64, 91u64, 94u64, 88u64])
-    let m = gate_verdict("counter.cycles", cur.view_of(), base.view_of(), quiet_floor(0.0), 0.0, true, false)
-    assert m.primary_verdict == "inconclusive"
-    assert m.reason == "Multiplexed"
-    let p = gate_verdict("target_wall_ns", cur.view_of(), base.view_of(), quiet_floor(0.0), 0.0, false, true)
-    assert p.primary_verdict == "inconclusive"
-    assert p.reason == "PostHoc"
-    assert p.post_hoc
-    let ok = gate_verdict("target_wall_ns", cur.view_of(), base.view_of(), quiet_floor(0.0), 0.0, false, false)
-    assert ok.primary_verdict == "faster"
-    assert ok.band_pct == 0.5
-    assert ok.threshold_pct == ok.band_pct
-    assert ok.band_formula == BAND_FORMULA
+test "a floor with too few values is 0, with an empty interval and the reason" {
+    let f = noise_floor("target_wall_ns", pvals([1.0]).view_of(), pvals([1.0]).view_of())
+    assert f.pct == 0.0
+    assert f.ratio_ci.len() == 0u64
+    assert f.ci_note.starts_with("InsufficientSamples")
 }
 
-test "multiplexing: a counter multiplexed in any run, or below 0.95 mux, cannot decide" {
-    assert multiplexed_counter(true, 1.0)
-    assert multiplexed_counter(false, 0.90)
-    assert !multiplexed_counter(false, 1.0)
+test "comparability lists every differing field with both values, whatever its kind" {
+    let a = [pmf("hz", "99"), pmf("tier", "full"), pmf("kernel", "6.1")]
+    let b = [pmf("hz", "250"), pmf("tier", "full"), pmf("kernel", "6.2")]
+    let c = compare_meta(a, b)
+    assert c.differing.len() == 2u64
+    assert c.differing[0u64].field == "hz"
+    assert c.differing[0u64].base == "99"
+    assert c.differing[0u64].current == "250"
+    assert c.differing[1u64].field == "kernel"
+    assert c.missing == ""
 }
 
-fn gvb(gate: str, verdict: str, reason: str, band: f64, ci_hi: f64) -> GateVerdict {
-    GateVerdict {
-        gate: gate.clone(), primary_verdict: verdict.clone(), reason: reason.clone(), ratio: 1.0, ci_lo: 1.0, ci_hi: ci_hi,
-        mde_pct: 0.0, band_pct: band, band_formula: BAND_FORMULA, threshold_pct: band, rounds: 10u64, basis: "paired rounds", post_hoc: false,
-    }
+test "a side with no metadata is missing, and nothing is compared" {
+    let a = [pmf("hz", "99")]
+    let none: Vec<MetaField> = Vec.new<MetaField>()
+    let c = compare_meta(none.view_of(), a)
+    assert c.missing == "base"
+    assert c.differing.len() == 0u64
 }
 
-fn close_to(a: f64, b: f64) -> bool {
-    std.f64.abs(a - b) < 0.000001
-}
-
-fn scaled_rounds(base: [u64], num: u64, den: u64) -> Vec<u64> {
-    let out: Vec<u64> = Vec.new<u64>()
-    for x in base { out.push(x * num / den) }
+fn fseries_p(start: f64, step: f64, n: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new<f64>()
+    for i in 0u64..n { out.push(start + step * i.to_f64()) }
     out
-}
-
-test "band: max(3 x mde, 0.5 %) from the floor, the fixed band when given, and the formula is recorded" {
-    assert close_to(band_pct_of(0.1, 0.0), 0.5)
-    assert close_to(band_pct_of(0.4, 0.0), 1.2)
-    assert close_to(band_pct_of(2.0, 0.0), 6.0)
-    assert close_to(band_pct_of(0.4, 1.5), 1.5)
-    assert band_formula_of(0.0) == BAND_FORMULA
-    assert band_formula_of(1.5) == "fixed"
-}
-
-test "band edge: a 1.5 % effect is faster past a 1 % band and same inside a 2 % band" {
-    let base = rvals([100000u64, 100050u64, 99950u64, 100020u64, 99980u64, 100000u64, 100040u64, 99960u64])
-    let cur = scaled_rounds(base.view_of(), 985u64, 1000u64)
-    let past = judge_rounds(cur.view_of(), base.view_of(), 0.0, 0.01)
-    assert past.verdict == "faster"
-    let inside = judge_rounds(cur.view_of(), base.view_of(), 0.0, 0.02)
-    assert inside.verdict == "same"
-    assert inside.reason == ""
-}
-
-test "band: a 0.3 % effect is same inside the 0.5 % minimum band, never faster" {
-    let base = rvals([100000u64, 100050u64, 99950u64, 100020u64, 99980u64, 100000u64, 100040u64, 99960u64])
-    let cur = scaled_rounds(base.view_of(), 997u64, 1000u64)
-    let v = judge_rounds(cur.view_of(), base.view_of(), 0.0, 0.005)
-    assert v.verdict == "same"
-}
-
-test "gate verdict: a quiet floor gives the 0.5 % band, a 0.4 % floor 1.2 %, a fixed band is recorded as fixed" {
-    let base = rvals([100u64, 102u64, 98u64, 101u64, 99u64, 100u64, 103u64, 97u64])
-    let cur = rvals([91u64, 93u64, 89u64, 92u64, 90u64, 91u64, 94u64, 88u64])
-    let quiet = gate_verdict("target_wall_ns", cur.view_of(), base.view_of(), quiet_floor(0.1), 0.0, false, false)
-    assert close_to(quiet.band_pct, 0.5)
-    assert quiet.band_formula == BAND_FORMULA
-    assert quiet.primary_verdict == "faster"
-    let noisy = gate_verdict("target_wall_ns", cur.view_of(), base.view_of(), quiet_floor(0.4), 0.0, false, false)
-    assert close_to(noisy.band_pct, 1.2)
-    let fixed = gate_verdict("target_wall_ns", cur.view_of(), base.view_of(), quiet_floor(0.1), 1.5, false, false)
-    assert close_to(fixed.band_pct, 1.5)
-    assert fixed.band_formula == "fixed"
-    assert close_to(fixed.threshold_pct, 1.5)
-}
-
-test "non-inferiority: a faster main with a same held-out is kept" {
-    let j = combine_heldout(gvb("target_wall_ns", "faster", "", 1.0, 0.99), gvb("target_wall_ns", "same", "", 1.0, 1.0), "noninferior")
-    assert j.keep
-    assert j.verdict.primary_verdict == "faster"
-    assert j.rule == "noninferior"
-    assert j.held_bound > 1.0
-}
-
-test "non-inferiority: an inconclusive held-out whose interval ends under its bound is not slower, so kept" {
-    let j = combine_heldout(gvb("target_wall_ns", "faster", "", 1.0, 0.99), gvb("target_wall_ns", "inconclusive", "BelowThreshold", 1.0, 1.004), "noninferior")
-    assert j.keep
-    assert j.verdict.primary_verdict == "faster"
-}
-
-test "non-inferiority: an inconclusive held-out whose interval reaches over its bound is not kept (HeldOutInferior)" {
-    let j = combine_heldout(gvb("target_wall_ns", "faster", "", 1.0, 0.99), gvb("target_wall_ns", "inconclusive", "OverlappingCi", 1.0, 1.03), "noninferior")
-    assert !j.keep
-    assert j.verdict.primary_verdict == "inconclusive"
-    assert j.verdict.reason == "HeldOutInferior"
-}
-
-test "non-inferiority: a slower held-out is not kept, and the combined verdict is slower" {
-    let j = combine_heldout(gvb("target_wall_ns", "faster", "", 1.0, 0.99), gvb("target_wall_ns", "slower", "", 1.0, 1.05), "noninferior")
-    assert !j.keep
-    assert j.verdict.primary_verdict == "slower"
-}
-
-test "non-inferiority: a main that is not faster is never kept (MainNotFaster), even with a same held-out" {
-    let j = combine_heldout(gvb("target_wall_ns", "same", "", 1.0, 1.0), gvb("target_wall_ns", "same", "", 1.0, 1.0), "noninferior")
-    assert !j.keep
-    assert j.verdict.primary_verdict == "inconclusive"
-    assert j.verdict.reason == "MainNotFaster"
-}
-
-test "non-inferiority: an unjudged held-out (placeholder interval) cannot show it is not slower" {
-    let j = combine_heldout(gvb("target_wall_ns", "faster", "", 1.0, 0.99), gvb("target_wall_ns", "inconclusive", "UnstableEnvironment", 1.0, 1.0), "noninferior")
-    assert !j.keep
-    assert j.verdict.reason == "HeldOutInferior"
-}
-
-test "held-out sessions on different gates or band formulas are refused, the same gate and formula are not" {
-    assert heldout_refusal(gvb("target_wall_ns", "faster", "", 1.0, 1.0), gvb("counter.cycles", "same", "", 1.0, 1.0)) != ""
-    let fixed = gvb("target_wall_ns", "same", "", 1.5, 1.0)
-    fixed.band_formula = BAND_FIXED
-    assert heldout_refusal(gvb("target_wall_ns", "faster", "", 1.0, 1.0), fixed) != ""
-    assert heldout_refusal(gvb("target_wall_ns", "faster", "", 1.0, 1.0), gvb("target_wall_ns", "same", "", 1.0, 1.0)) == ""
-}
-
-test "both-faster (the earlier rule): a same held-out is not kept, and the disagreement is named" {
-    let j = combine_heldout(gvb("target_wall_ns", "faster", "", 1.0, 0.99), gvb("target_wall_ns", "same", "", 1.0, 1.0), "both-faster")
-    assert !j.keep
-    assert j.verdict.reason == "HeldOutDisagrees"
-    let both = combine_heldout(gvb("target_wall_ns", "faster", "", 1.0, 0.99), gvb("target_wall_ns", "faster", "", 1.0, 0.98), "both-faster")
-    assert both.keep
-    assert both.verdict.primary_verdict == "faster"
-}
-
-test "identical code: skipped only when the binaries, the argv and the inputs all match" {
-    assert identical_applies(true, true, true)
-    assert !identical_applies(true, false, true)
-    assert !identical_applies(true, true, false)
-    assert !identical_applies(false, true, true)
-}
-
-test "a timing metric of a diff across sessions is NotInterleaved; an exact count keeps its verdict" {
-    let t = MetricVerdict {
-        name: "target_wall_ns", base: 1.0, current: 0.5, delta: -0.5, pct: -50.0, ratio: 0.5, ci_lo: 0.5, ci_hi: 0.5,
-        verdict: "better", reason: "", method: "paired", n_base: 8u64, n_current: 8u64,
-    }
-    let n = not_interleaved(t.clone())
-    assert n.verdict == "inconclusive"
-    assert n.reason == "NotInterleaved"
-    let c = MetricVerdict { name: "syscalls.calls", method: "exact", verdict: "better", reason: "", ..t.clone() }
-    let k = not_interleaved(c.clone())
-    assert k.verdict == "better"
 }

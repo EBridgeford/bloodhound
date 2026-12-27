@@ -120,9 +120,20 @@ priv fn dispatch(argv: Vec<str>) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.task
             },
         }
     }
+    if cmd == "compare" {
+        match try parse_compare(rest) {
+            .Ok(cmp) => return compare_cmd(cmp.sessions.view_of()),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bloodhound: ${e.msg}")
+                std.sys.Stdio.eprintln(USAGE)
+                return 2u8
+            },
+        }
+    }
     if cmd == "verdict" {
-        match try parse_verdict(rest) {
-            .Ok(v) => return verdict_cmd(v.main.clone(), v.held.clone(), v.rule.clone()),
+        std.sys.Stdio.eprintln("bloodhound: verdict is removed (it judged a session with a keep rule): running compare, which prints each session's facts")
+        match try parse_compare(rest) {
+            .Ok(cmp) => return compare_cmd(cmp.sessions.view_of()),
             .Err(e) => {
                 std.sys.Stdio.eprintln("bloodhound: ${e.msg}")
                 std.sys.Stdio.eprintln(USAGE)

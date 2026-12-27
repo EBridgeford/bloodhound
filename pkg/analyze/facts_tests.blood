@@ -1,0 +1,84 @@
+namespace bh_analyze
+
+fn fvals(xs: [f64]) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new<f64>()
+    for x in xs { out.push(x) }
+    out
+}
+
+fn fseries(start: f64, step: f64, n: u64) -> Vec<f64> {
+    let out: Vec<f64> = Vec.new<f64>()
+    for i in 0u64..n { out.push(start + step * i.to_f64()) }
+    out
+}
+
+test "spread: median, median absolute deviation, min and max of one side" {
+    let s = spread_of(fvals([1.0, 2.0, 3.0, 4.0, 5.0]).view_of())
+    assert s.n == 5u64
+    assert s.median == 3.0
+    assert s.mad == 1.0
+    assert s.min == 1.0
+    assert s.max == 5.0
+}
+
+test "an empty side has an all-zero spread" {
+    let s = spread_of(fvals([]).view_of())
+    assert s.n == 0u64
+    assert s.median == 0.0
+}
+
+test "a count with no spread on either side is exact: its ratio is the ratio of the counts, with no interval to judge" {
+    let f = metric_facts("counter.instructions", fvals([100.0, 100.0]).view_of(), fvals([50.0, 50.0]).view_of(), true)
+    assert f.ratio_basis == "exact"
+    assert f.median_ratio == 0.5
+    assert f.ratio_ci[0u64] == 0.5
+    assert f.ratio_ci[1u64] == 0.5
+    assert f.delta == -50.0
+    assert f.delta_pct == -50.0
+}
+
+test "a timing metric from paired rounds: a side at half the time has its interval below 1" {
+    let base = fseries(1000.0, 1.0, 20u64)
+    let cur = fseries(500.0, 1.0, 20u64)
+    let f = metric_facts("target_wall_ns", base.view_of(), cur.view_of(), true)
+    assert f.ratio_basis == "paired-rounds"
+    assert f.median_ratio < 0.6
+    assert f.ratio_ci.len() == 2u64
+    assert f.ratio_ci[1u64] < 1.0
+    assert f.n_base == 20u64
+    assert f.n_current == 20u64
+    assert f.mux_min == 1.0
+}
+
+test "the same values unpaired are labelled unpaired, not paired-rounds" {
+    let base = fseries(1000.0, 1.0, 20u64)
+    let cur = fseries(500.0, 1.0, 20u64)
+    let f = metric_facts("target_wall_ns", base.view_of(), cur.view_of(), false)
+    assert f.ratio_basis == "unpaired"
+}
+
+test "too few values for an interval: none, and the note says why" {
+    let f = metric_facts("target_wall_ns", fvals([1.0, 2.0]).view_of(), fvals([1.0, 2.0]).view_of(), true)
+    assert f.ratio_basis == "none"
+    assert f.ratio_ci.len() == 0u64
+    assert f.ci_note.starts_with("InsufficientSamples")
+}
+
+test "facts_all keys each metric both sides have by name" {
+    let base = [MetricSeries { name: "target_wall_ns", values: fseries(1000.0, 1.0, 20u64) }, MetricSeries { name: "only_base", values: fvals([1.0]) }]
+    let cur = [MetricSeries { name: "target_wall_ns", values: fseries(500.0, 1.0, 20u64) }, MetricSeries { name: "counter.instructions", values: fvals([5.0, 5.0]) }]
+    let m = facts_all(base, cur, true)
+    match m.lookup_str("target_wall_ns") {
+        .Some(f) => assert f.n_current == 20u64,
+        .None => assert false,
+    }
+    match m.lookup_str("only_base") {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    match m.lookup_str("counter.instructions") {
+        .Some(_) => assert false,
+        .None => {},
+    }
+    assert m.lookup_str("target_wall_ns").is_some()
+}

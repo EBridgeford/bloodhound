@@ -12,7 +12,7 @@ test "the summary JSON round-trips: summary.json and metrics.json load back to t
     assert s.diff.is_none()
 }
 
-test "a baseline adds a diff section; an unchanged run diffs to same" {
+test "a baseline adds a diff section; an unchanged run diffs to zero change" {
     let r = bh_model.Report { syscalls: [sc(0u64, "read", 20000u64, 0u64, 100000000u64, 81920000u64)], ..empty(1000000000u64) }
     derive(mut r)
     let r2 = r.clone()
@@ -22,7 +22,8 @@ test "a baseline adds a diff section; an unchanged run diffs to same" {
     let d = cur.diff ?? []
     assert d.len() > 0u64
     for x in d {
-        assert x.verdict == "same"
+        assert x.delta == 0.0
+        assert x.pct == 0.0
     }
 }
 

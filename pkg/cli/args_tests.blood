@@ -78,15 +78,14 @@ test "top rejects a bad kind, measure, count, or a second run" {
     assert e.is_err()
 }
 
-test "diff takes two runs or sets, --metric and --force" {
-    let a = parse_diff(["out/a", "--metric", "sys_ns", "out/b", "--force"])?
+test "diff takes two runs or sets and no options" {
+    let a = parse_diff(["out/a", "out/b"])?
     assert a.base == "out/a"
     assert a.cur == "out/b"
-    assert a.metric == "sys_ns"
-    assert a.force
-    let b = parse_diff(["out/a", "out/b"])?
-    assert b.metric == ""
-    assert !b.force
+    let f = try parse_diff(["out/a", "out/b", "--force"])
+    assert f.is_err()
+    let m = try parse_diff(["out/a", "--metric", "sys_ns", "out/b"])
+    assert m.is_err()
 }
 
 test "diff with one run, or an unknown option, is a usage error" {
@@ -146,25 +145,24 @@ test "a bloodhound option after -- goes to the target and is named in a warning,
     assert none.warnings.len() == 1u64
 }
 
-test "verdict takes two sessions; --rule is noninferior by default, or both-faster; anything else is a usage error" {
-    let a = parse_verdict(["m", "h"])?
-    assert a.main == "m"
-    assert a.held == "h"
-    assert a.rule == "noninferior"
-    let b = parse_verdict(["m", "--rule", "both-faster", "h"])?
-    assert b.rule == "both-faster"
-    assert b.held == "h"
-    let r = try parse_verdict(["m", "h", "--rule", "x"])
-    assert r.is_err()
-    let one = try parse_verdict(["m"])
-    assert one.is_err()
+test "compare takes one or more session directories and no options" {
+    let a = parse_compare(["m", "h"])?
+    assert a.sessions.len() == 2u64
+    assert a.sessions[0u64] == "m"
+    let one = parse_compare(["m"])?
+    assert one.sessions.len() == 1u64
+    let none = try parse_compare([])
+    assert none.is_err()
+    let opt = try parse_compare(["m", "--rule", "both-faster"])
+    assert opt.is_err()
 }
 
-test "bench: --band-pct is a fixed band above 0 (at most 100), and the default is derived (0)" {
-    let b = parse_bench(["--runs", "2", "--band-pct", "1.5", "--", "true"])?
-    assert b.band_pct == 1.5
-    let d = parse_bench(["--runs", "2", "--", "true"])?
-    assert d.band_pct == 0.0
-    let r = try parse_bench(["--band-pct", "0", "--", "true"])
-    assert r.is_err()
+
+test "bench: --gate and --band-pct are removed: usage errors, since a session reports every metric" {
+    let g = try parse_bench(["--gate", "counter.instructions", "--", "true"])
+    assert g.is_err()
+    let b = try parse_bench(["--band-pct", "1.5", "--", "true"])
+    assert b.is_err()
+    let ok = parse_bench(["--runs", "2", "--", "true"])?
+    assert ok.aa_rounds == 0u64
 }

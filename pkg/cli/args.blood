@@ -143,7 +143,7 @@ pub fn parse_run(args: [str]) -> RunArgs fails { UsageError } {
 
 // Whether x is a bloodhound option name (the ones the parsers read before --).
 priv fn is_bh_option(x: str) -> bool {
-    for n in ["--out", "--baseline", "--label", "--hz", "--counter-ms", "--no-offcpu", "--fault-stacks", "--keep-raw", "--quiet", "--unwind", "--stack-bytes", "--no-ebpf", "--aggregate-only", "--syscall-stacks", "--binary", "--input", "--probe", "--runs", "--warmup", "--plain", "--abba", "--gate", "--aa-rounds", "--allow-fail", "--skip-identical", "--no-wait", "--cpus", "--band-pct", "--metric", "--force", "--set", "--kind", "--by", "--rule", "--min-pct", "--from-ms", "--to-ms"] {
+    for n in ["--out", "--baseline", "--label", "--hz", "--counter-ms", "--no-offcpu", "--fault-stacks", "--keep-raw", "--quiet", "--unwind", "--stack-bytes", "--no-ebpf", "--aggregate-only", "--syscall-stacks", "--binary", "--input", "--probe", "--runs", "--warmup", "--plain", "--abba", "--aa-rounds", "--allow-fail", "--skip-identical", "--no-wait", "--cpus", "--set", "--kind", "--by", "--min-pct", "--from-ms", "--to-ms"] {
         if n == x { return true }
     }
     false
@@ -214,82 +214,50 @@ pub fn basename(p: str) -> str {
     p.clone()
 }
 
-// The options of `bloodhound diff`: two sets (or runs), the metric to name as primary (metric, "" for the default order),
-// and force (compare even when the observation settings differ).
+// The options of `bloodhound diff`: two runs or sets. It takes no options: it reports every metric's facts and the
+// comparability of the two sides, and never refuses a pair it can compute.
 pub struct DiffArgs {
     base: str
     cur: str
-    metric: str
-    force: bool
 }
 
-// Parses the arguments of `diff`: BASE CURRENT, then --metric NAME and --force.
+// Parses the arguments of `diff`: BASE CURRENT.
 pub fn parse_diff(args: [str]) -> DiffArgs fails { UsageError } {
-    let a = DiffArgs { base: "", cur: "", metric: "", force: false }
+    let a = DiffArgs { base: "", cur: "" }
     let n: u64 = 0u64
-    let i: u64 = 0u64
-    while i < args.len() {
-        let x = args[i]
-        if x == "--metric" {
-            a.metric = value_after(args, i, x)?
-            i = i + 2u64
-        } else if x == "--force" {
-            a.force = true
-            i = i + 1u64
-        } else if x.starts_with("-") {
-            fail UsageError { msg: "unknown option for diff: $x" }
-        } else {
-            if n == 0u64 {
-                a.base = x.clone()
-            } else if n == 1u64 {
-                a.cur = x.clone()
-            } else {
-                fail UsageError { msg: "diff takes two runs or sets: BASE and CURRENT" }
-            }
-            n = n + 1u64
-            i = i + 1u64
+    for x in args {
+        if x.starts_with("-") {
+            fail UsageError { msg: "unknown option for diff: $x (diff reports every metric and the comparability; it takes no options)" }
         }
+        if n == 0u64 {
+            a.base = x.clone()
+        } else if n == 1u64 {
+            a.cur = x.clone()
+        } else {
+            fail UsageError { msg: "diff takes two runs or sets: BASE and CURRENT" }
+        }
+        n = n + 1u64
     }
     if n != 2u64 { fail UsageError { msg: "diff takes two runs or sets: BASE and CURRENT" } }
     a
 }
 
-// The options of `bloodhound verdict`: the main session, the held-out session and the rule: noninferior (the default) or
-// both-faster (the earlier rule). Each is a session directory (or its summary.json's directory).
-pub struct VerdictArgs {
-    main: str
-    held: str
-    rule: str
+// The sessions `compare` puts side by side: one or more session directories (written by bench --abba).
+pub struct CompareArgs {
+    sessions: Vec<str>
 }
 
-// Parses the arguments of `verdict`: MAIN HELDOUT, then --rule NAME.
-pub fn parse_verdict(args: [str]) -> VerdictArgs fails { UsageError } {
-    let a = VerdictArgs { main: "", held: "", rule: "noninferior" }
-    let n: u64 = 0u64
-    let i: u64 = 0u64
-    while i < args.len() {
-        let x = args[i]
-        if x == "--rule" {
-            let v = value_after(args, i, x)?
-            if v != "noninferior" && v != "both-faster" { fail UsageError { msg: "--rule takes noninferior or both-faster, got $v" } }
-            a.rule = v
-            i = i + 2u64
-        } else if x.starts_with("-") {
-            fail UsageError { msg: "unknown option for verdict: $x" }
-        } else {
-            if n == 0u64 {
-                a.main = x.clone()
-            } else if n == 1u64 {
-                a.held = x.clone()
-            } else {
-                fail UsageError { msg: "verdict takes MAIN_SESSION HELDOUT_SESSION (two session directories)" }
-            }
-            n = n + 1u64
-            i = i + 1u64
+// Parses the arguments of `compare` (and of the removed `verdict`, which runs compare): session directories, no options.
+pub fn parse_compare(args: [str]) -> CompareArgs fails { UsageError } {
+    let out: Vec<str> = Vec.new<str>()
+    for x in args {
+        if x.starts_with("-") {
+            fail UsageError { msg: "unknown option for compare: $x (compare takes session directories and reports their facts)" }
         }
+        out.push(x.clone())
     }
-    if n != 2u64 { fail UsageError { msg: "verdict takes MAIN_SESSION HELDOUT_SESSION (two session directories)" } }
-    a
+    if out.len() == 0u64 { fail UsageError { msg: "compare takes one or more session directories" } }
+    CompareArgs { sessions: out }
 }
 
 // The value flags of run that bench passes through (their values are copied with them).
@@ -304,12 +272,10 @@ pub fn parse_bench(args: [str]) -> BenchArgs fails { UsageError } {
     let warmup: u64 = 1u64
     let plain = false
     let abba = false
-    let gate = "target_wall_ns"
     let aa_rounds: u64 = 0u64
     let allow_fail = false
     let skip_identical = false
     let no_wait = false
-    let band_pct: f64 = 0.0
     let flags: Vec<str> = Vec.new<str>()
     let i: u64 = 0u64
     let found = false
@@ -338,11 +304,8 @@ pub fn parse_bench(args: [str]) -> BenchArgs fails { UsageError } {
         } else if x == "--abba" {
             abba = true
             i = i + 1u64
-        } else if x == "--gate" {
-            gate = value_after(args, i, x)?
-            let why = bh_analyze.gate_refusal(gate.clone())
-            if why != "" { fail UsageError { msg: why } }
-            i = i + 2u64
+        } else if x == "--gate" || x == "--band-pct" {
+            fail UsageError { msg: "$x is removed: a session reports every metric's facts (ratio, interval, noise floor); decide with them, not the tool" }
         } else if x == "--aa-rounds" {
             let v = value_after(args, i, x)?
             let n = std.num.parse_u64(v) ?? 0u64
@@ -358,12 +321,6 @@ pub fn parse_bench(args: [str]) -> BenchArgs fails { UsageError } {
         } else if x == "--no-wait" {
             no_wait = true
             i = i + 1u64
-        } else if x == "--band-pct" {
-            let v = value_after(args, i, x)?
-            let b = std.num.parse_f64(v) ?? -1.0
-            if !(b > 0.0 && b <= 100.0) { fail UsageError { msg: "--band-pct needs a band in percent above 0 and at most 100, got $v" } }
-            band_pct = b
-            i = i + 2u64
         } else if x == "--cpus" {
             fail UsageError { msg: "--cpus is not built yet: pinning needs an affinity binding that bh_sys does not have; pin the whole bench with taskset instead (taskset -c LIST bloodhound bench ...)" }
         } else if x == "--baseline" {
@@ -418,5 +375,5 @@ pub fn parse_bench(args: [str]) -> BenchArgs fails { UsageError } {
     let run = parse_run(full.view_of())?
     let extra = after_dashes_warnings(second.view_of())
     for w in extra { run.warnings.push(w.clone()) }
-    BenchArgs { runs: runs, warmup: warmup, plain: plain, abba: abba, run: run, cmd_b: second, gate: gate, aa_rounds: aa_rounds, allow_fail: allow_fail, skip_identical: skip_identical, no_wait: no_wait, band_pct: band_pct }
+    BenchArgs { runs: runs, warmup: warmup, plain: plain, abba: abba, run: run, cmd_b: second, aa_rounds: aa_rounds, allow_fail: allow_fail, skip_identical: skip_identical, no_wait: no_wait }
 }

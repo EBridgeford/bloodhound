@@ -1,9 +1,7 @@
 namespace bh_analyze
 
-// A change inside max(NOISE_REL * |base|, the metric's floor) is "same". Wall-clock metrics are
-// noisy: compare runs of the same program on an idle machine, and expect small swings to be noise.
-pub const NOISE_REL: f64 = 0.05
-
+// One metric's value in a baseline summary and in the current one, with the change between them (facts only). The
+// summary's diff section (summarize with a baseline) lists every metric both have, largest relative change first.
 @derive(Show, Eq, std.Json)
 pub struct MetricDelta {
     name: str
@@ -11,25 +9,10 @@ pub struct MetricDelta {
     current: f64
     delta: f64
     pct: f64
-    verdict: str
 }
 
-// The smallest change that counts, in the metric's unit: wall-clock time 10 ms, other time 1 ms,
-// memory 1 MiB, rates 10 per second, ratios and percentages 0.02 and 0.5, counts 10.
-pub fn floor_of(name: str) -> f64 {
-    if name == "wall_ns" || name == "target_wall_ns" || name == "user_ns" || name == "sys_ns" { return 10000000.0 }
-    if name.ends_with("_ns") { return 1000000.0 }
-    if name.ends_with("_kb") { return 1024.0 }
-    if name.ends_with("self_pct") || name.ends_with("total_pct") { return 0.5 }
-    if name.ends_with("per_sec") { return 10.0 }
-    if name == "ipc" || name == "cpu_util" || name.ends_with("miss_rate") { return 0.02 }
-    10.0
-}
-
-// Compares the metrics both summaries have, worst regression first: worse (largest relative change
-// first), then same, then better. Metrics with direction Neither are always "same".
 pub fn diff(base: Summary, cur: Summary) -> Vec<MetricDelta> {
-    let out: Vec<MetricDelta> = []
+    let out: Vec<MetricDelta> = Vec.new<MetricDelta>()
     for name in cur.metrics.keys_view() {
         match (base.metrics.lookup(name), cur.metrics.lookup(name)) {
             (.Some(bv), .Some(cv)) => out.push(delta_of(name, bv, cv)),
@@ -43,35 +26,11 @@ pub fn diff(base: Summary, cur: Summary) -> Vec<MetricDelta> {
 fn delta_of(name: str, bv: f64, cv: f64) -> MetricDelta {
     let delta = cv - bv
     let pct = if bv == 0.0 { 0.0 } else { delta / std.f64.abs(bv) * 100.0 }
-    let band = std.f64.max(NOISE_REL * std.f64.abs(bv), floor_of(name))
-    let verdict = if std.f64.abs(delta) <= band {
-        "same"
-    } else {
-        match better_of(name) {
-            .Lower => if delta < 0.0 { "better" } else { "worse" },
-            .Higher => if delta > 0.0 { "better" } else { "worse" },
-            .Neither => "same",
-        }
-    }
-    MetricDelta {
-        name: name.clone(),
-        base: round3(bv),
-        current: round3(cv),
-        delta: round3(delta),
-        pct: round3(pct),
-        verdict,
-    }
+    MetricDelta { name: name.clone(), base: round3(bv), current: round3(cv), delta: round3(delta), pct: round3(pct) }
 }
 
-fn verdict_rank(v: str) -> u64 {
-    if v == "worse" { 0u64 } else if v == "same" { 1u64 } else { 2u64 }
-}
-
+// Largest relative change first, then by name.
 fn cmp_delta(a: MetricDelta, b: MetricDelta) -> std.Ordering {
-    let ra = verdict_rank(a.verdict)
-    let rb = verdict_rank(b.verdict)
-    if ra < rb { return .Less }
-    if ra > rb { return .Greater }
     let pa = std.f64.abs(a.pct)
     let pb = std.f64.abs(b.pct)
     if pa > pb { return .Less }
@@ -79,8 +38,9 @@ fn cmp_delta(a: MetricDelta, b: MetricDelta) -> std.Ordering {
     std.text.cmp(a.name, b.name)
 }
 
-// One function of a run, from its functions table: the cross-build key (bh_demangle.function_key, stored by
-// seal) and the counts seal wrote for it.
+// The function facts of a diff: paired functions by key, their self and total shares, and the collisions and unsymbolized
+// rows that bound them. Facts only (docs/tables.md, "Facts"): no verdict words, no thresholds.
+
 pub struct FnRecord {
     key: str
     name: str
@@ -89,26 +49,29 @@ pub struct FnRecord {
     self_off_ns: u64
 }
 
-// One function's change between two runs, paired on its key. status is "paired" (both runs have the key; verdict
-// "same", "up" or "down" for the self share), or "added" / "removed" (one run has it). The shares are percentages
-// of each run's on-CPU samples; delta_self_pct is current minus base (for added and removed, the whole share).
+// One function's change between two runs, paired on its key. status is "paired" (both runs have the key), or "added" /
+// "removed" (one run has it). The shares are percentages of each run's on-CPU samples; delta_self_pct is current minus base
+// (for added and removed, the whole share). runs_base and runs_current count the runs each side's shares were taken over
+// (1 for a single run, 0 for the side that lacks the key); the min and max are each side's self share range over those runs,
+// and ranges_overlap says whether the two ranges share a value. Facts only: a reader decides what a share change means.
 @derive(Show, Eq, std.Json)
 pub struct FnDelta {
     key: str
     name: str
     status: str
-    verdict: str
-    // Why the verdict is inconclusive ("" otherwise): InsufficientSamples or OverlappingRange (see set_share_verdict).
-    reason: str
-    // What the verdict rests on: "band" (a single run against a single run: the noise band of diff) or "runs" (the
-    // per-run shares of two sets). "" for added and removed.
-    basis: str
+    runs_base: u64
+    runs_current: u64
     base_self_pct: f64
     cur_self_pct: f64
     delta_self_pct: f64
     base_total_pct: f64
     cur_total_pct: f64
     delta_total_pct: f64
+    base_self_min: f64
+    base_self_max: f64
+    cur_self_min: f64
+    cur_self_max: f64
+    ranges_overlap: bool
     base_self_off_ns: u64
     cur_self_off_ns: u64
 }
@@ -245,24 +208,12 @@ priv fn paired(b: FnRecord, c: FnRecord, bsum: u64, csum: u64) -> FnDelta {
     let cs = round3(pct_of(c.self_on, csum))
     let bt = round3(pct_of(b.total_on, bsum))
     let ct = round3(pct_of(c.total_on, csum))
-    let delta = cs - bs
-    let band = std.f64.max(NOISE_REL * std.f64.abs(bs), floor_of("self_pct"))
-    let verdict = if std.f64.abs(delta) <= band { "same" } else if delta > 0.0 { "up" } else { "down" }
     FnDelta {
-        key: c.key.clone(),
-        name: c.name.clone(),
-        status: "paired",
-        verdict: verdict,
-        reason: "",
-        basis: "band",
-        base_self_pct: bs,
-        cur_self_pct: cs,
-        delta_self_pct: round3(delta),
-        base_total_pct: bt,
-        cur_total_pct: ct,
-        delta_total_pct: round3(ct - bt),
-        base_self_off_ns: b.self_off_ns,
-        cur_self_off_ns: c.self_off_ns,
+        key: c.key.clone(), name: c.name.clone(), status: "paired", runs_base: 1u64, runs_current: 1u64,
+        base_self_pct: bs, cur_self_pct: cs, delta_self_pct: round3(cs - bs),
+        base_total_pct: bt, cur_total_pct: ct, delta_total_pct: round3(ct - bt),
+        base_self_min: bs, base_self_max: bs, cur_self_min: cs, cur_self_max: cs, ranges_overlap: bs == cs,
+        base_self_off_ns: b.self_off_ns, cur_self_off_ns: c.self_off_ns,
     }
 }
 
@@ -272,21 +223,36 @@ priv fn lone(r: FnRecord, status: str, sum: u64) -> FnDelta {
     let sp = round3(pct_of(r.self_on, sum))
     let tp = round3(pct_of(r.total_on, sum))
     let sig = if added { 1.0 } else { -1.0 }
+    let bself = if added { 0.0 } else { sp }
+    let cself = if added { sp } else { 0.0 }
     FnDelta {
-        key: r.key.clone(),
-        name: r.name.clone(),
-        status: status.clone(),
-        verdict: status.clone(),
-        reason: "",
-        basis: "",
-        base_self_pct: if added { 0.0 } else { sp },
-        cur_self_pct: if added { sp } else { 0.0 },
-        delta_self_pct: sig * sp,
-        base_total_pct: if added { 0.0 } else { tp },
-        cur_total_pct: if added { tp } else { 0.0 },
-        delta_total_pct: sig * tp,
-        base_self_off_ns: if added { 0u64 } else { r.self_off_ns },
-        cur_self_off_ns: if added { r.self_off_ns } else { 0u64 },
+        key: r.key.clone(), name: r.name.clone(), status: status.clone(),
+        runs_base: if added { 0u64 } else { 1u64 }, runs_current: if added { 1u64 } else { 0u64 },
+        base_self_pct: bself, cur_self_pct: cself, delta_self_pct: sig * sp,
+        base_total_pct: if added { 0.0 } else { tp }, cur_total_pct: if added { tp } else { 0.0 }, delta_total_pct: sig * tp,
+        base_self_min: bself, base_self_max: bself, cur_self_min: cself, cur_self_max: cself, ranges_overlap: false,
+        base_self_off_ns: if added { 0u64 } else { r.self_off_ns }, cur_self_off_ns: if added { r.self_off_ns } else { 0u64 },
+    }
+}
+
+// The self and total share facts of a paired function across the runs of two sets (one value per run, in run order). The
+// shares are medians; the ranges are each side's min and max; ranges_overlap is whether the two ranges share a value. A side
+// with no runs has zero values and no overlap.
+pub fn share_facts(fd: FnDelta, bself: [f64], cself: [f64], btot: [f64], ctot: [f64]) -> FnDelta {
+    let bm = median_of(bself)
+    let cm = median_of(cself)
+    let bt = median_of(btot)
+    let ct = median_of(ctot)
+    let bs = spread_of(bself)
+    let cs = spread_of(cself)
+    FnDelta {
+        key: fd.key.clone(), name: fd.name.clone(), status: fd.status.clone(),
+        runs_base: bself.len(), runs_current: cself.len(),
+        base_self_pct: round3(bm), cur_self_pct: round3(cm), delta_self_pct: round3(cm - bm),
+        base_total_pct: round3(bt), cur_total_pct: round3(ct), delta_total_pct: round3(ct - bt),
+        base_self_min: bs.min, base_self_max: bs.max, cur_self_min: cs.min, cur_self_max: cs.max,
+        ranges_overlap: bself.len() > 0u64 && cself.len() > 0u64 && bs.min <= cs.max && cs.min <= bs.max,
+        base_self_off_ns: fd.base_self_off_ns, cur_self_off_ns: fd.cur_self_off_ns,
     }
 }
 
