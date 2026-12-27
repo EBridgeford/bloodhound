@@ -1,10 +1,15 @@
 # bloodhound
 
-Passive, low-overhead observation of compiled Rust and Blood programs: syscalls, CPU and off-CPU stacks,
-counters, scheduling and memory behaviour, and (where the host allows it) eBPF spans and in-kernel totals.
-Written in Blood, with no runtime dependencies beyond Blood's std and first-party packages: no C, libbpf,
-libelf, SQLite or LLVM at runtime. See docs/design.md.
+One tool that shows as much as possible about where a compiled program spends its time.
 
+This is an experiment I've been meaning to run:
+
+1. Performance profiling is spread out across a series of standard tools (perf, strace, heaptrack, etc.).
+2. Which makes it annoying, not difficult, just "not trivial", to get a full picture of what's going on.
+3. The full picture changes how you optimize code.
+   - fn A taking 10% of the time could be a symptom of 1) A being slow, 2) A being called more often than you expect, or 3) A waiting on something.
+
+By making it trivial I hope to unlock the ability for agents to have a much easier time hill climbing performance problems.
 ```sh
 out/bin/bloodhound run --label quick -- out/fixtures/rfx hot 100 > /dev/null
 out/bin/bloodhound top last --by total -n 5 | jq -c '.rows[] | {name, value}'
