@@ -140,3 +140,16 @@ expressions and decltype, ref-qualifiers, and `.cold`/`.isra` clone suffixes.
 - A punycode identifier longer than 128 characters, or one that fails to decode, prints as `punycode{…}` (not
   raw), as rustc-demangle does.
 - Strings are `str`; output is UTF-8 by construction.
+
+## Re-check: callee names across a caller change (self-optimization item 2)
+
+Two bfx builds, `--release --symbols`, that differ only in their callers: `mixed` passes `buffered_writes(20000001)`
+instead of `20000000`, and `DEFAULT_HOT` is 121 instead of 120. The binaries differ. Each has 913 `blood$...` function
+symbols, and the same 913 exact names: `blood$bfx_bfx.buffered_writes_05f19218...$78f325...`, `...small_writes_f7a9...$f827...`,
+`...hot_spin$11b608...`. Nothing was lost, with or without the trailing `$<32 hex>`. Under `bloodhound top` the
+readable name keeps the `_<40 hex>` after the function name (`bfx.buffered_writes_05f19218...`), and that is the name
+`functions.key` is built from, so `diff` joins it unchanged.
+
+Result: a callee's name keeps its suffix when its callers change. The suffix moves only with the function's own
+declaration (docs/tables.md, the functions key), as the key's design already says. No key change was needed, so item 2
+is closed. A rename or signature change still breaks the join; that is the same as any rename.
