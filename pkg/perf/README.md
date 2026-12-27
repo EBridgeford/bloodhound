@@ -137,3 +137,12 @@ Why cpu-clock fell short (measured on this host, 16 CPUs, HZ 1000, perf_event_ma
 With cycles:u a sample is one 1/hz of CPU time (user and sys), but only samples taken in user mode carry a stack. The
 weight of a sample is the nominal interval 1e9/hz ns (the period is in cycles, not ns); `sampling.txt` in the capture
 keeps it for a re-seal. A run's samples per CPU-second are about 1.00 to 1.05 of hz (scripts/test.d/rate.sh).
+
+## Top-down group (pkg/perf/pmu_tables.blood)
+
+`Options.topdown` (run --topdown) opens one group of five raw events for the top-down level 1 table of the CPU (AMD Zen 4):
+the leader is pinned, so the group keeps its PMCs and its mux ratio is 1. `Options.cpu_family`, `cpu_model` and `cpu_amd`
+say which CPU (run fills them from /proc/cpuinfo through `host_cpu`). `topdown_table` returns the table or the reason
+there is none; `open_topdown` returns the group and its `perf.topdown` collector. When topdown is on, the cycles and
+instructions pair is not opened, and sampling is cpu-clock:u (the group takes the PMCs). Six events count nothing on this
+host (one PMC goes to the NMI watchdog). The tables, their provenance and the formulas: docs/topdown.md.

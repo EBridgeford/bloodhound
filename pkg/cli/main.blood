@@ -90,6 +90,13 @@ priv fn dispatch(argv: Vec<str>) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.task
             },
         }
     }
+    if cmd == "topdown" {
+        if rest.len() != 1u64 {
+            std.sys.Stdio.eprintln("bloodhound: topdown takes one RUN (a run directory, or last)")
+            return 2u8
+        }
+        return topdown_cmd(rest[0u64])
+    }
     if cmd == "report" {
         if rest.len() != 1u64 {
             std.sys.Stdio.eprintln("bloodhound: report takes one RUN (a run directory, or last)")
