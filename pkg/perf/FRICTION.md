@@ -54,3 +54,10 @@ parameter". Fixed by declaring `move p: OffPend` in the helper and calling `sett
 
 The loader rejects `let mut x` ("locals are mutable until borrowed"). The guide says so; the habit is hard to
 lose when writing Rust. No change requested.
+
+## 10. `Map.get` on a missing key is a failure in a test body (blood 0.0.23)
+
+`assert agg.cells.get(k).is_none()` in a `test` block is refused: "std.Map.get raises std.NotFound, which is not handled
+here". Workaround used: `assert agg.cells.contains(k) == false`. Also worth knowing: `?? default` on `get` is the idiom
+the package already uses. No change requested; the message names the fix, but the `.is_none()` spelling reads like an
+Option and is not one here.
