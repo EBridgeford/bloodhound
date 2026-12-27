@@ -740,7 +740,7 @@ These are inclusive and overlap, so they do not add up. The other top-level stag
 `dispatch` is the spread: its duration tracks the run's off-CPU, not its on-CPU. Per run, `dispatch` against the run's blocked sum: 27.4 ms
 against 26.7; 42.8 against 46.5; 55.4 against 59.5. So the 28 ms swing in one stage is waiting, as far as these three runs show.
 The windows of `analyze-w1-stages` (whole milliseconds) hold 1 to 10 samples each on this run length, so the stage-to-function
-alignment below is a few samples per window: `stage` (12 to 26 ms) has `std.hash.g4_mix`, `std.hash.g8` and
+alignment below (run r2) is a few samples per window: `stage` (12 to 26 ms) has `std.hash.g4_mix`, `std.hash.g8` and
 `std.partition_less` at the top, `dispatch` (26 to 69 ms) has `__memcpy`, `std.compress.zstd.huff_4stream`, `__memset`, and
 `checkout_publish` (1.3 ms) has `g4_mix` and `compress_partial_chunk`. Those are the hash functions again, in a stage that is not a
 hash stage by name (`stage`, the stage between `receipt_read` and `prepare`).
