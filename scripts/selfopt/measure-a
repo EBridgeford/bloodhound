@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Lane A's measurement (docs/self-optimization.md). Run in the devshell.
+#   scripts/selfopt/measure-a BASE_BIN CAND_BIN [N]     N runs per side, default 30
+# The pinned observer runs `bench --abba --runs N` of workload-a BASE_BIN against workload-a CAND_BIN (A B, B A, ...,
+# so drift cancels), then `diff` of the two sets on the primary metric, counter.instructions. Prints one JSON line:
+#   {metric, base_median, cand_median, ratio, ci_lo, ci_hi, verdict, reason?, refused?, secondary}
+# The verdict rests on the first of counter.instructions (primary), counter.task_clock_ns, target_wall_ns whose verdict
+# is decisive (better, worse or same): "metric" names it and "fallback" is true when it is not the primary. If none is
+# decisive, the primary's inconclusive verdict is printed with its reason. A run whose workload exits non-zero (a wrong
+# result) is not judged: the line says refused and the script exits 1. secondary holds the other metrics' verdicts.
+# Artefacts (copies of the two binaries, the sets, bench's output and the diff) are under out/selfopt/measure/<stamp>/.
+# Env: SELFOPT_CPU=N pins the workload to CPU N with taskset (default 2 on a host with three or more CPUs).
+set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
+cd "$ROOT"
+
+if [[ $# -lt 2 || $# -gt 3 ]]; then
+    echo "usage: scripts/selfopt/measure-a BASE_BIN CAND_BIN [N]" >&2
+    exit 2
+fi
+N=${3:-30}
+[[ $N =~ ^[1-9][0-9]*$ ]] || { echo "measure-a: N must be a positive integer, got $N" >&2; exit 2; }
+BASE=$(realpath -e -- "$1" 2>/dev/null) || { echo "measure-a: no such binary: $1" >&2; exit 2; }
+CAND=$(realpath -e -- "$2" 2>/dev/null) || { echo "measure-a: no such binary: $2" >&2; exit 2; }
+[[ -x $BASE && -x $CAND ]] || { echo "measure-a: both binaries must be executable" >&2; exit 2; }
+
+warn_check scripts/selfopt/measure-a
+scripts/selfopt/inputs --check > /dev/null || { echo "measure-a: the frozen inputs do not verify (scripts/selfopt/inputs)" >&2; exit 1; }
+P=$(scripts/pinned-bloodhound)
+stamp=$(date -u +%Y%m%dT%H%M%S)
+D="$ROOT/out/selfopt/measure/$stamp"
+mkdir -p "$D/bin" "$D/sets"
+install -m 0755 "$BASE" "$D/bin/base"
+install -m 0755 "$CAND" "$D/bin/cand"
+# Pinned to one CPU (default 2 on a host with three or more CPUs): the wall time is steady then, the counts are not affected.
+cpu=${SELFOPT_CPU:-$(( $(nproc) >= 3 ? 2 : -1 ))}
+pre=()
+if (( cpu >= 0 )); then pre=(taskset -c "$cpu"); fi
+W="$ROOT/scripts/selfopt/workload-a"
+
+rc=0
+"$P" bench --abba --runs "$N" --warmup 1 --label measure-a --out "$D/sets" \
+    -- "${pre[@]}" "$W" "$D/bin/base" --vs "${pre[@]}" "$W" "$D/bin/cand" > "$D/bench.out" 2> "$D/bench.err" || rc=$?
+A=$(ls -d "$D"/sets/measure-a-*-a 2> /dev/null | head -n 1 || true)
+B=$(ls -d "$D"/sets/measure-a-*-b 2> /dev/null | head -n 1 || true)
+if [[ -z $A || -z $B ]]; then
+    jq -cn --arg rc "$rc" --arg d "$D" '{metric: "counter.instructions", verdict: "refused", refused: true, reason: ("bench wrote no sets (exit " + $rc + "), see " + $d)}'
+    exit 1
+fi
+
+# A workload that exits non-zero has produced a wrong result (or failed): it is not judged. bench records the exit
+# status of each run and still counts it, so it is checked here.
+bad=""
+for S in "$A" "$B"; do
+    if ! jq -e '[.runs[].exit_code] | all(. == 0)' "$S/set.json" > /dev/null; then bad="$bad $(basename "$S")"; fi
+done
+if [[ -n $bad ]]; then
+    jq -cn --arg bad "$bad" '{metric: "counter.instructions", verdict: "refused", refused: true, reason: ("a workload exited non-zero (wrong result):" + $bad)}'
+    exit 1
+fi
+
+drc=0
+"$P" diff "$A" "$B" --metric counter.instructions > "$D/diff.json" 2> "$D/diff.err" || drc=$?
+if (( drc != 0 )); then
+    err=$(jq -r '.error // empty' "$D/diff.json" 2> /dev/null || true)
+    fields=$(jq -c '.fields // true' "$D/diff.json" 2> /dev/null || echo true)
+    jq -cn --arg e "${err:-diff exited $drc}" --argjson f "$fields" '{metric: "counter.instructions", verdict: "refused", refused: $f, reason: $e}'
+    exit 1
+fi
+jq -c --argjson order '["counter.instructions", "counter.task_clock_ns", "target_wall_ns"]' '
+    . as $d
+    | [ $order[] as $n | $d.deltas[] | select(.name == $n) ] as $ordered
+    | ([ $ordered[] | select(.verdict == "better" or .verdict == "worse" or .verdict == "same") ] | .[0]) as $pick
+    | (if $pick == null then $ordered[0] else $pick end) as $m
+    | ({metric: $m.name, base_median: $m.base, cand_median: $m.current, ratio: $m.ratio, ci_lo: $m.ci_lo, ci_hi: $m.ci_hi,
+        verdict: $m.verdict, primary: "counter.instructions", fallback: ($m.name != "counter.instructions")}
+       + (if ($m.reason // "") != "" then {reason: $m.reason} else {} end)
+       + {secondary: ($d.deltas
+            | map(select(.name == "counter.instructions" or .name == "counter.task_clock_ns" or .name == "target_wall_ns"
+                         or .name == "maxrss_kb" or .name == "minflt" or .name == "counter.page_faults"))
+            | map({key: .name, value: {verdict, ratio, ci_lo, ci_hi, reason}}) | from_entries)})
+    ' "$D/diff.json"

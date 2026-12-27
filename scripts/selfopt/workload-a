@@ -1,0 +1,78 @@
+#!/usr/bin/env bash
+# Workload A, the analysis side (docs/self-optimization.md, lane A). Run in the devshell.
+#   scripts/selfopt/workload-a BIN
+# BIN is the bloodhound under test. For each frozen capture (scripts/selfopt/inputs), it runs BIN seal into a scratch
+# directory, then on the sealed run: top, top --kind off_cpu, explain (the top on-CPU stack), hot-path, hist of the
+# target phase, and report. Each command must exit 0. Then one check per input: every output must parse as JSON, the
+# sealed run's table row counts (its manifest) must equal the reference, and its top-3 functions must equal the
+# reference's. Any failure exits 1 and names it. Nothing else runs; the inputs are verified by measure-a, not here (the
+# hashing would be counted). The scratch directory is removed on exit unless SELFOPT_KEEP=1.
+# The process count is kept low on purpose: every process adds run-to-run noise to the instruction count.
+set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
+cd "$ROOT"
+
+if [[ $# -ne 1 ]]; then
+    echo "usage: scripts/selfopt/workload-a BIN" >&2
+    exit 2
+fi
+BIN=$(realpath -e -- "$1" 2>/dev/null) || { echo "workload-a: no such binary: $1" >&2; exit 2; }
+[[ -x $BIN ]] || { echo "workload-a: not executable: $BIN" >&2; exit 2; }
+
+IN=$SELFOPT_IN
+REF=$IN/reference.json
+[[ -f $IN/inputs.json && -f $REF ]] || { echo "workload-a: no frozen inputs under out/selfopt/input (run scripts/selfopt/inputs)" >&2; exit 2; }
+
+S=$(mktemp -d "$ROOT/out/selfopt/workload-a.XXXXXX")
+cleanup() { if [[ ${SELFOPT_KEEP:-0} != 1 ]]; then rm -rf "$S"; fi; }
+trap cleanup EXIT
+
+fails=0
+fail() { echo "workload-a: FAIL $*" >&2; fails=$((fails + 1)); }
+# step OUT CMD ARGS...: one command, its stdout into OUT; it must exit 0.
+step() {
+    local out=$1; shift
+    if ! "$@" > "$out" 2> "$out.err"; then fail "$(basename "$out"): exit $?: $(head -c 300 "$out.err")"; return 1; fi
+}
+
+while read -r name cap_rel; do
+    dir=$S/$name
+    mkdir -p "$dir"
+    if ! "$BIN" seal "$IN/$cap_rel" --out "$dir" --label "$name" > /dev/null 2> "$dir/seal.err"; then
+        fail "$name: seal exit $?: $(head -c 300 "$dir/seal.err")"
+        continue
+    fi
+    id=$(<"$dir/last") || { fail "$name: seal wrote no last"; continue; }
+    run=$dir/$id
+    step "$dir/top.json" "$BIN" top "$run" -n 15 || continue
+    step "$dir/off_cpu.json" "$BIN" top "$run" --kind off_cpu -n 15 || continue
+    stack=$(jq -r '.rows[0].stack_id' "$dir/top.json")
+    step "$dir/explain.json" "$BIN" explain "$run" "$stack" || continue
+    step "$dir/hot_path.json" "$BIN" hot-path "$run" -n 5 || continue
+    step "$dir/hist.json" "$BIN" hist "$run" target --kind phase || continue
+    step "$dir/report.json" "$BIN" report "$run" || continue
+
+    # One jq for the whole check: the outputs parse (--slurpfile fails on bad JSON), the table rows and the top-3 equal
+    # the reference. It prints ok, or the first difference.
+    res=$(jq -r -n --arg name "$name" \
+        --slurpfile ref "$REF" --slurpfile man "$run/manifest.json" --slurpfile top "$dir/top.json" \
+        --slurpfile off "$dir/off_cpu.json" --slurpfile ex "$dir/explain.json" --slurpfile hp "$dir/hot_path.json" \
+        --slurpfile hi "$dir/hist.json" --slurpfile rep "$dir/report.json" '
+        ($ref[0][$name]) as $want
+        | ($man[0].tables | map_values(.rows)) as $rows
+        | ([$top[0].rows[0:3][].name]) as $top3
+        | if $rows != $want.rows then "table rows \($rows), reference \($want.rows)"
+          elif $top3 != $want.top3 then "top-3 functions \($top3), reference \($want.top3)"
+          else "ok (rows \($rows), top-3 \($top3))" end' 2> "$dir/check.err") || res="outputs are not JSON"
+    if [[ $res == ok* ]]; then
+        echo "workload-a: $name $res" >&2
+    else
+        fail "$name: $res"
+    fi
+done < <(jq -r '.inputs[] | "\(.name) \(.capture)"' "$IN/inputs.json")
+
+if (( fails > 0 )); then
+    echo "workload-a: $fails failure(s) for $BIN" >&2
+    exit 1
+fi
+echo "workload-a: ok for $BIN"
