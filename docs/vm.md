@@ -21,6 +21,8 @@ scripts/vm-run --dir DIR --timeout 120 -- CMD ARGS...
 - `--dir DIR`: the directory shared read-write into the VM. Default: the git top level of the cwd,
   else the cwd. The cwd must lie inside DIR. The command runs with that cwd.
 - `--timeout SECS`: default 300. On timeout the VM is killed and the exit status is 124.
+- `--mem MIB`: guest RAM in MiB (default `VM_MEM`, else 2048). Use `--mem 4096` for the cold W3 eBPF run (see below).
+- `--cpus N`: guest vCPUs (default `VM_CPUS`, else 2).
 - Options go before `--`. Everything after `--` is the command, passed as argv (no shell splitting).
   Through `just`, quote the command as one argument list (the recipe uses `"$@"`).
 - Exit status: the command's status. 124 on timeout, 125 when the VM did not report a result (the
@@ -109,8 +111,13 @@ on 2026-12-27 (pin 9d3e4ab, eBPF tier, `--hz 999`):
 - `VM_MEM=4096`: the run finished (exit 0). Target 128.8 s, symbolize 33 s, analyze 35 s; the seal's RSS peaked at
   about 2.35 GB with MemAvailable near 1.0 GB. Manifest: 973 span spool files, 37.5 MB; perf spool 1,800 files, 363 MB.
 
-So run it as `VM_MEM=4096 scripts/vm-run --timeout 1500 -- ...`. The observer does not yet detect this itself: under a
-too-small guest it stalls until the `vm-run` timeout (status 124), with no message from bloodhound.
+So run it as `scripts/vm-run --mem 4096 --timeout 1500 -- ...`.
+
+Before sealing, the observer compares the free memory (`MemAvailable`) with its own RSS plus 256 MiB (`pkg/capture/memfit.blood`).
+When the free memory is below that, it refuses the seal: it prints `seal refused: ...` with the numbers, writes a
+`manifest.json` holding `seal_refused` (the numbers in kB), keeps `capture/` (with `run.json`) and returns status 70. The run
+does not count. Reseal the kept capture with `bloodhound seal <run>/capture` in a bigger guest. The check is a heuristic
+before the seal, not a limit during it: a seal that passes the check can still outgrow the guest.
 
 ## Limits
 
