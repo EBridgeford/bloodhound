@@ -47,6 +47,18 @@ pub const USAGE: str = r#"usage: bloodhound <command> [options]
       differs, with both values); same_code; the function and stack facts. Exit 0; 1 when a side cannot be read.
   doctor
       Which observation tiers work here, and why, as JSON.
+  binary FILE
+      The file's facts as JSON, never graded: its identity (build-id, file and text hashes, build fingerprint, as a run
+      manifest records it), the ELF basics, hardening (RELRO, BIND_NOW, stack flags, PIE, __stack_chk_fail, FORTIFY
+      imports, CET), debug info, .comment, the .eh_frame coverage, a frame-pointer sample and the .dep-v0 inventory.
+      Each reading names its basis. e.g. bloodhound binary out/bin/bloodhound
+  size FILE [--by section|symbol|crate|file] [-n N]
+      The size accounting as JSON. By section, the rows add up to the file (headers and padding are a row). By symbol,
+      crate or file, they add up to the allocated image, with (unattributed) and any overlap in totals. -n N keeps N rows
+      (default 20; 0 for all). e.g. bloodhound size out/bin/bloodhound --by crate -n 10
+  size-diff A B [--by section|symbol|crate|file] [-n N]
+      Two files' sizes side by side: each key's bytes in A and B, the signed change, and its percentage of A's bytes
+      (pct_base_bytes), largest change first. e.g. bloodhound size-diff before after --by symbol -n 20
   --help
       This text. Exit status: the target's for run; 0 ok; 2 usage; 1 failure.
 

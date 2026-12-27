@@ -1,0 +1,436 @@
+namespace bh_binfacts
+
+// The binary facts of one ELF64 file (bloodhound binary FILE, docs/tables.md "binary"). Facts only: what the file says,
+// with the basis where a reading needs one. Nothing here is graded. An absent section, segment or import is reported as
+// absent, and its basis says what that does and does not show.
+
+pub const PT_INTERP: u32 = 3u32
+pub const PT_GNU_STACK: u32 = 1685382481u32
+pub const PT_GNU_RELRO: u32 = 1685382482u32
+pub const DT_NEEDED: u64 = 1u64
+pub const DT_RPATH: u64 = 15u64
+pub const DT_RUNPATH: u64 = 29u64
+pub const DT_FLAGS: u64 = 30u64
+pub const DT_BIND_NOW: u64 = 24u64
+pub const DT_FLAGS_1: u64 = 1879048187u64
+pub const DF_BIND_NOW: u64 = 8u64
+pub const DF_1_NOW: u64 = 1u64
+pub const NT_GNU_PROPERTY_TYPE_0: u64 = 5u64
+pub const GNU_PROPERTY_X86_FEATURE_1_AND: u64 = 3221225474u64
+
+@derive(std.Json)
+pub struct FpSample {
+    sampled: u64 = 0u64
+    fp_prologue: u64 = 0u64
+    basis: str = ""
+}
+
+@derive(std.Json)
+pub struct EhFacts {
+    present: bool = false
+    bytes: u64 = 0u64
+    hdr: bool = false
+    fdes: u64 = 0u64
+    funcs: u64 = 0u64
+    funcs_with_fde: u64 = 0u64
+    skipped: u64 = 0u64
+    basis: str = ""
+}
+
+@derive(std.Json)
+pub struct ElfFacts {
+    is_elf: bool = false
+    error: str = ""
+    class: str = ""
+    endian: str = ""
+    etype: str = ""
+    machine: str = ""
+    entry: u64 = 0u64
+    interpreter: str = ""
+    needed: Vec<str> = []
+    rpath: Vec<str> = []
+    runpath: Vec<str> = []
+    has_dynamic: bool = false
+    relro: str = "none"
+    bind_now: bool = false
+    relro_basis: str = ""
+    gnu_stack: str = "absent"
+    nx_stack: str = "absent"
+    pie: bool = false
+    pie_basis: str = ""
+    stack_chk_fail: bool = false
+    stack_protector_basis: str = ""
+    fortify_imports: Vec<str> = []
+    fortify_basis: str = ""
+    cet_property: bool = false
+    cet_ibt: bool = false
+    cet_shstk: bool = false
+    symbol_table: bool = false
+    symbol_source: str = "none"
+    stripped: bool = true
+    debuginfo: bool = false
+    debug_sections: u64 = 0u64
+    debuglink: str = ""
+    fp_sample: FpSample = FpSample { sampled: 0u64, fp_prologue: 0u64, basis: "" }
+    eh_frame: EhFacts = EhFacts { present: false, bytes: 0u64, hdr: false, fdes: 0u64, funcs: 0u64, funcs_with_fde: 0u64, skipped: 0u64, basis: "" }
+    comment: Vec<str> = []
+    rustc_version: str = ""
+    blood_symbols: u64 = 0u64
+    blood_blame_section: bool = false
+    dep_inventory: DepInventory = DepInventory { present: false, section: ".dep-v0", compressed_bytes: 0u64, json_bytes: 0u64, error: "", packages_total: 0u64, packages: [] }
+}
+
+// The index of the named section, or u64::MAX when there is none.
+pub fn section_index(secs: [bh_elf.Section], name: str) -> u64 {
+    let i: u64 = 0u64
+    while i < secs.len() {
+        if secs[i].name == name { return i }
+        i = i + 1u64
+    }
+    std.u64.MAX
+}
+
+// The bytes of section i (decompressed), or none when they cannot be read.
+pub fn bytes_of(e: bh_elf.Elf, i: u64) -> Vec<u8> {
+    match try bh_elf.Elf.section_data(e, i) {
+        .Ok(d) => d,
+        .Err(_) => Vec.new(),
+    }
+}
+
+// Whether s contains pat.
+pub fn has_substr(s: str, pat: str) -> bool {
+    if pat.len() == 0u64 { return true }
+    if pat.len() > s.len() { return false }
+    let i: u64 = 0u64
+    while i + pat.len() <= s.len() {
+        if s[i..i + pat.len()] == pat { return true }
+        i = i + 1u64
+    }
+    false
+}
+
+// The symbols of e: .symtab when it has one, else .dynsym (source "symtab", "dynsym" or "none").
+pub fn symbols_of(e: bh_elf.Elf, has_symtab: bool) -> (Vec<bh_elf.Symbol>, str) {
+    if has_symtab {
+        return match try bh_elf.Elf.symbols(e) {
+            .Ok(v) => (v, "symtab"),
+            .Err(_) => (Vec.new(), "none"),
+        }
+    }
+    match try bh_elf.Elf.dynamic_symbols(e) {
+        .Ok(v) => (v, "dynsym"),
+        .Err(_) => (Vec.new(), "none"),
+    }
+}
+
+// The (tag, value) pairs of the .dynamic section, up to its DT_NULL.
+pub fn dynamic_entries(e: bh_elf.Elf, secs: [bh_elf.Section]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = Vec.new()
+    let di = section_index(secs, ".dynamic")
+    if di == std.u64.MAX { return out }
+    let d = bytes_of(e, di)
+    let at: u64 = 0u64
+    while at + 16u64 <= d.len() {
+        let .Some(tag) = bh_elf.le_at(d.view_of(), at, 8u64) else { break }
+        let .Some(val) = bh_elf.le_at(d.view_of(), at + 8u64, 8u64) else { break }
+        if tag == 0u64 { break }
+        out.push((tag, val))
+        at = at + 16u64
+    }
+    out
+}
+
+// The names of the .dynamic entries with tag want, read from the string table that .dynamic links to.
+pub fn dyn_strings(e: bh_elf.Elf, secs: [bh_elf.Section], dyn: [(u64, u64)], want: u64) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let di = section_index(secs, ".dynamic")
+    if di == std.u64.MAX { return out }
+    let strtab = bytes_of(e, secs[di].link.to_u64())
+    for t in dyn {
+        if t.0 == want {
+            match bh_elf.cstr_at(strtab.view_of(), t.1) {
+                .Some(s) => out.push(s),
+                .None => {},
+            }
+        }
+    }
+    out
+}
+
+// The value of the first dynamic entry with tag want.
+pub fn dyn_value(dyn: [(u64, u64)], want: u64) -> Option<u64> {
+    for t in dyn {
+        if t.0 == want { return .Some(t.1) }
+    }
+    .None
+}
+
+// The R/W/X letters of a segment's flags ("none" when there are none).
+pub fn flag_letters(f: u32) -> str {
+    let s = ""
+    if (f & 4u32) != 0u32 { s = "${s}R" }
+    if (f & 2u32) != 0u32 { s = "${s}W" }
+    if (f & 1u32) != 0u32 { s = "${s}X" }
+    if s.len() == 0u64 { return "none" }
+    s
+}
+
+// The NUL-terminated strings of a section (".comment"), in order, without repeats and without empty ones.
+pub fn comment_strings(d: [u8]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let at: u64 = 0u64
+    while at < d.len() {
+        let .Some(s) = bh_elf.cstr_at(d, at) else { break }
+        if s.len() > 0u64 {
+            let seen = false
+            for x in out.view_of() {
+                if x == s { seen = true }
+            }
+            if !seen { out.push(s.clone()) }
+        }
+        at = at + s.len() + 1u64
+    }
+    out
+}
+
+// The ELF facts of e. Pure: it reads the sections, segments and symbols of the parsed file.
+pub fn elf_facts(e: bh_elf.Elf) -> ElfFacts {
+    let secs = bh_elf.Elf.sections(e)
+    let segs = bh_elf.Elf.segments(e)
+    let dyn = dynamic_entries(e, secs.view_of())
+    let has_symtab = section_index(secs.view_of(), ".symtab") != std.u64.MAX
+    let (syms, source) = symbols_of(e, has_symtab)
+    let m = bh_elf.Elf.machine(e)
+    let machine = if m == bh_elf.EM_X86_64 { "x86-64" } else if m == bh_elf.EM_BPF { "bpf" } else { "other:${m}" }
+    let etype = bh_elf.Kind.name(bh_elf.Elf.kind(e))
+
+    let interpreter = ""
+    let relro_seg = false
+    let stack_flags: u32 = 0u32
+    let stack_seen = false
+    for s in segs.view_of() {
+        if s.kind == PT_INTERP {
+            let ii = section_index(secs.view_of(), ".interp")
+            if ii != std.u64.MAX {
+                interpreter = match bh_elf.cstr_at(bytes_of(e, ii).view_of(), 0u64) {
+                    .Some(p) => p,
+                    .None => "",
+                }
+            }
+        }
+        if s.kind == PT_GNU_RELRO { relro_seg = true }
+        if s.kind == PT_GNU_STACK {
+            stack_seen = true
+            stack_flags = s.flags
+        }
+    }
+
+    let bind_now = dyn_value(dyn.view_of(), DT_BIND_NOW).is_some()
+    let f_flags = dyn_value(dyn.view_of(), DT_FLAGS) ?? 0u64
+    if (f_flags & DF_BIND_NOW) != 0u64 { bind_now = true }
+    let f_flags1 = dyn_value(dyn.view_of(), DT_FLAGS_1) ?? 0u64
+    if (f_flags1 & DF_1_NOW) != 0u64 { bind_now = true }
+    let relro = if !relro_seg { "none" } else if bind_now { "full" } else { "partial" }
+    let relro_basis = if !relro_seg {
+        "no PT_GNU_RELRO segment"
+    } else if bind_now {
+        "PT_GNU_RELRO and BIND_NOW (DT_BIND_NOW, DT_FLAGS DF_BIND_NOW or DT_FLAGS_1 DF_1_NOW)"
+    } else {
+        "PT_GNU_RELRO without BIND_NOW: the GOT stays writable after startup"
+    }
+    let gnu_stack = if stack_seen { flag_letters(stack_flags) } else { "absent" }
+    let nx_stack = if !stack_seen { "absent" } else if (stack_flags & 1u32) == 0u32 { "yes" } else { "no" }
+
+    let pie = etype == "dyn" && interpreter.len() > 0u64
+    let pie_basis = if etype == "exec" {
+        "ET_EXEC: fixed load address"
+    } else if pie {
+        "ET_DYN with PT_INTERP: a position-independent executable"
+    } else if etype == "dyn" {
+        "ET_DYN without PT_INTERP: a shared object, not an executable"
+    } else {
+        "not ET_EXEC or ET_DYN"
+    }
+
+    let stack_chk = false
+    let fortify: Vec<str> = Vec.new()
+    for s in syms.view_of() {
+        if s.shndx == 0u16 && s.name.len() > 0u64 {
+            let n = s.name.clone()
+            if n == "__stack_chk_fail" { stack_chk = true }
+            if n.starts_with("__") && n.ends_with("_chk") {
+                let seen = false
+                for x in fortify.view_of() {
+                    if x == n { seen = true }
+                }
+                if !seen { fortify.push(n) }
+            }
+        }
+    }
+
+    let cet_property = false
+    let cet_ibt = false
+    let cet_shstk = false
+    let ps = section_index(secs.view_of(), ".note.gnu.property")
+    if ps != std.u64.MAX {
+        cet_property = true
+        let bits = cet_bits(bytes_of(e, ps).view_of(), secs[ps].align)
+        cet_ibt = bits.0
+        cet_shstk = bits.1
+    }
+
+    let debug_sections: u64 = 0u64
+    for s in secs.view_of() {
+        if s.name.starts_with(".debug_") { debug_sections = debug_sections + 1u64 }
+    }
+    let debuglink = match bh_elf.Elf.debuglink(e) {
+        .Some(dl) => dl.0,
+        .None => "",
+    }
+
+    let comment = comment_strings(bytes_of(e, section_index(secs.view_of(), ".comment")).view_of())
+    let rustc_version = ""
+    for c in comment.view_of() {
+        if rustc_version.len() == 0u64 && has_substr(c, "rustc") { rustc_version = c.clone() }
+    }
+
+    let blood_symbols: u64 = 0u64
+    for s in syms.view_of() {
+        if s.name.starts_with("blood$") { blood_symbols = blood_symbols + 1u64 }
+    }
+
+    let text = section_index(secs.view_of(), ".text")
+    let (eh, fp) = eh_and_fp(e, secs.view_of(), syms.view_of(), text)
+
+    ElfFacts {
+        is_elf: true,
+        class: "ELF64",
+        endian: "little",
+        etype: etype,
+        machine: machine,
+        entry: bh_elf.Elf.entry(e),
+        interpreter: interpreter,
+        needed: dyn_strings(e, secs.view_of(), dyn.view_of(), DT_NEEDED),
+        rpath: dyn_strings(e, secs.view_of(), dyn.view_of(), DT_RPATH),
+        runpath: dyn_strings(e, secs.view_of(), dyn.view_of(), DT_RUNPATH),
+        has_dynamic: section_index(secs.view_of(), ".dynamic") != std.u64.MAX,
+        relro: relro,
+        bind_now: bind_now,
+        relro_basis: relro_basis,
+        gnu_stack: gnu_stack,
+        nx_stack: nx_stack,
+        pie: pie,
+        pie_basis: pie_basis,
+        stack_chk_fail: stack_chk,
+        stack_protector_basis: "undefined __stack_chk_fail import. Absent does not show the code has no stack protector: Rust and Blood can emit their own checks, and static or inlined code has no import",
+        fortify_imports: fortify,
+        fortify_basis: "undefined imports named __*_chk (glibc FORTIFY). A C and C++ fact: Rust and Blood do not call them",
+        cet_property: cet_property,
+        cet_ibt: cet_ibt,
+        cet_shstk: cet_shstk,
+        symbol_table: has_symtab,
+        symbol_source: source,
+        stripped: !has_symtab,
+        debuginfo: section_index(secs.view_of(), ".debug_info") != std.u64.MAX,
+        debug_sections: debug_sections,
+        debuglink: debuglink,
+        fp_sample: fp,
+        eh_frame: eh,
+        comment: comment,
+        rustc_version: rustc_version,
+        blood_symbols: blood_symbols,
+        blood_blame_section: section_index(secs.view_of(), ".blood_blame") != std.u64.MAX,
+        dep_inventory: dep_inventory_of(e, secs.view_of()),
+    }
+}
+
+// The .eh_frame walk over the .text function symbols, and the frame-pointer sample (see EhFacts, FpSample).
+priv fn eh_and_fp(e: bh_elf.Elf, secs: [bh_elf.Section], syms: [bh_elf.Symbol], text: u64) -> (EhFacts, FpSample) {
+    let no_eh = EhFacts { present: false, bytes: 0u64, hdr: false, fdes: 0u64, funcs: 0u64, funcs_with_fde: 0u64, skipped: 0u64, basis: "" }
+    if text == std.u64.MAX {
+        return (no_eh, FpSample { sampled: 0u64, fp_prologue: 0u64, basis: "no .text section" })
+    }
+    let td = bytes_of(e, text)
+    let text_addr = secs[text].addr
+    let text_end = text_addr + td.len()
+    let pcs = Map.new<u64, u64>()
+    let eh_idx = section_index(secs, ".eh_frame")
+    let eh = no_eh
+    if eh_idx != std.u64.MAX {
+        let ed = bytes_of(e, eh_idx)
+        let walk = eh_walk(ed.view_of(), secs[eh_idx].addr, mut pcs)
+        let basis = "pc_begin read for pcrel sdata4 and absptr FDEs; other pointer encodings are counted in skipped"
+        if walk.note.len() > 0u64 { basis = "${basis}; stopped early: ${walk.note}" }
+        eh = EhFacts { present: true, bytes: secs[eh_idx].size, hdr: section_index(secs, ".eh_frame_hdr") != std.u64.MAX, fdes: walk.fdes, funcs: 0u64, funcs_with_fde: 0u64, skipped: walk.skipped, basis: basis }
+    } else {
+        eh = EhFacts { present: false, bytes: 0u64, hdr: false, fdes: 0u64, funcs: 0u64, funcs_with_fde: 0u64, skipped: 0u64, basis: "no .eh_frame section" }
+    }
+    let funcs: u64 = 0u64
+    let with_fde: u64 = 0u64
+    let fp_total: u64 = 0u64
+    let fp_hits: u64 = 0u64
+    let nfunc: u64 = 0u64
+    for s in syms {
+        if s.kind == bh_elf.STT_FUNC && s.shndx.to_u64() == text && s.size >= 4u64 { nfunc = nfunc + 1u64 }
+    }
+    let stride: u64 = if nfunc > 256u64 { nfunc / 256u64 } else { 1u64 }
+    let seq: u64 = 0u64
+    for s in syms {
+        if s.kind == bh_elf.STT_FUNC && s.shndx.to_u64() == text && s.size >= 4u64 {
+            funcs = funcs + 1u64
+            if (pcs.get(s.value) ?? 0u64) > 0u64 { with_fde = with_fde + 1u64 }
+            if s.value >= text_addr && s.value < text_end {
+                if seq % stride == 0u64 && fp_total < 256u64 {
+                    fp_total = fp_total + 1u64
+                    if fp_prologue_at(td.view_of(), s.value - text_addr) { fp_hits = fp_hits + 1u64 }
+                }
+                seq = seq + 1u64
+            }
+        }
+    }
+    eh.funcs = funcs
+    eh.funcs_with_fde = with_fde
+    let fp = FpSample {
+        sampled: fp_total,
+        fp_prologue: fp_hits,
+        basis: "FUNC symbols of .text, evenly spaced (at most 256): each counted when its first bytes are push rbp; mov rbp,rsp (after an optional endbr64). Not a claim about every function",
+    }
+    (eh, fp)
+}
+
+// The two bits of GNU_PROPERTY_X86_FEATURE_1_AND in a .note.gnu.property section: (IBT, SHSTK).
+pub fn cet_bits(d: [u8], align: u64) -> (bool, bool) {
+    let a = if align < 4u64 { 8u64 } else { align }
+    let ibt = false
+    let shstk = false
+    let at: u64 = 0u64
+    while at + 12u64 <= d.len() {
+        let .Some(namesz) = bh_elf.le_at(d, at, 4u64) else { break }
+        let .Some(descsz) = bh_elf.le_at(d, at + 4u64, 4u64) else { break }
+        let .Some(ntype) = bh_elf.le_at(d, at + 8u64, 4u64) else { break }
+        let name_at = at + 12u64
+        let desc = name_at + ((namesz + 3u64) / 4u64) * 4u64
+        let desc_end = desc + descsz
+        if desc_end > d.len() { break }
+        let name_ok = match bh_elf.cstr_at(d, name_at) {
+            .Some(s) => s == "GNU",
+            .None => false,
+        }
+        if name_ok && ntype == NT_GNU_PROPERTY_TYPE_0 {
+            let p = desc
+            while p + 8u64 <= desc_end {
+                let .Some(pt) = bh_elf.le_at(d, p, 4u64) else { break }
+                let .Some(pz) = bh_elf.le_at(d, p + 4u64, 4u64) else { break }
+                if pt == GNU_PROPERTY_X86_FEATURE_1_AND && pz >= 4u64 && p + 12u64 <= desc_end {
+                    let .Some(v) = bh_elf.le_at(d, p + 8u64, 4u64) else { break }
+                    if (v & 1u64) != 0u64 { ibt = true }
+                    if (v & 2u64) != 0u64 { shstk = true }
+                }
+                p = p + 8u64 + ((pz + 7u64) / 8u64) * 8u64
+            }
+        }
+        at = ((desc_end + a - 1u64) / a) * a
+    }
+    (ibt, shstk)
+}

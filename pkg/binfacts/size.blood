@@ -1,0 +1,302 @@
+namespace bh_binfacts
+
+// Size accounting (bloodhound size, size-diff). Two bases, both stated. The file's bytes: each section's file bytes,
+// with the headers and padding as their own row, so the rows add up to the file. The allocated image: the SHF_ALLOC
+// section sizes (.tbss is left out, it takes no address). Symbol rows are attributed by symbol size; what no symbol
+// covers is "(unattributed)"; symbol sizes that exceed the image are "overlap". Nothing here is graded.
+
+@derive(std.Json)
+pub struct SizeRow {
+    key: str
+    bytes: u64
+    count: u64
+    pct: f64
+    alloc: bool = false
+}
+
+@derive(std.Json)
+pub struct SizeTotals {
+    file_bytes: u64
+    alloc_bytes: u64
+    text_bytes: u64
+    attributed: u64
+    unattributed: u64
+    overlap: u64
+    symbol_source: str
+    rows_total: u64
+}
+
+@derive(std.Json)
+pub struct SizeReport {
+    by: str
+    pct_base: str
+    totals: SizeTotals
+    rows: Vec<SizeRow>
+}
+
+@derive(std.Json)
+pub struct DiffRow {
+    key: str
+    a: u64
+    b: u64
+    delta: i64
+    delta_pct: f64
+    pct_base_bytes: u64
+}
+
+@derive(std.Json)
+pub struct SizeDiff {
+    by: str
+    pct_base: str
+    a: SizeTotals
+    b: SizeTotals
+    rows_total: u64
+    rows: Vec<DiffRow>
+}
+
+pub const UNATTRIBUTED_KEY: str = "(unattributed)"
+
+// Whether by names a grouping that size accepts.
+pub fn valid_by(by: str) -> bool {
+    by == "section" || by == "symbol" || by == "crate" || by == "file"
+}
+
+// part as a percentage of base (0 when base is 0).
+pub fn pct_of(part: u64, base: u64) -> f64 {
+    if base == 0u64 { return 0.0 }
+    part.to_f64() * 100.0 / base.to_f64()
+}
+
+// The crate of a demangled name: its first path segment, "::" for Rust and C++ and "." for Blood (its package or
+// namespace). "(no path)" when no separator comes before a generic, a space or a parenthesis.
+pub fn crate_of(name: str, blood: bool) -> str {
+    let start: u64 = 0u64
+    while start < name.len() && wrap_byte(name.byte(start)) { start = start + 1u64 }
+    let i: u64 = start
+    let found = false
+    while i < name.len() {
+        let c = name.byte(i)
+        if c == 60u8 || c == 32u8 || c == 40u8 || c == 91u8 { break }
+        if blood && c == 46u8 {
+            found = true
+            break
+        }
+        if !blood && c == 58u8 && i + 1u64 < name.len() && name.byte(i + 1u64) == 58u8 {
+            found = true
+            break
+        }
+        i = i + 1u64
+    }
+    if found && i > start { return name[start..i].clone() }
+    "(no path)"
+}
+
+// Bytes that open a wrapped path: < & * ( [.
+priv fn wrap_byte(c: u8) -> bool {
+    c == 60u8 || c == 38u8 || c == 42u8 || c == 40u8 || c == 91u8
+}
+
+// The section table as rows: each section's file bytes (NOBITS takes none); the headers and padding (the file's bytes
+// that no section covers) as one row.
+pub fn section_rows(secs: [bh_elf.Section], file_bytes: u64) -> (Vec<SizeRow>, u64, u64, u64) {
+    let rows: Vec<SizeRow> = Vec.new()
+    let covered: u64 = 0u64
+    let alloc_bytes: u64 = 0u64
+    let text_bytes: u64 = 0u64
+    for s in secs {
+        if s.index == 0u64 { continue }
+        let fb = if s.kind == bh_elf.SHT_NOBITS { 0u64 } else { s.size }
+        covered = covered + fb
+        let is_alloc = (s.flags & bh_elf.SHF_ALLOC) != 0u64
+        if is_alloc && !((s.flags & 1024u64) != 0u64 && s.kind == bh_elf.SHT_NOBITS) { alloc_bytes = alloc_bytes + s.size }
+        if s.name == ".text" { text_bytes = text_bytes + s.size }
+        if fb > 0u64 {
+            rows.push(SizeRow { key: s.name.clone(), bytes: fb, count: 1u64, pct: pct_of(fb, file_bytes), alloc: is_alloc })
+        }
+    }
+    let rest = if file_bytes > covered { file_bytes - covered } else { 0u64 }
+    let over = if covered > file_bytes { covered - file_bytes } else { 0u64 }
+    if rest > 0u64 {
+        rows.push(SizeRow { key: "(unattributed: headers and padding)", bytes: rest, count: 0u64, pct: pct_of(rest, file_bytes), alloc: false })
+    }
+    (rows, alloc_bytes, text_bytes, over)
+}
+
+// The order of rows: largest first, then by key.
+pub fn cmp_rows(a: SizeRow, b: SizeRow) -> std.Ordering {
+    if a.bytes > b.bytes { return .Less }
+    if a.bytes < b.bytes { return .Greater }
+    std.text.cmp(a.key, b.key)
+}
+
+// The size report of one parsed file, grouped by section, symbol, crate or file (by is valid_by).
+pub fn size_report(e: bh_elf.Elf, file_bytes: u64, by: str) -> SizeReport {
+    let secs = bh_elf.Elf.sections(e)
+    let has_symtab = section_index(secs.view_of(), ".symtab") != std.u64.MAX
+    if by == "section" {
+        let (rows, alloc_bytes, text_bytes, over) = section_rows(secs.view_of(), file_bytes)
+        rows.sort_by { (a: SizeRow, b: SizeRow) -> std.Ordering => cmp_rows(a, b) }
+        let unattr = 0u64
+        for r in rows.view_of() {
+            if r.key == "(unattributed: headers and padding)" { unattr = r.bytes }
+        }
+        let n = rows.len()
+        return SizeReport {
+            by: by.clone(),
+            pct_base: "file bytes",
+            totals: SizeTotals { file_bytes: file_bytes, alloc_bytes: alloc_bytes, text_bytes: text_bytes, attributed: file_bytes - unattr, unattributed: unattr, overlap: over, symbol_source: "not used (by section)", rows_total: n },
+            rows: rows,
+        }
+    }
+    let (syms, source) = symbols_of(e, has_symtab)
+    let alloc_bytes = 0u64
+    let text_bytes = 0u64
+    for s in secs.view_of() {
+        if s.index != 0u64 && (s.flags & bh_elf.SHF_ALLOC) != 0u64 && !((s.flags & 1024u64) != 0u64 && s.kind == bh_elf.SHT_NOBITS) {
+            alloc_bytes = alloc_bytes + s.size
+        }
+        if s.name == ".text" { text_bytes = text_bytes + s.size }
+    }
+    let secs_v = secs.view_of()
+    let cur_file = "(none)"
+    let best = Map.new<str, u64>()
+    let recs_key: Vec<str> = Vec.new()
+    let recs_bytes: Vec<u64> = Vec.new()
+    let recs_alias: Vec<str> = Vec.new()
+    for s in syms.view_of() {
+        if s.kind == 4u8 {
+            cur_file = if s.name.len() == 0u64 { "(none)" } else { s.name.clone() }
+            continue
+        }
+        if !(s.kind == bh_elf.STT_FUNC || s.kind == bh_elf.STT_OBJECT || s.kind == bh_elf.STT_GNU_IFUNC) { continue }
+        if s.shndx == 0u16 || s.shndx >= 65280u16 || s.size == 0u64 { continue }
+        let idx = s.shndx.to_u64()
+        if idx >= secs_v.len() { continue }
+        if (secs_v[idx].flags & bh_elf.SHF_ALLOC) == 0u64 { continue }
+        let d = bh_demangle.demangle(s.name.clone())
+        let is_blood = match d.lang {
+            .Blood => true,
+            _ => false,
+        }
+        let dname = d.name.clone()
+        if by == "symbol" {
+            recs_key.push(dname.clone())
+        } else if by == "crate" {
+            recs_key.push(crate_of(dname.clone(), is_blood))
+        } else {
+            recs_key.push(cur_file.clone())
+        }
+        let alias = "${idx}:${s.value}"
+        recs_bytes.push(s.size)
+        recs_alias.push(alias.clone())
+        let j = best.get(alias.clone()) ?? std.u64.MAX
+        if j == std.u64.MAX || recs_bytes[j] < s.size {
+            best.insert(alias, recs_key.len() - 1u64)
+        }
+    }
+    let agg_keys: Vec<str> = Vec.new()
+    let agg_bytes: Vec<u64> = Vec.new()
+    let agg_count: Vec<u64> = Vec.new()
+    let index = Map.new<str, u64>()
+    let attributed: u64 = 0u64
+    for i in 0u64..recs_key.len() {
+        if (best.get(recs_alias[i].clone()) ?? std.u64.MAX) != i { continue }
+        attributed = attributed + recs_bytes[i]
+        let k = recs_key[i].clone()
+        let g = index.get(k.clone()) ?? std.u64.MAX
+        if g == std.u64.MAX {
+            index.insert(k.clone(), agg_keys.len())
+            agg_keys.push(k)
+            agg_bytes.push(recs_bytes[i])
+            agg_count.push(1u64)
+        } else {
+            agg_bytes[g] = agg_bytes[g] + recs_bytes[i]
+            agg_count[g] = agg_count[g] + 1u64
+        }
+    }
+    let rows: Vec<SizeRow> = Vec.new()
+    for g in 0u64..agg_keys.len() {
+        rows.push(SizeRow { key: agg_keys[g].clone(), bytes: agg_bytes[g], count: agg_count[g], pct: pct_of(agg_bytes[g], alloc_bytes), alloc: true })
+    }
+    let unattr = if alloc_bytes > attributed { alloc_bytes - attributed } else { 0u64 }
+    let over = if attributed > alloc_bytes { attributed - alloc_bytes } else { 0u64 }
+    if unattr > 0u64 {
+        rows.push(SizeRow { key: UNATTRIBUTED_KEY, bytes: unattr, count: 0u64, pct: pct_of(unattr, alloc_bytes), alloc: true })
+    }
+    rows.sort_by { (a: SizeRow, b: SizeRow) -> std.Ordering => cmp_rows(a, b) }
+    let n = rows.len()
+    SizeReport {
+        by: by.clone(),
+        pct_base: "alloc bytes (SHF_ALLOC section sizes)",
+        totals: SizeTotals { file_bytes: file_bytes, alloc_bytes: alloc_bytes, text_bytes: text_bytes, attributed: attributed, unattributed: unattr, overlap: over, symbol_source: source, rows_total: n },
+        rows: rows,
+    }
+}
+
+// The first n rows (all when n is 0), and the unattributed row always.
+pub fn take_rows(rows: [SizeRow], n: u64) -> Vec<SizeRow> {
+    let out: Vec<SizeRow> = Vec.new()
+    let k: u64 = 0u64
+    for r in rows {
+        if n == 0u64 || k < n || r.key == UNATTRIBUTED_KEY || r.key.starts_with("(unattributed") {
+            out.push(r.clone())
+            k = k + 1u64
+        }
+    }
+    out
+}
+
+// The rows of a and b side by side (a key on one side only counts as 0 on the other), largest absolute change first.
+pub fn size_diff(a: SizeReport, b: SizeReport, n: u64) -> SizeDiff {
+    let index = Map.new<str, u64>()
+    let keys: Vec<str> = Vec.new()
+    let av: Vec<u64> = Vec.new()
+    let bv: Vec<u64> = Vec.new()
+    for r in a.rows.view_of() {
+        index.insert(r.key.clone(), keys.len())
+        keys.push(r.key.clone())
+        av.push(r.bytes)
+        bv.push(0u64)
+    }
+    for r in b.rows.view_of() {
+        let at = index.get(r.key.clone()) ?? std.u64.MAX
+        if at != std.u64.MAX {
+            bv[at] = r.bytes
+        } else {
+            index.insert(r.key.clone(), keys.len())
+            keys.push(r.key.clone())
+            av.push(0u64)
+            bv.push(r.bytes)
+        }
+    }
+    let rows: Vec<DiffRow> = Vec.new()
+    for i in 0u64..keys.len() {
+        let x = av[i]
+        let y = bv[i]
+        let mag = if y >= x { (y - x).to_f64() } else { (x - y).to_f64() }
+        let pct = if x == 0u64 { 0.0 } else { mag * 100.0 / x.to_f64() }
+        let pct_signed = if y >= x { pct } else { 0.0 - pct }
+        let delta = y.to_i64() - x.to_i64()
+        rows.push(DiffRow { key: keys[i].clone(), a: x, b: y, delta: delta, delta_pct: pct_signed, pct_base_bytes: x })
+    }
+    rows.sort_by { (p: DiffRow, q: DiffRow) -> std.Ordering => cmp_diff(p, q) }
+    let total = rows.len()
+    let shown: Vec<DiffRow> = Vec.new()
+    let k: u64 = 0u64
+    for r in rows {
+        if n == 0u64 || k < n || r.key == UNATTRIBUTED_KEY {
+            shown.push(r.clone())
+            k = k + 1u64
+        }
+    }
+    SizeDiff { by: a.by.clone(), pct_base: a.pct_base.clone(), a: a.totals.clone(), b: b.totals.clone(), rows_total: total, rows: shown }
+}
+
+// Larger |delta| first, then by key.
+pub fn cmp_diff(p: DiffRow, q: DiffRow) -> std.Ordering {
+    let mp = if p.delta < 0i64 { 0i64 - p.delta } else { p.delta }
+    let mq = if q.delta < 0i64 { 0i64 - q.delta } else { q.delta }
+    if mp > mq { return .Less }
+    if mp < mq { return .Greater }
+    std.text.cmp(p.key, q.key)
+}

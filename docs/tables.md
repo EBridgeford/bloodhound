@@ -735,6 +735,55 @@ Each entry of `frames`:
 | `user_location_kind` | str | `definition` (the frame is in the program's sources) or `call_site` (the location is an outer frame's); `""` when none |
 | `def_location` | str | this frame's function declaration as `file:line`; `""` when DWARF has none |
 
+### binary
+
+`bloodhound binary FILE` prints one object, facts only. `path`, `readable`, `size`, `file_hash`, `build_id`,
+`build_fingerprint` and `text_hash` are the identity a run's manifest records (the same code, `binary_id`). `elf` holds
+the file's own facts, each reading with its basis where one is needed:
+
+- `is_elf`, `error`: a file that is not ELF64 little-endian has `is_elf` false and says why.
+- `class`, `endian`, `etype` (`rel`, `exec`, `dyn`, `core`, `other`), `machine` (`x86-64`, `bpf`, `other:N`), `entry`.
+- `interpreter` (the PT_INTERP path, `""` when none), `needed`, `rpath`, `runpath` (DT_NEEDED, DT_RPATH, DT_RUNPATH).
+- `has_dynamic`; `relro` (`none`, `partial` or `full`, with `relro_basis`); `bind_now` (DT_BIND_NOW, DF_BIND_NOW or DF_1_NOW).
+- `gnu_stack`: the PT_GNU_STACK flags as R/W/X letters, or `absent`; `nx_stack`: `yes`, `no` or `absent`.
+- `pie` (ET_DYN with PT_INTERP) and `pie_basis`.
+- `stack_chk_fail`: an undefined `__stack_chk_fail` import; `stack_protector_basis` says what its absence does not show.
+- `fortify_imports`: the undefined `__*_chk` names (glibc FORTIFY; C and C++); `fortify_basis`.
+- `cet_property` (a .note.gnu.property section exists), `cet_ibt`, `cet_shstk` (the bits of GNU_PROPERTY_X86_FEATURE_1_AND).
+- `symbol_table`, `symbol_source` (`symtab`, `dynsym` or `none`), `stripped` (no .symtab).
+- `debuginfo` (.debug_info present), `debug_sections` (the count of .debug_* sections), `debuglink` (.gnu_debuglink's name).
+- `fp_sample`: `sampled` FUNC symbols of .text (at most 256, evenly spaced), `fp_prologue` of them starting with
+  push rbp; mov rbp,rsp (after an optional endbr64), and `basis`.
+- `eh_frame`: `present`, `bytes`, `hdr` (.eh_frame_hdr), `fdes` (FDEs decoded), `funcs` (FUNC symbols of .text, size 4 or
+  more), `funcs_with_fde` (those whose start is an FDE's pc_begin), `skipped` (entries of a pointer encoding not read), `basis`.
+- `comment` (the distinct .comment strings), `rustc_version` (the first .comment entry naming rustc, `""` when none).
+- `blood_symbols` (symbols named `blood$...`), `blood_blame_section` (.blood_blame present).
+- `dep_inventory`: `present`, `section` (.dep-v0), `compressed_bytes`, `json_bytes`, `error`, `packages_total`, and
+  `packages` (`name`, `version`, `source`, `kind`, `root`) from the embedded cargo-auditable JSON.
+
+### size and size-diff
+
+`bloodhound size FILE [--by section|symbol|crate|file] [-n N]` prints `{by, pct_base, totals, rows}`. `totals` has
+`file_bytes`, `alloc_bytes` (the SHF_ALLOC section sizes; .tbss is left out, it takes no address), `text_bytes`,
+`attributed`, `unattributed`, `overlap`, `symbol_source` and `rows_total`. Each row has `key`, `bytes`, `count`, `pct` and
+`alloc`; `pct` is of the base that `pct_base` names. `-n N` keeps the first N rows (default 20, 0 for all) and
+always the unattributed row.
+
+- `--by section`: the rows are the sections' file bytes (NOBITS takes none) and one row, `(unattributed: headers and
+  padding)`, for what no section covers. The rows add up to `file_bytes`. Base: file bytes.
+- `--by symbol|crate|file`: the rows add up to `attributed`, and `attributed + unattributed - overlap == alloc_bytes`.
+  Symbols are FUNC, OBJECT and IFUNC with a size, in SHF_ALLOC sections, read from .symtab (or .dynsym when the file is
+  stripped); a symbol at the same section and address as another counts once, at the larger size. `(unattributed)` is
+  `alloc_bytes` minus `attributed`; `overlap` is the amount by which `attributed` exceeds the image. Base: alloc bytes.
+- `crate`: the first path segment of the demangled name, split on `::` for Rust and C++ and on `.` for Blood (its
+  package or namespace); `(no path)` when the name has none.
+- `file`: the STT_FILE name the symbol follows in the symbol table, which is the linker's input object (for Rust, a
+  codegen unit; for Blood, the object it was linked from). It is not a source file.
+
+`bloodhound size-diff A B [--by ...] [-n N]` prints `{by, pct_base, a, b, rows_total, rows}`, with `a` and `b` the two
+`totals`. Each row has `key`, `a`, `b` (bytes), `delta` (b minus a, signed), `delta_pct` (the delta as a percentage of
+`pct_base_bytes`, which is A's bytes for the key, 0 when A has none), and the rows are sorted by the absolute delta. The
+deltas add up to `b` minus `a` for the same `by`.
 ### Columns behind these fields
 
 `frames.line_approx` (uint64, 0 or 1) carries `line_approx`. `functions.def_file` and `functions.def_line` carry

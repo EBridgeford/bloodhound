@@ -1,0 +1,10 @@
+Package {
+    name: "bh_binfacts"
+    version: "0.1.0"
+    caps: [.Fs]
+    test_caps: []
+    deps: [
+        Dep { name: "bh_elf", source: .Path { path: "../elf" } }
+        Dep { name: "bh_demangle", source: .Path { path: "../demangle" } }
+    ]
+}
