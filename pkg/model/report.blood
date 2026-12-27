@@ -126,6 +126,11 @@ pub struct Frame {
     line: u64
     lang: Lang
     inline_depth: u64
+    // The line is approximate (the line table's row had line 0; see bh_dwarf.Location.line_approx).
+    line_approx: bool = false
+    // The function's declaration (DW_AT_decl_file/decl_line); "" and 0 when DWARF has none.
+    def_file: str = ""
+    def_line: u64 = 0u64
 }
 
 // A stack: frame ids, leaf first, inline frames expanded.
@@ -168,6 +173,11 @@ pub struct FunctionStat {
     user_line: u64 = 0u64
     // The physical function this one is inlined into (the outermost frame of its inline chain); "" when it is one.
     inlined_into: str = ""
+    // kind off_cpu only: the part of self_weight that was preempted (from off_cpu_preempted samples).
+    self_preempted_weight: u64 = 0u64
+    // The module-relative offset of the frame that carries the most of this kind's leaf samples (the site to look
+    // up; 0 when unknown). Off-CPU rows name their leaf by module and this offset.
+    offset: u64 = 0u64
 }
 
 // A function traced with a uprobe/uretprobe pair (eBPF), when asked for with --probe.

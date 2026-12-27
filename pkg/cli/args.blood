@@ -42,6 +42,8 @@ pub struct TopArgs {
     run: str = ""
     kind: str = "function"
     by: str = "self"
+    // For --kind off_cpu: all off-CPU time, only the preempted (runnable) part, or only the blocked part.
+    off: str = "all"
     n: u64 = 10u64
 }
 
@@ -183,6 +185,13 @@ pub fn parse_top(args: [str]) -> TopArgs fails { UsageError } {
                 fail UsageError { msg: "--by needs self, total, count or time, got $v" }
             }
             a.by = v
+            i = i + 2u64
+        } else if x == "--off" {
+            let v = value_after(args, i, x)?
+            if v != "preempted" && v != "blocked" && v != "all" {
+                fail UsageError { msg: "--off needs preempted, blocked or all, got $v" }
+            }
+            a.off = v
             i = i + 2u64
         } else if x == "-n" {
             let v = value_after(args, i, x)?

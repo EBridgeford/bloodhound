@@ -41,9 +41,37 @@ test "a thread's last on-cpu stack is attributed to its off-cpu span" {
     assert t.off_cpu_ns == 80u64
     assert t.switches == 1u64
     assert t.preempted == 1u64
-    let cell = agg.cells.get(1u64) ?? bh_model.StackCell { stack: 0u64, kind: bh_model.SampleKind.OffCpu }
+    // A preempted switch-out (MISC_SWITCH_OUT_PREEMPT) is the runnable cell, not the blocked one.
+    let cell = agg.cells.get(0u64 * bh_model.SAMPLE_KINDS + 4u64) ?? bh_model.StackCell { stack: 0u64, kind: bh_model.SampleKind.OffCpuPreempted }
     assert cell.weight == 80u64
+    assert agg.cells.contains(0u64 * bh_model.SAMPLE_KINDS + 1u64) == false
     assert agg.stacks[cell.stack].len() == 2u64
+}
+
+test "a blocked switch-out is the blocked off-cpu cell, a preempted one the runnable cell" {
+    let agg = bh_model.Aggregates.new()
+    let st = DecodeState.new()
+    let samp = synth_sample(7u64, 5242880u64, 42u64, 46u64, 120u64, 1000000u64, [18446744073709551104u64, 5242880u64, 5242896u64])
+    let out = synth_switch(42u64, 46u64, 150u64, 8192u64)
+    let inn = synth_switch(42u64, 46u64, 200u64, 0u64)
+    let out2 = synth_switch(42u64, 46u64, 210u64, 8192u64 + 16384u64)
+    let inn2 = synth_switch(42u64, 46u64, 240u64, 0u64)
+    let all = std.bytes.Bytes.new()
+    all.push_bytes(samp.view_of())
+    all.push_bytes(out.view_of())
+    all.push_bytes(inn.view_of())
+    all.push_bytes(out2.view_of())
+    all.push_bytes(inn2.view_of())
+    let stats = decode(all.view_of(), layout(), mut agg, mut st)
+    assert stats.off_cpu_spans == 2u64
+    let t = agg.threads.get(46u32)?
+    assert t.off_cpu_ns == 80u64
+    assert t.switches == 2u64
+    assert t.preempted == 1u64
+    let blocked = agg.cells.get(0u64 * bh_model.SAMPLE_KINDS + 1u64) ?? bh_model.StackCell { stack: 0u64, kind: bh_model.SampleKind.OffCpu }
+    assert blocked.weight == 50u64
+    let pre = agg.cells.get(0u64 * bh_model.SAMPLE_KINDS + 4u64) ?? bh_model.StackCell { stack: 0u64, kind: bh_model.SampleKind.OffCpuPreempted }
+    assert pre.weight == 30u64
 }
 
 test "a switch-out with no on-cpu stack yet is an off-cpu span without a stack" {

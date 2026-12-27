@@ -79,7 +79,7 @@ priv fn lang_or(l: bh_model.Lang, unit: u64) -> bh_model.Lang {
 priv fn bare_frame(module: str, offset: u64) -> bh_model.Frame {
     bh_model.Frame {
         id: 0u64, addr: 0u64, module: module.clone(), offset, function: "", symbol: "",
-        file: "", line: 0u64, lang: .Unknown, inline_depth: 0u64,
+        file: "", line: 0u64, lang: .Unknown, inline_depth: 0u64, line_approx: false, def_file: "", def_line: 0u64,
     }
 }
 
@@ -97,7 +97,7 @@ priv fn frames_of(module: str, offset: u64, locs: Vec<bh_dwarf.Location>, sym: s
         let d = bh_demangle.demangle(sym)
         out.push(bh_model.Frame {
             id: 0u64, addr: 0u64, module: module.clone(), offset, function: d.name.clone(), symbol: sym.clone(),
-            file: "", line: 0u64, lang: lang_or(d.lang, unit), inline_depth: 0u64,
+            file: "", line: 0u64, lang: lang_or(d.lang, unit), inline_depth: 0u64, line_approx: false, def_file: "", def_line: 0u64,
         })
         return out
     }
@@ -110,7 +110,7 @@ priv fn frames_of(module: str, offset: u64, locs: Vec<bh_dwarf.Location>, sym: s
         out.push(bh_model.Frame {
             id: 0u64, addr: 0u64, module: module.clone(), offset, function: fname.clone(),
             symbol: raw.clone(), file: loc.file.clone(), line: loc.line, lang: lang_or(d.lang, unit),
-            inline_depth: i,
+            inline_depth: i, line_approx: loc.line_approx, def_file: loc.def_file.clone(), def_line: loc.def_line,
         })
     }
     out

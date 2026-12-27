@@ -255,3 +255,13 @@ test "every single-byte corruption of the sample sections loads or fails without
         q = q + 1u64
     }
 }
+
+// row_index: the last row at or before the address; NONE before the first row, after an end-of-sequence row, or
+// when the address is at or past one.
+test "row_index finds the covering row and refuses a sequence end" {
+    let rows = [LineRow { addr: 16u64, file: 1u64, line: 0u64, col: 0u64, end: false, seq: 0u64 }, LineRow { addr: 32u64, file: 1u64, line: 5u64, col: 0u64, end: false, seq: 0u64 }, LineRow { addr: 48u64, file: 1u64, line: 0u64, col: 0u64, end: true, seq: 0u64 }].to_vec()
+    assert row_index(rows.view_of(), 10u64) == NONE
+    assert row_index(rows.view_of(), 20u64) == 0u64
+    assert row_index(rows.view_of(), 40u64) == 1u64
+    assert row_index(rows.view_of(), 48u64) == NONE
+}
