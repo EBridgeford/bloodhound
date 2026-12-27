@@ -1,10 +1,11 @@
 # Shared by the self-optimization scripts (scripts/selfopt/*). Sourced, not run.
-# ROOT is the worktree these scripts live in. Frozen state is never under a worktree: the frozen inputs and the pinned
-# observer live in a per-user cache that every worktree reads (docs/self-optimization.md, "Shared state").
+# ROOT is the worktree these scripts live in. Frozen state is never under a worktree: the frozen inputs live in a
+# per-user cache that every worktree reads (docs/self-optimization.md, "Shared state").
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
 SELFOPT_CACHE=${SELFOPT_CACHE:-$HOME/.cache/bloodhound/selfopt}
 case "$SELFOPT_CACHE" in /*) ;; *) echo "SELFOPT_CACHE must be an absolute path: $SELFOPT_CACHE" >&2; exit 2 ;; esac
-HARNESS_PIN=$ROOT/scripts/selfopt/HARNESS.sha256
+# The pin: scripts/selfopt/inputs.pin holds the content-sha of the frozen set (one line). SELFOPT_PIN overrides the path (smoke test).
+INPUTS_PIN=${SELFOPT_PIN:-$ROOT/scripts/selfopt/inputs.pin}
 
 # warn_check NAME: refuse to compile while the btrfs space warning exists (AGENTS.md).
 warn_check() {
@@ -19,25 +20,16 @@ warn_check() {
 # sha_of FILE: the sha256 of a file.
 sha_of() { sha256sum "$1" | cut -d' ' -f1; }
 
-# pinned_content_sha [SUMS]: the content-sha the harness pin names (the sha256 of the frozen inputs' MANIFEST), or nothing.
-pinned_content_sha() { awk '$2 == "frozen-inputs/MANIFEST" { print $1; exit }' "${1:-$HARNESS_PIN}" 2> /dev/null || true; }
+# pinned_content_sha: the content-sha the pin names, or nothing (the one-time creation).
+pinned_content_sha() { if [[ -f $INPUTS_PIN ]]; then tr -d '[:space:]' < "$INPUTS_PIN"; fi; }
 
-# SELFOPT_IN: the frozen inputs the pin names. Empty when the pin names none yet (the one-time creation).
+# SELFOPT_IN: the frozen inputs the pin names. Empty when the pin names none yet.
 SELFOPT_IN=""
 if [[ -n $(pinned_content_sha) ]]; then SELFOPT_IN=$SELFOPT_CACHE/inputs/$(pinned_content_sha); fi
 
-# sole_content: the one content directory under the cache, or an error (the bootstrap of the pin).
-sole_content() {
-    local d=() x
-    for x in "$SELFOPT_CACHE"/inputs/*/; do
-        if [[ -d $x ]]; then d+=("$(basename "$x")"); fi
-    done
-    if (( ${#d[@]} != 1 )); then echo "found ${#d[@]} frozen input sets under $SELFOPT_CACHE/inputs, need exactly one" >&2; return 1; fi
-    echo "${d[0]}"
-}
-
-# verify_inputs DIR SHA: DIR holds the frozen inputs of content SHA. Its MANIFEST hashes to SHA, every file it lists hashes as
-# listed, and DIR holds no other file. Prints each difference; returns 1 when there is one.
+# verify_inputs DIR SHA: DIR holds the frozen inputs of content
+# SHA. Its MANIFEST hashes to SHA, every file it lists hashes as listed, and DIR holds no other file. Prints each difference;
+# returns 1 when there is one.
 verify_inputs() {
     local dir=$1 want=$2 got sum path bad=0
     if [[ ! -f $dir/MANIFEST ]]; then echo "inputs: $dir/MANIFEST is missing" >&2; return 1; fi
@@ -58,7 +50,7 @@ verify_inputs() {
 }
 
 # session_dir DIR: the one finished session under DIR (DIR/<session_id>/ with summary.json), or nothing. session.json is
-# written before the first run (the pre-registration), so it alone does not mean the session finished.
+# written before the first run, so it alone does not mean the session finished.
 session_dir() {
     local d
     d=$(ls -d "$1"/*/ 2> /dev/null | head -n 1 || true)

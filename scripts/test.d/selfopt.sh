@@ -1,17 +1,16 @@
 #!/usr/bin/env bash
-# The self-optimization harness, smoke test (docs/self-optimization.md, protocol v3). Run from the repo root in the devshell
-# (just test-scripts does). It checks the harness, not the speed of anything. The fresh-worktree check is of HEAD, so commit
-# the harness before it runs. It checks:
+# The self-optimization harness, smoke test (docs/self-optimization.md). Run from the repo root in the devshell
+# (just test-scripts does). It checks the harness, not the speed of anything. The fresh-worktree check is of HEAD, so
+# commit the pin (scripts/selfopt/inputs.pin) and the scripts before it runs. It checks:
 #   - scripts/selfopt/build makes the working tree's profiling build, with symbols, DWARF and inlined code;
-#   - the frozen inputs (in the shared cache, pinned by HARNESS.sha256) verify and are read-only; harness --check passes here and
-#     in a fresh worktree of HEAD (the same pin, the same bytes); scripts/pinned-bloodhound there gives the same shared observer;
-#   - in a copy of the shared inputs, a changed file, an added file and a tampered pin are refused, by inputs --check and by
-#     harness --check; creating the inputs again is refused (in the copy, and in the real cache, which is not written);
+#   - the frozen inputs (in the shared cache, pinned by scripts/selfopt/inputs.pin) verify and are read-only, here and in a
+#     fresh worktree of HEAD (the same pin, the same bytes); scripts/pinned-bloodhound there gives the same shared observer;
+#   - in a copy of the shared inputs, a changed file, an added file and a tampered pin are refused by inputs --check, and
+#     creating the inputs again is refused (in the copy, and in the real cache, which is not written);
 #   - workload-a passes on that build for both sets against the reference; a wrong build fails the main set (exit 1);
-#   - measure-a refuses the wrong build (exit 1, status refused, nothing measured) and prints the facts of the build against a
-#     copy of itself (N=6): the same code, the A/A noise floor recorded, and each metric's facts in both sessions (no judgement).
-# measure-c is not run here (its calibration is in docs/self-optimization.md). Artefacts are under out/selfopt/test/.
-# Exits non-zero on any failure.
+#   - measure-a refuses the wrong build (exit 1, status refused), and prints the facts of the build against a copy of
+#     itself (N=6): the same code, the A/A noise floor, and each metric's facts in both sessions (no judgement).
+# measure-c is not run here. Artefacts are under out/selfopt/test/. Exits non-zero on any failure.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 ROOT_DIR=$(pwd -P)
@@ -44,7 +43,7 @@ fi
 
 # 2. The frozen inputs: shared, pinned, verified, read-only.
 IN=$(source scripts/selfopt/common.sh && echo "$SELFOPT_IN")
-PIN=$(awk '$2 == "frozen-inputs/MANIFEST" { print $1 }' scripts/selfopt/HARNESS.sha256)
+PIN=$(tr -d '[:space:]' < scripts/selfopt/inputs.pin)
 if scripts/selfopt/inputs --check > "$T/inputs-check.log" 2>&1; then
     ok "inputs: $(tail -n 1 "$T/inputs-check.log")"
 else
@@ -56,17 +55,12 @@ else
     rm -f "$IN/.probe"; bad "read-only: $IN accepts a write"
 fi
 
-# 3. The harness pin, here and in a fresh worktree of HEAD; the observer is the same shared binary from there.
-if scripts/selfopt/harness --check > "$T/harness.log" 2>&1; then
-    ok "harness: $(tail -n 1 "$T/harness.log")"
-else
-    bad "harness: does not match HARNESS.sha256: $(cat "$T/harness.log")"
-fi
+# 3. The pin in a fresh worktree of HEAD (the committed pin names the same bytes); the observer is the same shared binary.
 git worktree add --detach --quiet "$FRESH" HEAD
-if (cd "$FRESH" && scripts/selfopt/harness --check > "$ROOT_DIR/$T/fresh-harness.log" 2>&1 && scripts/selfopt/inputs --check > "$ROOT_DIR/$T/fresh-inputs.log" 2>&1); then
-    ok "fresh worktree of HEAD: $(tail -n 1 "$T/fresh-harness.log"); $(tail -n 1 "$T/fresh-inputs.log")"
+if (cd "$FRESH" && scripts/selfopt/inputs --check > "$ROOT_DIR/$T/fresh-inputs.log" 2>&1); then
+    ok "fresh worktree of HEAD: $(tail -n 1 "$ROOT_DIR/$T/fresh-inputs.log")"
 else
-    bad "fresh worktree of HEAD does not verify (commit the harness first): $(cat "$T/fresh-harness.log" 2> /dev/null) $(cat "$T/fresh-inputs.log" 2> /dev/null)"
+    bad "fresh worktree of HEAD does not verify (commit scripts/selfopt/inputs.pin first): $(cat "$ROOT_DIR/$T/fresh-inputs.log" 2> /dev/null)"
 fi
 OBS=$(scripts/pinned-bloodhound)
 OBS_FRESH=$(cd "$FRESH" && scripts/pinned-bloodhound)
@@ -80,8 +74,8 @@ fi
 C=$ROOT_DIR/$T/cache
 copy() { rm -rf "$C" && mkdir -p "$C/inputs" && cp -r --reflink=auto "$IN" "$C/inputs/$PIN" && chmod -R u+w "$C/inputs/$PIN"; }
 copy
-if env SELFOPT_CACHE="$C" scripts/selfopt/inputs --check > /dev/null 2>&1 && env SELFOPT_CACHE="$C" scripts/selfopt/harness --check > /dev/null 2>&1; then
-    ok "copy: verifies (inputs and harness) before any change"
+if env SELFOPT_CACHE="$C" scripts/selfopt/inputs --check > /dev/null 2>&1; then
+    ok "copy: verifies before any change"
 else
     bad "copy: does not verify before any change"
 fi
@@ -91,11 +85,6 @@ if env SELFOPT_CACHE="$C" scripts/selfopt/inputs --check > "$T/tamper-inputs.log
 else
     ok "inputs: a changed file is refused ($(head -n 1 "$T/tamper-inputs.log"))"
 fi
-if env SELFOPT_CACHE="$C" scripts/selfopt/harness --check > /dev/null 2>&1; then
-    bad "harness: a changed frozen file passed"
-else
-    ok "harness: a changed frozen file is refused"
-fi
 copy
 touch "$C/inputs/$PIN/extra"
 if env SELFOPT_CACHE="$C" scripts/selfopt/inputs --check > "$T/added-inputs.log" 2>&1; then
@@ -104,16 +93,12 @@ else
     ok "inputs: an added file is refused ($(head -n 1 "$T/added-inputs.log"))"
 fi
 copy
-sed "s/^[0-9a-f]\{64\}  frozen-inputs/0000000000000000000000000000000000000000000000000000000000000000  frozen-inputs/" scripts/selfopt/HARNESS.sha256 > "$T/tampered-pin.sha256"
-if scripts/selfopt/harness --check "$T/tampered-pin.sha256" > /dev/null 2>&1; then
-    bad "harness: a tampered frozen pin passed"
+printf '%064d\n' 0 > "$T/tampered.pin"
+if env SELFOPT_CACHE="$C" SELFOPT_PIN="$ROOT_DIR/$T/tampered.pin" scripts/selfopt/inputs --check > "$T/tampered-pin.log" 2>&1; then
+    bad "inputs: a tampered pin passed"
 else
-    ok "harness: a tampered frozen pin is refused"
+    ok "inputs: a tampered pin is refused ($(head -n 1 "$T/tampered-pin.log"))"
 fi
-sed '1s/^[0-9a-f]\{64\}/0000000000000000000000000000000000000000000000000000000000000000/' scripts/selfopt/HARNESS.sha256 > "$T/tampered.sha256"
-if scripts/selfopt/harness --check "$T/tampered.sha256" > /dev/null 2>&1; then bad "harness: a tampered sums file passed"; else ok "harness: a tampered sums file is refused"; fi
-sed '1d' scripts/selfopt/HARNESS.sha256 > "$T/short.sha256"
-if scripts/selfopt/harness --check "$T/short.sha256" > /dev/null 2>&1; then bad "harness: a sums file with a line missing passed"; else ok "harness: a sums file with a line missing is refused"; fi
 if env SELFOPT_CACHE="$C" scripts/selfopt/inputs > "$T/recreate-copy.log" 2>&1; then
     bad "inputs: creating again (in the copy) was not refused"
 else

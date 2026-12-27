@@ -5,7 +5,7 @@
 # The set lives in the cache every worktree shares: $SELFOPT_CACHE/inputs/<content-sha>/ (default
 # ~/.cache/bloodhound/selfopt), read-only once made. MANIFEST lists `<sha256>  <relative path>` for every other file in the
 # set, sorted by path; it holds no run ids, timestamps or absolute paths. The content-sha is the sha256 of MANIFEST, and
-# scripts/selfopt/HARNESS.sha256 pins it. Contents: inputs.json (the inputs and their sets; run ids are descriptive),
+# scripts/selfopt/inputs.pin pins it. Contents: inputs.json (the inputs and their sets; run ids are descriptive),
 # reference.json (the correctness check's expected row counts and top-3 functions), bin/{rfx,bfx,rfx-nofp} (the targets),
 # captures/<name>/ (one observed capture each, --keep-raw, made by the pinned observer).
 # Creation is one-shot. A capture holds run ids, timestamps and timings, so a second creation is different bytes that cannot
@@ -25,7 +25,7 @@ esac
 
 if [[ $MODE == check ]]; then
     pin=$(pinned_content_sha)
-    if [[ -z $pin ]]; then echo "inputs: $HARNESS_PIN names no frozen inputs (make them once, then harness --write)" >&2; exit 1; fi
+    if [[ -z $pin ]]; then echo "inputs: $INPUTS_PIN names no frozen inputs (record the content-sha there once the set is made)" >&2; exit 1; fi
     verify_inputs "$SELFOPT_IN" "$pin" || exit 1
     echo "inputs: $(jq '.inputs | length' "$SELFOPT_IN/inputs.json") inputs (main $(jq '[.inputs[] | select(.set == "main")] | length' "$SELFOPT_IN/inputs.json"), heldout $(jq '[.inputs[] | select(.set == "heldout")] | length' "$SELFOPT_IN/inputs.json")) in $SELFOPT_IN, MANIFEST $pin, every file matches"
     exit 0
@@ -128,4 +128,4 @@ mv "$STAGE" "$DEST"
 ln -s "$content" "$STAGE"
 chmod -R a-w "$DEST"
 verify_inputs "$DEST" "$content"
-echo "inputs: made $(jq '.inputs | length' "$DEST/inputs.json") inputs in $DEST (content-sha $content, observer $REV); pin it with scripts/selfopt/harness --write after review"
+echo "inputs: made $(jq '.inputs | length' "$DEST/inputs.json") inputs in $DEST (content-sha $content, observer $REV); write its content-sha to scripts/selfopt/inputs.pin and commit it, after review"
