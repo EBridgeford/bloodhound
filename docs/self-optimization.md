@@ -70,10 +70,48 @@ judged A/A the calibration needs. Each verdict must be `same` or `inconclusive`,
 (The identical-code path is not used by the harness. The scripts' test found it not taken for this reason; see tooling
 item 38.)
 
-**Re-check (registered, run once):** iteration 2's kept change, commit `ca1497a` (`fn_totals` passes the tree as a read
+**Re-check (registered, run once; superseded by the amendment below):** iteration 2's kept change, commit `ca1497a` (`fn_totals` passes the tree as a read
 borrow instead of a clone per node), against its parent `ee68c65`. Both are built with `scripts/selfopt/build`, then
 `measure-a` runs once, between them, with N = 30 on both sets. If the v2 verdict is not `faster`, that is reported. The
 change is not reverted automatically: the report decides.
+
+**Amendment (2026-12-26, committed before any run of the comparison below).** The re-check above is replaced by one
+pre-registered comparison. Reason: the v1 pair cannot read the v2 captures (tooling item 40). The v2 captures carry a counters
+table (`capture/counters.bin`, sealed to `tables/counters.arrow`) that the `ee68c65` build does not read, so every workload
+fails to seal under it. The observer stays `70363f7` (item 10), so nothing else changes.
+
+- **BASE'** = `70363f7` with only iteration 2's change reverted: `pkg/cli/drill_read.blood`, `fn_totals`, the two calls
+  `Tree.function_id(t, …)` put back as `Tree.function_id(t.clone(), …)`. The exact diff from `70363f7` (made in the scratch
+  worktree `out/selfopt/base-prime`, not committed to the branch):
+
+```diff
+diff --git a/pkg/cli/drill_read.blood b/pkg/cli/drill_read.blood
+index 8a3ab81..e1cdbad 100644
+--- a/pkg/cli/drill_read.blood
++++ b/pkg/cli/drill_read.blood
+@@ -350,13 +350,13 @@ pub fn fn_totals(t: Tree) -> Vec<FnTotals> {
+     }
+     let n = t.parent.len()
+     for i in 1u64..n {
+-        let fid = Tree.function_id(t, i)
++        let fid = Tree.function_id(t.clone(), i)
+         if fid < nf {
+             let row = out[fid].clone()
+             let outermost = true
+             let up = t.parent[i]
+             while up != 0u64 {
+-                if Tree.function_id(t, up) == fid { outermost = false }
++                if Tree.function_id(t.clone(), up) == fid { outermost = false }
+                 up = t.parent[up]
+             }
+             let on = if outermost { row.total_on + t.sub_on[i] } else { row.total_on }
+```
+
+- **CAND** = `70363f7`, unchanged.
+- **Run:** `scripts/selfopt/measure-a BASE' CAND` once, N = 30 on both sets, under the lane A protocol and the keep rule of
+  item 7. BASE' is built with `scripts/selfopt/build` in the scratch worktree; CAND with `scripts/selfopt/build BIN 70363f7`.
+- **Reading.** `faster` on the combined verdict means the v1 change holds under v2. Any other verdict is reported as it
+  comes. The change is not reverted automatically: the report decides. There is no re-run, whatever the verdict.
 
 ## Harness v2
 
