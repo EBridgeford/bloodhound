@@ -70,4 +70,52 @@ P=$("$BH" hist "$RUN" phase.attach) || fail "hist RUN phase.attach (the attach p
 echo "$P" | jq -e '.kind == "phase" and .name == "attach" and .count >= 1' >/dev/null || fail "hist phase.attach fields: $P"
 ok "attach phase: hist phase.attach"
 
+# 7. top --kind fault: the page-faulting functions of a run kept with --fault-stacks; a run without them is refused.
+F="$T/runs-fault"
+"$BH" run --quiet --fault-stacks --label qfault --out "$F" -- "$RFX" mixed > /dev/null 2>"$T/fault-run.err" || fail "run --fault-stacks rfx mixed"
+FRUN="$F/$(cat "$F/last")"
+FT=$("$BH" top "$FRUN" --kind fault -n 5) || fail "top --kind fault"
+echo "$FT" | jq -e '.kind == "fault" and (.rows | length) >= 1 and (.rows | all(.metric == "faults" and .value >= 1))' >/dev/null || fail "top --kind fault rows: $FT"
+echo "$FT" | jq -e '.rows | all(.rank > 0 and .function_id >= 0)' >/dev/null || fail "top --kind fault ranks: $FT"
+ok "top --kind fault: $(echo "$FT" | jq -r '.rows[0] | "\(.name) \(.value) faults"')"
+if "$BH" top "$RUN" --kind fault >/dev/null 2>"$T/nofault.err"; then fail "top --kind fault on a run without fault stacks was accepted"; fi
+grep -q "run --fault-stacks" "$T/nofault.err" || fail "top --kind fault: no hint: $(cat "$T/nofault.err")"
+ok "top --kind fault refuses a run without fault stacks, with the hint"
+
+# 8. top --stacks FUNCTION: the heaviest on-CPU stacks of the top function; share and hashes are set; the shares of
+# all its stacks never exceed the function's total.
+NAME=$("$BH" top "$FRUN" -n 1 | jq -r '.rows[0].name')
+S=$("$BH" top "$FRUN" --stacks "$NAME" -n 3) || fail "top --stacks $NAME"
+echo "$S" | jq -e '.function == "'"$NAME"'" and .kind == "function" and .total >= 1 and (.stacks | length) >= 1' >/dev/null || fail "top --stacks fields: $S"
+echo "$S" | jq -e '.stacks | all(.count >= 1 and .share_pct > 0 and .share_pct <= 100 and (.path | length) >= 1 and .hash >= 0)' >/dev/null || fail "top --stacks rows: $S"
+echo "$S" | jq -e '([.stacks[].count] | add) <= .total' >/dev/null || fail "top --stacks: counts exceed the total"
+echo "$S" | jq -e '.stacks[0].count >= (.stacks[1:] | map(.count) | max // 0)' >/dev/null || fail "top --stacks: not heaviest first"
+ok "top --stacks $NAME: heaviest first, shares and names set"
+if "$BH" top "$FRUN" --stacks no_such_function >/dev/null 2>&1; then fail "top --stacks of an unknown function was accepted"; fi
+ok "top --stacks refuses an unknown function"
+
+# 9. seal --binaries: a capture records each mapped binary (build-id, content hash); a binary moved away is refused
+# without --binaries and sealed from its new place with it (same build-id or content); a missing one is still refused.
+MV="$T/moved"
+mkdir -p "$T/store" "$T/elsewhere" "$T/empty"
+cp -p "$RFX" "$T/store/rfx"
+"$BH" run --quiet --label qmv --keep-raw --out "$MV" -- "$T/store/rfx" mixed > /dev/null 2>"$T/mv-run.err" || fail "run of the copied rfx (see $T/mv-run.err)"
+MVRUN="$MV/$(cat "$MV/last")"
+MVCAP="$MVRUN/capture"
+[ -f "$MVCAP/binaries.txt" ] || fail "no capture/binaries.txt"
+grep -q "^bin " "$MVCAP/binaries.txt" || fail "binaries.txt has no bin lines"
+grep -q "$T/store/rfx" "$MVCAP/binaries.txt" || fail "binaries.txt does not name the target's path"
+grep -Eq ' xxh64:[0-9a-f]{16} ' "$MVCAP/binaries.txt" || fail "binaries.txt has no content hash: $(cat "$MVCAP/binaries.txt")"
+ok "capture/binaries.txt records the target by build-id and content hash"
+mv "$T/store/rfx" "$T/store/rfx.gone"
+if "$BH" seal "$MVCAP" --out "$T/mvout" 2>"$T/mv-gone.err"; then fail "seal of a capture whose binary moved was accepted without --binaries"; fi
+grep -q "is gone" "$T/mv-gone.err" || fail "moved binary: wrong refusal: $(cat "$T/mv-gone.err")"
+if "$BH" seal "$MVCAP" --out "$T/mvout" --binaries "$T/empty" 2>/dev/null; then fail "seal with an empty --binaries was accepted"; fi
+ok "seal refuses a moved binary without --binaries, and with a directory that does not hold it"
+cp -p "$RFX" "$T/elsewhere/rfx-moved"
+"$BH" seal "$MVCAP" --out "$T/mvout" --binaries "$T/elsewhere" > "$T/mvout.json" 2>"$T/mv-found.err" || { cat "$T/mv-found.err" >&2; fail "seal --binaries of the moved binary"; }
+jq -e '.functions | length >= 1' "$T/mvout.json" >/dev/null 2>&1 || jq -e '.run.id != null' "$T/mvout.json" >/dev/null || fail "seal --binaries printed no summary"
+grep -q "was found at $T/elsewhere/rfx-moved" "$T/mv-found.err" || fail "seal --binaries: no note about the name it was found under: $(cat "$T/mv-found.err")"
+ok "seal --binaries finds the moved binary by its recorded hash, and says which name its module takes"
+
 echo "queries: all checks passed"

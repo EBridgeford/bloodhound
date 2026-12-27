@@ -37,6 +37,8 @@ pub struct RunArgs {
 pub struct TopArgs {
     // --set SET: the median and spread per function across a set's runs (no RUN).
     set: str = ""
+    // --stacks FUNCTION: the function's heaviest stacks (top --stacks), instead of rows.
+    stacks: str = ""
     run: str = ""
     kind: str = "function"
     by: str = "self"
@@ -170,8 +172,8 @@ pub fn parse_top(args: [str]) -> TopArgs fails { UsageError } {
         let x = args[i]
         if x == "--kind" {
             let v = value_after(args, i, x)?
-            if v != "function" && v != "on_cpu" && v != "off_cpu" && v != "syscall" {
-                fail UsageError { msg: "--kind needs function, on_cpu, off_cpu or syscall, got $v" }
+            if v != "function" && v != "on_cpu" && v != "off_cpu" && v != "syscall" && v != "fault" {
+                fail UsageError { msg: "--kind needs function, on_cpu, off_cpu, syscall or fault, got $v" }
             }
             a.kind = v
             i = i + 2u64
@@ -191,6 +193,9 @@ pub fn parse_top(args: [str]) -> TopArgs fails { UsageError } {
         } else if x == "--set" {
             a.set = value_after(args, i, x)?
             i = i + 2u64
+        } else if x == "--stacks" {
+            a.stacks = value_after(args, i, x)?
+            i = i + 2u64
         } else if x.starts_with("-") {
             fail UsageError { msg: "unknown option for top: $x" }
         } else {
@@ -201,6 +206,7 @@ pub fn parse_top(args: [str]) -> TopArgs fails { UsageError } {
         }
     }
     if !have_run && a.set == "" { fail UsageError { msg: "top needs a RUN (a run directory, or last), or --set SET" } }
+    if a.stacks != "" && a.kind == "syscall" { fail UsageError { msg: "--stacks needs a function kind (function, on_cpu, off_cpu or fault), not syscall" } }
     a
 }
 

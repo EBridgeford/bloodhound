@@ -47,7 +47,7 @@ pub struct Tree {
 }
 
 // The values of a u64 column of a record batch.
-priv fn u64_col(b: arrow.RecordBatch, name: str) -> Vec<u64> fails { arrow.Error } {
+pub fn u64_col(b: arrow.RecordBatch, name: str) -> Vec<u64> fails { arrow.Error } {
     let out = Vec.new<u64>()
     match b.column_by_name(name.clone()) {
         .Some(c) => match c {
@@ -62,7 +62,7 @@ priv fn u64_col(b: arrow.RecordBatch, name: str) -> Vec<u64> fails { arrow.Error
 }
 
 // The strings of a dictionary column of a record batch.
-priv fn dict_col(b: arrow.RecordBatch, name: str) -> Vec<str> fails { arrow.Error } {
+pub fn dict_col(b: arrow.RecordBatch, name: str) -> Vec<str> fails { arrow.Error } {
     let out = Vec.new<str>()
     match b.column_by_name(name.clone()) {
         .Some(c) => match c {

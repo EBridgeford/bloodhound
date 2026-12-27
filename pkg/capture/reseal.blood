@@ -13,7 +13,7 @@ pub fn SealError.message(e: SealError) -> str {
     match e {
         .NoCapture(what) => "the capture is incomplete: ${what}",
         .Changed(what) => "the binary changed since the run: ${what}",
-        .MissingBinary(p) => "the binary ${p} is gone, and the capture maps it for symbolization",
+        .MissingBinary(p) => "the binary ${p} is gone, and the capture maps it for symbolization (seal --binaries DIR finds it by its build-id or content hash)",
         .Unsupported(what) => "this capture cannot be sealed: ${what}",
     }
 }

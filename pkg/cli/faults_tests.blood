@@ -1,0 +1,29 @@
+namespace bloodhound
+
+test "heaviest keeps the n largest counts, largest first" {
+    let counts = Vec.new<u64>()
+    counts.push(0u64)
+    counts.push(5u64)
+    counts.push(9u64)
+    counts.push(2u64)
+    counts.push(9u64)
+    counts.push(1u64)
+    let picks = Vec.new<u64>()
+    picks.push(1u64)
+    picks.push(2u64)
+    picks.push(3u64)
+    picks.push(4u64)
+    picks.push(5u64)
+    let top = heaviest(picks, counts.clone(), 3u64)
+    assert top.len() == 3u64
+    assert counts[top[0u64]] == 9u64
+    assert counts[top[1u64]] == 9u64
+    assert counts[top[2u64]] == 5u64
+    let few = Vec.new<u64>()
+    few.push(1u64)
+    few.push(3u64)
+    let all = heaviest(few, counts, 10u64)
+    assert all.len() == 2u64
+    assert counts[all[0u64]] == 5u64
+    assert counts[all[1u64]] == 2u64
+}
