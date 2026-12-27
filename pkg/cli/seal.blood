@@ -98,7 +98,20 @@ pub fn write_run(rd: str, move facts: bh_capture.RunFacts, agg: bh_model.Aggrega
 
 // Re-seals the capture into a new run directory: the facts and the meta come from the capture, the tables from its spool,
 // and the report is built the way observe builds it.
-priv fn reseal(a: SealArgs) -> Resealed needs { bh_sys.Sys, std.sys.Fs, std.sys.Env } fails { bh_capture.SealError } {
+// The capture directory a CAPTURE argument names: itself, or its capture/ when it is a run directory whose capture was kept.
+// A run directory with no capture/ is refused, saying that seal takes the capture/ directory.
+priv fn capture_of(arg: str) -> str needs { std.sys.Fs } fails { bh_capture.SealError } {
+    if bh_capture.file_exists("${arg}/run.json") { return arg.clone() }
+    if bh_capture.file_exists("${arg}/capture/run.json") { return "${arg}/capture" }
+    if bh_capture.file_exists("${arg}/manifest.json") {
+        fail bh_capture.SealError.NoCapture("${arg} is a run directory, and its capture/ was removed (run --keep-raw keeps it): seal takes the capture/ directory, not the run directory")
+    }
+    arg.clone()
+}
+
+priv fn reseal(a0: SealArgs) -> Resealed needs { bh_sys.Sys, std.sys.Fs, std.sys.Env } fails { bh_capture.SealError } {
+    let capdir = capture_of(a0.capture.clone())?
+    let a = SealArgs { capture: capdir, out: a0.out.clone(), label: a0.label.clone() }
     let opened = bh_capture.open_capture(a.capture.clone())?
     let bh_capture.OpenedCapture { facts, names, phases, spool_files, spool_bytes, write_errors, counter_record } = move opened
     if !bh_capture.file_exists(facts.exe.clone()) {
@@ -144,7 +157,7 @@ priv fn reseal(a: SealArgs) -> Resealed needs { bh_sys.Sys, std.sys.Fs, std.sys.
     let files = write_run(rd.clone(), fresh, agg, sym, Vec.new<bh_model.ProbeStat>(), .None)
     if !files.ok { fail bh_capture.SealError.Unsupported("cannot write the summary of ${rd}") }
     // runs/last names the newest run, for `last` in the query commands.
-    let _ = put_text("${a.out}/last", id.clone())
+    let _ = put_text("${a.out}/last", "${id}\n")
     Resealed { dir: rd, text: files.text }
 }
 

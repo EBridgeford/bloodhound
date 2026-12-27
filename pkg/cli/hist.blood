@@ -68,6 +68,104 @@ priv fn window_stats(dir: str, kind: str, name: str, w: Window) -> Option<HistOu
     }
 }
 
+// The kind and the name of a hist NAME. "kind.name" (kind one of syscall, function, phase) names the kind itself, so
+// `hist RUN phase.target` and `hist RUN target --kind phase` are the same; a --kind that differs from the prefix
+// leaves the name as given.
+pub fn split_kind(kind: str, name: str) -> (str, str) {
+    for k in ["syscall", "function", "phase"] {
+        let head = "${k}."
+        if name.starts_with(head.clone()) && (kind.is_empty() || kind == k) {
+            return (k.clone(), name[head.len()..name.len()].clone())
+        }
+    }
+    (kind.clone(), name.clone())
+}
+
+// One sketch file of a run: its kind, its name (decoded) and its file name under sketches/.
+@derive(std.Json)
+pub struct SketchEntry {
+    kind: str
+    name: str
+    file: str
+}
+
+// hist RUN with no NAME: the run's sketches.
+@derive(std.Json)
+pub struct HistList {
+    run: str
+    sketches: Vec<SketchEntry>
+}
+
+// The last part of a path.
+pub fn base_of(p: str) -> str {
+    let i = p.len()
+    while i > 0u64 {
+        if p.byte(i - 1u64).to_u64() == 47u64 { return p[i..p.len()].clone() }
+        i = i - 1u64
+    }
+    p.clone()
+}
+
+priv fn hex_digit_value(c: u64) -> u64 {
+    if c >= 48u64 && c <= 57u64 { return c - 48u64 }
+    if c >= 65u64 && c <= 70u64 { return c - 55u64 }
+    0u64
+}
+
+// The name of an escaped sketch file part (%XX for each byte outside [A-Za-z0-9_-], see bh_capture.escape_name).
+pub fn unescape_name(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i).to_u64() == 37u64 && i + 2u64 < s.len() {
+            let v = hex_digit_value(s.byte(i + 1u64).to_u64()) * 16u64 + hex_digit_value(s.byte(i + 2u64).to_u64())
+            out.push_byte(v.to_u8())
+            i = i + 3u64
+        } else {
+            out.push_byte(s.byte(i))
+            i = i + 1u64
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+// The sketch entry of one file name (kind.<escaped name>.kll), or .None for any other file.
+pub fn sketch_entry_of(base: str) -> Option<SketchEntry> {
+    for k in ["syscall", "function", "phase"] {
+        let head = "${k}."
+        if base.starts_with(head.clone()) && base.ends_with(".kll") && base.len() > head.len() + 4u64 {
+            let esc = base[head.len()..base.len() - 4u64].clone()
+            return .Some(SketchEntry { kind: k.clone(), name: unescape_name(esc), file: base.clone() })
+        }
+    }
+    .None
+}
+
+// The sketches of a run: the files under sketches/ that name a kind and a name. A run without sketches lists none.
+priv fn sketch_entries(dir: str) -> Vec<SketchEntry> needs { std.sys.Fs } {
+    let out = Vec.new<SketchEntry>()
+    match try std.fs_ops.walk_dir("${dir}/sketches") {
+        .Ok(entries) => {
+            for e in entries {
+                if !e.is_dir {
+                    match sketch_entry_of(base_of(e.path.clone())) {
+                        .Some(s) => out.push(s),
+                        .None => {},
+                    }
+                }
+            }
+        },
+        .Err(_) => {},
+    }
+    out
+}
+
+// hist RUN (no NAME): the sketches of the run, as JSON.
+pub fn hist_list_cmd(dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    emit(std.json.encode(HistList { run: dir.clone(), sketches: sketch_entries(dir.clone()) }))
+    0u8
+}
+
 pub fn hist_cmd(run: str, name: str, kind: str, win: WindowArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let dir = match resolve_run(run.clone()) {
         .Some(d) => d,
@@ -76,9 +174,11 @@ pub fn hist_cmd(run: str, name: str, kind: str, win: WindowArgs) -> u8 needs { s
             return 1u8
         },
     }
+    if name.is_empty() { return hist_list_cmd(dir) }
+    let (kind2, n) = split_kind(kind.clone(), name.clone())
     let w = resolve_window(win, run_origin(dir.clone()))
-    for k in hist_kinds(kind.clone()) {
-        let found = if w.active { window_stats(dir.clone(), k.clone(), name.clone(), w.clone()) } else { sketch_file_stats(dir.clone(), k.clone(), name.clone()) }
+    for k in hist_kinds(kind2.clone()) {
+        let found = if w.active { window_stats(dir.clone(), k.clone(), n.clone(), w.clone()) } else { sketch_file_stats(dir.clone(), k.clone(), n.clone()) }
         match found {
             .Some(h) => {
                 emit(std.json.encode(h))
@@ -87,6 +187,6 @@ pub fn hist_cmd(run: str, name: str, kind: str, win: WindowArgs) -> u8 needs { s
             .None => {},
         }
     }
-    std.sys.Stdio.eprintln("bloodhound: no sketch or span named ${name} in ${dir} (see sketches/ for the names)")
+    std.sys.Stdio.eprintln("bloodhound: no sketch or span named ${name} in ${dir} (bloodhound hist ${run} lists them)")
     1u8
 }

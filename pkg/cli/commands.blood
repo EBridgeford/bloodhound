@@ -24,10 +24,11 @@ pub const USAGE: str = r#"usage: bloodhound <command> [options]
       Where the time goes, as JSON: from the root, follow the heaviest child while it keeps at least P % (default 80)
       of its parent, then list the N heaviest children (default 5) of the node where it stops.
       e.g. bloodhound hot-path last --min-pct 70
-  hist RUN NAME [--kind syscall|function|phase] [--from-ms MS] [--to-ms MS]
+  hist RUN [NAME] [--kind syscall|function|phase] [--from-ms MS] [--to-ms MS]
       A latency distribution of one span name, from the run's KLL sketch (sketches/): count, min, p50, p90, p99, p999,
-      max and total, in ns. A window rebuilds it from the spans in it.
-      e.g. bloodhound hist last write --kind syscall
+      max and total, in ns. A window rebuilds it from the spans in it. NAME may be kind.name (phase.target) instead of
+      --kind. Without NAME, lists the run's sketches (kind, name, file) as JSON.
+      e.g. bloodhound hist last write --kind syscall; bloodhound hist last phase.target; bloodhound hist last
   report RUN
       The run's summary.json.
   bench [--runs N] [--warmup K] [--plain] [--abba] [--out DIR] [--label NAME] [run options] -- CMD ARGS...
