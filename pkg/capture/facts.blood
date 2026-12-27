@@ -19,6 +19,8 @@ pub struct RunFacts {
     bpf_drops: u64 = 0u64
     stack_losses: u64 = 0u64
     exit_code: u64
+    // The traced root's pid, so a re-seal gives the processes table the root's exit status (0: a capture from before).
+    root_pid: u32 = 0u32
     signalled: bool
     usage: bh_model.Usage
     kernel: str

@@ -174,6 +174,8 @@ priv fn reseal(a0: SealArgs) -> Resealed needs { bh_sys.Sys, std.sys.Fs, std.sys
         mapped.push(bh_model.Mapping { pid: m.pid, start: m.start, end: m.end, pgoff: m.pgoff, path: p })
     }
     agg.mappings = mapped
+    // The root's exit status, as observe sets it (run.json keeps the root pid; older captures have none).
+    if facts.root_pid != 0u32 { agg.set_root_exit(facts.root_pid, facts.exit_code) }
     let sym = bh_symbolize.symbolize(agg)
     let label = if a.label.is_empty() { facts.label.clone() } else { a.label.clone() }
     let pid = bh_sys.Sys.getpid().to_i32()
@@ -189,7 +191,7 @@ priv fn reseal(a0: SealArgs) -> Resealed needs { bh_sys.Sys, std.sys.Fs, std.sys
     let stack_losses = facts.stack_losses
     let fresh = bh_capture.RunFacts {
         run_id: id.clone(), label: label, argv: facts.argv, cwd: facts.cwd, exe: facts.exe, hz: facts.hz,
-        wall_ns: facts.wall_ns, target_wall_ns, bpf_drops, stack_losses, exit_code: facts.exit_code, signalled: facts.signalled, usage: facts.usage,
+        wall_ns: facts.wall_ns, target_wall_ns, bpf_drops, stack_losses, exit_code: facts.exit_code, root_pid: facts.root_pid, signalled: facts.signalled, usage: facts.usage,
         kernel: facts.kernel, counters: facts.counters, collectors: facts.collectors, meta: meta,
     }
     let files = write_run(rd.clone(), fresh, agg, sym, Vec.new<bh_model.ProbeStat>(), .None)
