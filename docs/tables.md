@@ -55,13 +55,25 @@ Checked by `scripts/test.d/trace.sh` (sorted by (tid, ts), kinds, the thread cou
 
 On-CPU samples (perf cpu-clock), one row per sample. Off-CPU and fault samples are rows too, with their own `event`.
 
+Off-CPU rows split by why the thread left the CPU. `off_cpu_preempted` is runnable time (the kernel switched the thread out
+while it could run: perf's `MISC_SWITCH_OUT_PREEMPT`); `off_cpu` is blocked time (the thread waited: a sleep, a lock, I/O).
+The eBPF tier's `off_cpu_bpf` is not split yet (its sched_switch program does not read `prev_state`). A summary or `top` row
+splits the same way: `preempted_ms` and `blocked_ms`, with `value` their sum for `--off all`.
+
+The stack of an off-CPU row is, in the perf tier, the thread's last on-CPU stack before the switch-out: a `SWITCH` record
+carries no registers, and the context-switches sample that would carry the blocking stack is not delivered to an
+unprivileged session (`perf_event_paranoid=2` drops its kernel-mode samples, and `exclude_kernel=0` is refused with EACCES).
+So the row names the code the thread last ran, not the blocking call (a sleep's row names the decode call before it, and a
+`bash -c 'sleep 0.3'` row names the libc code malloc ran last). The eBPF tier's stack is taken at the switch-out. Off-CPU
+spans with no stack at all are counted in the headline and not in the rows (`off_cpu_without_stack` in the decode stats).
+
 | column | type | meaning |
 |---|---|---|
 | `ts_ns` | uint64 | CLOCK_MONOTONIC ns (the perf clock); not yet relative to run start |
 | `tid` | uint32 | thread id |
 | `stack_id` | uint64 | node of the stack trie (`stacks`); 0 is the empty stack |
 | `weight` | uint64 | ns for on-CPU samples (the sample period), ns off CPU, 1 per fault |
-| `event` | dictionary<utf8> | `on_cpu`, `off_cpu` (`off_cpu_bpf` with the eBPF tier), `page_fault` (with `--fault-stacks`) |
+| `event` | dictionary<utf8> | `on_cpu`, `off_cpu` (`off_cpu_bpf` with the eBPF tier), `off_cpu_preempted` (perf tier: the thread was switched out while still runnable), `page_fault` (with `--fault-stacks`) |
 
 ### counters
 
@@ -109,6 +121,8 @@ function). `stack_id` is the call's trie node (0 without a stack). `parent_span_
 | `comm` | dictionary<utf8> | thread name |
 | `first_ns` | uint64 | first event (fork or first sample) |
 | `last_ns` | uint64 | last event (exit, or last seen) |
+| `switches_voluntary` | uint64 | switch-outs where the thread was not runnable (it blocked or yielded): switches minus the preempted ones |
+| `switches_involuntary` | uint64 | switch-outs where the thread was preempted while runnable (perf tier; the kernel's `MISC_SWITCH_OUT_PREEMPT`) |
 
 ### functions
 
@@ -119,8 +133,10 @@ function). `stack_id` is the call's trie node (0 without a stack). `parent_span_
 | `key` | dictionary<utf8> | cross-build identity, `<module base name>!<stable name>` (`rfx!rfx::hot_spin`); what `diff` joins on |
 | `self_on_cpu` | uint64 | on-CPU samples with this function as the leaf (sum over all rows is the on-CPU sample count) |
 | `total_on_cpu` | uint64 | on-CPU samples with this function anywhere on the stack, counted once per sample |
-| `self_off_cpu_ns` | uint64 | blocked time (off-CPU sample weights, ns) with this function as the leaf |
-| `total_off_cpu_ns` | uint64 | blocked time with this function anywhere on the stack |
+| `self_off_cpu_ns` | uint64 | off-CPU time (blocked and preempted; sample weights, ns) with this function as the leaf |
+| `total_off_cpu_ns` | uint64 | off-CPU time (blocked and preempted) with this function anywhere on the stack |
+| `self_preempted_ns` | uint64 | the part of `self_off_cpu_ns` that was preempted (runnable), with this function as the leaf; blocked is the rest |
+| `total_preempted_ns` | uint64 | the part of `total_off_cpu_ns` that was preempted, with this function anywhere on the stack |
 
 `bloodhound top` reads these four columns: shares are `self_on_cpu / sum(self_on_cpu)` and so on. A perf-tier
 off-CPU sample has no stack of its own (it carries the last on-CPU stack, which is empty for a program that never
