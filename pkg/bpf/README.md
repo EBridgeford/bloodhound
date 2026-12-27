@@ -86,8 +86,8 @@ The map table below lists the maps the events and block programs use as well:
 | bh_drops | percpu array | u32 0 | u64 | reserve failures |
 | bh_stacks | stack trace | u32 id | 127 frames | user stacks (off-CPU, and syscalls with `syscall_stacks`) |
 | bh_stacks2 | stack trace | u32 id | 127 frames | the same walk when bh_stacks refused it with -EEXIST (its id is tagged with `STACK_TAG2`, 2^20) |
-| bh_offcpu_start | hash | u64 tid | 32 bytes | switch-out time, stack, raw state, blocking syscall |
-| bh_offcpu | hash | (tgid, tid, stack, raw state, blocking syscall) 40 bytes | u64 ns | blocked time |
+| bh_offcpu_start | hash | u64 tid | 48 bytes | switch-out time, stack, raw state, blocking syscall, its first two arguments (events on) |
+| bh_offcpu | hash | (tgid, tid, stack, raw state, blocking syscall, arg0, arg1) 56 bytes | u64 ns | blocked time |
 | bh_uentry | hash | u64 tid | u64 ns | uprobe entry time |
 | bh_ustats | percpu array | u32 probe | 536 bytes | calls, total, max, 64 buckets |
 
@@ -139,8 +139,9 @@ The raw state packs the kernel's preempt flag (bit 32) and prev_state (the low 3
 | `other` | anything else | `off_cpu` | stopped, traced, dead, parked |
 
 `blocking_syscall` is the number the thread was in when it switched out (`bh_inflight`, state 1), named by
-`bh_model.syscall_name`; `null` when none (the switch-out was not in a syscall). The sealed tables do not carry the
-state or the syscall yet: `bh_bpf_tool --offcpu` prints them per key in `offcpu_detail`. scripts/test.d/sched.sh
+`bh_model.syscall_name`; `null` when none (the switch-out was not in a syscall). The sealed tables carry the state and
+the syscall (samples: `wait_state`, `blocking_nr`, `blocking_syscall`, `blocking_args`, docs/tables.md); `bh_bpf_tool --offcpu` prints
+them per key in `offcpu_detail`, with the two arguments (`arg0`, `arg1`: futex's uaddr and op, an fd). scripts/test.d/sched.sh
 checks each wait kind in the VM (nanosleep, a pipe read, a futex, fsync) and sets the blocked time beside
 `strace -f -T` of the same command.
 
