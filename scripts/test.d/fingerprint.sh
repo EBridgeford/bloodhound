@@ -129,12 +129,13 @@ if [[ "$(jq -r '.headline.throttled' "$T1/summary.json")" == "$(meta "$T1" '.thr
 
 # 9. diff: two runs of one environment warn about nothing environmental; a copy with another environment warns, by field.
 same=$("$B" diff "$A1" "$A2")
-if echo "$same" | jq -e '[.comparable.warnings[] | select(startswith("env"))] | length == 0' >/dev/null; then ok "diff: no environment warning for two runs of one host"; else bad "diff warns about the environment of one host: $(echo "$same" | jq -c .comparable.warnings)"; fi
+# diff reports differences as facts: top-level warnings and comparability.differing (docs/tables.md "Facts").
+if echo "$same" | jq -e '([.warnings[]? | select(startswith("env"))] | length == 0) and ([.comparability.differing[]? | (.field // .name // "") | select(startswith("env."))] | length == 0)' >/dev/null; then ok "diff: no environment difference for two runs of one host"; else bad "diff reports an environment difference for one host: $(echo "$same" | jq -c '{warnings, comparability}')"; fi
 cp -r "$A2" "$F/envcopy"
 jq '.meta.env.governor = "userspace x16" | .meta.env.env_hash = "xxh64:0000000000000000"' "$A2/manifest.json" > "$F/envcopy/manifest.json"
-other=$("$B" diff "$A1" "$F/envcopy" --force)
-w=$(echo "$other" | jq -r '[.comparable.warnings[] | select(startswith("env: the environment differs"))] | .[0] // ""')
-if [[ "$w" == *"env.governor"* ]]; then ok "diff: a different environment warns and names env.governor"; else bad "diff: no env warning naming the field: $(echo "$other" | jq -c .comparable.warnings)"; fi
+other=$("$B" diff "$A1" "$F/envcopy")
+w=$(echo "$other" | jq -c '{warnings, comparability}')
+if [[ "$w" == *"env.governor"* ]]; then ok "diff: a different environment is reported and names env.governor"; else bad "diff: no environment difference naming the field: $w"; fi
 
 echo "$F"
 exit $fails
