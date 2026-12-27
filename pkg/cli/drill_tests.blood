@@ -94,18 +94,18 @@ priv fn small_tree() -> Tree {
 
 test "build_tree adds subtrees into parents and totals the leaves" {
     let t = small_tree()
-    assert Tree.len(t.clone()) == 4u64
-    assert Tree.total_count(t.clone(), false) == 10u64
-    assert Tree.sub_count(t.clone(), 1u64, false) == 10u64
-    assert Tree.sub_count(t.clone(), 0u64, false) == 10u64
-    assert Tree.self_count(t.clone(), 1u64, false) == 0u64
+    assert Tree.len(t) == 4u64
+    assert Tree.total_count(t, false) == 10u64
+    assert Tree.sub_count(t, 1u64, false) == 10u64
+    assert Tree.sub_count(t, 0u64, false) == 10u64
+    assert Tree.self_count(t, 1u64, false) == 0u64
 }
 
 test "a node's function and fn_totals count a function once per sample, through its outermost node" {
     let t = small_tree()
-    assert Tree.node_function(t.clone(), 2u64) == "rfx::hot_spin"
-    assert Tree.node_function(t.clone(), 0u64) == ""
-    let totals = fn_totals(t.clone())
+    assert Tree.node_function(t, 2u64) == "rfx::hot_spin"
+    assert Tree.node_function(t, 0u64) == ""
+    let totals = fn_totals(t)
     assert totals.len() == 2u64
     assert totals[1u64].self_on == 10u64
     assert totals[1u64].total_on == 10u64
@@ -116,10 +116,10 @@ test "a node's function and fn_totals count a function once per sample, through 
 
 test "user_at is the nearest frame in the program's own sources, outward from the node" {
     let t = small_tree()
-    let (f, l) = Tree.user_at(t.clone(), 3u64)
+    let (f, l) = Tree.user_at(t, 3u64)
     assert f == "src/main.rs"
     assert l == 52u64
-    let (g, m) = Tree.user_at(t.clone(), 1u64)
+    let (g, m) = Tree.user_at(t, 1u64)
     assert g == ""
     assert m == 0u64
 }
@@ -150,18 +150,18 @@ priv fn helper_tree() -> Tree {
 
 test "user_kind: definition when the node's own frame is in the program's sources, call_site when an outer one is" {
     let t = helper_tree()
-    assert Tree.user_kind(t.clone(), 1u64) == "definition"
-    assert Tree.user_kind(t.clone(), 2u64) == "call_site"
-    assert Tree.user_kind(t.clone(), 0u64) == ""
-    let (f, l) = Tree.user_at(t.clone(), 2u64)
+    assert Tree.user_kind(t, 1u64) == "definition"
+    assert Tree.user_kind(t, 2u64) == "call_site"
+    assert Tree.user_kind(t, 0u64) == ""
+    let (f, l) = Tree.user_at(t, 2u64)
     assert f == "src/main.rs"
     assert l == 10u64
 }
 
 test "def_place is the function's declaration as file:line, empty when the run has none" {
     let t = helper_tree()
-    assert Tree.def_place(t.clone(), 1u64) == "/rustc/x/library/std/src/rt.rs:9"
-    assert Tree.def_place(t.clone(), 0u64) == "src/main.rs:3"
-    assert Tree.def_place(t.clone(), 7u64) == ""
+    assert Tree.def_place(t, 1u64) == "/rustc/x/library/std/src/rt.rs:9"
+    assert Tree.def_place(t, 0u64) == "src/main.rs:3"
+    assert Tree.def_place(t, 7u64) == ""
     assert Tree.def_place(small_tree(), 0u64) == ""
 }

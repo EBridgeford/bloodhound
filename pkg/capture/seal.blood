@@ -712,15 +712,15 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
     std.Vec.sort_by_key(mut recs, |r| (r.tid.to_u64(), r.ts))
     let snaps = read_snaps(capture.dir.clone())
     let scan = read_scan_stats(capture.dir.clone())
-    let proc_rows = bh_model.build_processes(agg.clone(), snaps.view_of())
+    let proc_rows = bh_model.build_processes(agg, snaps.view_of())
     let pix = bh_model.ProcIndex.new(proc_rows.view_of())
-    let pid_of = tid_pids(agg.clone())
+    let pid_of = tid_pids(agg)
     let pblock = bh_model.processes_block(proc_rows.view_of(), scan)
     // Functions: interned in frame order, so the ids here are the ids write_code gives the functions table.
     let fns = bh_model.Interner.new()
     let frame_fn = Map.new<u64, u64>()
     for f in sym.frames { frame_fn.insert(f.id, fns.id(bh_model.frame_label(f.clone()))) }
-    let fst = function_stats(fns.len(), frame_fn, trie, recs, trie_of.clone())
+    let fst = function_stats(fns.len(), frame_fn, trie, recs, trie_of)
     // The stack hashes: each frame's identity by frame id, then every node's hash down the trie.
     let frame_h = Map.new<u64, u64>()
     let frame_p = Map.new<u64, u64>()
@@ -729,20 +729,20 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
         frame_h.insert(f.id, h)
         frame_p.insert(f.id, p)
     }
-    let nh = trie.hashes(frame_h.clone(), frame_p.clone())
+    let nh = trie.hashes(frame_h, frame_p)
     let tables = Vec.new<TableStat>()
     let failed: u64 = 0u64
     let rows: u64 = 0u64
-    let calls = bpf_span_rows(bpf.clone(), trie_of.clone())
+    let calls = bpf_span_rows(bpf, trie_of)
     let ncalls = calls.len()
     let origin = phase_origin(phases)
     let sk = sketch_inputs(phases, calls.view_of())
     let sk_tally = write_sketches(run_dir.clone(), sk.kinds.view_of(), sk.names.view_of(), sk.durs.view_of())
-    match try write_samples(run_dir.clone(), move recs, trie_of.clone(), bpf.offcpu, pix.clone(), pid_of.clone()) {
+    match try write_samples(run_dir.clone(), move recs, trie_of, bpf.offcpu, pix, pid_of) {
         .Ok(t) => { rows = rows + t.rows; tables.push(t) },
         .Err(_) => { failed = failed + 1u64 },
     }
-    match try write_events(run_dir.clone(), agg.clone(), trie_of.clone(), pix.clone(), pid_of.clone()) {
+    match try write_events(run_dir.clone(), agg, trie_of, pix, pid_of) {
         .Ok(t) => { rows = rows + t.rows; tables.push(t) },
         .Err(_) => { failed = failed + 1u64 },
     }
@@ -765,17 +765,17 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
         .Ok(t) => { rows = rows + t.rows; tables.push(t) },
         .Err(_) => { failed = failed + 1u64 },
     }
-    match try write_spans(run_dir.clone(), phases, agg.clone(), calls, pix.clone(), pid_of.clone()) {
+    match try write_spans(run_dir.clone(), phases, agg, calls, pix, pid_of) {
         .Ok(t) => { rows = rows + t.rows; tables.push(t) },
         .Err(_) => { failed = failed + 1u64 },
     }
     if bpf.active {
-        match try write_syscall_totals(run_dir.clone(), agg.clone()) {
+        match try write_syscall_totals(run_dir.clone(), agg) {
             .Ok(t) => { rows = rows + t.rows; tables.push(t) },
             .Err(_) => { failed = failed + 1u64 },
         }
     }
-    match try write_threads(run_dir.clone(), agg.clone()) {
+    match try write_threads(run_dir.clone(), agg) {
         .Ok(t) => { rows = rows + t.rows; tables.push(t) },
         .Err(_) => { failed = failed + 1u64 },
     }

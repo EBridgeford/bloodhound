@@ -175,22 +175,23 @@ pub struct Summary {
 // Builds the summary of a derived report (call derive first). `dir` is the run directory. `baseline` adds a diff
 // section.
 pub fn summarize(r: bh_model.Report, dir: str, baseline: Option<Summary>) -> Summary {
-    let nodes = stack_nodes(r.clone())
-    let leaves = stack_leaves(r.clone())
+    let nodes = stack_nodes(r)
+    let leaves = stack_leaves(r)
+    let picks = hottest_table(r, leaves)
     let s = Summary {
-        run: run_summary(r.clone()),
-        headline: headline_of(r.clone()),
-        top_syscalls: top_syscall_rows(r.clone()),
-        hot_functions: hot_rows(r.clone(), nodes.clone(), leaves.clone()),
-        by_physical: physical_rows(r.clone()),
-        off_cpu: off_rows(r.clone()),
-        findings: finding_rows(r.clone(), dir.clone(), TOP_FINDINGS, false, nodes.clone(), leaves.clone()),
-        all_findings: finding_rows(r.clone(), dir.clone(), r.findings.len(), true, nodes.clone(), leaves.clone()),
+        run: run_summary(r),
+        headline: headline_of(r),
+        top_syscalls: top_syscall_rows(r),
+        hot_functions: hot_rows(r, nodes, picks),
+        by_physical: physical_rows(r),
+        off_cpu: off_rows(r),
+        findings: finding_rows(r, dir.clone(), TOP_FINDINGS, false, nodes, picks),
+        all_findings: finding_rows(r, dir.clone(), r.findings.len(), true, nodes, picks),
         findings_total: r.findings.len(),
         diff: .None,
         dir: dir.clone(),
         next: next_hints(dir.clone()),
-        metrics: metric_rows(r.clone()),
+        metrics: metric_rows(r),
     }
     match baseline {
         .Some(b) => Summary { diff: .Some(diff(b, s.clone())), ..s },
@@ -258,7 +259,7 @@ fn headline_of(r: bh_model.Report) -> Headline {
         if s.kind == "off_cpu" || s.kind == "off_cpu_preempted" { off_w = off_w + s.weight }
     }
     let busy = r.usage.user_ns + r.usage.sys_ns
-    let ipc: Option<f64> = match pair_rate(r.clone(), "instructions", "cycles") {
+    let ipc: Option<f64> = match pair_rate(r, "instructions", "cycles") {
         .Some(v) => .Some(round3(v)),
         .None => .None,
     }
@@ -319,9 +320,9 @@ fn function_id_of(r: bh_model.Report, name: str) -> u64 {
     0u64
 }
 
-fn hot_rows(r: bh_model.Report, nodes: Map<u64, u64>, leaves: Map<u64, str>) -> Vec<HotRow> {
+fn hot_rows(r: bh_model.Report, nodes: Map<u64, u64>, picks: Map<str, HotPick>) -> Vec<HotRow> {
     let out: Vec<HotRow> = []
-    for f in top_kind(r.clone(), "on_cpu", TOP_FUNCTIONS) {
+    for f in top_kind(r, "on_cpu", TOP_FUNCTIONS) {
         out.push(HotRow {
             function_id: f.function_id,
             function: f.function.clone(),
@@ -329,7 +330,7 @@ fn hot_rows(r: bh_model.Report, nodes: Map<u64, u64>, leaves: Map<u64, str>) -> 
             total_pct: round3(f.total_pct),
             user_location: file_line(f.user_file.clone(), f.user_line),
             inlined_into: f.inlined_into.clone(),
-            stack_id: node_for(hottest_stack(r.clone(), leaves.clone(), "on_cpu", f.function.clone()), nodes.clone()),
+            stack_id: node_for(hottest_stack(picks, "on_cpu", f.function.clone()), nodes),
         })
     }
     out
@@ -337,9 +338,9 @@ fn hot_rows(r: bh_model.Report, nodes: Map<u64, u64>, leaves: Map<u64, str>) -> 
 
 fn physical_rows(r: bh_model.Report) -> Vec<PhysicalRow> {
     let out: Vec<PhysicalRow> = []
-    for p in top_physical(r.clone(), TOP_PHYSICAL) {
+    for p in top_physical(r, TOP_PHYSICAL) {
         out.push(PhysicalRow {
-            function_id: function_id_of(r.clone(), p.function.clone()),
+            function_id: function_id_of(r, p.function.clone()),
             function: p.function.clone(),
             self_pct: round3(p.self_pct),
         })
@@ -402,11 +403,12 @@ fn finding_next(code: str, subject: str, dir: str, sid: u64) -> str {
 
 // The first `cap` findings of the run as rows, most severe first. Unless `all`, the collector notes are left out:
 // run.inactive already names each collector that did not run.
-fn finding_rows(r: bh_model.Report, dir: str, cap: u64, all: bool, nodes: Map<u64, u64>, leaves: Map<u64, str>) -> Vec<FindingRow> {
+fn finding_rows(r: bh_model.Report, dir: str, cap: u64, all: bool, nodes: Map<u64, u64>, picks: Map<str, HotPick>) -> Vec<FindingRow> {
     let out: Vec<FindingRow> = []
-    for f in r.findings.clone() {
+    for f in r.findings {
         let listed = all || !f.code.starts_with("data.collector")
         if listed && out.len() < cap {
+            let sid = finding_stack(picks, nodes, f.code.clone(), f.subject.clone())
             out.push(FindingRow {
                 code: f.code.clone(),
                 severity: f.severity.name(),
@@ -414,10 +416,10 @@ fn finding_rows(r: bh_model.Report, dir: str, cap: u64, all: bool, nodes: Map<u6
                 title: f.title.clone(),
                 value: round3(f.value),
                 threshold: round3(f.threshold),
-                function_id: finding_function_id(r.clone(), f.code.clone(), f.subject.clone()),
-                nr: finding_nr(r.clone(), f.code.clone(), f.subject.clone()),
-                stack_id: finding_stack(r.clone(), leaves.clone(), nodes.clone(), f.code.clone(), f.subject.clone()),
-                next: finding_next(f.code.clone(), f.subject.clone(), dir.clone(), finding_stack(r.clone(), leaves.clone(), nodes.clone(), f.code.clone(), f.subject.clone())),
+                function_id: finding_function_id(r, f.code.clone(), f.subject.clone()),
+                nr: finding_nr(r, f.code.clone(), f.subject.clone()),
+                stack_id: sid,
+                next: finding_next(f.code.clone(), f.subject.clone(), dir.clone(), sid),
             })
         }
     }
@@ -475,7 +477,7 @@ pub fn Summary.load(text: str, metrics_text: str) -> Summary fails { std.json.Ba
 pub fn stack_nodes(r: bh_model.Report) -> Map<u64, u64> {
     let trie = bh_model.StackTrie.new()
     let out = Map.new<u64, u64>()
-    for row in r.stacks.clone() {
+    for row in r.stacks {
         let node = bh_model.StackTrie.intern_leaf_first(mut trie, row.frames.view_of())
         out.insert(row.id, node)
     }
@@ -485,9 +487,9 @@ pub fn stack_nodes(r: bh_model.Report) -> Map<u64, u64> {
 // The name of each stack's leaf frame, by the aggregate stack id.
 pub fn stack_leaves(r: bh_model.Report) -> Map<u64, str> {
     let fnames = Map.new<u64, str>()
-    for f in r.frames.clone() { fnames.insert(f.id, bh_model.frame_label(f.clone())) }
+    for f in r.frames { fnames.insert(f.id, bh_model.frame_label(f.clone())) }
     let out = Map.new<u64, str>()
-    for st in r.stacks.clone() {
+    for st in r.stacks {
         let leaf = st.frames.get_cloned(0u64) ?? 0u64
         let name = fnames.get(leaf) ?? ""
         out.insert(st.id, name)
@@ -495,20 +497,39 @@ pub fn stack_leaves(r: bh_model.Report) -> Map<u64, str> {
     out
 }
 
+// The hottest sample of each kind, for any leaf (key "kind|") and for each leaf name (key "kind|name"): the aggregate
+// stack id of the sample with the largest count, the first one when counts tie, and never a count of 0. One pass over
+// the samples gives every answer that a scan per query would give.
+priv struct HotPick {
+    count: u64
+    stack: u64
+}
+
+priv fn note_pick(mut out: Map<str, HotPick>, key: str, count: u64, stack: u64) {
+    let better = match try out.get(key.clone()) {
+        .Ok(p) => count > p.count,
+        .Err(_) => count > 0u64,
+    }
+    if better { let _ = out.insert(key.clone(), HotPick { count, stack }) }
+}
+
+fn hottest_table(r: bh_model.Report, leaves: Map<u64, str>) -> Map<str, HotPick> {
+    let out = Map.new<str, HotPick>()
+    for s in r.samples {
+        let name = leaves.get(s.stack) ?? ""
+        note_pick(mut out, "${s.kind}|", s.count, s.stack)
+        note_pick(mut out, "${s.kind}|${name}", s.count, s.stack)
+    }
+    out
+}
+
 // The aggregate stack id of the hottest sample of a kind whose leaf is named leaf (any leaf when leaf is ""); None when
 // no sample qualifies.
-fn hottest_stack(r: bh_model.Report, leaves: Map<u64, str>, kind: str, leaf: str) -> Option<u64> {
-    let best: u64 = 0u64
-    let pick: Option<u64> = .None
-    for s in r.samples.clone() {
-        let name = leaves.get(s.stack) ?? ""
-        let named = leaf == "" || name == leaf
-        if s.kind == kind && s.count > best && named {
-            best = s.count
-            pick = .Some(s.stack)
-        }
+fn hottest_stack(picks: Map<str, HotPick>, kind: str, leaf: str) -> Option<u64> {
+    match try picks.get("${kind}|${leaf}") {
+        .Ok(p) => .Some(p.stack),
+        .Err(_) => .None,
     }
-    pick
 }
 
 // The trie node of an aggregate stack id (0 when there is none).
@@ -521,13 +542,13 @@ fn node_for(pick: Option<u64>, nodes: Map<u64, u64>) -> u64 {
 
 // The trie node of the hottest stack a finding is about: a cpu.* finding's function (its leaf), the hottest syscall
 // stack, or the hottest off-CPU stack. 0 when the finding is about no stack.
-fn finding_stack(r: bh_model.Report, leaves: Map<u64, str>, nodes: Map<u64, u64>, code: str, subject: str) -> u64 {
+fn finding_stack(picks: Map<str, HotPick>, nodes: Map<u64, u64>, code: str, subject: str) -> u64 {
     let pick: Option<u64> = if code.starts_with("cpu.") {
-        hottest_stack(r, leaves, "on_cpu", subject)
+        hottest_stack(picks, "on_cpu", subject)
     } else if code.starts_with("syscall.") {
-        hottest_stack(r, leaves, "syscall", "")
+        hottest_stack(picks, "syscall", "")
     } else if code == "offcpu.blocking" {
-        hottest_stack(r, leaves, "off_cpu", "")
+        hottest_stack(picks, "off_cpu", "")
     } else {
         .None
     }

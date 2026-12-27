@@ -146,7 +146,11 @@ pub struct Aggregates {
     // Interned user stacks: runtime instruction addresses, leaf first. A stack belongs to one process (stack_pids,
     // pid 0 when the kernel did not say): the same addresses in two processes are two stacks, since they may name
     // code in different images (see Aggregates.intern_stack).
-    priv stack_ids: Map<Vec<u64>, u64>
+    // The stacks by hash of (pid, addresses): stack_head maps a hash to the newest stack of that hash, as id + 1, and
+    // stack_next links each stack to the next older one of its hash (id + 1, 0 for none). A candidate is confirmed against
+    // the stored stack, so a hash collision is never a false hit. This keeps each stack's addresses once (not also as a key).
+    priv stack_head: Map<u64, u64>
+    priv stack_next: Vec<u64>
     stacks: Vec<Vec<u64>>
     stack_pids: Vec<u32>
     // Keyed by stack * SAMPLE_KINDS + kind.index().
@@ -166,7 +170,8 @@ pub struct Aggregates {
 
 pub fn Aggregates.new() -> Aggregates {
     Aggregates {
-        stack_ids: Map.new<Vec<u64>, u64>(),
+        stack_head: Map.new<u64, u64>(),
+        stack_next: [],
         stacks: [],
         stack_pids: [],
         cells: Map.new<u64, StackCell>(),
@@ -197,15 +202,30 @@ priv fn Aggregates.seen(mut a: Aggregates, time_ns: u64) {
 // frames (same image, same offsets). pid 0 means the kernel did not attribute the stack (eBPF user stacks are keyed
 // by kernel stack id only); symbolization resolves those against any process's mappings.
 pub fn Aggregates.intern_stack(mut a: Aggregates, pid: u32, ips: [u64]) -> u64 {
-    let key: Vec<u64> = Vec.new<u64>()
-    key.push(pid.to_u64())
-    for x in ips { key.push(x) }
-    if a.stack_ids.get_view(key) is .Some(id) { return id.to_owned() }
+    let h = mix(14695981039346656037u64, pid.to_u64())
+    for x in ips { h = mix(h, x) }
+    let head = a.stack_head.get(h) ?? 0u64
+    let cur = head
+    while cur != 0u64 {
+        let id = cur - 1u64
+        if a.stack_pids[id] == pid && same_stack(a.stacks[id], ips) { return id }
+        cur = a.stack_next[id]
+    }
     let id = a.stacks.len()
     a.stacks.push(ips.to_vec())
     a.stack_pids.push(pid)
-    a.stack_ids.insert(move key, id)
+    a.stack_next.push(head)
+    a.stack_head.insert(h, id + 1u64)
     id
+}
+
+// Whether two address lists are the same stack.
+priv fn same_stack(xs: [u64], ys: [u64]) -> bool {
+    if xs.len() != ys.len() { return false }
+    for i in 0u64..xs.len() {
+        if xs[i] != ys[i] { return false }
+    }
+    true
 }
 
 priv fn Aggregates.thread(mut a: Aggregates, pid: u32, tid: u32) {
