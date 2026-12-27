@@ -113,11 +113,46 @@ Results are filled in from the registered runs listed in the protocol. Nothing h
 
 ### Calibration (v2)
 
-(to be filled)
+Four registered runs, base against base (`out/selfopt/calib/`, observer `70363f7`). Each side is a byte-identical copy, and
+the verdict of every run is `same`. `identical` is false in all four (the argv names each copy), so each run was judged.
+
+| run | lane | gate ratio, 95% CI (main) | noise floor, main | held-out ratio, 95% CI | noise floor, held-out | combined |
+|---|---|---|---|---|---|---|
+| A1 | A (N=30) | 1.002 [1.000, 1.004] | 0.2% | 1.005 [1.001, 1.008] | 0.3% | `same` |
+| A2 | A (N=30) | 1.001 [0.999, 1.003] | 0.3% | 1.005 [1.002, 1.007] | 0.5% | `same` |
+| C1 | C (N=10) | 1.000 [0.999, 1.001] | 0.1% | 1.000 [0.999, 1.000] | 0.1% | `same` |
+| C2 | C (N=10) | 1.000 [0.999, 1.001] | 0.1% | 1.000 [0.999, 1.001] | 0.1% | `same` |
+
+- **Noise floors (the minimum detectable effects of this setup):** lane A about 0.2 to 0.5%, lane C about 0.1%. The
+  practical band is 2% (`threshold_pct`), which is wider than either floor, so the band decides, not the floor: an
+  effect under 2% cannot be `faster` on this setup, however precise the interval.
+- **Bias:** lane A's held-out intervals sit a little above 1 (up to 1.008) with the same build on both sides. That is a
+  sub-1% offset between the two sides, under the 2% band. It is recorded, not tuned.
+- Lane C's context, not judged: the bare target 2556 to 2559 ms; the observed run's overhead 2.0 to 2.1% over bare on both
+  sides; the traced target's own wall 2571 ms on both sides.
+- The calibration passes the requirement: no run gives `faster` or `slower`.
 
 ### Re-check: iteration 2 (`ee68c65` against `ca1497a`) under v2
 
-(to be filled)
+**Not run: blocked before the measurement.** The registered pair cannot read the frozen v2 inputs, so the correctness gate
+failed for both builds and `measure-a` refused (no session, no verdict was read).
+
+- `scripts/selfopt/build` built both commits (3668 FUNC symbols, 18321 inlined subroutines, 8075 line rows for `ee68c65`).
+- `workload-a` on each build and set: all seven inputs fail. `seal` reports `this capture cannot be sealed: sealing ... failed
+  for 1 table(s)`. The old build writes seven tables (`events`, `frames`, `functions`, `samples`, `spans`, `stacks`,
+  `threads`) and not `counters`, which the v2 captures carry as `counters.bin` (written by the `70363f7` observer).
+- The counters format came after `ee68c65`: 23 commits separate it from `70363f7` (among them `9eafae4`, `perf: group the
+  PMU pair, keep raw and mux per counter`, and `8358b06`, `fingerprint ... (manifest meta v2)`).
+
+The change itself is two lines in `pkg/cli/drill_read.blood`, so its effect is not in question here; what is missing is a
+before-build that reads the captures. Two ways to get one, neither taken:
+
+- **(a) A substitute pair on the v2 base:** `70363f7` against `70363f7` with the two lines of `fn_totals` reverted (the same code
+  otherwise, so the change is isolated). This is a different comparison from the one registered, so it needs its own
+  pre-registration and your approval.
+- **(b) Recapture the inputs with an observer at `ee68c65`:** this changes the pinned observer, which the protocol does not allow.
+
+The v1 keep is therefore unchecked under v2. Nothing was reverted: the report decides.
 
 ## Iterations (v2)
 
@@ -544,3 +579,5 @@ request for bloodhound or a limit recorded here.
 - `pkg/cli/args.blood`, `seal`: the `seal RUN_DIR` error text (item 9); `hist` sketch naming (item 10).
 
 No Blood code was written, so no `FRICTION.md` entry. Nothing in Blood's std stood in the way of the harness.
+40. **A capture from a newer observer fails in an older build with no table named.** `seal` of a v2 capture by `ee68c65` reports `this capture cannot be sealed: sealing ... failed for 1 table(s)`; the table is `counters` (`counters.bin`), which that build does not read. The re-check was blocked on it (see Calibration and re-check). Request: name the table and the capture's format version, and state that the build cannot read a newer capture.
+41. **A refusal for a workload that exits non-zero reads as "bench wrote no session".** `measure-a` printed `bench wrote no session (exit 1 main, 1 heldout)` and quoted `workload-a`'s stderr, when the cause was the workload's exit status. The message is the harness's, and the harness is pinned for this protocol, so it is noted here, not changed. Fix it in a later registered harness revision.
