@@ -1,15 +1,19 @@
 namespace bh_capture
 
-pub const META_SCHEMA: str = "bloodhound.meta.v1"
+pub const META_SCHEMA: str = "bloodhound.meta.v2"
 
 // What a run's numbers depend on, written as the "meta" block of manifest.json (and copied into set.json by
 // `bloodhound bench`). bloodhound diff reads it to refuse runs whose observation settings differ and to warn about
-// hosts, targets and builds that differ (docs/tables.md, "Run metadata").
+// hosts, targets, inputs, binaries and environments that differ (docs/tables.md, "Run metadata").
 //   tier: "ebpf" (the eBPF tier was active), "perf" (the perf tier only), "off" (no collector ran), "plain" (a
 //     bench --plain set: N runs without observation, so only the rusage metrics exist).
 //   bloodhound_build: the build-id of the bloodhound binary, hex. There is no build-time commit constant in Blood,
 //     so the build-id is the identity of the program that observed the run.
 //   target_build_id: the target's GNU build-id, hex ("" when it has none). target_size: its file size in bytes.
+//   binaries: the target first (role "target"), then each --binary (role "binary"): see BinaryId.
+//   inputs: each --input, see InputId. tracepoints: the kernel tracepoints the eBPF tier attaches to, see TracepointId.
+//   env: the host's environment and this run's pinning, see EnvMeta. Schema v2 added binaries, inputs, tracepoints and
+//     env; a v1 meta decodes with those empty (same_code is then false, and diff warns that they were not recorded).
 @derive(Show, Eq, std.Json)
 pub struct RunMeta {
     schema: str = META_SCHEMA
@@ -39,9 +43,87 @@ pub struct RunMeta {
     governor: str
     // The run this one was re-sealed from (bloodhound seal), "" for a run sealed by run.
     resealed_from: str = ""
+    binaries: Vec<BinaryId> = []
+    inputs: Vec<InputId> = []
+    tracepoints: Vec<TracepointId> = []
+    env: EnvMeta = EnvMeta {}
 }
 
-// The meta block of a plain (unobserved) set: the observation fields are zero or empty.
+// One binary's identity (role "target", or "binary" for a --binary). Every hash is xxh64 with seed 0, printed as
+// "xxh64:" and 16 hex digits ("" when it cannot be computed).
+//   file_hash: the whole file. text_hash: the .text section. sections: every SHF_ALLOC section (name, size, hash).
+//   build_fingerprint: one hash over the loadable sections' names, sizes and hashes, the build-id note left out, so a
+//     rebuild of identical code (other paths, other build ids) gives the same fingerprint. "" for a file that is not ELF.
+//   readable: false when the file could not be read (its hashes are then "").
+//   build_id: the GNU build-id, hex ("" when the file has none; the target then identifies by file_hash, as target_build_id does).
+@derive(Show, Eq, std.Json)
+pub struct BinaryId {
+    role: str
+    path: str
+    size: u64 = 0u64
+    readable: bool = false
+    build_id: str = ""
+    file_hash: str = ""
+    build_fingerprint: str = ""
+    text_hash: str = ""
+    sections: Vec<SectionId> = []
+}
+
+// One allocated section of a binary.
+@derive(Show, Eq, std.Json)
+pub struct SectionId {
+    name: str
+    size: u64
+    hash: str
+}
+
+// One --input: a file, or a directory hashed over its sorted file list (each file's path relative to the directory,
+// its size and its hash). size is the bytes, files the number of files (1 for a file). "" hash when unreadable.
+@derive(Show, Eq, std.Json)
+pub struct InputId {
+    path: str
+    kind: str
+    size: u64 = 0u64
+    files: u64 = 0u64
+    hash: str = ""
+}
+
+// A kernel tracepoint the eBPF tier attaches to: the hash of its format description (tracefs events/<sys>/<event>/format).
+// hash is "unreadable" when tracefs cannot be read (a host without read access to tracefs; the VM as root can).
+@derive(Show, Eq, std.Json)
+pub struct TracepointId {
+    name: str
+    hash: str
+}
+
+// The host's environment and this run's pinning. The fields in env_hash are the ones that should match between runs
+// that are compared; load averages are reported but not hashed. Unknown values read "unknown", not "".
+//   governor: the cpufreq governors of the online CPUs, summarized ("performance x8", or "mixed: ..."; "unreadable").
+//   turbo: "on", "off" or "unknown" (intel_pstate/no_turbo, else cpufreq/boost). smt: "on", "off" or "unknown".
+//   isolated, nohz_full: the kernel lists ("" when none, "unknown" when not readable).
+//   affinity: the CPU list the target's held child may run on (its Cpus_allowed_list), "unknown" when not readable.
+//   setarch_no_randomize: bloodhound's personality has ADDR_NO_RANDOMIZE, which the target inherits (setarch -R).
+//   env_hash: "xxh64:" over cpu_model, online_cpus, governor, turbo, smt, isolated, nohz_full, affinity and kernel.
+@derive(Show, Eq, std.Json)
+pub struct EnvMeta {
+    cpu_model: str = ""
+    online_cpus: u64 = 0u64
+    governor: str = ""
+    turbo: str = ""
+    smt: str = ""
+    isolated: str = ""
+    nohz_full: str = ""
+    affinity: str = ""
+    kernel: str = ""
+    kernel_version: str = ""
+    perf_event_paranoid: str = ""
+    setarch_no_randomize: bool = false
+    load_start: str = ""
+    load_end: str = ""
+    env_hash: str = ""
+}
+
+// The meta of a plain (unobserved) set: the observation fields are zero or empty.
 pub fn plain_meta() -> RunMeta {
     RunMeta {
         tier: "plain", ebpf: false, ebpf_reason: "", collectors: [], events: false, syscall_stacks: false,
@@ -49,4 +131,19 @@ pub fn plain_meta() -> RunMeta {
         bloodhound_version: "", bloodhound_build: "", target_exe: "", target_build_id: "", target_size: 0u64,
         argv: [], host_cpu: "", host_cpus: 0u64, kernel: "", perf_event_paranoid: "", governor: "",
     }
+}
+
+// True when both runs ran the same code: both have binaries, and each binary (in the same role order) has the same
+// build fingerprint. A run whose binaries were not recorded (a v1 meta) is not the same code as anything.
+pub fn same_code(a: RunMeta, b: RunMeta) -> bool {
+    let n = a.binaries.len()
+    if n == 0u64 || n != b.binaries.len() { return false }
+    let i: u64 = 0u64
+    while i < n {
+        let x = a.binaries[i].clone()
+        let y = b.binaries[i].clone()
+        if x.role != y.role || x.build_fingerprint == "" || x.build_fingerprint != y.build_fingerprint { return false }
+        i = i + 1u64
+    }
+    true
 }

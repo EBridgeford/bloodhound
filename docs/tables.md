@@ -178,17 +178,19 @@ id, so one forward pass sees parents first; depth follows the parent. A stack's 
 
 ```json
 {
+  "schema_version": "bloodhound.manifest.v1",
   "schema": "bloodhound.tables.v1",
   "tables": {
     "samples": {"rows": 1034, "batches": [{"rows": 1034, "min_ts_ns": 10089295206860, "max_ts_ns": 10090323255472}]},
     "functions": {"rows": 21, "batches": [{"rows": 21, "min_ts_ns": 0, "max_ts_ns": 0}]}
   },
   "lost": 0,
+  "throttled": 0,
   "empty_stacks": 0,
   "origin_ns": 10089295206000,
   "spool": {"files": 10, "bytes": 159496, "write_errors": 0},
   "probes": [],
-  "meta": {"schema": "bloodhound.meta.v1", "tier": "perf", "ebpf": false, "...": "see Run metadata"},
+  "meta": {"schema": "bloodhound.meta.v2", "tier": "perf", "ebpf": false, "...": "see Run metadata"},
   "sketches": {"files": 2, "failed": 0},
   "failed_tables": 0
 }
@@ -198,7 +200,10 @@ id, so one forward pass sees parents first; depth follows the parent. A stack's 
 - `tables.<name>.batches[i]`: rows of record batch i and the min and max of its time column (`ts_ns`, or
   `start_ns` for spans, `first_ns` for threads). Dimension tables have zero bounds. A time-range query skips
   batches whose range does not overlap it: the Arrow file footer has no statistics.
-- `lost`: perf records the kernel dropped (ring full); `empty_stacks`: samples whose callchain was empty.
+- `schema_version`: the manifest's schema (`bloodhound.manifest.v1`, top level; the tables' schema is `schema`).
+- `lost`: perf records the kernel dropped (ring full); `throttled`: perf throttle events (PERF_RECORD_THROTTLE: the kernel
+  stopped a sampling event for a while, because the rate was too high; samples in those spans are missing, so counts
+  are lower bounds, as with `lost`); `empty_stacks`: samples whose callchain was empty.
 - `origin_ns`: the run's time origin, the start of the `target` phase (else the first phase, else 0). The query commands'
   `--from-ms` and `--to-ms` count milliseconds from it.
 - `sketches`: sketch files written, and groups that failed to write (see `sketches` below).
@@ -228,8 +233,9 @@ quantiles of the spans by `scripts/test.d/drill.sh` (host) and `scripts/test.d/e
 
 ## Run metadata (manifest.json `meta`)
 
-`meta` says what the run's numbers depend on, so `bloodhound diff` can tell comparable runs from the rest
-(schema `bloodhound.meta.v1`, the `RunMeta` struct of `pkg/capture/meta.blood`):
+`meta` says what the run's numbers depend on, so `bloodhound diff` can tell comparable runs from the rest, and what a
+comparison of two runs is allowed to credit (schema `bloodhound.meta.v2`, the `RunMeta` struct of
+`pkg/capture/meta.blood`; a v1 meta, sealed before the fingerprint block, decodes with the new fields empty):
 
 - observation: `tier` (`ebpf` when the eBPF tier was active, `perf` when only the perf tier ran, `off` when neither
   did, `plain` for a bench `--plain` set), `ebpf` and `ebpf_reason` (why it is not active), `collectors`, `events`
@@ -239,13 +245,38 @@ quantiles of the spans by `scripts/test.d/drill.sh` (host) and `scripts/test.d/e
   build-time constant for a commit, so the build-id is the identity of the program that observed the run);
 - target: `target_exe` (absolute), `target_build_id` (its GNU build-id; a file with none, such as rustc's default
   binaries, gets `xxh64:` and the xxh64 of the file), `target_size` (bytes), `argv`;
-- host: `host_cpu` (model name), `host_cpus`, `kernel`, `perf_event_paranoid`, `governor` (cpufreq, `""` when not
+- `binaries`: the target first (`role` `target`), then each `run --binary PATH` (role `binary`, for a wrapper's child).
+  Each has `path`, `size`, `readable`, `build_id` (the GNU build-id, hex; `""` when none), `file_hash` (the whole file), `text_hash` (`.text`), `sections` (every
+  SHF_ALLOC section: `name`, `size`, `hash`) and `build_fingerprint`: one xxh64 over the loadable sections' names,
+  sizes and hashes, in order, with `.note.gnu.build-id` left out. Debug sections are not loadable, so they are not in
+  it: a rebuild of identical code from another directory has the same fingerprint, unless the compiler wrote a path into
+  a loadable section (a panic location, a `__FILE__` string). `same_code(a, b)` (bh_capture) is true when every
+  binary's fingerprint is equal, in the same roles. All hashes are xxh64 with seed 0 (`std.hash.xxh64`), printed as
+  `xxh64:` and 16 hex digits (`pkg/elf/hashes.blood`);
+- `inputs`: each `run --input PATH` (repeatable): `path` (absolute), `kind` (`file` or `dir`), `size` (bytes), `files`
+  and `hash`. A directory is hashed over its sorted file list: each file's path relative to it, size and hash;
+- `tracepoints`: the kernel tracepoints the eBPF tier attaches to (`raw_syscalls/sys_enter`, `raw_syscalls/sys_exit`,
+  `task/task_newtask`, `sched/sched_switch`), each with the hash of its tracefs `format` file. `unreadable` when
+  tracefs cannot be read (the host, as a user; the VM, as root, reads it). Empty when the eBPF tier was not active;
+- `env`: the host and this run's pinning. `cpu_model`, `online_cpus`, `governor` (the cpufreq governors of CPUs
+  0..N-1, summarized: `performance x8`, or `mixed: …`; `unreadable`), `turbo` (`on`, `off` or `unknown`: intel_pstate's
+  `no_turbo`, else cpufreq's `boost`), `smt` (`on`, `off` or `unknown`), `isolated` and `nohz_full` (the kernel lists,
+  `""` when none), `affinity` (the target's `Cpus_allowed_list`, read from `/proc/<pid>/status` while the child is held,
+  before it runs), `kernel` (the release) and `kernel_version`, `perf_event_paranoid`, `setarch_no_randomize` (the
+  personality has ADDR_NO_RANDOMIZE, so the run was under `setarch -R`), `load_start` and `load_end` (the first three
+  fields of `/proc/loadavg`), and `env_hash`: an xxh64 over the fields that must match for two runs to be compared
+  (`cpu_model`, `online_cpus`, `governor`, `turbo`, `smt`, `isolated`, `nohz_full`, `affinity`, `kernel`). The load
+  averages are reported and not hashed;
+- host (top level, as before): `host_cpu`, `host_cpus`, `kernel`, `perf_event_paranoid`, `governor` (CPU 0's, `""` when not
   readable).
 
 `diff` refuses a pair whose hard fields differ (`tier`, `ebpf`, `events`, `syscall_stacks`, `probes`, `unwind`,
-`stack_bytes`, `hz`, `counter_ms`, `offcpu`, `fault_stacks`): they change the metrics. It warns for the rest (host,
-kernel, argv, target path and build-id, bloodhound's build). A run without `meta` (sealed before this block existed)
-is diffed with a warning that the settings were not checked.
+`stack_bytes`, `hz`, `counter_ms`, `offcpu`, `fault_stacks`): they change the metrics. It warns for the rest. The
+warnings name a differing `binaries` (build fingerprint), `inputs`, `tracepoints`, `target_exe`, `target_build_id`,
+`argv` and bloodhound's build, and, when `env_hash` differs, one line listing each `env.*` field that differs
+(`bh_analyze.env_warnings`). When one side has no environment (sealed before the block), the warning says it was not
+compared. A run without `meta` (sealed before this block existed) is diffed with a warning that the settings were not
+checked.
 
 ## Run sets (set.json)
 

@@ -1,0 +1,35 @@
+namespace bh_analyze
+
+// The value of the field called name in fs, or "" when there is none.
+priv fn field_text(fs: [MetaField], name: str) -> str {
+    for f in fs {
+        if f.name == name { return f.value.clone() }
+    }
+    ""
+}
+
+// The warnings for two sets whose environments differ (the env_hash and the env.* fields of their meta; see
+// bloodhound's meta_fields). When both have an env_hash and they differ, one warning names each env field that differs.
+// When only one side has an environment (a run sealed before it was recorded), it says the environment was not compared.
+pub fn env_warnings(base: [MetaField], cur: [MetaField]) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let bh = field_text(base, "env_hash")
+    let ch = field_text(cur, "env_hash")
+    if bh == "" && ch == "" { return out }
+    if bh == "" || ch == "" {
+        out.push("env: the environment is recorded on one side only: not compared")
+        return out
+    }
+    if bh == ch { return out }
+    let parts = ""
+    for f in cur {
+        if f.name.starts_with("env.") {
+            let bv = field_text(base, f.name.clone())
+            if bv != f.value {
+                parts = "${parts}${if parts.is_empty() { "" } else { "; " }}${f.name.clone()} ${bv} -> ${f.value}"
+            }
+        }
+    }
+    out.push("env: the environment differs (env_hash ${bh} -> ${ch}): ${parts}")
+    out
+}

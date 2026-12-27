@@ -64,3 +64,7 @@ EI_VERSION (ident byte 6) are checked. This reader checks e_version itself (`che
 
 Not an inadequacy: the corruption sweep (every truncation and every byte overwrite of an image) produced only typed
 outcomes; binfmt did not trap on any of them, so the parse path is safe to keep.
+
+## Fingerprint block (run metadata v2)
+
+8. **`.unwrap()` is refused in code and tests (`dot_call: unwrap`).** `assert ta.unwrap() != tc.unwrap()` in a test is rejected at check time; write `let ta = Elf.section_hash_of(a, ".text")? ?? 0u64` and assert on the value. Blood 0.0.23.

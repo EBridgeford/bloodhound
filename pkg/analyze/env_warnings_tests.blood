@@ -1,0 +1,27 @@
+namespace bh_analyze
+
+priv fn mfs(move hash: str, move governor: str) -> Vec<MetaField> {
+    let out: Vec<MetaField> = Vec.new()
+    out.push(MetaField { name: "env_hash", value: hash, hard: false })
+    out.push(MetaField { name: "env.governor", value: governor, hard: false })
+    out.push(MetaField { name: "tier", value: "perf", hard: true })
+    out
+}
+
+test "env_warnings is silent for equal environments and names the field that differs" {
+    let a = mfs("xxh64:1", "performance x8")
+    let b = mfs("xxh64:1", "performance x8")
+    assert env_warnings(a.view_of(), b.view_of()).len() == 0u64
+    let c = mfs("xxh64:2", "powersave x8")
+    let w = env_warnings(a.view_of(), c.view_of())
+    assert w.len() == 1u64
+    assert w[0u64].contains("env.governor performance x8 -> powersave x8")
+}
+
+test "env_warnings says when one side has no environment, rather than comparing it" {
+    let a = mfs("", "")
+    let b = mfs("xxh64:1", "performance x8")
+    let w = env_warnings(a.view_of(), b.view_of())
+    assert w.len() == 1u64
+    assert w[0u64].contains("one side only")
+}

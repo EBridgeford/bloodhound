@@ -52,6 +52,9 @@ pub struct Headline {
     // Records the run did not keep: perf lost, eBPF ring drops and unreadable stacks. data.dropped says what it means
     // for each table.
     drops: u64
+    // Perf throttle events: sampling was stopped for a while at this rate. Not in drops (the lost records are); the
+    // samples the stopped spans did not take are missing, so the counts are lower bounds, as with lost.
+    throttled: u64
 }
 
 // `nr` is the syscall number: `bloodhound hist DIR NAME` reads the same syscall.
@@ -224,6 +227,7 @@ fn headline_of(r: bh_model.Report) -> Headline {
         off_cpu_ms: round3(ms(off_w)),
         ipc,
         drops: r.lost + r.bpf_drops + r.stack_losses,
+        throttled: r.throttled,
     }
 }
 

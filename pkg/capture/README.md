@@ -81,3 +81,11 @@ its in-kernel totals, stack map and probes are not kept in the capture (the perf
 
 `remove_raw` now deletes run.json and the bpf-<n>.bin eBPF spool with the perf spool, so a normal run leaves no capture/.
 Tests: scripts/test.d/reseal.sh (two seals byte-identical, re-seal equal to the run with pyarrow, the refusals, the time).
+
+## Run metadata v2 (`meta.blood`)
+
+`RunMeta` (`bloodhound.meta.v2`) gained `binaries` (BinaryId: the target and each --binary, with their section hashes and build
+fingerprint), `inputs` (InputId), `tracepoints` (TracepointId: the format hashes of the eBPF tier's tracepoints) and `env`
+(EnvMeta: CPU, governors, turbo, SMT, isolation, affinity, kernel, load, and `env_hash`). `same_code(a, b)` is the verdict piece's
+test for "unchanged code": true when every binary's build fingerprint is equal, in the same roles. The manifest's top level has
+`schema_version` (`MANIFEST_SCHEMA`, `bloodhound.manifest.v1`) and `throttled`. Collection is in pkg/cli/fingerprint.blood.

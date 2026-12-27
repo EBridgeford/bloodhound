@@ -241,6 +241,8 @@ pub struct Report {
     findings: Vec<Finding> = []
     // Records the kernel dropped (ring full), and samples with no user stack.
     lost: u64 = 0
+    // Perf throttle events (PERF_RECORD_THROTTLE): sampling was stopped for a while (see Aggregates.throttled).
+    throttled: u64 = 0
     empty_stacks: u64 = 0
     // Records the eBPF ring dropped (bpf.drops), and stacks the eBPF tier could not read beyond the expected EFAULT
     // walks (ebpf.stacks). With lost, these are the summary's headline drops.

@@ -287,5 +287,31 @@ def drops_checks():
 
 drops_checks()
 
+# fingerprint (docs/tables.md, "Run metadata"): every run's manifest has the schema_version and the environment; in the VM,
+# as root, the eBPF tier's four tracepoints have readable format hashes (tracefs is readable there, not on the host).
+def fingerprint_checks():
+    import glob, os
+    names = [os.path.basename(os.path.dirname(p)) for p in sorted(glob.glob(f"{V}/*/last"))]
+    ebpf = []
+    for name in names:
+        run, man = load(name)
+        check(f"fingerprint: {name}: manifest schema_version", man.get("schema_version") == "bloodhound.manifest.v1",
+              str(man.get("schema_version")))
+        check(f"fingerprint: {name}: the environment and the target's build fingerprint are recorded",
+              man["meta"]["env"]["env_hash"].startswith("xxh64:") and man["meta"]["binaries"][0]["build_fingerprint"].startswith("xxh64:"),
+              str(man["meta"]["env"].get("env_hash")))
+        if man["meta"]["ebpf"]:
+            ebpf.append(name)
+    check("fingerprint: some run had the eBPF tier active", len(ebpf) > 0, ", ".join(names))
+    for name in ebpf:
+        run, man = load(name)
+        tps = man["meta"]["tracepoints"]
+        check(f"fingerprint: {name}: the eBPF tracepoints have readable format hashes",
+              len(tps) == 4 and all(t["hash"].startswith("xxh64:") for t in tps),
+              "; ".join(f"{t['name']}={t['hash']}" for t in tps))
+
+
+fingerprint_checks()
+
 print(f"{len(fails)} failed")
 sys.exit(1 if fails else 0)

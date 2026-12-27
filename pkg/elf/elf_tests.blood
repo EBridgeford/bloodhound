@@ -381,3 +381,64 @@ test "binfmt.section_name accepts the unterminated name that read_sections refus
     let .Some(file) = binfmt.parse_elf64(stomped.view_of()) else { assert false; return }
     assert binfmt.section_name(stomped.view_of(), file, 2u64) == .Some(".shstrtabX")
 }
+
+// A loadable image: .text (code), the build-id note (a different id per build), and a debug section that is not loaded.
+priv fn fp_image(code: u8, build_id: u8, dbg: u8) -> Vec<u8> {
+    let note = std.bytes.Bytes.new()
+    note.push_u32_le(4u32)
+    note.push_u32_le(4u32)
+    note.push_u32_le(3u32)
+    note.push_str("GNU")
+    note.push_byte(0u8)
+    note.push_byte(build_id)
+    note.push_byte(build_id)
+    note.push_byte(build_id)
+    note.push_byte(build_id)
+    let text: Vec<u8> = Vec.new()
+    text.push(code)
+    text.push(code + 1u8)
+    let debug: Vec<u8> = Vec.new()
+    debug.push(dbg)
+    let secs: Vec<TSec> = Vec.new()
+    secs.push(sec(".text", 1u32, SHF_ALLOC | SHF_EXECINSTR, 0u32, 0u32, 0u64, text))
+    secs.push(sec(".note.gnu.build-id", 7u32, SHF_ALLOC, 0u32, 0u32, 0u64, note.into_vec()))
+    secs.push(sec(".debug_info", 1u32, 0u64, 0u32, 0u32, 0u64, debug))
+    image(2u16, 62u16, secs)
+}
+
+test "section_hashes lists the loaded sections; the fingerprint ignores the build id and the debug sections" {
+    let a = Elf.parse(move fp_image(10u8, 1u8, 7u8))?
+    let b = Elf.parse(move fp_image(10u8, 2u8, 9u8))?
+    let ha = Elf.section_hashes(a)?
+    let names: Vec<str> = Vec.new()
+    for h in ha.clone() { names.push(h.name.clone()) }
+    assert names.len() == 2u64
+    assert names[0u64] == ".text"
+    assert names[1u64] == ".note.gnu.build-id"
+    assert ha[0u64].size == 2u64
+    assert Elf.build_fingerprint(a)? == Elf.build_fingerprint(b)?
+}
+
+test "a changed .text changes the fingerprint and the .text hash; a changed build id does not" {
+    let a = Elf.parse(move fp_image(10u8, 1u8, 7u8))?
+    let c = Elf.parse(move fp_image(11u8, 1u8, 7u8))?
+    assert Elf.build_fingerprint(a)? != Elf.build_fingerprint(c)?
+    let ta = Elf.section_hash_of(a, ".text")? ?? 0u64
+    let tc = Elf.section_hash_of(c, ".text")? ?? 0u64
+    assert ta != 0u64 && tc != 0u64
+    assert ta != tc
+    assert Elf.section_hash_of(a, ".debug_info")? == .None
+}
+
+test "fingerprint_of is the same for the same sections and differs when a size changes" {
+    let s1 = SectionHash { name: ".text", size: 4u64, hash: 99u64 }
+    let s2 = SectionHash { name: ".text", size: 5u64, hash: 99u64 }
+    let v1: Vec<SectionHash> = Vec.new()
+    v1.push(s1.clone())
+    let v2: Vec<SectionHash> = Vec.new()
+    v2.push(s1.clone())
+    let v3: Vec<SectionHash> = Vec.new()
+    v3.push(s2)
+    assert fingerprint_of(v1.view_of()) == fingerprint_of(v2.view_of())
+    assert fingerprint_of(v1.view_of()) != fingerprint_of(v3.view_of())
+}
