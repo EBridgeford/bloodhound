@@ -256,6 +256,28 @@ same for every lane. Lane A's gate is `workload-a CAND` plus `measure-a BASE CAN
   - The `explain` JSON names its counts `self_count`, `total_count` and `self_pct`, not the `own`/`subtree` the first attempt used. The docs do not give the field names.
   - `docs/self-optimization.md` section 3 gives rfx-threads' top-3 as `__syscall_cancel_arch`, `__write`; the frozen `reference.json` has `rfx::small_writes` as the third (the workload passes on it). The doc omits the third name.
 
+### Iteration 3: lane C, reverted (`pkg/capture/capture.blood`, `replay_live` backs off while idle)
+
+- Finding: the observer profiles the base's capture. `scripts/pinned-bloodhound run --hz 999 --quiet --out out/selfopt/prof-c/outer -- out/selfopt/bin/base run --hz 999 --quiet --out out/selfopt/prof-c/inner -- rfx hot 300` (outer run `base-20261227T001101-1f06`). `top --kind off_cpu -n 400 --by count` names the live replayer's wait, trimmed:
+  ```
+  bh_capture.replay_live_31ff7d4f2c1b8b91fde7a029519780  off-CPU 2383.1 ms  capture.blood:221  function_id 100  stack_id 142
+  bh_capture.decode_file_bd906e7364868ceb2d6b18dd649bdb  off-CPU 1593.6 ms  capture.blood:160  function_id 99   stack_id 143
+  ```
+  The bloodhound threads' `report` headline gives `ctx_switches_voluntary 2524` for the inner process (2 for the target). `replay_live` (base line 226) is `bh_perf.sleep_ms(1i32)` in a loop that wakes every 1 ms while it has nothing to decode, about 2500 times a run, each one a switch on the CPU the target shares (the measurement pins both). The row points at line 221, the decode call, not at the sleep (tooling item 24). On-CPU, bloodhound's own work is about 7 samples of 2605 outside the target's rfx functions, so the cost is in the wake-ups, not the work.
+  The timing for the same run (`BLOODHOUND_TIMING=1`, unpinned target, `taskset -c 2` on the target only): setup 2.5 ms, target 2573 ms, collector tail 0.9 ms, symbolize 27 ms, analyze 0.6 ms; bare `rfx hot 300` 2558 ms.
+- Hypothesis and change: back off the replayer's idle wait, 1 ms doubling to `REPLAY_IDLE_MAX_MS = 4`, reset on work, so a run makes about 600 wake-ups instead of 2500. Decoding order and output are unchanged. Files: `pkg/capture/capture.blood` (+10/-2). Reverted: the patch is not committed.
+- Correctness gate: `blood check` ok; candidate build 3669 FUNC symbols, 18320 inlined subroutines, 8075 line rows (base: same); `scripts/selfopt/workload-a out/selfopt/bin/cand` ok on all four inputs (exit 0); `BLOOD_NO_VERDICT_CACHE=1 blood test` 243 of 243 passed. The `scripts/test.d` scripts (cli, perf, sys, e2e) were not run: the change was reverted on the measurement, before those were needed.
+- Metric: `wall_ns` (measure-c, the judged metric). N=10: base median 2869.2 ms, cand 2853.1 ms, ratio 0.994, 95% CI [0.931, 0.996], `inconclusive` (BelowThreshold). Re-measured at N=30 (the one larger run, because the first ratio was below 1 with a CI that excludes 1): base 2866.1 ms, cand 2851.3 ms, ratio 0.995, CI [0.994, 0.996], `same`.
+- Context (measure-c's): bare rfx 2556.1 ms; base overhead 12.1%, cand 11.5%; target wall base 2642.8 ms, cand 2627.8 ms (0.6% less).
+- Secondary: not judged. `same` on wall, so the page-fault and task-clock secondaries are not read; the target's own wall moved 0.6%, in the direction the wake-up count predicts.
+- Decision: reverted. The judged verdict is `same` at N=30 and the effect (0.5%) is below the judge's threshold. The gain is real in the target's wall (about 15 ms of 2640), but a change of that size does not justify a kept iteration by the rule.
+- Tooling feedback:
+  - **measure-c's overhead is mostly a pinning artifact (item 24).** `measure-c` runs `taskset -c 2 BIN run ...`, pinning bloodhound itself. Then the whole observer runs on one CPU: `setup` (the wait for the collector to open its sessions, with the DWARF warm-up queued before it on the one pool worker) takes 204 to 410 ms (`BLOODHOUND_TIMING`), and the observed run is 2868 ms, 12.1% over bare. The same command with `taskset` around the target only (bloodhound on all CPUs) gives setup 3 to 17 ms and an observed run of 2617 to 2630 ms, 2.3 to 2.8% over bare (bare 2558 ms, 3 runs each). The doc's 12% baseline is this artifact, not the capture's cost. Request: pin only the target in measure-c, or report the setup phase in its context.
+  - **The setup phase is not in `report`.** `hist RUN setup --kind phase` gives 0.38 ms for the run whose setup was 2.5 ms (unpinned) and 205 ms (pinned), because the phase ends before the collector opens its sessions (`run.blood`: `t_start` to `t_rel`, the `state` wait). Request: a phase for that wait (the "attach" phase).
+  - **The off-CPU row for a sleep names the line of the call that returned** (`capture.blood:221` for the `sleep_ms` at line 226). The leaf is the inlined decode call, so the row cannot be read as "sleeping here" (see items 4 and 17).
+  - **Voluntary switches have no owner.** The `report` headline gives `ctx_switches_voluntary` (2524) for the whole process, and no command says which thread or call site causes them. Request: a per-site wake-up count (`top --kind wakeups`) or a `perf sched`-like view.
+  - **The judge's threshold is not stated.** A 0.6% effect with a CI wholly below 1 is `BelowThreshold` at N=10 and `same` at N=30; the reason does not say what the threshold is. Request: print the threshold with the verdict.
+
 ```
 ### Iteration K: <lane A|C>, <kept|reverted>
 - Finding: <what bloodhound showed: command + trimmed output + stack_id/function_id>
@@ -321,6 +343,12 @@ request for bloodhound or a limit recorded here.
 21. **A clone of a read-borrowed tree is silent and costly.** `Tree.function_id(t.clone(), i)` in a loop deep-copies the tree each time, and the profile shows only `__memcpy` under clone glue (iteration 2). Request: a check or lint that flags `.clone()` passed to a read parameter; or `explain` showing the clone's source line.
 22. **Zero-width secondary CIs get a decisive verdict.** `measure-a` prints `worse` for `minflt` and `counter.page_faults` with `ci_lo == ci_hi` (iteration 2: 1.001). Request: a zero-width interval is not decisive, or report the count difference alongside the ratio.
 23. **Row aggregation hides which stack holds the samples.** Iteration 2's 8.1% row was 11 samples over several stacks; `explain` on the one listed stack had 1. (Item 18, measured.)
+
+24. **measure-c pins bloodhound, not only the target.** `taskset` wraps the observer, so its pool runs on one CPU: setup is 204 to 410 ms (`BLOODHOUND_TIMING`), and the observed run is 12.1% over bare, against 2.3 to 2.8% with the target alone pinned (iteration 3). Request: pin only the target, or report the setup in the context.
+25. **The setup phase is not in `report` or `hist`.** `phase.setup` ends before the collector opens its sessions; the wait for them (up to 205 ms when pinned) is in no phase. Request: an "attach" phase.
+26. **Off-CPU leaves name the call that returned.** `replay_live`'s sleep (base line 226) is reported at line 221, the decode call. Request: the sleep's own line, or the blocking call (as item 4).
+27. **Voluntary switches have no owner.** `report` gives `ctx_switches_voluntary` 2524 for the process; no command gives the thread or site that causes them. Request: per-site wake-ups.
+28. **The judge's threshold is not printed.** `BelowThreshold` at N=10 for a 0.6% effect; the threshold is not in the output or the doc.
 
 ## 10. Requests in shared files (not edited here)
 
