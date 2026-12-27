@@ -169,3 +169,138 @@ Run on `check fixtures/blood/bfx` (fresh db each time, `BLOOD_STD_STORE` set). W
 
     nix develop <worktree> -c scripts/bloodc/build           # clone, build, std-store, out/build.json
     nix develop <worktree> -c scripts/test.d/bloodc.sh       # gate: syntax, hash of out/blood, --version
+
+## Workloads
+
+Piece `workloads`. Scripts: `scripts/bloodc/inputs` (the frozen set), `scripts/bloodc/common.sh`, `scripts/bloodc/w1` to `w4`
+(prep and run), `scripts/test.d/bloodc-workloads.sh` (gate). Pin: `scripts/bloodc/inputs.pin`. Host for every number: Linux
+7.4.0 x86_64, 16 CPUs, 27 GiB RAM. Load is given beside each series (`/proc/loadavg`, 1 minute, before the run); other
+workers were building on the same host.
+
+### Frozen inputs
+
+Content-sha `7382b88ed551783fb52eb3db534fda9e5a76c9548da31df9b6094f44d93607fb` (`inputs.pin`), in
+`~/.cache/bloodhound/bloodc/inputs/<sha>/`, read-only, 272 source files and 473 package files, MANIFEST 786 lines.
+
+- `compiler/blood`: the trial build, copied (149,108,360 bytes). `compiler/build.json`: the trial record, copied unchanged.
+- `compiler/std-store/`: **built by the frozen compiler** into the set (`blood --db <scratch> build --std-store`, from the
+  clone at v0.0.23, `BLOOD_CC` = the devshell clang). 188 MB.
+- `bloodhound/`: `git archive 1c209b79395dfaccbb7cf77a81a943d2071fb0d5` (no `.git`).
+- `pkg-cache/`: the vendored Blood package cache: `~/.cache/blood/v1/pkgs` at creation minus `ffi-symbols`, 30 MB. It
+  holds the four official packages `package.lock` names (arrow, binfmt, lz4, sketch, from `anomalyco/blood` at v0.0.23)
+  and their Git mirror (`pkgs/git`). No member imports them. Every workload runs `BLOOD_OFFLINE=1`.
+- `w2/edit.patch`: one line, `pkg/elf/elf.blood:107`, `in_range`: `off <= len` becomes `off < len`. `in_range` is a leaf
+  (one expression, calls nothing) in `elf` (1,137 lines), and `le_at`, the note parser and the section reader call it. A
+  one-line change to a leaf body is what a developer makes most often, and a check after it is the warm loop.
+- `workloads.json`: the verbs, targets and reasons. W4 is `pkg/analyze`, the package with most tests of those timed (57).
+
+**Provenance problem (open, not resolved here).** `out/blood` was rewritten at 01:00:17 (`09 24 f8 f8...`,
+149,108,360 bytes) after `out/build.json` was written (00:50:39, output `47e28a25...`). Nothing in the trial's log or record
+explains the rewrite; no build was running. The trial's `out/std-store` is no longer accepted by the rewritten binary:
+`error: std-store ... cannot be read by this compiler (the K2 sysroot manifest does not match this compiler at byte 0)`.
+So the set (1) freezes the bytes that are there, (2) rebuilds the store with them, and (3) records the mismatch in
+`compiler/provenance.json` (`record_matches_copy: false`). The trial owner should rebuild with `scripts/bloodc/build --force`,
+or say why the file changed; the set then has to be made again (`scripts/bloodc/inputs` refuses a second set, so the pin
+moves with a new content-sha).
+
+### Cache state of each workload
+
+Every workload sets these in its env file (written by `prep`, sourced by `run`), so no compiler cache is shared with the
+host or another run. A "cold" scratch has every cache empty except the store and the vendored packages.
+
+| Cache or store | Env / flag | Default (global) location, and source | Workload setting |
+|---|---|---|---|
+| Workspace state (incremental query cache under `v1/ws/<key>`, `v1/locks`, `v1/tmp`, `v1/bin-id`) | `BLOOD_CACHE_DIR` (highest precedence) | `$XDG_CACHE_HOME/blood` or `$HOME/.cache/blood`: `compiler/host/cache_paths.blood:150` (`CacheEnv.select`); `compiler/drive_core/paths.blood:1223` (ws), `:1412` (locks), `:1414` (tmp) | `$DIR/cache` (empty) |
+| Package cache (official packages and receipts, Git mirror, `ffi-symbols`) | `BLOOD_PKG_CACHE` | `v1/pkgs` under the cache root: `compiler/host/cache_paths.blood:197` (`PACKAGE_CACHE_SUBDIRS`), `compiler/drive/cache/roots.blood:554`; `ffi-symbols` at `compiler/drive_core/workspace/pkg_mount.blood:40` | `$DIR/pkgs`: a writable copy of the vendored set |
+| Object cache (`build`: provider and object files) | `BLOOD_OBJ_CACHE` | `~/.cache/blood/objs`: `compiler/emit/dev/runtime.blood:78`, `:79` (`dev_provider_cache_dir`); `roots.blood:553` | `$DIR/objs` (empty; 40 MB after one cold build) |
+| Verdict cache (test results, in the db) | `BLOOD_NO_VERDICT_CACHE=1` | `compiler/drive/test_run/verdicts.blood:872-874` | disabled in all four |
+| Per-project store (`--db`) | `--db DIR` | `.blood/store-main` beside the working copy: `compiler/drive/cli/resolve.blood:230`; flag `compiler/drive/cli_parse.blood:1722` | `$DIR/db` (empty) |
+| std-store | `BLOOD_STD_STORE` | the store beside the binary (`lib/blood/std-store` for the installed release): `compiler/drive/cli/resolve.blood:981` | the frozen store; `--store -` leaves it unset |
+| Telemetry | none | `~/.blood/calls.jsonl`: `compiler/diag/telemetry.blood:10`, `:23`, `:560-562` | not written (see the audit below) |
+
+Notes, as facts:
+
+- `BLOOD_CACHE_DIR` moves the package cache as well. With only `BLOOD_CACHE_DIR` set, `check` on this repo fails:
+  `error: package.lock: official dependency arrow path cannot be verified against repository workspace.blood; run blood pkg fetch`
+  (reproduced: `compiler/drive_core/workspace/locked_cache.blood:299-301`). `blood pkg fetch` needs the network. Setting
+  `BLOOD_PKG_CACHE` to a copy of the global `v1/pkgs` fixes it (a copy with `ffi-symbols` removed also passes; a copy of
+  the four locked hash directories alone does not). The `prep` step does this.
+- A cache directory inside the checkout is refused: `compiler/drive_core/paths.blood:375`, `cache directory ... is inside checkout`.
+  The scratch therefore lives outside the worktree on the host, and in the VM under `/tmp`.
+- `check` writes no `.blood/` into the source copy (strace and `ls`). `build` and `test` write nothing into the source copy
+  either, with `--db` set.
+- Write audit (`strace -f -e trace=openat,mkdir,mkdirat,rename,renameat2,unlink,unlinkat,creat,symlink,link`, one run of each,
+  after `prep`): W1 writes only `/dev/tty`. W3 writes `/dev/null`, `/dev/tty`, and clang-wrapper temporaries under
+  `/tmp/nix-shell.*/cc-params.*`. W4 writes the same kinds, plus the compiler's `/tmp/nix-shell.*/.k2-batch.*` and
+  `.k2-cohort.*` temporaries. No write reached `~/.cache/blood`, `~/.blood`, or the frozen set. The devshell sets
+  `TMPDIR=/tmp/nix-shell.*`; that is the only shared temporary state left, and it is not a cache.
+
+### Workload commands
+
+Each `wN` takes `--bin B`, `--store S|-`, `--inputs DIR`, `--dry`, `--print`, `--warm`/`--cold`, `--release` (see `bc_usage`).
+`wN prep DIR` makes a fresh scratch (`DIR/src`, `DIR/pkgs`, empty `cache`, `objs`, `db`, `out`, and `DIR/env`); `wN run DIR`
+sources `env` and `exec`s the one command, so the observed process tree is the compiler and what it starts.
+
+- **W1** (cold `check`): `blood --db DIR/db check`, in `DIR/src`. Prep does nothing else.
+- **W2** (warm `check` after the edit): prep runs one unobserved `check` (fills the incremental state), then
+  `patch -p1 < w2/edit.patch`. Run is the second `check`. A control confirms the second check sees the edit: with a type
+  error added to `in_range`, it refuses (`error: 1 definition(s) refused`).
+- **W3** (cold build, default): `blood --db DIR/db build bloodhound.main --release --symbols -o DIR/out/bloodhound`.
+  `--warm` runs the same build once unobserved first. The build spawns `clang` (152 object compiles, and the link's
+  `-print-prog-name` probes), `ld.lld` (one direct link), the nix clang wrapper's `mktemp`, `rm` and
+  `expand-response-params`, found with `strace -f -e trace=execve`. Cold is the default: a fresh checkout pays it, and
+  the warm variant is the same command on warm caches.
+- **W4** (`test`, one package): `blood --db DIR/db test pkg/analyze` (`--release` for the release profile). Prep leaves
+  every cache empty and the verdict cache off.
+
+### Bare numbers
+
+Three rounds each, each round a fresh `prep` (not timed) then `run` under GNU `time -v`. Spread is max minus min. "CPU" is
+user plus system. Peak RSS is the largest single process in the tree, as `wait4` reports it for the direct child (its
+waited descendants are folded in as a maximum, not a sum).
+
+| Workload | Wall (s), 3 rounds | Spread | CPU (s) | Peak RSS | Load (1 min) before | Output and artefact |
+|---|---|---|---|---|---|---|
+| W1 cold `check` | 1.93, 1.87, 1.83 | 0.10 s (5 %) | 8.43, 8.39, 8.36 | 1,132, 1,106, 1,029 MiB | 1.0-1.1 | `ok: check`, sha `6df7c4d4...` in all 3 |
+| W2 warm `check` after edit | 0.06, 0.06, 0.06 | 0.00 s | 0.03 | 53 MiB | 1.1 | `ok: check`, same sha |
+| W3 cold `build` | 24.56, 24.73, 24.72 | 0.17 s (0.7 %) | 55.9, 56.1, 55.9 | 731, 721, 731 MiB | 1.1-1.8 | stdout `07ff611e...`, artefact `afcc3a4a...` in all 3 |
+| W4 `test pkg/analyze` | 2.78, 2.80, 2.70 | 0.10 s (4 %) | 6.40, 6.43, 6.44 | 415, 416, 425 MiB | 3.1-3.3 | `ok listed=0 picked=57 executed=57 passed=57 ...`, sha `06e93680...` |
+
+- A busier W3 series, earlier and in fresh scratch dirs (load 2.2-3.4), took 47.4, 46.8 and 44.9 s. The quiet series above
+  is the one to compare against; the gap is load, not the compiler (reading: the author's).
+- **Parity** (`--bin` = the installed release's `lib/blood/blood` with its own `lib/blood/std-store`, stripped; load 2.1-2.7):
+  W1 wall 1.69, 1.66, 1.58 s; peak RSS 1,007, 1,059, 1,077 MiB; stdout sha identical to the frozen compiler's W1. The installed
+  launcher (`bin/blood`) sets `BLOOD_CC` to the clang wrapper itself; the workloads set it explicitly.
+- **Determinism.** Stdout and stderr hash the same in every round of every workload, and across the installed and frozen
+  compilers for W1. The W3 artefact is byte-identical across rounds in the same scratch path, and differs across scratch
+  paths: three builds at three paths differ in 59,400 bytes and have different build ids, and the binary contains the build
+  directory path (16 occurrences). Two builds at the same path (`/tmp/opencode/bhw/det/x`) are byte-identical. So the W3
+  artefact compares only between runs that use the same `DIR`; the measurements fix `DIR` per workload.
+- **W4 length.** No one package reaches the brief's 10 to 60 s on this host. Cold `blood test` per package: dwarf 1.4 s,
+  elf 1.3, demangle 0.8, analyze 2.5 (dev) and 4.6 (`--release`), cli 1.2, perf 1.9, bpf 0.7, capture 1.2, unwind 0.8,
+  symbolize 1.3 (all 0 failed). The whole workspace is not timed here. The workload keeps `pkg/analyze` and reports the length.
+
+### VM fit
+
+`scripts/vm-run` (`docs/vm.md`): 2 vCPU and 2048 MiB by default, a 1 GiB tmpfs root, `/nix/store` read-only, and the
+worktree shared at its own path. The frozen set is staged with `scripts/bloodc/inputs --stage out/bloodc/inputs` (verified
+on the copy). Run in the VM with `BLOODC_INPUTS` pointing at it:
+
+| Workload | Peak RSS (host) | In a 2048 MiB VM | Measured in the VM |
+|---|---|---|---|
+| W1 | 1,132 MiB | fits, ~900 MiB spare | `ok: check`, rc 0; VM total 27.9 s with the set's verification over 9p |
+| W2 | 53 MiB | fits | not run (same binary and path as W1) |
+| W3 cold | 731 MiB | fits | rc 0, 62.4 s wall, 49.6 s user, 5.9 s sys (2 vCPU) |
+| W4 | 415 MiB | fits | rc 0, 10.3 s wall (2.7 s on the host, 16 CPUs) |
+
+Reading (the author's): RAM is not what limits these. The limit is the root: the caches cannot sit inside the checkout
+(`paths.blood:375`), so the runs put them in `/tmp`, which is the 1 GiB tmpfs. W3's scratch is about 260 MB and fit, but
+a larger build or the whole-workspace test would not have room with `TMPDIR` there. The option that would fix it is a
+second 9p share outside the checkout, for `BLOOD_CACHE_DIR` and `TMPDIR`, in `vm-run` (a request, not made here).
+
+### Requests and friction
+
+- Shared, not changed: `docs/vm.md` and `scripts/vm-run` (the cache-outside-checkout limit and the `/tmp` root);
+  `scripts/bloodc/build` and `out/` (the record and the rewrite above; the trial owner's decision).
+- Packages (not this piece's): `package.lock` names four official packages no member imports. Their FRICTION would say:
+  `BLOOD_CACHE_DIR` relocates the package cache, and the check then asks for `blood pkg fetch`, which needs the network.
