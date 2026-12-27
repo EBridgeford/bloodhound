@@ -79,3 +79,11 @@ Blood 0.0.23. Entries are written as they were hit; the symbolize entries apply 
 20. **`[a, b].to_vec()` is the way to build a `Vec` from an array in a test** (`[1u64, 2u64]` is `[u64; 2]`, and
     passing it where `Vec<u64>` is expected is `type_mismatch`).
 21. **`.clone()` passed to a read parameter copies silently.** `fn f(t: Tree)` borrows its argument, so `f(t.clone())` in a loop deep-copies `t` (here: seven `Vec`s, a `Map` and a `Vec<str>`) on every call, with no warning; the cost showed as `__memcpy` under `__blood_retain_t_Map_…` in a profile. Blood 0.0.23. Repro: `let t = big_tree(); for i in 0u64..n { let x = Tree.function_id(t.clone(), i) }`, against `Tree.function_id(t, i)`: the first is O(n × size). Pass the value and let the read borrow do its job.
+
+## Fingerprint block (run metadata v2)
+
+22. **`std.sys.Fs` has no directory listing.** `blood map 'std.sys.Fs.*' --sig` lists none; the walk is `std.fs_ops.walk_dir(root)` (sorted, depth first, symlinks listed and not followed), found with `blood map 'std.*' --sig | grep walk`. `input_id` uses it to tell a directory from a file (a failed walk is a file). Blood 0.0.23.
+23. **`.to_str()` does not exist on `str`.** `g.trim().to_str()` is `no method .to_str on str`; use `.clone()`. `Bytes.to_str()` (for `std.bytes.Bytes`) is the one that returns a `Result`, so `out.to_str() ?? ""` is right there and nowhere else. Blood 0.0.23.
+24. **`bh_analyze.hex_u64` is not fixed width** (`hex_u64(1)` is `"1"`, `hex_u64(255)` is `"ff"`), so `"xxh64:${hex_u64(h)}"` is not a comparable hash text. `fingerprint.blood` has `hex16` and `hash_text` (16 digits); `build_id_of`'s xxh64 fallback now uses them too. Repro: `bh_analyze.hex_u64(1u64)`.
+25. **A test that reads files needs `provide { std.sys.Host } { ... }`.** My first draft used `provide { std.sys.Fs.Empty }`, which replaces the filesystem with a stub; I did not check what the stub returns, so I switched to `Host`, as `sys_tests.blood` and `elf_tests.blood` do.
+26. **A `str` parameter stored into an owned struct must be `move` (`moved_read_param`).** `fn mf(name: str, value: str) -> MetaField { MetaField { name: name, value: value, .. } }` is refused; write `move name: str` and the same for `value`, and pass the literals or `.clone()`. The same rule applies to the test helpers in `env_warnings_tests.blood`.

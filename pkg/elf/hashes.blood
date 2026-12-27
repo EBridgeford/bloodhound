@@ -1,0 +1,56 @@
+namespace bh_elf
+
+// The section hashes of a binary (correction item 7: what a run's numbers depend on is the code that ran).
+// Every hash here is xxh64 with seed 0 (std.hash.xxh64), printed as 16 lowercase hex digits by the caller.
+
+pub const BUILD_ID_SECTION: str = ".note.gnu.build-id"
+
+// One allocated section's identity: its name, its size in bytes and the xxh64 of its contents. A SHT_NOBITS section
+// (.bss) hashes as empty and keeps its size; a compressed section hashes its decompressed bytes.
+@derive(Eq, Show, std.Json)
+pub struct SectionHash {
+    name: str
+    size: u64
+    hash: u64
+}
+
+// The SHF_ALLOC sections of e, in section-table order. Debug sections and the other non-loaded sections are left out.
+pub fn Elf.section_hashes(e: Elf) -> Vec<SectionHash> fails { ElfError } {
+    let out: Vec<SectionHash> = Vec.new<SectionHash>()
+    for s in e.sections() {
+        if (s.flags & SHF_ALLOC) != 0u64 {
+            let data = e.section_data(s.index)?
+            let size = if s.kind == SHT_NOBITS { s.size } else { data.len() }
+            out.push(SectionHash { name: s.name.clone(), size: size, hash: std.hash.xxh64(data.view_of(), 0u64) })
+        }
+    }
+    out
+}
+
+// The xxh64 of the first section called name, or .None when e has no such allocated section.
+pub fn Elf.section_hash_of(e: Elf, name: str) -> Option<u64> fails { ElfError } {
+    for s in Elf.section_hashes(e)? {
+        if s.name == name { return .Some(s.hash) }
+    }
+    .None
+}
+
+// The build fingerprint of a list of section hashes: one xxh64 over the name, size and hash of each loadable section,
+// in order, with the build-id note left out. The build-id hashes the whole build, so it changes with every rebuild; it
+// is the one loadable section that does not describe the code. Debug sections are not loadable, so they are not in the
+// list at all. Paths the compiler writes into a loadable section (panic locations, __FILE__ strings) still change the
+// fingerprint: that is a difference in the program's bytes, and it is reported as one.
+pub fn fingerprint_of(hs: [SectionHash]) -> u64 {
+    let b = std.bytes.Bytes.new()
+    for s in hs {
+        if s.name != BUILD_ID_SECTION {
+            b.push_str("${s.name} ${s.size} ${s.hash}\n")
+        }
+    }
+    std.hash.xxh64(b.view_of(), 0u64)
+}
+
+// The build fingerprint of e (see fingerprint_of).
+pub fn Elf.build_fingerprint(e: Elf) -> u64 fails { ElfError } {
+    fingerprint_of(Elf.section_hashes(e)?.view_of())
+}

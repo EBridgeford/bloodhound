@@ -22,6 +22,11 @@ pub struct RunArgs {
     aggregate_only: bool = false
     syscall_stacks: bool = false
     probes: Vec<str> = []
+    // --binary PATH (repeatable): binaries the run is pinned to besides the target (a wrapper's child, say). Their identity
+    // goes in the meta as role "binary".
+    binaries: Vec<str> = []
+    // --input PATH (repeatable): workload inputs; a directory is hashed over its sorted file list.
+    inputs: Vec<str> = []
     cmd: Vec<str> = []
 }
 
@@ -107,6 +112,11 @@ pub fn parse_run(args: [str]) -> RunArgs fails { UsageError } {
         } else if x == "--syscall-stacks" {
             a.syscall_stacks = true
             i = i + 1u64
+        } else if x == "--binary" || x == "--input" {
+            let v = value_after(args, i, x)?
+            if v.is_empty() { fail UsageError { msg: "$x needs a path" } }
+            if x == "--binary" { a.binaries.push(v) } else { a.inputs.push(v) }
+            i = i + 2u64
         } else if x == "--probe" {
             let v = value_after(args, i, x)?
             if v.is_empty() { fail UsageError { msg: "--probe needs a function name (FUNCTION or BINARY:FUNCTION)" } }
@@ -218,7 +228,7 @@ pub fn parse_diff(args: [str]) -> DiffArgs fails { UsageError } {
 
 // The value flags of run that bench passes through (their values are copied with them).
 priv fn is_run_value_flag(x: str) -> bool {
-    x == "--out" || x == "--label" || x == "--hz" || x == "--counter-ms" || x == "--unwind" || x == "--stack-bytes" || x == "--probe"
+    x == "--out" || x == "--label" || x == "--hz" || x == "--counter-ms" || x == "--unwind" || x == "--stack-bytes" || x == "--probe" || x == "--binary" || x == "--input"
 }
 
 // Parses the arguments of `bench`: --runs, --warmup, --plain and --abba, the run options (parsed by parse_run), then --

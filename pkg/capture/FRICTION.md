@@ -48,3 +48,7 @@ Blood 0.0.23, `arrow` 0.1.0 (f3fc22cb0bea), `sketch` 0.1.0 (not used yet).
 - **`Kll.new`, `add`, `quantile` and `min`/`max` all fail `sketch.Error`.** They are wrapped in `match try` and
   `try { ... } catch { _ => Option.None }`; a sketch with no samples is answered without a query (`Kll.is_empty`).
 - **`Kll.quantiles([0.5, ..])` takes an array literal of `f64`**, and `Kll.from_bytes` takes a `bytes[a..b]` slice; both work.
+
+## Fingerprint block (run metadata v2)
+
+10. **A new field with a default keeps old JSON decoding, but only if the nested struct's own fields all have defaults.** `RunMeta.env: EnvMeta = EnvMeta {}` with every `EnvMeta` field defaulted lets a v1 `manifest.json` (no `env`, `binaries` or `inputs` key) decode with the defaults. Tested in `meta_tests.blood` (a v1 literal). I did not test a nested struct without defaults. Blood 0.0.23.

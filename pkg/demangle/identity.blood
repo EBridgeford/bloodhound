@@ -80,9 +80,21 @@ pub fn module_base(path: str) -> str {
     path[i + 1u64..n].clone()
 }
 
+// The stable name a function key is built from: the frame's raw symbol's name with its clone suffixes gone, or the
+// fallback (the demangled name) for a frame with no symbol.
+pub fn stable_key_name(sym: str, fallback: str) -> str {
+    let raw = if sym.len() == 0u64 { fallback.clone() } else { sym.clone() }
+    stable_name(raw)
+}
+
 // The cross-build key of a function: "<module base name>!<stable name>". `sym` is the frame's raw symbol;
 // `fallback` (the demangled name) stands in when the frame has no symbol.
+//
+// Blood's `_<hex>` name suffixes (`bfx.buffered_writes_05f19218…`, `std.os.settle_0f0b…`) stay in the key. They are not
+// build noise: several functions share one path (std.os.settle has three), and the suffix is what tells them apart. Measured
+// on bfx: the names are the same across a rebuild with an unrelated edit, with an edit to the named function's own body
+// and with an edit to another function's body. Stripping them would merge distinct functions, so the key keeps them
+// (identity_tests.blood pins this on real names).
 pub fn function_key(module: str, sym: str, fallback: str) -> str {
-    let raw = if sym.len() == 0u64 { fallback.clone() } else { sym.clone() }
-    "${module_base(module)}!${stable_name(raw)}"
+    "${module_base(module)}!${stable_key_name(sym, fallback)}"
 }

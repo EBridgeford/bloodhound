@@ -168,6 +168,8 @@ perf's ring (`lost`), the eBPF ring (`bpf.drops`), and stacks the eBPF tier coul
 Confirm a change with `bloodhound bench` and `bloodhound diff`; `diff` warns when either side dropped records.
 Rerun with a larger ring or a lower sample rate to get the full picture.
 
+
+The headline also has `throttled`: the perf throttle events (PERF_RECORD_THROTTLE). The kernel stops a sampling event for a while when its rate is too high for the CPU; the samples of those spans are missing. It is not a finding and not in `drops`; read it as `lost` is read: the counts are lower bounds.
 ### `data.collector_missing`
 A collector did not run. The detail says why (for example, `EPERM` for eBPF without CAP_BPF). Its
 metrics are absent, not zero. Rerun with the privileges it needs, or accept that the numbers are

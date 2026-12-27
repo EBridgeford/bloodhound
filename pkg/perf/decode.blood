@@ -160,6 +160,7 @@ priv fn dispatch(rec: [u8], kind: u64, misc: u64, layout: SampleLayout, mut agg:
         on_lost(rec, 8u64, mut agg, mut state)
     } else if kind == REC_THROTTLE {
         state.stats.throttles = state.stats.throttles + 1u64
+        agg.add_throttled(1u64)
     } else if kind == REC_UNTHROTTLE {
         // Counted with THROTTLE; nothing else to do.
     } else {

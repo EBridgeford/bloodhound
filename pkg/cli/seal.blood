@@ -80,6 +80,7 @@ pub fn write_run(rd: str, move facts: bh_capture.RunFacts, agg: bh_model.Aggrega
         samples: sym.samples,
         probes,
         lost: agg.lost,
+        throttled: agg.throttled,
         empty_stacks: agg.empty_stacks,
         bpf_drops,
         stack_losses,

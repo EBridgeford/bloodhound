@@ -15,3 +15,53 @@ test "the run metadata round-trips through its JSON" {
     assert back.argv[1u64] == "hot"
     assert back.schema == META_SCHEMA
 }
+
+priv fn bin(move role: str, move fp: str) -> BinaryId {
+    BinaryId { role: role, path: "/some/where/${role}", readable: true, build_fingerprint: fp, file_hash: "xxh64:0" }
+}
+
+test "same_code: equal build fingerprints in the same roles are the same code, whatever the paths" {
+    let a = plain_meta()
+    let b = plain_meta()
+    assert !same_code(a.clone(), b.clone())
+    a.binaries.push(bin("target", "xxh64:1"))
+    b.binaries.push(bin("target", "xxh64:1"))
+    assert same_code(a.clone(), b.clone())
+    let c = plain_meta()
+    c.binaries.push(bin("target", "xxh64:2"))
+    assert !same_code(a.clone(), c.clone())
+    let d = plain_meta()
+    d.binaries.push(bin("target", "xxh64:1"))
+    d.binaries.push(bin("binary", "xxh64:9"))
+    assert !same_code(a.clone(), d.clone())
+    let e = plain_meta()
+    e.binaries.push(bin("binary", "xxh64:1"))
+    assert !same_code(a.clone(), e.clone())
+}
+
+test "the v2 fields round-trip through JSON" {
+    let m = plain_meta()
+    m.binaries.push(bin("target", "xxh64:1"))
+    m.inputs.push(InputId { path: "/in", kind: "dir", size: 6u64, files: 2u64, hash: "xxh64:2" })
+    m.tracepoints.push(TracepointId { name: "sched/sched_switch", hash: "unreadable" })
+    m.env.env_hash = "xxh64:3"
+    m.env.governor = "performance x8"
+    let back = std.json.decode<RunMeta>(std.json.encode(m.clone())) ?? plain_meta()
+    assert back.binaries.len() == 1u64
+    assert back.binaries[0u64].build_fingerprint == "xxh64:1"
+    assert back.inputs[0u64].files == 2u64
+    assert back.tracepoints[0u64].hash == "unreadable"
+    assert back.env.env_hash == "xxh64:3"
+    assert back.env.governor == "performance x8"
+}
+
+test "a v1 meta (sealed before binaries, inputs and env) decodes with those empty" {
+    let text = "{\"schema\": \"bloodhound.meta.v1\", \"tier\": \"perf\", \"ebpf\": false, \"ebpf_reason\": \"\", \"collectors\": [], \"events\": false, \"syscall_stacks\": false, \"probes\": [], \"unwind\": \"fp\", \"stack_bytes\": 16384, \"hz\": 999, \"counter_ms\": 100, \"offcpu\": true, \"fault_stacks\": false, \"bloodhound_version\": \"0.1.0\", \"bloodhound_build\": \"\", \"target_exe\": \"/x\", \"target_build_id\": \"\", \"target_size\": 0, \"argv\": [], \"host_cpu\": \"\", \"host_cpus\": 1, \"kernel\": \"\", \"perf_event_paranoid\": \"\", \"governor\": \"\"}"
+    let m = std.json.decode<RunMeta>(text) ?? plain_meta()
+    assert m.tier == "perf"
+    assert m.hz == 999u64
+    assert m.binaries.len() == 0u64
+    assert m.inputs.len() == 0u64
+    assert m.env.env_hash == ""
+    assert !same_code(m.clone(), m.clone())
+}

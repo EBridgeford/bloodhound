@@ -72,3 +72,21 @@ test "a cold part and its parent share a key, so a run that has both reports a c
     let cold = function_key("rfx", "_ZN3rfx8hot_spin17h8a9ca2b8638b7367E.cold", "rfx::hot_spin.cold")
     assert parent == cold
 }
+
+// Blood's `_<hex>` name suffixes are real symbols from bfx (the same names across an unrelated edit, a body edit to the
+// function itself, and a body edit to another function). They stay in the key: std.os.settle has three functions under one
+// path, and only the suffix tells them apart, so their keys differ.
+test "Blood name suffixes stay in the key, so same-path functions do not collide" {
+    let bw = function_key("out/fixtures/bfx", "blood$$bfx_bfx.buffered_writes_05f19218ba8b362d311c1f6dc95ae72b25eaa068$$78f325f4a765665c80b589b158692b10", "bfx.buffered_writes_05f19218ba8b362d311c1f6dc95ae72b25eaa068")
+    assert bw == "bfx!bfx.buffered_writes_05f19218ba8b362d311c1f6dc95ae72b25eaa068"
+    let s1 = function_key("out/fixtures/bfx", "blood$$std.os.settle_0f0b75051f7e24a2f927cc26afdb31a87921c540d84d009e75$$e4a73c6a886cbc7fee9fd946e5ac62e4", "std.os.settle_0f0b75051f7e24a2f927cc26afdb31a87921c540d84d009e75")
+    let s2 = function_key("out/fixtures/bfx", "blood$$std.os.settle_4b46607f2dfb39560cff8b0289dbd9c360ffa68637ec0b72c9$$f38a0fc682a994701364b20d79d1a77e", "std.os.settle_4b46607f2dfb39560cff8b0289dbd9c360ffa68637ec0b72c9")
+    assert s1 != s2
+    assert stable_key_name("blood$$bfx_bfx.hot_spin$$11b608b18f4b77d06abc83640c665029", "") == "bfx.hot_spin"
+}
+
+// The key is the module's base name and the stable key name, whatever the module's directory.
+test "function_key is the module base name and stable_key_name" {
+    let k = function_key("/tmp/x/rfx", "_ZN3rfx8hot_spin17h8a9ca2b8638b7367E", "rfx::hot_spin")
+    assert k == "rfx!${stable_key_name("_ZN3rfx8hot_spin17h8a9ca2b8638b7367E", "rfx::hot_spin")}"
+}
