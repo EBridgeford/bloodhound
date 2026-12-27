@@ -707,6 +707,19 @@ priv fn session_locked(a: BenchArgs, wait_ms: f64) -> str needs { bh_sys.Sys, bh
     let exe_b = if a.plain { target_exe(rb.cmd.clone())? } else { "" }
     make_set_dirs("${dir}/a", a.warmup)?
     make_set_dirs("${dir}/b", a.warmup)?
+    // The pre-registration, written before the first run: the gate, the planned comparisons and the rounds are fixed here.
+    let pre_sets: Vec<str> = Vec.new<str>()
+    pre_sets.push("${dir}/a")
+    pre_sets.push("${dir}/b")
+    pre_sets.push("${dir}/aa/a")
+    pre_sets.push("${dir}/aa/b")
+    let pre = SessionFile {
+        schema: SESSION_SCHEMA, session_id: session_id.clone(), gate: a.gate.clone(), planned_comparisons: 1u64, rounds: a.runs,
+        aa_rounds: n, command_a: ra.cmd.clone(), command_b: rb.cmd.clone(), inputs: ra.inputs.clone(), session_seq: seq,
+        lock_path: "${lock_dir()}/bench.lock", lock_wait_ms: wait_ms, loadavg: loadavg(), identical: false,
+        allow_fail: a.allow_fail, skip_identical: a.skip_identical, sets: pre_sets.clone(),
+    }
+    if !write_text_file("${dir}/session.json", std.json.encode(pre)) { fail BenchError { msg: "cannot write ${dir}/session.json" } }
     let shots_a: Vec<Shot> = Vec.new<Shot>()
     let shots_b: Vec<Shot> = Vec.new<Shot>()
     let aa_a: Vec<bh_analyze.MetricSeries> = Vec.new<bh_analyze.MetricSeries>()
