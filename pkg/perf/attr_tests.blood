@@ -46,8 +46,16 @@ test "each flag sits on its kernel bit" {
     assert Attr.flag_bits(Attr { sigtrap: true, ..base }) == 137438953472u64
 }
 
+test "the sampling attr counts user cycles by default, cpu-clock when asked" {
+    let c = sampling_attr(Options.default())
+    assert c.kind == TYPE_HARDWARE && c.config == HW_CPU_CYCLES && c.exclude_kernel
+    let t = sampling_attr(Options { cycles: false, ..Options.default() })
+    assert t.kind == TYPE_SOFTWARE && t.config == SW_CPU_CLOCK && t.exclude_kernel
+    assert sampling_event_name(true) == "cycles:u" && sampling_event_name(false) == "cpu-clock:u"
+}
+
 test "the sampling attr asks for what the decoder needs" {
-    let a = sampling_attr(Options.default())
+    let a = sampling_attr_for(Options.default(), false)
     assert a.kind == TYPE_SOFTWARE
     assert a.config == SW_CPU_CLOCK
     assert a.sample == 999u64

@@ -21,6 +21,11 @@ pub struct Options {
     off_cpu: bool = true
     fault_stacks: bool = false
     counters: bool = true
+    // The sampling event: cycles:u (a hardware event counting user-mode cycles, so the kernel's frequency
+    // adjustment keeps hz samples per second of CPU time) when the PMU takes it; else cpu-clock:u. cpu-clock
+    // counts time, so its samples in kernel mode are dropped (exclude_kernel): its rate is hz times the
+    // user-mode share, and a syscall-heavy target gets a fraction of the rate it asked for (pkg/perf/README.md, "Sample rate").
+    cycles: bool = true
     // --unwind cfi: each on-CPU sample also carries its user registers and a snapshot of stack_bytes of the stack
     // (REGS_USER, STACK_USER), so the replay can unwind it with .eh_frame.
     regs_stack: bool = false
@@ -28,7 +33,7 @@ pub struct Options {
 }
 
 pub fn Options.default() -> Options {
-    Options { hz: 999u64, ring_pages: 64u64, max_stack: 127u64, off_cpu: true, fault_stacks: false, counters: true, regs_stack: false, stack_bytes: 16384u64 }
+    Options { hz: 999u64, ring_pages: 64u64, max_stack: 127u64, off_cpu: true, fault_stacks: false, counters: true, cycles: true, regs_stack: false, stack_bytes: 16384u64 }
 }
 
 @derive(Show, Eq)
@@ -86,14 +91,27 @@ pub fn counter_specs() -> Vec<CounterSpec> {
     v
 }
 
-// The sampling event for one CPU: cpu-clock at hz, with callchains, mmap/comm/task/switch records, on
-// CLOCK_MONOTONIC, user stacks only.
+// The sampling event the options ask for (options.cycles).
 pub fn sampling_attr(options: Options) -> Attr {
+    sampling_attr_for(options, options.cycles)
+}
+
+// The name the collector and the summary give the sampling event.
+pub fn sampling_event_name(cycles: bool) -> str {
+    if cycles { "cycles:u" } else { "cpu-clock:u" }
+}
+
+// The sampling event for one CPU: cycles:u (hardware) or cpu-clock:u (software) at hz, with callchains,
+// mmap/comm/task/switch records, on CLOCK_MONOTONIC, user stacks only.
+pub fn sampling_attr_for(options: Options, cycles: bool) -> Attr {
     Attr {
-        kind: TYPE_SOFTWARE,
-        config: SW_CPU_CLOCK,
+        kind: if cycles { TYPE_HARDWARE } else { TYPE_SOFTWARE },
+        config: if cycles { HW_CPU_CYCLES } else { SW_CPU_CLOCK },
         sample: options.hz,
         freq: true,
+        // Pinned when it counts cycles: it then keeps a PMU slot, so the counter groups' rotation does not take
+        // samples away (the mux ratio of a rotated sampling event is the share of its samples lost).
+        pinned: cycles,
         sample_type: sampling_sample_type() + if options.regs_stack { SAMPLE_REGS_USER + SAMPLE_STACK_USER } else { 0u64 },
         sample_regs_user: if options.regs_stack { REGS_USER_MASK } else { 0u64 },
         sample_stack_user: if options.regs_stack { options.stack_bytes.to_u32() } else { 0u32 },
@@ -197,6 +215,9 @@ pub struct Builder {
     fault_ids: Vec<u64>
     collectors: Vec<bh_model.Collector>
     fault_errno: i64
+    cycles: bool
+    cycles_errno: i64
+    weight_ns: u64
 }
 
 pub fn Builder.new() -> Builder {
@@ -207,6 +228,9 @@ pub fn Builder.new() -> Builder {
         fault_ids: Vec.new<u64>(),
         collectors: Vec.new<bh_model.Collector>(),
         fault_errno: 0i64,
+        cycles: false,
+        cycles_errno: 0i64,
+        weight_ns: 0u64,
     }
 }
 
@@ -259,13 +283,33 @@ priv fn open_all(mut b: Builder, pid: i32, options: Options) -> () needs { bh_sy
     if ncpu <= 0i64 { fail PerfError.NoCpus { ncpus: 0u64 } }
     let page = bh_sys.Sys.page_size().to_u64()
     let map_len = (1u64 + options.ring_pages) * page
+    // One probe decides the event for the whole session, so every ring carries the same weight. A refusal other than
+    // ENODEV (a CPU that is offline) is kept for the collector's detail and cpu-clock is used.
+    let cycles: bool = false
+    let cycles_errno: i64 = 0i64
+    if options.cycles {
+        let pc: u64 = 0u64
+        let decided: bool = false
+        while !decided && pc < ncpu.to_u64() {
+            let pr = bh_sys.Sys.perf_event_open(Attr.encode(sampling_attr_for(options, true)), pid, pc.to_i32(), -1i32, PERF_FLAG_FD_CLOEXEC)
+            pc = pc + 1u64
+            if pr >= 0i64 {
+                let _ = bh_sys.Sys.close(pr.to_i32())
+                cycles = true
+                decided = true
+            } else if 0i64 - pr != ENODEV {
+                cycles_errno = 0i64 - pr
+                decided = true
+            }
+        }
+    }
     let skipped: u64 = 0u64
     let last_skip: i64 = 0i64
     let i: u64 = 0u64
     while i < ncpu.to_u64() {
         let cpu = i.to_i32()
         i = i + 1u64
-        let bytes = Attr.encode(sampling_attr(options))
+        let bytes = Attr.encode(sampling_attr_for(options, cycles))
         let r = bh_sys.Sys.perf_event_open(bytes, pid, cpu, -1i32, PERF_FLAG_FD_CLOEXEC)
         if r < 0i64 && (0i64 - r == ENODEV || 0i64 - r == EINVAL) {
             skipped = skipped + 1u64
@@ -292,6 +336,9 @@ priv fn open_all(mut b: Builder, pid: i32, options: Options) -> () needs { bh_sy
             b.rings.push(ring)
         }
     }
+    b.cycles = cycles
+    b.cycles_errno = cycles_errno
+    b.weight_ns = if cycles { 1000000000u64 / options.hz } else { 0u64 }
     let rings = b.rings.len()
     if rings == 0u64 {
         if skipped > 0u64 {
@@ -302,7 +349,7 @@ priv fn open_all(mut b: Builder, pid: i32, options: Options) -> () needs { bh_sy
     b.collectors.push(bh_model.Collector {
         name: "perf.on_cpu",
         active: true,
-        detail: "cpu-clock at ${options.hz} Hz on ${rings} of ${ncpu} cpus, skipped ${skipped} (ENODEV/EINVAL)",
+        detail: "${sampling_event_name(cycles)} at ${options.hz} Hz (requested) on ${rings} of ${ncpu} cpus, skipped ${skipped} (ENODEV/EINVAL)${cycles_note(options.cycles, cycles, cycles_errno)}",
     })
     if options.off_cpu {
         b.collectors.push(bh_model.Collector {
@@ -313,6 +360,8 @@ priv fn open_all(mut b: Builder, pid: i32, options: Options) -> () needs { bh_sy
     } else {
         b.collectors.push(bh_model.Collector { name: "perf.off_cpu", active: false, detail: "disabled by options" })
     }
+    // The event the samples count, as a fact of its own (the summary reads it by name).
+    b.collectors.push(bh_model.Collector { name: "perf.sampling", active: true, detail: sampling_event_name(cycles) })
     let fault_n = b.fault_ids.len()
     if !options.fault_stacks {
         b.collectors.push(bh_model.Collector { name: "perf.page_faults", active: false, detail: "off (fault_stacks is false)" })
@@ -363,6 +412,7 @@ pub linear struct Session {
     counters: Vec<CounterFd>
     groups: Vec<CounterGroup>
     collectors: Vec<bh_model.Collector>
+    cycles: bool
     layout: SampleLayout
     state: DecodeState
     buf: std.bytes.Bytes
@@ -392,14 +442,15 @@ pub fn Session.open(pid: i32, options: Options) -> Session needs { bh_sys.Sys } 
 }
 
 priv fn finish(move b: Builder, pid: i32) -> Session {
-    let Builder { rings, counters, groups, fault_ids, collectors, .. } = move b
+    let Builder { rings, counters, groups, fault_ids, collectors, cycles, weight_ns, .. } = move b
     Session {
         pid,
         rings,
         counters,
         groups,
         collectors,
-        layout: SampleLayout { fault_ids },
+        cycles,
+        layout: SampleLayout { fault_ids, weight_ns },
         state: DecodeState.new(),
         buf: std.bytes.Bytes.zeroed(RING_BUF_BYTES),
     }
@@ -492,6 +543,28 @@ pub fn Session.take(mut s: Session, mut out: std.bytes.Bytes) -> u64 needs { bh_
         i = i + 1u64
     }
     bytes
+}
+
+// Whether the on-CPU samples count cycles:u (true) or cpu-clock:u.
+pub fn Session.cycles(s: Session) -> bool {
+    s.cycles
+}
+
+// The weight of one on-CPU sample in ns when the event counts cycles (0: the record's period is the weight). Capture
+// persists it, so a replay weighs the samples as the live run did.
+pub fn Session.weight_ns(s: Session) -> u64 {
+    s.layout.weight_ns
+}
+
+// Why the collector says cycles was not used, when it was asked for: "" when cycles is in use.
+priv fn cycles_note(wanted: bool, cycles: bool, errno: i64) -> str {
+    if !wanted {
+        "; cpu-clock requested"
+    } else if cycles {
+        ""
+    } else {
+        "; cycles refused: ${errno_name(errno)}, cpu-clock used"
+    }
 }
 
 // The fault event ids this session decodes as page faults (replay needs them to classify samples).

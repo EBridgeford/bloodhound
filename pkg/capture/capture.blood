@@ -204,6 +204,22 @@ pub fn write_faults(dir: str, fault_ids: [u64]) needs { std.sys.Fs } {
     let _ = write_file("${dir}/faults.txt", t.view_of())
 }
 
+// The on-CPU sample weight of the run (ns, 0 when the record's period is the weight), in sampling.txt. Written before
+// the run starts, with faults.txt, so the live replayer and a later seal weigh the samples as the live run did.
+pub fn write_sampling(dir: str, weight_ns: u64) needs { std.sys.Fs } {
+    let t = std.bytes.Bytes.new()
+    t.push_str("${weight_ns}\n")
+    let _ = write_file("${dir}/sampling.txt", t.view_of())
+}
+
+// The weight written by write_sampling; 0 when the file is missing (a capture from before cycles sampling).
+priv fn read_weight(dir: str) -> u64 needs { std.sys.Fs } {
+    for line in (std.sys.Fs.read_text("${dir}/sampling.txt") ?? "").lines() {
+        if line.len() > 0u64 { return parse_u64(line) }
+    }
+    0u64
+}
+
 // The fault ids written by write_faults (empty when there are none).
 priv fn read_faults(dir: str) -> Vec<u64> needs { std.sys.Fs } {
     let out: Vec<u64> = []
@@ -228,7 +244,7 @@ pub fn parse_u64(s: str) -> u64 {
 // when the target exits only the last file is left. Returns when the collector has set `finished` and every
 // published file is decoded. The decoder is the same one the live path always used, fed in spool order.
 pub fn replay_live(dir: str, flushed: std.sync.Atomic<u64>, finished: std.sync.Atomic<bool>, cfi_on: bool) -> Replayed needs { std.sys.Fs, bh_sys.Sys } {
-    let layout = bh_perf.SampleLayout { fault_ids: read_faults(dir.clone()) }
+    let layout = bh_perf.SampleLayout { fault_ids: read_faults(dir.clone()), weight_ns: read_weight(dir.clone()) }
     let agg = bh_model.Aggregates.new()
     let state = bh_perf.DecodeState.new()
     let cfi = Cfi.new(cfi_on)
@@ -252,7 +268,7 @@ pub fn replay_live(dir: str, flushed: std.sync.Atomic<u64>, finished: std.sync.A
 // Decodes a kept capture's whole spool in order, on the calling thread: the seal of `bloodhound seal`. The same
 // decoder and order as replay_live, so the aggregates are the ones the run had.
 pub fn replay_capture(dir: str, spool_files: u64, cfi_on: bool) -> Replayed needs { std.sys.Fs } {
-    let layout = bh_perf.SampleLayout { fault_ids: read_faults(dir.clone()) }
+    let layout = bh_perf.SampleLayout { fault_ids: read_faults(dir.clone()), weight_ns: read_weight(dir.clone()) }
     let agg = bh_model.Aggregates.new()
     let state = bh_perf.DecodeState.new()
     let cfi = Cfi.new(cfi_on)

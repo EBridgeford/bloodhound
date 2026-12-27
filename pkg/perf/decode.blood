@@ -33,6 +33,9 @@ pub const WEIGHT_MAX: u64 = 281474976710656u64
 // ring, and IDENTIFIER in each sample says which event produced it).
 pub struct SampleLayout {
     fault_ids: Vec<u64> = []
+    // Weight of an on-CPU sample in ns when the sampling event counts cycles (its period is then in cycles): the
+    // nominal interval 1e9 / hz. 0 means the weight is the record's period (cpu-clock, whose period is in ns).
+    weight_ns: u64 = 0u64
 }
 
 // Running totals of what was decoded. Counts only; the data itself lands in Aggregates.
@@ -210,14 +213,15 @@ priv fn on_sample(rec: [u8], layout: SampleLayout, mut agg: bh_model.Aggregates,
         state.stats.samples_fault = state.stats.samples_fault + 1u64
         agg.add_sample(pid, tid, time, bh_model.SampleKind.PageFault, 1u64, state.scratch.view_of())
     } else {
-        if period > WEIGHT_MAX {
+        let weight = if layout.weight_ns > 0u64 { layout.weight_ns } else { period }
+        if weight > WEIGHT_MAX {
             state.stats.truncated = state.stats.truncated + 1u64
             return
         }
         state.stats.samples_on_cpu = state.stats.samples_on_cpu + 1u64
         let sid = agg.intern_stack(pid, state.scratch.view_of())
         state.last.insert(tid, sid)
-        agg.add_sample(pid, tid, time, bh_model.SampleKind.OnCpu, period, state.scratch.view_of())
+        agg.add_sample(pid, tid, time, bh_model.SampleKind.OnCpu, weight, state.scratch.view_of())
     }
 }
 

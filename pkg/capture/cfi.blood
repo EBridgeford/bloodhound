@@ -142,7 +142,7 @@ priv fn on_mmap(rec: [u8], mut cfi: Cfi) needs { std.sys.Fs } {
 // One on-CPU sample: the callchain when the record has no registers; otherwise the CFI unwind of its registers and
 // stack snapshot (frames by how they were found go into the tally). Added as the decoder adds samples: weight = period.
 @overflow(wrap)
-priv fn on_cpu(rec: [u8], mut cfi: Cfi, mut agg: bh_model.Aggregates) {
+priv fn on_cpu(rec: [u8], weight_ns: u64, mut cfi: Cfi, mut agg: bh_model.Aggregates) {
     let n = rec.len()
     if n < 72u64 { return }
     let ip = bh_perf.le64(rec, 16u64)
@@ -150,6 +150,7 @@ priv fn on_cpu(rec: [u8], mut cfi: Cfi, mut agg: bh_model.Aggregates) {
     let tid = bh_perf.le32(rec, 28u64).to_u32()
     let time = bh_perf.le64(rec, 32u64)
     let period = bh_perf.le64(rec, 48u64)
+    let w = if weight_ns > 0u64 { weight_ns } else { period }
     let nr = bh_perf.le64(rec, 56u64)
     cfi.tally.samples = cfi.tally.samples + 1u64
     if nr > (n - 64u64) / 8u64 { return }
@@ -164,7 +165,7 @@ priv fn on_cpu(rec: [u8], mut cfi: Cfi, mut agg: bh_model.Aggregates) {
     let abi = bh_perf.le64(rec, at)
     if abi == 0u64 || at + 8u64 + 72u64 > n {
         cfi.tally.no_regs = cfi.tally.no_regs + 1u64
-        agg.add_sample(pid, tid, time, bh_model.SampleKind.OnCpu, period, cc.view_of())
+        agg.add_sample(pid, tid, time, bh_model.SampleKind.OnCpu, w, cc.view_of())
         return
     }
     let r = at + 8u64
@@ -205,7 +206,7 @@ priv fn on_cpu(rec: [u8], mut cfi: Cfi, mut agg: bh_model.Aggregates) {
     } else {
         ips = cc
     }
-    agg.add_sample(pid, tid, time, bh_model.SampleKind.OnCpu, period, ips.view_of())
+    agg.add_sample(pid, tid, time, bh_model.SampleKind.OnCpu, w, ips.view_of())
 }
 
 // Decodes one spool frame (whole perf records) with CFI: on-CPU samples and module mappings are handled here, and
@@ -219,7 +220,7 @@ pub fn decode_frame(frame: [u8], layout: bh_perf.SampleLayout, mut agg: bh_model
         if size < 8u64 || at + size > n { break }
         let rec = frame[at..at + size]
         if kind == REC_SAMPLE && !bh_perf.has_id(layout.fault_ids, bh_perf.le64(rec, 8u64)) {
-            on_cpu(rec, mut cfi, mut agg)
+            on_cpu(rec, layout.weight_ns, mut cfi, mut agg)
         } else {
             if kind == REC_MMAP2 { on_mmap(rec, mut cfi) }
             let _ = bh_perf.decode(rec, layout.clone(), mut agg, mut state)
