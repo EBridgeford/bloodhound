@@ -188,7 +188,10 @@ def host(H):
     # (pkg/...) follow with Blood names and file:line.
     hot = summary(outer)["hot_functions"]
     check("outer: rfx hot_spin is the top function", hot and hot[0]["function"] == "rfx::hot_spin", str(hot[:1]))
-    own = [f for f in hot[:40] if re.search(r"/pkg/[a-z_]+/[a-z_]+\.blood:\d+", f.get("file_line", "") + " " + f.get("user_location", ""))]
+    # summary.json lists only the top 5 functions (rfx's lead), so read 40 rows from `bloodhound top`.
+    import subprocess
+    top = json.loads(subprocess.run(["out/bin/bloodhound", "top", outer, "-n", "40"], check=True, capture_output=True, text=True).stdout)["rows"]
+    own = [{"function": f["name"]} for f in top if re.search(r"/pkg/[a-z_]+/[a-z_]+\.blood:\d+", f.get("user_location", ""))]
     check("outer: bloodhound's own Blood functions appear with file:line", len(own) >= 3, str([f["function"] for f in own[:5]]))
     bh_pids = comm_pids(outer, "bloodhound")
     thr = [t for t in rows(outer, "threads") if t["pid"] in bh_pids]
