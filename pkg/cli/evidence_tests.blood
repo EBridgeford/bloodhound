@@ -1,0 +1,40 @@
+namespace bloodhound
+
+// Not an evidence id: the tests then fail on its empty kind.
+priv fn no_ev() -> EvRef {
+    EvRef { kind: "", node: 0u64, code: "", subject: "" }
+}
+
+test "evidence ids parse to their kind and node" {
+    let a = parse_evidence("on_cpu:42") ?? no_ev()
+    assert a.kind == "on_cpu"
+    assert a.node == 42u64
+    let b = parse_evidence("off_cpu:7") ?? no_ev()
+    assert b.kind == "off_cpu"
+    assert b.node == 7u64
+    let c = parse_evidence("syscall:3") ?? no_ev()
+    assert c.kind == "syscall"
+    let d = parse_evidence("42") ?? no_ev()
+    assert d.kind == "stack"
+    assert d.node == 42u64
+}
+
+test "a finding id keeps its subject, colons included" {
+    let f = parse_evidence("finding:cpu.hot_function:hot_spin: the leaf") ?? no_ev()
+    assert f.kind == "finding"
+    assert f.code == "cpu.hot_function"
+    assert f.subject == "hot_spin: the leaf"
+}
+
+test "text that names no evidence does not parse" {
+    assert parse_evidence("bogus:3").is_none()
+    assert parse_evidence("on_cpu:x").is_none()
+    assert parse_evidence("on_cpu:").is_none()
+    assert parse_evidence("finding:").is_none()
+    assert parse_evidence("finding::x").is_none()
+    assert parse_evidence("").is_none()
+}
+
+test "a stack evidence id is kind:node" {
+    assert stack_evidence_id("on_cpu", 5u64) == "on_cpu:5"
+}

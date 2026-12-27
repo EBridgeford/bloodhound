@@ -43,17 +43,22 @@ pub fn take_window(args: [str]) -> (WindowArgs, Vec<str>) fails { UsageError } {
 pub struct ExplainArgs {
     run: str = ""
     node: u64 = 0u64
+    // The ID as typed: a stack id, or an evidence id (evidence.blood: on_cpu:N, off_cpu:N, syscall:N, finding:CODE:SUBJECT).
+    id: str = ""
     kind: str = "on_cpu"
     win: WindowArgs = WindowArgs { active: false, from_ms: 0u64, to_ms: std.u64.MAX }
 }
 
-// explain RUN STACK_ID [--kind on_cpu|off_cpu] [--pid N] [--exe SUBSTR] [--from-ms MS] [--to-ms MS]
+// explain RUN ID [--kind on_cpu|off_cpu] [--pid N] [--exe SUBSTR] [--from-ms MS] [--to-ms MS]. ID is a stack id, or an
+// evidence id (on_cpu:N, off_cpu:N, syscall:N, finding:CODE:SUBJECT): the prefix names the kind, and an explicit --kind
+// that disagrees with it is refused.
 pub fn parse_explain(input: [str]) -> ExplainArgs fails { UsageError } {
     let taken = take_window(input)?
     let args = taken.1
     let a = ExplainArgs {}
     a.win = taken.0
     let ops = Vec.new<str>()
+    let kind_given = false
     let i: u64 = 0u64
     while i < args.len() {
         let x = args[i]
@@ -61,6 +66,7 @@ pub fn parse_explain(input: [str]) -> ExplainArgs fails { UsageError } {
             let v = value_after(args, i, x)?
             if v != "on_cpu" && v != "off_cpu" { fail UsageError { msg: "--kind needs on_cpu or off_cpu, got $v" } }
             a.kind = v
+            kind_given = true
             i = i + 2u64
         } else if x.starts_with("-") {
             fail UsageError { msg: "unknown option for explain: $x" }
@@ -69,11 +75,19 @@ pub fn parse_explain(input: [str]) -> ExplainArgs fails { UsageError } {
             i = i + 1u64
         }
     }
-    if ops.len() != 2u64 { fail UsageError { msg: "explain takes RUN and STACK_ID (a stack_id from top or hot-path)" } }
+    if ops.len() != 2u64 { fail UsageError { msg: "explain takes RUN and ID (a stack_id from top or hot-path, or an evidence id from top, hot-path or summary.json)" } }
     a.run = ops[0u64].clone()
-    let node = std.num.parse_u64(ops[1u64]) ?? std.u64.MAX
-    if node == std.u64.MAX { fail UsageError { msg: "explain's STACK_ID is a number, got ${ops[1u64]}" } }
-    a.node = node
+    let ev = match parse_evidence(ops[1u64].clone()) {
+        .Some(e) => e,
+        .None => { fail UsageError { msg: "explain's ID is a stack_id (a number) or an evidence id (on_cpu:N, off_cpu:N, syscall:N, finding:CODE:SUBJECT), got ${ops[1u64]}" } },
+    }
+    a.id = ops[1u64].clone()
+    a.node = ev.node
+    if ev.kind == "on_cpu" || ev.kind == "off_cpu" || ev.kind == "syscall" {
+        let mapped = if ev.kind == "off_cpu" { "off_cpu" } else { "on_cpu" }
+        if kind_given && a.kind != mapped { fail UsageError { msg: "explain's ID names $mapped (${ops[1u64]}), and --kind says ${a.kind}" } }
+        a.kind = mapped
+    }
     a
 }
 
