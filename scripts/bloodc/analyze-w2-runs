@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# W2 (warm `blood check` after the one-line edit): the observations the W2 section cites. Run in the devshell from the worktree.
+#   scripts/bloodc/analyze-w2-runs host LABEL   perf tier: fresh scratch and unobserved prep check, then `bloodhound run` of the edited
+#                                               second check (--hz ${W2_HZ:-999} --fault-stacks --keep-raw)
+#   scripts/bloodc/analyze-w2-runs jobs LABEL   the same with BLOOD_JOBS=1 in the environment
+#   scripts/bloodc/analyze-w2-runs trace LABEL  perf tier, the second check with --self-profile-trace (kept as selfprofile-trace.json)
+#   scripts/bloodc/analyze-w2-runs vm LABEL     eBPF tier inside the KVM VM (scripts/vm-run); needs out/bloodc/inputs (staged)
+#   scripts/bloodc/analyze-w2-runs oracle-perf  W2_ORACLE_N (5) fresh warm W2s under perf record -F 4999 (flat)
+#   scripts/bloodc/analyze-w2-runs oracle-blood W2_ORACLE_N fresh warm W2s under blood profile --sample --lines
+#   scripts/bloodc/analyze-w2-runs oracle-strace  strace -f of one warm W2 (out/bloodc/oracles-w2/)
+#   scripts/bloodc/analyze-w2-runs oracle-strace-t  strace -f -T of one warm W2, the blocking calls (futex, wait4, reads, ...)
+# Runs go to $W2_RUNS (default ~/.cache/bloodhound/bloodc/runs/w2). Each measurement is one run: nothing runs at the same time.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+cd "$ROOT"
+RUNS=${W2_RUNS:-$HOME/.cache/bloodhound/bloodc/runs/w2}
+MODE=${1:?usage: analyze-w2-runs host|jobs|trace|vm|vm-inner|oracle-perf [LABEL]|oracle-perf|oracle-blood|oracle-strace|oracle-strace-t}
+LABEL=${2:-w2}
+HZ=${W2_HZ:-999}
+IN_VM=0
+if [[ $MODE == vm-inner ]]; then IN_VM=1; MODE=vm; fi
+
+prep_scratch() {   # prep_scratch DIR [INPUTS]: a fresh scratch, the unobserved first check and the edit (not observed)
+    local d=$1 in=${2:-}
+    rm -rf "$d"
+    if [[ -n $in ]]; then scripts/bloodc/w2 --inputs "$in" prep "$d"; else scripts/bloodc/w2 prep "$d"; fi
+}
+newest_run() { ls -td "$1"/"$2"-* | head -1; }
+
+case $MODE in
+    host | jobs | trace)
+        BH=$(scripts/pinned-bloodhound 2>/dev/null)
+        D=/tmp/opencode/bhw/w2-$LABEL
+        prep_scratch "$D"
+        mkdir -p "$RUNS"
+        if [[ $MODE == trace ]]; then
+            "$BH" run --out "$RUNS" --label "$LABEL" --hz "$HZ" --fault-stacks --keep-raw --quiet -- \
+                bash -c 'source "$1/env"; cd "$BLOODC_SRC"; exec "$BLOODC_BIN" --db "$BLOODC_DB" check --self-profile-trace "$1/trace.json"' _ "$D"
+            R=$(newest_run "$RUNS" "$LABEL")
+            cp "$D/trace.json" "$R/selfprofile-trace.json"
+        elif [[ $MODE == jobs ]]; then
+            BLOOD_JOBS=1 "$BH" run --out "$RUNS" --label "$LABEL" --hz "$HZ" --fault-stacks --keep-raw --quiet -- scripts/bloodc/w2 run "$D"
+        else
+            "$BH" run --out "$RUNS" --label "$LABEL" --hz "$HZ" --fault-stacks --keep-raw --quiet -- scripts/bloodc/w2 run "$D"
+        fi
+        echo "$(newest_run "$RUNS" "$LABEL")"
+        ;;
+    vm)
+        IN=$ROOT/out/bloodc/inputs
+        if [[ $IN_VM == 0 ]]; then
+            mkdir -p out/bloodc/bin out/vm-runs/w2
+            [[ -d $IN ]] || scripts/bloodc/inputs --stage "$IN" >&2
+            install -m 0755 "$(scripts/pinned-bloodhound)" out/bloodc/bin/bloodhound
+            scripts/vm-run --timeout 900 -- scripts/bloodc/analyze-w2-runs vm-inner "$LABEL"
+            R=$(newest_run "$ROOT/out/vm-runs/w2" "$LABEL")
+            mkdir -p "$RUNS"; cp -r "$R" "$RUNS/"
+            echo "$RUNS/$(basename "$R")"
+            exit 0
+        fi
+        D=/tmp/opencode/w2-vm-$LABEL
+        prep_scratch "$D" "$IN"
+        out/bloodc/bin/bloodhound run --out "$ROOT/out/vm-runs/w2" --label "$LABEL" --hz "$HZ" --fault-stacks --keep-raw --quiet -- scripts/bloodc/w2 --inputs "$IN" run "$D"
+        newest_run "$ROOT/out/vm-runs/w2" "$LABEL"
+        ;;
+    oracle-perf)
+        # perf record (flat, cpu-clock default), N fresh W2s at -F 4999; the report is pooled by analyze-w2-oracle-pool.
+        # Callchains: `perf record -g` and `--call-graph fp` fail here (EACCES, paranoid 2); blood profile retries with
+        # --all-user --user-callchains, which works (see oracle-blood).
+        O=$ROOT/out/bloodc/oracles-w2/perf; mkdir -p "$O"; N=${W2_ORACLE_N:-5}
+        for i in $(seq 1 "$N"); do
+            D=/tmp/opencode/bhw/w2-oracle-perf
+            prep_scratch "$D"
+            nix shell nixpkgs#perf -c perf record -F 4999 -o "$O/perf-$i.data" -- scripts/bloodc/w2 run "$D" > /dev/null 2> "$O/perf-record-$i.log"
+            nix shell nixpkgs#perf -c perf report -i "$O/perf-$i.data" --no-children --sort symbol -g none -n --stdio 2> /dev/null > "$O/perf-self-$i.txt"
+        done
+        echo "$O"
+        ;;
+    oracle-blood)
+        # blood profile --sample on a fresh W2 each time (one measured run, no warm-up: the second check is the one profiled).
+        O=$ROOT/out/bloodc/oracles-w2/blood-profile; mkdir -p "$O"; N=${W2_ORACLE_N:-5}
+        for i in $(seq 1 "$N"); do
+            D=/tmp/opencode/bhw/w2-oracle-bp
+            prep_scratch "$D"
+            nix shell nixpkgs#perf -c bash -c 'source "$1/env"; cd "$BLOODC_SRC"; exec blood profile --bin "$BLOODC_BIN" --sample --lines --runs 1 --warmup 0 --limit 40 -- --db "$BLOODC_DB" check' _ "$D" > "$O/bp-$i.txt" 2>&1 || true
+        done
+        echo "$O"
+        ;;
+    oracle-strace)
+        O=$ROOT/out/bloodc/oracles-w2; mkdir -p "$O"; D=/tmp/opencode/bhw/w2-oracle-strace
+        prep_scratch "$D"
+        strace -f -qq -e trace=openat,newfstatat,statx,read,pread64,write,close,mmap,munmap,brk,getdents64,readlink -o "$O/strace-w2.log" -- scripts/bloodc/w2 run "$D" > /dev/null 2>&1 || true
+        echo "$O/strace-w2.log"
+        ;;
+    oracle-strace-t)
+        O=$ROOT/out/bloodc/oracles-w2; mkdir -p "$O"; D=/tmp/opencode/bhw/w2-oracle-strace-t
+        prep_scratch "$D"
+        strace -f -T -qq -e trace=futex,wait4,clone,clone3,read,pread64,openat,nanosleep,clock_nanosleep,poll,epoll_wait,select,sched_yield,write,fsync,fdatasync,rename,unlink -o "$O/strace-w2-t.log" -- scripts/bloodc/w2 run "$D" > /dev/null 2>&1 || true
+        echo "$O/strace-w2-t.log"
+        ;;
+    *) echo "unknown mode: $MODE" >&2; exit 2 ;;
+esac

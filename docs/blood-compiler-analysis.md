@@ -613,3 +613,350 @@ startup is cheap (61 ms for `read` and `open_store`, about 3 %), and the bulk is
 measured candidates are in the BIR decode path (`memcpy`, `Pack_for_Vec`, buffer faults) and the comptime scan. The
 cold-only identity hash is real but small. The VM tier is not a fair measure of this workload: it has 2 vCPU, its inputs probably sit on
 a 9p share (not checked), and its eBPF capture loses events and cannot be re-sealed. The host perf tier is what to use for W1.
+
+## W2 (warm `blood check` after the one-line edit)
+
+Piece `analysis-w2`. Scripts: `scripts/bloodc/analyze-w2-runs` (the measurements: `host`, `jobs`, `trace`, `vm`, and the oracles
+`oracle-perf`, `oracle-blood`, `oracle-strace`, `oracle-strace-t`), `analyze-w2-digest` (one line of facts per run),
+`analyze-w2-pool` (on-CPU or off-CPU self and total time pooled over runs), `analyze-w2-stages` (the trace's spans across
+runs, exact durations), `analyze-w2-strace` (file traffic, pid-aware), `analyze-w2-syscall-time` (blocking calls, `strace -T`),
+`analyze-w2-oracle-pool` (perf and blood profile, pooled). Reused without change: `analyze-w1-stages` (the window top
+functions per span) and `analyze-w1-threads.py` (thread balance). The observer is the pin `9d3e4ab`
+(`scripts/pinned-bloodhound`), unchanged. Frozen set `47175141…` (`scripts/bloodc/inputs --check`: every file matches), compiler
+`fa6abb6a…`. Output `ok: check` in every run. Host: Linux 7.4.0, 16 CPUs, 27 GiB; load (1 min, at each host run's start) 0.92 to 1.03.
+
+### Commands
+
+    scripts/bloodc/inputs --check
+    W2_HZ=4999 scripts/bloodc/analyze-w2-runs host w2-host-rN          # perf tier, default BLOOD_JOBS, N = 1..10
+    W2_HZ=4999 scripts/bloodc/analyze-w2-runs jobs w2-jobs1-rN         # BLOOD_JOBS=1, N = 1..5
+    W2_HZ=4999 scripts/bloodc/analyze-w2-runs trace w2-trace-rN        # + blood check --self-profile-trace, N = 1..3
+    scripts/bloodc/analyze-w2-runs vm w2-vm-rN                         # eBPF tier in the VM, --hz 999, N = 1..3 (inputs staged under out/)
+    scripts/bloodc/analyze-w2-digest RUNDIR...                         # the facts of each run
+    scripts/bloodc/analyze-w2-pool --kind on_cpu|off_cpu [BY=total] -n 25 RUNDIR...
+    scripts/bloodc/analyze-w2-stages RUNDIR...                         # trace spans across runs (exact)
+    scripts/bloodc/analyze-w1-stages RUNDIR                            # window top functions (generic)
+    scripts/bloodc/analyze-w2-runs oracle-perf | oracle-blood | oracle-strace | oracle-strace-t   # W2_ORACLE_N=5
+    scripts/bloodc/analyze-w2-oracle-pool perf|blood out/bloodc/oracles-w2/...
+
+`--hz 4999` for the host series (W1 used 999): one W2 is 65 ms on the target, so 999 Hz leaves about 65 on-CPU samples per run.
+The VM tier stayed at 999. Runs are under `~/.cache/bloodhound/bloodc/runs/w2/`; the oracle output under `out/bloodc/oracles-w2/`.
+Nothing ran at the same time as another measurement.
+
+### Cache state
+
+Per the Workloads table. Each run has a fresh scratch (`prep`, under `/tmp/opencode/bhw/w2-*` on the host and `/tmp` in the VM):
+empty `cache`, `objs`, `db` and package copy. `prep` runs one unobserved `check` (the cold one: about 2 s on the host), then
+applies `w2/edit.patch`. The observed command is the second check, so its incremental state (`db`, workspace cache) is warm
+and the edit is in the sources. Its one-line edit is `in_range` (`pkg/elf/elf.blood:107`).
+
+### Run ids
+
+| Set | Runs (under `runs/w2/`) |
+|---|---|
+| Host, perf tier, default jobs, `--hz 4999` (10) | `w2-host-r1-20261227T072605-64bb`, `…r2-072610-e6ab`, `…r3-072615-6e44`, `…r4-072620-843a`, `…r5-072626-6f0e`, `…r6-072631-058d`, `…r7-072636-e55e`, `…r8-072641-2cf4`, `…r9-072646-a153`, `…r10-072652-b19a` |
+| Host, `BLOOD_JOBS=1` (5) | `w2-jobs1-r1-20261227T072659-828b`, `…r2-072704-1a92`, `…r3-072710-e17b`, `…r4-072716-42e2`, `…r5-072722-14ca` |
+| Host, `--self-profile-trace` (3) | `w2-trace-r1-20261227T072727-a4b8`, `…r2-072733-e3df`, `…r3-072738-a28e` (each with `selfprofile-trace.json`) |
+| VM, eBPF tier, `--hz 999` (3) | `w2-vm-r1-20261227T072814-a699`, `…r2-072846-b9ad`, `…r3-072917-4375` |
+
+Not in the series: `probe-hz4999-20261227T072545-9708` (the first host run, used to check that `--hz 4999` is accepted).
+
+### Numbers and spread (min to max; median in brackets)
+
+| | host, default jobs (10) | host, `BLOOD_JOBS=1` (5) | host, trace (3) | VM, eBPF (3) |
+|---|---|---|---|---|
+| wall (ms) | 73.3 to 84.5 [78.1] | 80.4 to 181.0 [128.4] | 77.8, 106.6, 114.0 | 547.7 to 554.3 |
+| target wall (ms) | 63.0 to 72.2 [65.7] | 67.5 to 164.8 [117.8] | 68.1, 90.6, 101.3 | 447.2 to 455.3 |
+| user / sys (ms) | 14.8 to 27.1 / 18.8 to 28.4 [20.9 / 24.1] | 22.9 to 27.0 / 20.0 to 34.0 | 20.4 to 22.0 / 18.9 to 23.2 | 27.6 to 32.6 / 220.7 to 221.7 |
+| on-CPU samples | 91 to 116 [104] | 98 to 142 | 98 to 107 | 20 to 26 |
+| off-CPU, all threads (ms) | 25.1 to 58.3 [28.8] | 27.5 to 149.1 | 26.7 to 59.5 | 202.5 to 216.3 |
+| off-CPU, sum of rows, blocked (ms) | 19.8 to 30.5 [23.8] | 26.2 to 121.8 | 26.7 to 59.5 | 187.5 to 202.0 |
+| off-CPU, sum of rows, preempted (ms) | 0 to 35.1 (6 of 10 under 0.1; 4 at 8.2, 19.1, 27.0, 35.1) | 0.1 to 27.4 | 0 to 0.1 | 0 |
+| max RSS (MiB) | 52 to 53 | 52 | 53 | 26 to 27 |
+| minor / major faults | 3,892 / 12 (all 10) | 3,890 to 3,891 / 12 | 3,417 / 12 | 3,478 to 3,487 / 3,741 |
+| voluntary / involuntary context switches | 38 to 61 / 1 to 3 | 38 to 458 / 2 to 5 | 38 to 48 / 0 to 3 | 4,216 to 4,219 / 36 to 75 |
+| threads with on-CPU samples / share of busiest | 3 to 4 / 96.8 to 97.3 % (r1, r4) | 3 to 4 / 97.2 to 97.4 % (r2, r4) | not run | not run |
+| drops | 0 | 0 | 0 | 1 |
+| syscalls (eBPF) | n/a (perf tier) | n/a | n/a | 4,897, 527 errors, 97.1 ms summed |
+
+The off-CPU split per run is the sum of the rows of `top --kind off_cpu -n 5000` (`analyze-w2-digest` does not print it). The 4 host
+runs with preempted time each have one or two intervals of 8 to 35 ms (`std.rt.arena_adopt`, `std.rt.pool_env_scan_cstr` and
+`std.hash.g4_mix` among them). The VM's on-CPU count is 20 to 26 against about 450 expected at 999 Hz, so its shares are too few to use (below).
+
+The per-run time to seal: `bloodhound seal` on `w2-host-r1` and `r2` (the capture re-sealed to `/tmp/opencode/w2seal`): 351 and 354 ms
+wall, rc 0. Not measured: the seal's peak memory for a 65 ms run.
+
+Overhead of the observer on W2 was not measured (no GNU-time series for W2). The W1 section's +5 to 7 % comparison has no W2 counterpart.
+
+### Facts: on-CPU hotspots (host, default jobs, 10 runs pooled, `analyze-w2-pool`)
+
+Each run has about 104 samples, so each function's share is 1 to 6 samples per run. Pooled over 10 runs (about 1,040 samples), the
+per-run range is the spread; no interval is computed for the pooled mean.
+
+| # | function (bloodhound's own location) | mean share % | per-run min to max | runs present |
+|---|---|---|---|---|
+| 1 | `std.hash.g4_mix` (`std/hash.blood:91`) | 6.55 | 3.3 to 10.1 | 10 |
+| 2 | `std.hash.g8` (`std/hash.blood:760`) | 5.67 | 2.0 to 8.8 | 10 |
+| 3 | `std.order_cmp_0a92…` (`std/slice.blood:213`, the comparator of a sort) | 4.20 | 2.7 to 8.7 | 10 |
+| 4 | `__memcpy_avx512_unaligned_erms` (call site `compiler/ingest/frozen_bind/unit_bind.blood:295`) | 3.32 | 1.1 to 5.5 | 10 |
+| 5 | `__strcmp_evex` (no user location) | 2.32 | 1.0 to 4.5 | 8 |
+| 6 | `std.partition_blocks_5dd4…` (`std/slice.blood:1920`) | 2.12 | 1.0 to 4.5 | 10 |
+| 7 | `std.partition_less_077e…` (`std/slice.blood:1884`) | 2.08 | 1.0 to 3.3 | 9 |
+| 8 | `qfnthunk_2ac6…` (`std/slice.blood:1890`) | 2.02 | 0.9 to 3.7 | 9 |
+| 9 | `std.slice.swap` (`std/slice.blood:20`) | 1.84 | 0.9 to 3.4 | 9 |
+| 10 | `bind.Pack_for_u64` (`std/bind/pack.blood:234`) | 1.61 | 0.9 to 3.7 | 7 |
+
+Inclusive (`BY=total`, pooled): the W2 check is 82 % under `blood.drive.qv2_run_in_resident_body` (`compiler/drive/session/execute.blood:1014`).
+Under it, `checkout_edit_try_bind` (`compiler/drive/session/edit.blood:766`) is 45.7 % (per-run 38.8 to 50.5), and within it:
+
+| inclusive, pooled mean % (min to max) | function and location |
+|---|---|
+| 29.1 (25.9 to 31.8) | `Session.fetch_input` (`compiler/store_v2/disk/admit.blood:934`) |
+| 25.3 (22.7 to 27.5) | `Session.admit_input` (`admit.blood:511`) |
+| 22.6 (19.0 to 25.7) | `Session.load_page` (`compiler/store_v2/disk.blood:181`) |
+| 15.1 (13.5 to 16.1) | `Session.load_backing_page` (`compiler/store_v2/backing.blood:596`) |
+| 15.0 (13.5 to 16.1) | `decode_backing_index` (`backing.blood:308`), via `try_load_backing_index` (`:427`) |
+| 14.4 (13.1 to 16.1) | `validate_backing_index_bytes` (`backing.blood:286`) |
+| 14.6 (11.9 to 18.3) | `std.hash.Blake3.update` (`std/hash.blood:1462`; inclusive, so it overlaps the line above) |
+| 12.3 (10.3 to 14.0) | `std.slice.sort_unstable_by` (`std/slice.blood:1781`; the sort at `backing.blood:291`, inclusive) |
+
+These are inclusive and overlap, so they do not add up. The other top-level stages (inclusive, pooled): `query_evaluate_in`
+18.0 % (`compiler/query/session.blood:277`), `run_wave` 11.8 % (`compiler/query/wave.blood:2904`), `checkout_bind_bodies` 10.6 %
+(`compiler/ingest/checkout.blood:521`).
+
+### Facts: the trace stages (3 runs, `analyze-w2-stages`, exact `dur`)
+
+| stage | mean (µs) | per run (µs) |
+|---|---|---|
+| discover | 5,709 | 5,764, 5,700, 5,663 |
+| read | 1,516 | 1,521, 1,504, 1,523 |
+| open_store | 445 | 444, 452, 438 |
+| stage | 13,448 | 13,535, 13,430, 13,380 |
+| prepare, select | 142, 35 | 141, 144, 141; 34, 36, 36 |
+| **dispatch** | **41,889** | **27,408, 42,846, 55,414** |
+| checkout_publish | 1,331 | 1,390, 1,294, 1,309 |
+| render | 240 | 223, 237, 260 |
+
+`dispatch` is the spread: its duration tracks the run's off-CPU, not its on-CPU. Per run, `dispatch` against the run's blocked sum: 27.4 ms
+against 26.7; 42.8 against 46.5; 55.4 against 59.5. So the 28 ms swing in one stage is waiting, as far as these three runs show.
+The windows of `analyze-w1-stages` (whole milliseconds) hold 1 to 10 samples each on this run length, so the stage-to-function
+alignment below (run r2) is a few samples per window: `stage` (12 to 26 ms) has `std.hash.g4_mix`, `std.hash.g8` and
+`std.partition_less` at the top, `dispatch` (26 to 69 ms) has `__memcpy`, `std.compress.zstd.huff_4stream`, `__memset`, and
+`checkout_publish` (1.3 ms) has `g4_mix` and `compress_partial_chunk`. Those are the hash functions again, in a stage that is not a
+hash stage by name (`stage`, the stage between `receipt_read` and `prepare`).
+
+### Facts: off-CPU, blocked and preempted (perf tier)
+
+- Off-CPU per run: 25 to 58 ms of a 63 to 72 ms target (median 28.8 ms); the blocked part is 19.8 to 30.5 ms in every host run, the
+  preempted part is 0 in 6 runs and 8 to 35 ms in 4.
+- The preempted intervals are single events, one or two per run, in different functions each time (`std.rt.arena_adopt` 34.0 ms,
+  `std.rt.pool_env_scan_cstr` 27.0 ms, `std.hash.g4_mix` 19.0 ms). Pooled over 10 runs, none recurs in more than 2 runs. Reading (mine):
+  these look like host scheduling (the host load was about 1), not compiler work.
+- The blocked part is also single events of 10 to 17 ms, and the function at which each lands changes from run to run: `recorder.blood:222`,
+  `bir.blood:516`, `btree.blood:369`, `intern.blood:866`, `recorder.blood:2374` and `:2431`, `prove/verify_bir.blood:186`,
+  `pack.blood:229`. The blocking syscall is unknown (G4), so the user frame is where the wait was observed, not what it waited for.
+- The strace oracle (below) puts four durable syncs in the check (`fdatasync` ×3, `fsync` ×1; 17.0 ms under `strace -T`), in the
+  `db/k2` commit (`objects`, `journal`, `HEAD` by tmp file and rename, `owner.info`). The blocked events are of that size. Reading
+  (mine, not shown): the four syncs are the most likely blocking calls, but the table cannot tie a wait to a syscall, so this is a
+  hypothesis. `compiler/store_v2/disk/publish.blood:98` (`sync_directory`) shows up as a blocked location too (3.9 ms in one run).
+- `BLOOD_JOBS=1`: blocked 26 to 122 ms, with one event of 70 to 102 ms in three runs (`verify_bir_own_cfg_stats`, `plan_cfg_with_memo`,
+  `g4_mix`). Five runs are too few to read this; the on-CPU sample count matches the default (98 to 142). Reading (mine): the single-job
+  wall is longer for waits that the default run does not see.
+
+### Facts: syscalls and I/O
+
+Strace oracle (`analyze-w2-runs oracle-strace`, one warm W2, `strace -f`, overhead included; counts of successful calls):
+`newfstatat` 1,181, `pread64` 871, `openat` 783 (644 successful, 139 failed), `close` 662, `readlink` 184, `mmap` 106, `read` 105, `getdents64` 92.
+The VM's eBPF table agrees on the two it counts: `pread64` 871 and `openat` 769 (140 errors).
+
+By file (pid-aware, `analyze-w2-strace`; bytes returned by `read` and `pread64`):
+
+| file or category | reads | bytes | opens |
+|---|---|---|---|
+| `db/k2/objects` (the store, one 7.0 MB file) | 451 | 1,045,102 | 164 |
+| `db/k2/backing.idx` (the backing index, 1.9 MB) | 1 (one read of the whole file) | 1,914,896 | 11 (of `db/k2/backing`) |
+| vendored package files under `pkgs/` (the scratch copy) | 278 | 3,769,601 | 189 |
+| source copy (`src/`) | 102 | 174,629 | 125 |
+| `db/k2-cache` | 13 | 36,217 | 39 |
+| `/proc`, `/sys`, `/dev` | 58 | 159,146 | 29 |
+| `/nix/store` (libraries) | 35 | 85,588 | 24 |
+| frozen `std-store` (`sysroot.k2`) | 1 | 9,561 | 2 |
+| `cache/v1` (workspace state) | 1 | 864 | 4 |
+
+Writes: 11 calls, 65.6 KB. The file writes are in `db/k2` (`objects`, `journal`, the `HEAD` and `owner.info` temporaries) and
+`db/k2-cache` (`memo.a`, `intern.a`); the rest are the wrapper's and the compiler's stdout. Nothing reached `~/.cache/blood`, `~/.blood`,
+or the frozen set's files (only read).
+
+The warm check reads 3.8 MB of vendored package files, in 278 reads, from 189 opens. Those include the test files of unimported packages
+(`arrow_tests.blood` 238 KB, `binfmt_tests.blood` 197 KB, `lz4_tests.blood`, `block.blood`, `compute.blood`). Reading (mine): the package
+set is hashed or scanned for each check, not only the packages the edit touches. The verifier is probably the lock check in
+`compiler/drive_core/workspace/locked_cache.blood`; I did not read it, so this is a question for the compiler owners.
+
+Syscall time (`analyze-w2-runs oracle-strace-t`, `analyze-w2-syscall-time`, `strace -f -T`, one warm W2):
+`fdatasync` 3 calls, 12.8 ms; `fsync` 1 call, 4.2 ms; `pread64` 871 calls, 6.7 ms; `openat` 783 calls, 6.5 ms; `read` 102, 1.1 ms;
+`rename` 2, 0.35 ms; `clone` 3, 0.3 ms; `write` 11, 0.2 ms. So the four syncs are the only call above 1 ms. Under `strace` the per-call
+overhead is about 8 µs for `openat`, so the sync times are about the disk's.
+
+### Facts: page faults and RSS
+
+- Host: 3,892 minor faults per run (every run, to the fault), 12 major, max RSS 52 to 53 MiB (1,029 to 1,132 MiB for W1 in the
+  Workloads section, so W2 is 20 times smaller).
+- Fault hot spots (`top --kind fault`, one run): `std.bytes.memcpy` at `std/bytes.blood:2253` 450 faults; `_int_malloc` 276;
+  `qv2_run_in_resident_body` at `compiler/drive/session/execute.blood:589` 251; `validate_backing_index_bytes` at
+  `compiler/store_v2/backing.blood:286` 155; `__memset` at `compiler/query/wave.blood:1590` 144. The first two are 726 of the
+  3,892 faults (19 %), and the `validate` line is the same function as the on-CPU table above.
+- VM: 3,478 to 3,487 minor and 3,741 major faults per run, max RSS 26 to 27 MiB (the VM's accounting differs from the host's 52; not reconciled).
+
+### Facts: thread balance under BLOOD_JOBS (`analyze-w1-threads.py`)
+
+Host default (r1 and r4): 4 threads in the table, 3 to 4 with on-CPU samples, the busiest has 96.8 to 97.3 % of the on-CPU samples,
+and one thread makes 90 % of them. `BLOOD_JOBS=1` (r2 and r4): the same, 97.2 to 97.4 %. So a warm check is single-threaded in
+practice on this host, at both settings. The `processes` table shows `threads` 0 for the compiler (G8), so the thread count is from
+the tables, not the process row.
+
+### Facts: the per-process split (`top --kind processes`, host, 10 runs)
+
+| | per run (min to max) |
+|---|---|
+| `blood` (the compiler, one process) on-CPU | 16.0 to 19.4 ms (median 18.2) |
+| wrapper (`bash` ×4, `coreutils` ×3: the `w2 run` script, `dirname`, `env`) on-CPU | 1.8 to 3.8 ms |
+| `blood` start / end on the run clock | 7.5 to 10.4 ms / 60.2 to 69.3 ms |
+| `blood` off-CPU blocked / preempted (the three runs printed) | 18.7 to 24.5 / 0.0 to 27.0 ms |
+| `blood` faults | 2,422 or 2,423 |
+
+The wrapper's processes run before `blood` starts (7.5 to 10.4 ms into the run, about 12 % of the 78 ms median wall) and do no compiler work.
+Short processes have `argv_source: none` (a `dirname` in the wrapper, G14), and `comm` is empty for one `bash` (G8). There are no
+clang or lld processes in a check, so the W1/W3 split (blood vs clang vs lld) does not apply.
+
+### Seal cost (W2)
+
+`bloodhound seal` on a W2 capture: 351 and 354 ms wall (rc 0). The target ran 65 ms. The seal is therefore about 5 times the target's
+wall for this workload, and mostly a fixed cost of writing the tables and summary (the scale piece's finding, `summarize` and
+`write_run`); the peak memory of the seal was not measured for W2.
+
+### Oracles
+
+Same workload, fresh per run (`prep` then one measurement):
+
+- `perf record -F 4999 -o … -- scripts/bloodc/w2 run D` (flat, default event `cycles:u`; 5 runs, 282 samples in run 1), pooled
+  with `analyze-w2-oracle-pool perf`. The top 10 of `perf report --no-children -n`, percent of the run's samples:
+- `blood profile --bin <frozen> --sample --lines --runs 1 --warmup 0 -- --db D check` (5 runs, 23 samples each at 999 Hz, its own
+  `perf record`), pooled with `analyze-w2-oracle-pool blood`.
+
+Top 10, side by side (bloodhound host pooled, `analyze-w2-pool`, self share; perf, flat, 5 runs):
+
+| # | bloodhound (self %) | perf (self %, cycles:u) |
+|---|---|---|
+| 1 | `std.hash.g4_mix` 6.55 | `std.hash.compress_8chunks_x8_blocks` 7.93 |
+| 2 | `std.hash.g8` 5.67 | `std.order_cmp_a92f…` 6.09 |
+| 3 | `std.order_cmp_0a92…` 4.20 | `std.hash.compress_cv` 4.17 |
+| 4 | `__memcpy_avx512…` 3.32 | `std.hash.compress_chunk` 3.03 |
+| 5 | `__strcmp_evex` 2.32 | `blood_blood.drive.Pack_for_K2RunRevocation_6b44…` 2.97 |
+| 6 | `std.partition_blocks_5dd4…` 2.12 | `__memmove_avx512…` 2.64 |
+| 7 | `std.partition_less_077e…` 2.08 | `qfnthunk_2ac6…` 2.62 |
+| 8 | `qfnthunk_2ac6…` 2.02 | `std.partition_blocks_5dd4…` 2.48 |
+| 9 | `std.slice.swap` 1.84 | `blood_compiler.Pack_for_LayoutHash_938e…` 2.28 |
+| 10 | `bind.Pack_for_u64` 1.61 | `std.seek_088a…` 2.00 |
+
+The same functions are in both lists (the comparator, `qfnthunk`, `partition_blocks`, the memory copy, and the Blake3 family). They
+differ in grain. perf sees the out-of-line symbols: the Blake3 family is 18.2 % (`compress_8chunks_x8` + `compress_cv` + `compress_chunk`
++ `compress_partial_chunk` + `compress_4chunks_x4`). bloodhound's self shares put the same code on source lines: `g4_mix` + `g8` +
+`g4` + `mix_round` = 15.1 %, and its inclusive `Blake3.update` is 14.6 %. Where they differ: `Pack_for_K2RunRevocation` (3.0 % in perf)
+is not in bloodhound's top 25 at all. The bloodhound per-run range for `order_cmp` (2.7 to 8.7) covers perf's 6.1, so the gap is within
+the run-to-run range; it is not evidence of a miss. Reading (mine): with about 100 samples a run, neither tool separates functions
+of 2 % or less across runs; perf has more samples per run (282 against 104), so its tail is better.
+
+`blood profile` pooled: `_dl_start` 15.0 % (in 5 of 5 runs, 9 to 26 %), `std.hash.g8` 8.3 %, `_start` 4.0 %; the rest is at 1 to 2 % each.
+At 23 samples a run, the startup functions dominate, and the list is not usable without many more runs. Its wall (118 ms, one run)
+is 1.5 times the observed W2 under bloodhound, because it adds its own perf record. Reading (mine): at this run length `blood profile`
+is worse than either of the others on resolution.
+
+Oracles' limits, found here:
+- `perf record -g` and `--call-graph fp` fail with "Failure to open any events for recording" at paranoid 2 (also with `-e cpu-clock:u`).
+  `blood profile` retries with `perf record --all-user --user-callchains` and gets callchains; that is the incantation.
+- `blood profile` needs `perf` on `PATH` (`nix shell nixpkgs#perf -c blood profile …`); the devshell has none.
+
+### What bloodhound showed that the oracles did not
+
+Each item: the fact, and whether perf or `blood profile` could produce it.
+
+1. **Off-CPU time, with its blocked and preempted split, per run and per function.** Neither tool has it. perf could give waits with
+   `perf sched record` / `perf sched latency` or `perf record -e sched:sched_switch`; not tried (needs tracepoints, unverified here).
+2. **The per-process table** (7 wrapper processes, their on-CPU, faults and start/end). perf can split on-CPU by `pid`/`comm` with
+   `perf report --sort pid,comm`, which covers the on-CPU part (parity); the spans and the off-CPU part are bloodhound's.
+3. **The trace's stage durations against blocked time** (`dispatch` 27 to 55 ms tracks the blocked sum). perf cannot see the compiler's
+   stages; `--self-profile-trace` plus bloodhound's samples can (`analyze-w2-stages`, `analyze-w1-stages`).
+4. **Syscall counts and time** in the VM (eBPF: `pread64` 871 and `openat` 769, matching strace's 871 and 783). perf can count them with
+   `perf trace -s` (not tried); `strace` is the oracle used here and gives bytes, which the eBPF table does not.
+5. **Thread balance**: parity (perf has `--sort tid`).
+
+Where bloodhound was at parity or worse:
+- **On-CPU shares:** parity with perf for the top functions (the same list, the same order within the noise), and worse on
+  resolution: 104 samples per run against 282 for `perf record` at a similar rate. The rate itself is not reconciled: `--hz 4999`
+  gives about 1.6 kHz of samples over the target's wall (104 in 65 ms), perf's `cycles:u` gives about 4.3 kHz (282 in 65 ms).
+- **Callchains and lines:** bloodhound's frames are inline-aware (the `g4_mix` line); perf's are symbols. Different grain; not scored.
+- **Off-CPU attribution:** the blocking syscall is unknown (G4), and the user frame changes between runs for the same wait. Worse
+  than `strace -T`, which shows the four syncs.
+- **The VM tier:** 20 to 26 on-CPU samples in a 450 ms run (about 450 expected at 999 Hz). Worse than the host, and not usable.
+
+### Reading (mine: the W2 analysis agent's, not the author's)
+
+- A warm check after a one-line edit is 65 ms on the target, and the compiler is one thread for it: 97 % of on-CPU samples sit on one
+  thread at both `BLOOD_JOBS` settings. Its on-CPU time is about 18 ms of CPU in the `blood` process, plus 2 to 4 ms of wrapper.
+- The on-CPU work is about half the store path: `checkout_edit_try_bind` at 46 % (inclusive), through `fetch_input` and
+  `load_page` to `validate_backing_index_bytes`. That path reads the 1.9 MB backing index (one read) and digests it and sorts its
+  spans every check. Hashing (Blake3, `compress_*` in perf, `g4_mix`/`g8` here) is the largest single kind of on-CPU work, at 15 to 18 %.
+- The off-CPU time is not the same as the on-CPU time: 25 to 58 ms of waits per run, and the `dispatch` stage's spread (27 to 55 ms)
+  is that wait. The four durable syncs are the likely source (17 ms under strace), not confirmed.
+
+### Candidate optimization targets (changing nothing; the agent's readings)
+
+1. **Re-validating the backing index on every warm check.** `compiler/store_v2/backing.blood:253-298` (`validate_backing_index_bytes`):
+   digest of the whole index body (line 270), then a sort of every frame span (line 291, `sort_unstable_by`, comparator
+   `std/slice.blood:213`). Evidence: inclusive 45.7 % for `checkout_edit_try_bind`, 14.4 % for the validate, 14.6 % for Blake3 and
+   12.3 % for the sort (overlapping); the 1.9 MB read per check (strace). Question for the owners: could an index already validated
+   for the same `(seal, digest)` be reused in the process or on disk, and could the writer store the spans in start order so the
+   sort (and its comparator) is a check, not a sort? Not changed here.
+2. **Four durable syncs per check.** `db/k2` commit (`objects` fdatasync, `journal` fdatasync, `HEAD` tmp fdatasync + rename, directory
+   `fsync` at `compiler/store_v2/disk/publish.blood:98`, `owner.info` rename). Evidence: `strace -T` 17.0 ms; blocked time 20 to 31 ms per
+   run. Question: must a check that changes nothing (the warm edit is one line, but the check writes a new `HEAD`) pay all four?
+3. **Package files read on each check.** 3.8 MB in 278 reads from `pkgs/` (189 opens), including test files of packages no member
+   imports. Evidence: the `strace` file table. Question: is this the lock verification (`compiler/drive_core/workspace/locked_cache.blood`)
+   hashing the whole package tree on every check? Not read.
+4. **The hash functions in the query path.** The Blake3 family (`std/hash.blood`, `compress_*`) is 15 to 18 % of on-CPU in both
+   tools. Part of it is item 1. The rest is not identified to a caller here.
+
+### Gaps found (W2 additions, continuing G1 to G16 above)
+
+- **G17. `top --kind off_cpu` reports milliseconds, and `top --kind on_cpu` reports percent, in the same column `value`.**
+  Impact: a pooled table over both kinds mixes units; `analyze-w2-pool` labels the unit by `--kind`, and `metric` is the only
+  in-band marker. Example: `std.rt.arena_adopt` `value` 34.03 with `metric: self_off_cpu_ms`. Workaround: read `metric`.
+- **G18. The summary's off-CPU block has no blocked/preempted totals.** `headline.off_cpu_blocked_ms` and `…preempted_ms` are null, and
+  `off_cpu` is an object with keys `0`, `1`, `2`. Impact: the per-run split needs a sum over `top --kind off_cpu -n 5000` rows. Workaround: the sum.
+- **G19. The effective on-CPU sample count at `--hz 4999` is not the requested rate.** 104 samples in a 65 ms target (about 1.6 kHz),
+  against 282 in `perf record -F 4999` cycles:u. Impact: the top 10 rank on about 100 samples per run, and the shares need pooling.
+  Not reconciled (the event type, or a throttle, is my guess).
+- **G20. The VM's eBPF tier gave 20 to 26 on-CPU samples per 450 ms run.** Expected about 450 at 999 Hz. Impact: the VM's on-CPU
+  table is too thin to use, so the VM is used only for its syscall and off-CPU counts. Workaround: none; the host perf tier.
+- **G21. Blocking calls cannot be tied to a syscall on either tier.** Restates G4 for W2: four syncs of 4 ms each (`strace -T`) are
+  the likely blocked time, and the blocked rows put the wait at a different function in each run. Impact: the off-CPU rows can't
+  justify a change. Workaround: `strace -f -T` (oracle) for the calls, not the attribution.
+- **G22. The `top` rows carry no sample counts, only percent.** Impact: pooling across runs needs the run's sample total from
+  `summary.json`, and inclusive shares cannot be combined exactly. Workaround: the total from `headline.samples_on_cpu`.
+- **G23. `--from-ms/--to-ms` at whole milliseconds, on a 65 ms run, gives 1 to 10 samples per window.** (G1 restated for W2.) Impact: the
+  stage-to-function alignment is a few samples per window, and the aggregate per stage needs the trace's durations, not the windows.
+  Workaround: `analyze-w2-stages` for the durations, and the windows only as a hint.
+- **G24. The eBPF syscall table has five names again** (G7 restated): 5 rows for the VM run (`newfstatat`, `pread64`, `openat`,
+  `close`, `fstat`), while the strace log has `read`, `readlink`, `getdents64`, `mmap` and the rest. Workaround: strace.
+- **G25. `perf record -g` and `--call-graph fp` fail; `blood profile` gets callchains with `--all-user --user-callchains`** (G12
+  restated, with the working incantation). Impact: perf-based callchains need the retry. Workaround: that flag, via `blood profile`.
+- **G26. `blood profile` on the compiler, one run, is 23 samples.** Oracle limit, not bloodhound's: `blood profile` at 999 Hz on a 118 ms
+  run. Impact: the list is dominated by the startup functions. Workaround: pool over runs (`analyze-w2-oracle-pool blood`).
+- **G27. `argv_source: none` and `threads 0` for the wrapper's short processes** (G14 and G8 restated for W2). Impact: 1 of the 8
+  wrapper rows has no argv (a `dirname`), and no row has a thread count.
+
+### Requests (shared files, not changed here)
+
+- `scripts/test.d/bloodc.sh` (not edited, not in this piece's files): a syntax gate for `analyze-w2-*` (`bash -n`) would go there.
+- `scripts/bloodc/inputs`, `common.sh`: none.
+- `scripts/pinned-bloodhound`: unchanged, pin `9d3e4ab`.
