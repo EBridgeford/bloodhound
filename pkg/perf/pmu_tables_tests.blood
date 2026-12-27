@@ -1,0 +1,45 @@
+namespace bh_perf
+
+test "the AMD raw config puts the event's high bits at 32 and the unit mask at 8" {
+    assert amd_config(0x76u64, 0u64) == 118u64
+    assert amd_config(0xAAu64, 7u64) == 1962u64
+    assert amd_config(0x1A0u64, 0x1Eu64) == 4294975136u64
+    assert amd_config(0x1A0u64, 0x01u64) == 4294967296u64 + 416u64
+}
+
+test "cpuinfo gives the vendor, family and model of the first processor" {
+    let text = "processor\t: 0\nvendor_id\t: AuthenticAMD\ncpu family\t: 25\nmodel\t\t: 117\nmodel name\t: AMD Ryzen 7 8745HS\n\nprocessor\t: 1\nvendor_id\t: AuthenticAMD\ncpu family\t: 25\nmodel\t\t: 33\n"
+    let c = CpuId.parse(text)
+    assert c.known
+    assert c.vendor == "AuthenticAMD"
+    assert c.family == 25u64
+    assert c.model == 117u64
+    assert !CpuId.parse("").known
+}
+
+test "the table is Zen 4's five events for models 16-31 and 96-127 and a reason for everything else" {
+    match topdown_table(CpuId { vendor: "AuthenticAMD", family: 25u64, model: 117u64, known: true }) {
+        .Ok(t) => {
+            assert t.events.len() == 5u64
+            assert t.events[0u64].name == "td_cycles"
+            assert t.dispatch_width == 6u64
+        },
+        .Err(_) => assert false,
+    }
+    match topdown_table(CpuId { vendor: "AuthenticAMD", family: 25u64, model: 33u64, known: true }) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.starts_with("no top-down table for AMD family 25 model 33"),
+    }
+    match topdown_table(CpuId { vendor: "AuthenticAMD", family: 23u64, model: 113u64, known: true }) {
+        .Ok(_) => assert false,
+        .Err(_) => assert true,
+    }
+    match topdown_table(CpuId { vendor: "GenuineIntel", family: 6u64, model: 154u64, known: true }) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.starts_with("no Intel top-down table"),
+    }
+    match topdown_table(CpuId.unknown()) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.starts_with("CPU model unknown"),
+    }
+}

@@ -3,7 +3,7 @@ namespace bloodhound
 pub const USAGE: str = r#"usage: bloodhound <command> [options]
 
   run [--out DIR] [--label NAME] [--baseline SUMMARY.json] [--hz N] [--counter-ms N]
-      [--no-offcpu] [--cpu-clock] [--fault-stacks] [--keep-raw] [--quiet] -- CMD ARGS...
+      [--no-offcpu] [--cpu-clock] [--topdown] [--fault-stacks] [--keep-raw] [--quiet] -- CMD ARGS...
       Observe CMD (its stdout and stderr pass through). Writes the run directory DIR/<run_id>/ (DIR defaults to
       runs/; run_id is <label>-<UTC>-<4 hex>) and prints its summary on stdout unless --quiet. Exits with CMD's status.
       e.g. bloodhound run -- out/fixtures/rfx hot
@@ -36,6 +36,10 @@ pub const USAGE: str = r#"usage: bloodhound <command> [options]
   report RUN [--pid N] [--exe SUBSTR]
       The run's summary.json. With --pid/--exe, {"filter": ..., "summary": ...}: the processes the filter matches and
       their on-CPU share of the run (base: the run).
+  topdown RUN
+      The run's top-down level 1 block as JSON: the four fractions of the dispatch slots, each with its formula, the counts
+      they come from and their mux ratios (mode level1; needs run --topdown). Otherwise mode fallback (cycles, instructions,
+      IPC) or absent, with the reason. docs/topdown.md. e.g. bloodhound topdown last
   bench [--runs N] [--warmup K] [--plain] [--abba] [--out DIR] [--label NAME] [run options] -- CMD ARGS...
       [--vs CMD2 ARGS...]   (with --abba only)
       Measure CMD N times (default 10, after K warmup runs, default 1), each observed as in run, or with --plain

@@ -173,6 +173,9 @@ pub struct Summary {
     dir: str
     next: Vec<str>
     metrics: Map<str, f64>
+    // The top-down level 1 block (pkg/analyze/topdown.blood): level1, fallback (cycles, instructions, IPC) or absent, with the reason.
+    // None only in a summary written before this block existed (so an older baseline still loads).
+    topdown: Option<TopdownNote>
 }
 
 // Builds the summary of a derived report (call derive first). `dir` is the run directory. `baseline` adds a diff
@@ -196,6 +199,7 @@ pub fn summarize(r: bh_model.Report, dir: str, baseline: Option<Summary>) -> Sum
         diff: .None,
         dir: dir.clone(),
         next: next_hints(dir.clone()),
+        topdown: Option.Some(topdown_of(r.clone())),
         metrics: metric_rows(r),
     }
     match baseline {
