@@ -1,0 +1,137 @@
+namespace bh_analyze
+
+// The stack diff of two runs (docs/tables.md, "stacks"). A stack here is a trie node that some on-CPU sample landed on
+// exactly; its share is its samples over the run's on-CPU samples. Nodes are aggregated by key before pairing: by hash
+// (same build: one node per key, so multi is 1) or by path_hash (across builds: call sites of one function path share a
+// key, and nodes counts them, reported as multi_base and multi_cur).
+
+// One trie node of a run, as the stack diff reads it: its two hashes, its depth, its on-CPU samples and its leaf function.
+pub struct StackSample {
+    stack_id: u64
+    hash: u64
+    path_hash: u64
+    depth: u64
+    samples: u64
+    leaf: str
+}
+
+// One stack's share in each run, paired on its key. status is "paired" (both runs have the key), "added" or "removed"
+// (one run has it). base_pct and cur_pct are percentages of each run's on-CPU samples; delta_pct is cur minus base.
+// base_nodes and cur_nodes count the trie nodes aggregated under the key (more than 1 when one function path is reached
+// through several call sites, which only path_hash can do).
+@derive(Show, Eq, std.Json)
+pub struct StackDelta {
+    key: str
+    leaf: str
+    depth: u64
+    status: str
+    base_pct: f64
+    cur_pct: f64
+    delta_pct: f64
+    base_nodes: u64
+    cur_nodes: u64
+}
+
+// The stack diff. method is "hash" (same build) or "path_hash" (across builds), and names the key the rows are paired on;
+// note says why nothing was diffed. stacks holds the top rows by the larger of the two shares; paired, added and removed
+// count every key, not only those rows.
+@derive(Show, Eq, std.Json)
+pub struct StackDiff {
+    method: str
+    note: str
+    base_samples: u64
+    cur_samples: u64
+    paired: u64
+    added: u64
+    removed: u64
+    multi_base: u64
+    multi_cur: u64
+    stacks: Vec<StackDelta>
+}
+
+// A key's totals on one side.
+struct StackAgg {
+    samples: u64
+    nodes: u64
+    leaf: str
+    depth: u64
+}
+
+// A diff that compared nothing, and why.
+pub fn stack_diff_note(move note: str) -> StackDiff {
+    StackDiff { method: "", note: note, base_samples: 0u64, cur_samples: 0u64, paired: 0u64, added: 0u64, removed: 0u64, multi_base: 0u64, multi_cur: 0u64, stacks: Vec.new<StackDelta>() }
+}
+
+// A node's samples summed under its key, with the count of nodes that carry samples; the run's on-CPU total.
+fn aggregate(xs: [StackSample], by_hash: bool) -> (Map<u64, StackAgg>, u64) {
+    let m = Map.new<u64, StackAgg>()
+    let total: u64 = 0u64
+    for x in xs {
+        total = total + x.samples
+        if x.samples > 0u64 {
+            let key = if by_hash { x.hash } else { x.path_hash }
+            let cur = m.get(key) ?? StackAgg { samples: 0u64, nodes: 0u64, leaf: x.leaf.clone(), depth: x.depth }
+            m.insert(key, StackAgg { samples: cur.samples + x.samples, nodes: cur.nodes + 1u64, leaf: cur.leaf.clone(), depth: cur.depth })
+        }
+    }
+    (m, total)
+}
+
+fn share(part: u64, total: u64) -> f64 {
+    if total == 0u64 { return 0.0 }
+    part.to_f64() * 100.0 / total.to_f64()
+}
+
+// Top first by the larger share, then by key.
+fn cmp_stack(a: StackDelta, b: StackDelta) -> std.Ordering {
+    let pa = if a.base_pct > a.cur_pct { a.base_pct } else { a.cur_pct }
+    let pb = if b.base_pct > b.cur_pct { b.base_pct } else { b.cur_pct }
+    if pa > pb { return .Less }
+    if pa < pb { return .Greater }
+    std.text.cmp(a.key, b.key)
+}
+
+// The stack diff of two runs: base and cur are each run's nodes (all of them, the empty stack included), paired on the hash
+// when by_hash (the runs are one build) and on the path_hash otherwise. The top k rows are returned.
+pub fn diff_stacks(base: [StackSample], cur: [StackSample], by_hash: bool, k: u64) -> StackDiff {
+    let (bm, bt) = aggregate(base, by_hash)
+    let (cm, ct) = aggregate(cur, by_hash)
+    let rows: Vec<StackDelta> = Vec.new<StackDelta>()
+    let paired: u64 = 0u64
+    let added: u64 = 0u64
+    let removed: u64 = 0u64
+    let multi_base: u64 = 0u64
+    let multi_cur: u64 = 0u64
+    for key in bm.keys_view() {
+        let b = bm.get(key) ?? StackAgg { samples: 0u64, nodes: 0u64, leaf: "", depth: 0u64 }
+        if b.nodes > 1u64 { multi_base = multi_base + 1u64 }
+        if cm.contains(key) {
+            let c = cm.get(key) ?? StackAgg { samples: 0u64, nodes: 0u64, leaf: "", depth: 0u64 }
+            paired = paired + 1u64
+            if c.nodes > 1u64 { multi_cur = multi_cur + 1u64 }
+            let bp = share(b.samples, bt)
+            let cp = share(c.samples, ct)
+            rows.push(StackDelta { key: bh_model.hex16(key), leaf: b.leaf.clone(), depth: b.depth, status: "paired", base_pct: bp, cur_pct: cp, delta_pct: cp - bp, base_nodes: b.nodes, cur_nodes: c.nodes })
+        } else {
+            removed = removed + 1u64
+            let bp = share(b.samples, bt)
+            rows.push(StackDelta { key: bh_model.hex16(key), leaf: b.leaf.clone(), depth: b.depth, status: "removed", base_pct: bp, cur_pct: 0.0, delta_pct: 0.0 - bp, base_nodes: b.nodes, cur_nodes: 0u64 })
+        }
+    }
+    for key in cm.keys_view() {
+        if !bm.contains(key) {
+            let c = cm.get(key) ?? StackAgg { samples: 0u64, nodes: 0u64, leaf: "", depth: 0u64 }
+            if c.nodes > 1u64 { multi_cur = multi_cur + 1u64 }
+            added = added + 1u64
+            let cp = share(c.samples, ct)
+            rows.push(StackDelta { key: bh_model.hex16(key), leaf: c.leaf.clone(), depth: c.depth, status: "added", base_pct: 0.0, cur_pct: cp, delta_pct: cp, base_nodes: 0u64, cur_nodes: c.nodes })
+        }
+    }
+    rows.sort_by({ (a: StackDelta, b: StackDelta) -> std.Ordering => cmp_stack(a, b) })
+    let top = Vec.new<StackDelta>()
+    let i: u64 = 0u64
+    for r in move rows {
+        if i < k { top.push(r); i = i + 1u64 }
+    }
+    StackDiff { method: if by_hash { "hash" } else { "path_hash" }, note: "", base_samples: bt, cur_samples: ct, paired: paired, added: added, removed: removed, multi_base: multi_base, multi_cur: multi_cur, stacks: top }
+}
