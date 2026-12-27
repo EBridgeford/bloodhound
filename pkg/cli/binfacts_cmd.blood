@@ -1,0 +1,126 @@
+namespace bloodhound
+
+// bloodhound binary FILE, size FILE, size-diff A B: the binary's facts, its size accounting and the diff of two sizes
+// (pkg/binfacts; docs/tables.md "Query output"). Facts only: nothing here is graded.
+
+@derive(std.Json)
+pub struct BinaryOut {
+    path: str
+    readable: bool
+    size: u64
+    file_hash: str
+    build_id: str
+    build_fingerprint: str
+    text_hash: str
+    elf: bh_binfacts.ElfFacts
+}
+
+// The decimal value of s (digits only), or an error text.
+pub fn parse_count(s: str) -> Result<u64, str> {
+    if s.len() == 0u64 { return .Err("-n needs a number") }
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i).to_u64()
+        if c < 48u64 || c > 57u64 { return .Err("-n needs a number, not ${s}") }
+        v = v * 10u64 + (c - 48u64)
+        i = i + 1u64
+    }
+    .Ok(v)
+}
+
+// The options of size and size-diff: --by KIND (section, symbol, crate or file; default section) and -n N (rows to show,
+// default 20, 0 for all). Returns the kind, N and the positional arguments.
+pub fn parse_size_opts(args: [str]) -> Result<(str, u64, Vec<str>), str> {
+    let by = "section"
+    let n: u64 = 20u64
+    let pos: Vec<str> = Vec.new()
+    let i: u64 = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--by" {
+            if i + 1u64 >= args.len() { return .Err("--by needs a kind: section, symbol, crate or file") }
+            by = args[i + 1u64].clone()
+            if !bh_binfacts.valid_by(by.clone()) { return .Err("--by takes section, symbol, crate or file, not ${by}") }
+            i = i + 2u64
+        } else if a == "-n" {
+            if i + 1u64 >= args.len() { return .Err("-n needs a number") }
+            n = parse_count(args[i + 1u64].clone())?
+            i = i + 2u64
+        } else if a.starts_with("-") {
+            return .Err("unknown option for size: ${a}")
+        } else {
+            pos.push(a)
+            i = i + 1u64
+        }
+    }
+    .Ok((by, n, pos))
+}
+
+// bloodhound binary FILE: the file's identity (as the run manifest records it) and its ELF facts.
+pub fn binary_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() != 1u64 || args[0u64].starts_with("-") {
+        std.sys.Stdio.eprintln("bloodhound: binary takes one FILE")
+        return 2u8
+    }
+    let path = args[0u64].clone()
+    let id = binary_id("binary", path.clone())
+    if !id.readable {
+        std.sys.Stdio.eprintln("bloodhound: cannot read ${path}")
+        return 1u8
+    }
+    let facts = bh_binfacts.binary_facts(path.clone())
+    emit(std.json.encode(BinaryOut { path: path.clone(), readable: id.readable, size: id.size, file_hash: id.file_hash.clone(), build_id: id.build_id.clone(), build_fingerprint: id.build_fingerprint.clone(), text_hash: id.text_hash.clone(), elf: facts }))
+    0u8
+}
+
+// bloodhound size FILE [--by KIND] [-n N]: the size accounting of one file, as JSON.
+pub fn size_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let (by, n, pos) = match parse_size_opts(args) {
+        .Ok(t) => t,
+        .Err(m) => {
+            std.sys.Stdio.eprintln("bloodhound: ${m}")
+            return 2u8
+        },
+    }
+    if pos.len() != 1u64 {
+        std.sys.Stdio.eprintln("bloodhound: size takes one FILE (options: --by KIND, -n N)")
+        return 2u8
+    }
+    match bh_binfacts.size_of(pos[0u64].clone(), by) {
+        .Ok(rep) => {
+            let shown = bh_binfacts.take_rows(rep.rows.view_of(), n)
+            emit(std.json.encode(bh_binfacts.SizeReport { by: rep.by.clone(), pct_base: rep.pct_base.clone(), totals: rep.totals.clone(), rows: shown }))
+            0u8
+        },
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("bloodhound: ${msg}")
+            1u8
+        },
+    }
+}
+
+// bloodhound size-diff A B [--by KIND] [-n N]: two files' sizes side by side, as JSON.
+pub fn size_diff_cmd(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let (by, n, pos) = match parse_size_opts(args) {
+        .Ok(t) => t,
+        .Err(m) => {
+            std.sys.Stdio.eprintln("bloodhound: ${m}")
+            return 2u8
+        },
+    }
+    if pos.len() != 2u64 {
+        std.sys.Stdio.eprintln("bloodhound: size-diff takes two FILEs: A and B (options: --by KIND, -n N)")
+        return 2u8
+    }
+    match bh_binfacts.size_diff_of(pos[0u64].clone(), pos[1u64].clone(), by, n) {
+        .Ok(d) => {
+            emit(std.json.encode(d))
+            0u8
+        },
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("bloodhound: ${msg}")
+            1u8
+        },
+    }
+}

@@ -13,5 +13,6 @@ Package {
         Dep { name: "bh_symbolize", source: .Path { path: "../symbolize" }, caps: [.Fs] }
         Dep { name: "bh_analyze", source: .Path { path: "../analyze" } }
         Dep { name: "bh_elf", source: .Path { path: "../elf" }, caps: [.Fs] }
+        Dep { name: "bh_binfacts", source: .Path { path: "../binfacts" }, caps: [.Fs] }
     ]
 }

@@ -1,0 +1,52 @@
+namespace bh_binfacts
+
+// The embedded dependency inventory (cargo-auditable's section .dep-v0): zlib-compressed JSON listing the crates the
+// binary was built from. The reader takes the fields below; the rest of each package is ignored.
+
+@derive(std.Json)
+pub struct DepPkg {
+    name: str = ""
+    version: str = ""
+    source: str = ""
+    kind: str = ""
+    root: bool = false
+}
+
+@derive(std.Json)
+pub struct DepDoc {
+    packages: Vec<DepPkg> = []
+}
+
+@derive(std.Json)
+pub struct DepInventory {
+    present: bool = false
+    section: str = ".dep-v0"
+    compressed_bytes: u64 = 0u64
+    json_bytes: u64 = 0u64
+    error: str = ""
+    packages_total: u64 = 0u64
+    packages: Vec<DepPkg> = []
+}
+
+// The inventory of the file's .dep-v0 section (absent when there is none).
+pub fn dep_inventory_of(e: bh_elf.Elf, secs: [bh_elf.Section]) -> DepInventory {
+    let i = section_index(secs, ".dep-v0")
+    if i == std.u64.MAX {
+        return DepInventory { present: false, section: ".dep-v0", compressed_bytes: 0u64, json_bytes: 0u64, error: "", packages_total: 0u64, packages: Vec.new() }
+    }
+    decode_dep_inventory(bytes_of(e, i).view_of(), secs[i].size)
+}
+
+// Decodes a .dep-v0 payload: zlib, then JSON. Any failure is an error text, with the sizes that were read.
+pub fn decode_dep_inventory(raw: [u8], compressed: u64) -> DepInventory {
+    let inflated = match try std.compress.deflate.inflate_zlib(raw, std.compress.deflate.Options.default()) {
+        .Ok(v) => v,
+        .Err(_) => return DepInventory { present: true, section: ".dep-v0", compressed_bytes: compressed, json_bytes: 0u64, error: "payload is not zlib", packages_total: 0u64, packages: Vec.new() },
+    }
+    let json_bytes = inflated.len()
+    let text = std.bytes.Bytes.into_str_lossy(std.bytes.Bytes.from_vec(move inflated))
+    match try std.json.decode<DepDoc>(text) {
+        .Ok(doc) => DepInventory { present: true, section: ".dep-v0", compressed_bytes: compressed, json_bytes: json_bytes, error: "", packages_total: doc.packages.len(), packages: doc.packages },
+        .Err(b) => DepInventory { present: true, section: ".dep-v0", compressed_bytes: compressed, json_bytes: json_bytes, error: "json: ${std.json.Bad.format(b)}", packages_total: 0u64, packages: Vec.new() },
+    }
+}

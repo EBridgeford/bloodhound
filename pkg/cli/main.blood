@@ -142,6 +142,9 @@ priv fn dispatch(argv: Vec<str>) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.task
         }
     }
     if cmd == "doctor" { return doctor_cmd() }
+    if cmd == "binary" { return binary_cmd(rest) }
+    if cmd == "size" { return size_cmd(rest) }
+    if cmd == "size-diff" { return size_diff_cmd(rest) }
     std.sys.Stdio.eprintln("bloodhound: unknown command ${cmd}")
     std.sys.Stdio.eprintln(USAGE)
     2u8
