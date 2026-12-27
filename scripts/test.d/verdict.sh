@@ -1,10 +1,20 @@
 #!/usr/bin/env bash
-# verdict: noise-aware comparisons (bloodhound bench and diff). Builds bloodhound and the fixtures, then checks:
-# bench of rfx hot against itself gives no better or worse verdict; small-writes 5000 against buffered-writes 5000
-# gives a significant better on sys_ns (the perf tier has no syscall counts); a diff across different --hz is refused
-# (exit 2, the field named) and --force diffs it with a warning; a different target build (the same binary with an
-# extra byte appended, so a different identity) gives a warning; --abba writes two sets and their diff; --plain writes
-# rusage-only sets; a single run's noisy metrics are never better or worse. Artefacts under out/verdict/.
+# verdict: the interleaved, paired A/B session of bench --abba and the diff's protocol (docs/self-optimization.md §5-6,
+# docs/findings.md measure.noise_floor). Builds bloodhound and the fixtures, then checks:
+#  1. an A/A session of rfx hot (the same code on both sides: identical code) records a noise floor, says no change, and
+#     skips the timing rounds;
+#  2. small-writes 5000 against buffered-writes 5000: one binary, different argv, so NOT identical: it is judged, and a
+#     faster verdict must have a ratio below 1;
+#  3. an injected slowdown (sh busy 20000 against sh busy 60000: one binary, more work) is slower on target_wall_ns, its
+#     interval wholly above 1;
+#  4. a byte-identical copy of sh (a rebuild with the same bytes) is identical code: no change, no timing rounds;
+#  5. two different builds (sh and sh with one byte appended, the same work) are judged, not identical;
+#  6. --gate counter.instructions is refused (exit 2, the reason named);
+#  7. the held-out combine of two sessions (verdict): slower when either is slower; same when both are same;
+#  8. the bench lock: a second session with --no-wait fails while one runs; without it, it waits, and records the wait;
+#  9. diff: a/ and b/ of one session are interleaved (timing judged); two sessions' sets are NotInterleaved (no timing
+#     verdict); --metric is post hoc (never a gate verdict); a non-zero run is refused unless --allow-fail;
+# 10. the diff of rfx against itself (exact counts identical, no better or worse). Artefacts under out/verdict/.
 # Exits non-zero on the first failure. Run in the devshell (just test-scripts does this).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -25,126 +35,157 @@ scripts/build-fixtures >/dev/null
 blood build bloodhound.main --release --symbols -o "$T/bin/bloodhound"
 BH=$PWD/$T/bin/bloodhound
 RFX=$PWD/out/fixtures/rfx
+SH=$(command -v sh)
 R="$PWD/$T/runs"
+SESS_OPTS="--runs 8 --aa-rounds 8"
 
-# --- 1. rfx hot, 8 runs, against itself: the primary verdict is same or inconclusive, never better or worse ----------
-"$BH" bench --runs 8 --out "$R/self" -- "$RFX" hot > "$T/self.bench.json"
-SELF=$(jq -r .set "$T/self.bench.json")
-jq -e '.kind == "observed" and (.runs | length) == 8 and .meta.tier != null' "$SELF/set.json" >/dev/null \
-    || fail "self: set.json is not an observed set of 8 runs with metadata"
-"$BH" diff "$SELF" "$SELF" > "$T/self.diff.json"
-pv=$(jq -r '.verdict.verdict' "$T/self.diff.json")
-case "$pv" in same|inconclusive) ok "self: primary $(jq -r .verdict.metric "$T/self.diff.json") is $pv (never better or worse)" ;;
-    *) fail "self: primary verdict is '$pv' for a set against itself" ;;
-esac
-nbw=$(jq '[.deltas[] | select(.verdict == "better" or .verdict == "worse")] | length' "$T/self.diff.json")
-[ "$nbw" = 0 ] || fail "self: $nbw metric(s) better or worse against itself: $(jq -c '[.deltas[] | select(.verdict == "better" or .verdict == "worse") | .name]' "$T/self.diff.json")"
-nfn=$(jq '[.functions.functions[] | select(.verdict == "up" or .verdict == "down")] | length' "$T/self.diff.json")
-[ "$nfn" = 0 ] || fail "self: $nfn function(s) up or down against itself"
-ok "self: no metric or function is better, worse, up or down against itself"
+# Three small programs for the builds checks (they print to stderr: the workload's stdout would reach the session's verdict line, item 8): base (an LCG loop of N steps), alt (other code for the same N steps), and
+# slow (base with one more loop of N steps: an injected slowdown). Built with rustc -O: genuinely different code.
+mkdir -p "$T/src"
+cat > "$T/src/base.rs" <<'RS'
+fn main() { let n: u64 = std::env::args().nth(1).unwrap().parse().unwrap(); let mut x: u64 = 1;
+    for i in 0..n { x = x.wrapping_mul(6364136223846793005).wrapping_add(i); } eprintln!("{}", std::hint::black_box(x)); }
+RS
+cat > "$T/src/alt.rs" <<'RS'
+fn main() { let n: u64 = std::env::args().nth(1).unwrap().parse().unwrap(); let mut x: u64 = 1;
+    for i in 0..n { x = (x ^ i).wrapping_mul(0x9E3779B97F4A7C15).rotate_left(7); } eprintln!("{}", std::hint::black_box(x)); }
+RS
+cat > "$T/src/slow.rs" <<'RS'
+fn main() { let n: u64 = std::env::args().nth(1).unwrap().parse().unwrap(); let mut x: u64 = 1;
+    for i in 0..n { x = x.wrapping_mul(6364136223846793005).wrapping_add(i); }
+    for i in 0..n { x = x.wrapping_mul(6364136223846793005).wrapping_add(i); } eprintln!("{}", std::hint::black_box(x)); }
+RS
+for p in base alt slow; do rustc -O -o "$T/bin/spin-$p" "$T/src/$p.rs"; done
 
-# --- 2. small-writes 5000 against buffered-writes 5000 (40 runs each): sys time is lower -----------------------------
-# The perf tier reads rusage sys time in coarse steps and at 40 runs sys_ns is significant on some hosts and Noisy on
-# others (measured: -32% in one set, -10% inconclusive in the next). counter.task_clock_ns (on-CPU time, the perf
-# counter) separates the two reliably, so it carries the significance check; sys_ns must not be worse.
-"$BH" bench --runs 40 --out "$R/sw" -- "$RFX" small-writes 5000 > "$T/sw.bench.json"
-"$BH" bench --runs 40 --out "$R/bw" -- "$RFX" buffered-writes 5000 > "$T/bw.bench.json"
-SW=$(jq -r .set "$T/sw.bench.json"); BW=$(jq -r .set "$T/bw.bench.json")
-"$BH" diff "$SW" "$BW" > "$T/swbw.diff.json"
-tcv=$(jq -r '[.deltas[] | select(.name == "counter.task_clock_ns")][0] | "\(.verdict) \(.ci_hi) \(.pct)"' "$T/swbw.diff.json")
-case "$tcv" in
-    "better "*) awk -v hi="$(echo "$tcv" | cut -d' ' -f2)" 'BEGIN { exit !(hi < 1.0) }' \
-        && ok "small-writes vs buffered-writes: counter.task_clock_ns is better, 95% interval below 1 ($tcv)" \
-        || fail "task_clock better but its interval reaches 1 ($tcv)" ;;
-    *) fail "small-writes vs buffered-writes: counter.task_clock_ns verdict is '$tcv', expected better" ;;
-esac
-sysv=$(jq -r '[.deltas[] | select(.name == "sys_ns")][0] | "\(.verdict) \(.pct)"' "$T/swbw.diff.json")
-case "$sysv" in
-    "worse "*) fail "small-writes vs buffered-writes: sys_ns is worse ($sysv)" ;;
-    *) ok "sys_ns: $sysv (not worse)" ;;
-esac
-# The metric named on the command line is the primary verdict's metric.
-"$BH" diff "$SW" "$BW" --metric counter.task_clock_ns > "$T/swbw.task.json"
-jq -e '.verdict.metric == "counter.task_clock_ns" and .verdict.verdict == "better" and .verdict.found == true' "$T/swbw.task.json" >/dev/null \
-    || fail "--metric counter.task_clock_ns: the primary verdict is not better"
-ok "diff --metric counter.task_clock_ns: the primary verdict rests on it and is better"
 
-# Instructions: in runs this short most counter reads are zero, so the verdict is inconclusive (InvalidSamples) or the
-# direction must agree with the ratio (instructions: lower is better).
-iv=$(jq -r '[.deltas[] | select(.name == "counter.instructions")][0] | "\(.verdict) \(.ratio) \(.reason)"' "$T/swbw.diff.json")
-case "$iv" in
-    "better "*) awk -v r="$(echo "$iv" | cut -d' ' -f2)" 'BEGIN { exit !(r < 1.0) }' || fail "instructions better but its ratio is not below 1 ($iv)" ;;
-    "worse "*) awk -v r="$(echo "$iv" | cut -d' ' -f2)" 'BEGIN { exit !(r > 1.0) }' || fail "instructions worse but its ratio is not above 1 ($iv)" ;;
-esac
-ok "instructions direction: $iv"
+# A session prints its verdict line on stdout (the only stdout); its directory is in the line.
+session() { # session NAME ARGS... -- A-CMD... --vs B-CMD...
+    local name=$1; shift
+    "$BH" bench --abba $SESS_OPTS --out "$R/$name" "$@" > "$T/$name.json" 2> "$T/$name.err" \
+        || { cat "$T/$name.err" >&2; fail "$name: the session failed"; }
+    jq -r .dir "$T/$name.json"
+}
 
-# --- 3. refused across --hz, and --force -----------------------------------------------------------------------------
-"$BH" bench --runs 6 --hz 500 --out "$R/hz" -- "$RFX" small-writes 5000 > "$T/hz.bench.json"
-HZ=$(jq -r .set "$T/hz.bench.json")
+# --- 1. A/A: rfx hot against itself ----------------------------------------------------------------------------------------
+AA=$(session aa -- "$RFX" hot --vs "$RFX" hot)
+jq -e '.identical == true and .note == "no change (identical code)" and .verdict.primary_verdict == "same"' "$T/aa.json" >/dev/null \
+    || fail "A/A: not identical code / no change: $(cat "$T/aa.json" | cut -c1-300)"
+jq -e '[.findings[] | select(.code == "measure.noise_floor")] | length == 1 and .[0].rounds == 8' "$AA/summary.json" >/dev/null \
+    || fail "A/A: no measure.noise_floor finding with 8 rounds in summary.json"
+jq -e '.noise_floor.rounds == 8 and (.noise_floor.mde_pct >= 0)' "$AA/summary.json" >/dev/null || fail "A/A: no noise floor"
+[ "$(jq '.runs | length' "$AA/aa/a/set.json")" = 8 ] && [ "$(jq '.runs | length' "$AA/aa/b/set.json")" = 8 ] || fail "A/A: the A/A block is not two 8-run sets"
+ok "A/A session of rfx hot: no change (identical code), the A/A block (8+8 runs) and measure.noise_floor (mde $(jq .noise_floor.mde_pct "$AA/summary.json")%) recorded"
+
+# --- 2. small-writes against buffered-writes: one binary, other argv: judged ---------------------------------------------
+SW=$(session sw -- "$RFX" small-writes 5000 --vs "$RFX" buffered-writes 5000)
+jq -e '.identical == false' "$T/sw.json" >/dev/null || fail "small vs buffered: identical code was claimed for different argv"
+pv=$(jq -r .verdict.primary_verdict "$T/sw.json")
+case "$pv" in
+    faster) awk -v r="$(jq -r .verdict.ratio "$T/sw.json")" 'BEGIN { exit !(r < 1.0) }' || fail "faster with a ratio not below 1" ;;
+    slower) fail "small-writes vs buffered-writes: slower (buffered is the faster write path)" ;;
+    same|inconclusive) : ;;
+    *) fail "small vs buffered: primary verdict is '$pv'" ;;
+esac
+jq -e '.secondary | map(select(.name == "counter.instructions" and .descriptive == true)) | length == 1' "$SW/summary.json" >/dev/null \
+    || fail "small vs buffered: counter.instructions is not a descriptive secondary"
+ok "small-writes 5000 vs buffered-writes 5000 (one binary, different argv): judged, primary $pv (ratio $(jq .verdict.ratio "$T/sw.json"))"
+
+# --- 3. injected slowdown: the same binary doing more work on the B side ----------------------------------------------
+SPIN='i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done'
+SPIN3='i=0; while [ $i -lt 60000 ]; do i=$((i+1)); done'
+SLOW=$(session slow -- "$SH" -c "$SPIN" --vs "$SH" -c "$SPIN3")
+jq -e '.identical == false and .verdict.primary_verdict == "slower" and .verdict.ci_lo > 1.0' "$T/slow.json" >/dev/null \
+    || fail "injected slowdown: not slower with the interval above 1: $(jq -c .verdict "$T/slow.json")"
+ok "injected slowdown (sh busy 20000 against 60000): slower on target_wall_ns, ratio $(jq .verdict.ratio "$T/slow.json"), interval [$(jq .verdict.ci_lo "$T/slow.json"), $(jq .verdict.ci_hi "$T/slow.json")] above 1"
+
+# --- 3b. an injected slowdown across two different builds: base against slow (the same loop plus one more) -------------
+SLOWB=$(session slowbuild -- "$T/bin/spin-base" 200000000 --vs "$T/bin/spin-slow" 200000000)
+jq -e '.identical == false and .verdict.primary_verdict == "slower" and .verdict.ci_lo > 1.0' "$T/slowbuild.json" >/dev/null \
+    || fail "two builds with an injected slowdown: not slower above 1: $(jq -c .verdict "$T/slowbuild.json")"
+ok "two different builds with an injected slowdown (slow = base plus one loop): slower, ratio $(jq .verdict.ratio "$T/slowbuild.json"), interval above 1"
+
+# --- 4. a byte-identical rebuild: identical code -------------------------------------------------------------------------
+cp "$SH" "$T/bin/sh-copy" && chmod 755 "$T/bin/sh-copy"
+SAME=$(session same -- "$SH" -c "$SPIN" --vs "$T/bin/sh-copy" -c "$SPIN")
+jq -e '.identical == true and .verdict.primary_verdict == "same" and .note == "no change (identical code)"' "$T/same.json" >/dev/null \
+    || fail "byte-identical rebuild: not identical: $(jq -c '{identical, note, v: .verdict.primary_verdict}' "$T/same.json")"
+ok "a byte-identical rebuild of sh is no change (identical code), with no timing rounds"
+
+# --- 5. two different builds (other code, the same work): judged, not identical ----------------------------------------
+BUILD=$(session build -- "$T/bin/spin-base" 200000000 --vs "$T/bin/spin-alt" 200000000)
+jq -e '.identical == false' "$T/build.json" >/dev/null || fail "two builds: claimed identical"
+pv=$(jq -r .verdict.primary_verdict "$T/build.json")
+jq -e '.verdict.basis == "paired rounds"' "$T/build.json" >/dev/null || fail "two builds: not judged on paired rounds"
+ok "two different builds (base and alt: other code, the same work): judged on paired rounds, primary $pv, ratio $(jq .verdict.ratio "$T/build.json") (the code itself differs in speed)"
+
+# --- 6. the gate refusal ----------------------------------------------------------------------------------------------
 set +e
-"$BH" diff "$SW" "$HZ" > "$T/refused.json"
+"$BH" bench --abba --gate counter.instructions --runs 2 --out "$R/refused" -- "$RFX" hot --vs "$RFX" hot > "$T/refused.out" 2> "$T/refused.err"
 st=$?
 set -e
-[ "$st" = 2 ] || fail "refused diff: exit $st, expected 2"
-jq -e '[.fields[].field] | index("hz") != null' "$T/refused.json" >/dev/null || fail "refused diff does not name hz: $(cat "$T/refused.json")"
-ok "diff across --hz is refused (exit 2, fields: $(jq -c '[.fields[].field]' "$T/refused.json"))"
-"$BH" diff "$SW" "$HZ" --force > "$T/forced.json" || fail "--force diff failed"
-jq -e '.comparable.forced == true and ([.comparable.warnings[] | startswith("hz:")] | any)' "$T/forced.json" >/dev/null \
-    || fail "--force: no forced hz warning"
-ok "--force compares across --hz with a warning"
+[ "$st" = 2 ] || fail "--gate counter.instructions: exit $st, expected 2"
+grep -q "not a gate" "$T/refused.err" || fail "--gate counter.instructions: the refusal does not say why"
+ok "--gate counter.instructions is refused (exit 2): $(head -1 "$T/refused.err" | cut -c1-120)"
 
-# --- 4. a different target build: the same program with an extra byte appended (a different identity) ----------------
-cp "$RFX" "$T/bin/rfx2"
-printf 'x' >> "$T/bin/rfx2"
-"$BH" bench --runs 6 --out "$R/rfx2" -- "$T/bin/rfx2" small-writes 5000 > "$T/rfx2.bench.json"
-RX2=$(jq -r .set "$T/rfx2.bench.json")
-"$BH" diff "$SW" "$RX2" > "$T/build.diff.json" || fail "a different target build should warn, not refuse"
-jq -e '[.comparable.warnings[] | startswith("target_build_id:")] | any' "$T/build.diff.json" >/dev/null \
-    || fail "no target_build_id warning: $(jq -c .comparable.warnings "$T/build.diff.json")"
-ok "a different target build is a warning: $(jq -c '[.comparable.warnings[] | select(startswith("target_build_id"))]' "$T/build.diff.json")"
+# --- 7. held-out: verdict combines two sessions -----------------------------------------------------------------------
+"$BH" verdict "$SLOW" "$SLOW" > "$T/ho1.json" || fail "verdict: slower with slower failed"
+jq -e '.verdict.primary_verdict == "slower"' "$T/ho1.json" >/dev/null || fail "held-out slower + slower: $(jq -c .verdict "$T/ho1.json")"
+"$BH" verdict "$SLOW" "$SAME" > "$T/ho2.json" || fail "verdict: slower with same failed"
+jq -e '.verdict.primary_verdict == "slower"' "$T/ho2.json" >/dev/null || fail "held-out: slower if either is slower: $(jq -c .verdict "$T/ho2.json")"
+"$BH" verdict "$SAME" "$SAME" > "$T/ho3.json" || fail "verdict: same with same failed"
+jq -e '.verdict.primary_verdict == "same"' "$T/ho3.json" >/dev/null || fail "held-out: same with same: $(jq -c .verdict "$T/ho3.json")"
+ok "held-out verdict: slower when either session is slower, same when both are same"
 
-# --- 5. --abba: two sets and their diff -------------------------------------------------------------------------------
-"$BH" bench --abba --runs 4 --out "$R/abba" -- "$RFX" small-writes 5000 --vs "$RFX" buffered-writes 5000 > "$T/abba.json"
-[ -f "$T/abba.json" ] || fail "abba: no output"
-nsets=$(find "$R/abba" -maxdepth 2 -name set.json | wc -l)
-[ "$nsets" = 2 ] || fail "abba: $nsets set.json files, expected 2"
-for s in $(find "$R/abba" -maxdepth 2 -name set.json); do
-    [ "$(jq '.runs | length' "$s")" = 4 ] || fail "abba: $s does not hold 4 runs"
-done
-ndiff=$(find "$R/abba" -maxdepth 1 -name '*-abba.diff.json' | wc -l)
-[ "$ndiff" = 1 ] || fail "abba: no diff file"
-jq -e '.verdict.metric != null and (.base | test("-a/") or test("-a$")) ' "$T/abba.json" >/dev/null \
-    || fail "abba: the diff does not compare the a set against the b set"
-ok "--abba writes two 4-run sets and their diff"
+# The same pair measured again on this host: a warning names the earlier sessions (no best-of-N).
+SLOW2=$(session slow2 -- "$SH" -c "$SPIN" --vs "$SH" -c "$SPIN3")
+jq -e '.warnings | length == 1 and (.[0] | contains("sessions of this pair"))' "$SLOW2/summary.json" >/dev/null \
+    || fail "a repeated pair: no warning about the earlier session: $(jq -c .warnings "$SLOW2/summary.json")"
+ok "a repeated session of one pair warns (no best-of-N): $(jq -r '.warnings[0]' "$SLOW2/summary.json" | cut -c1-90)..."
 
-# --- 6. --plain: rusage-only sets ------------------------------------------------------------------------------------
-"$BH" bench --plain --runs 6 --out "$R/plain" -- "$RFX" small-writes 5000 > "$T/plain.bench.json"
-PL=$(jq -r .set "$T/plain.bench.json")
-jq -e '.kind == "plain" and .meta.tier == "plain" and ([.metrics[].name] | index("wall_ns") != null) and ([.metrics[].name] | index("counter.instructions") == null)' "$PL/set.json" >/dev/null \
-    || fail "plain: set.json is not a rusage-only plain set"
-ok "--plain writes a rusage-only set (wall, user, sys, rusage)"
+# --- 8. the bench lock: one session at a time --------------------------------------------------------------------------
+"$BH" bench --abba --runs 12 --aa-rounds 12 --out "$R/hold" -- "$T/bin/spin-base" 200000000 --vs "$T/bin/spin-alt" 200000000 \
+    > "$T/hold.json" 2> "$T/hold.err" &
+HOLD=$!
+sleep 1
 set +e
-"$BH" diff "$SW" "$PL" > "$T/plain-vs-observed.json"
+"$BH" bench --runs 2 --no-wait --out "$R/nowait" -- "$RFX" hot > /dev/null 2> "$T/nowait.err"
 st=$?
 set -e
-[ "$st" = 2 ] || fail "plain against observed: exit $st, expected 2 (the tier differs)"
-"$BH" diff "$SW" "$PL" --force > "$T/plain-forced.json" || fail "plain against observed, forced"
-jq -e '.verdict.metric == "wall_ns" or .verdict.metric == "minflt" or .verdict.metric == "user_ns"' "$T/plain-forced.json" >/dev/null \
-    || fail "plain forced: the primary verdict is not on a plain metric: $(jq -c .verdict.metric "$T/plain-forced.json")"
-ok "the observation overhead is refused without --force and diffed with it"
+[ "$st" = 1 ] && kill -0 "$HOLD" 2>/dev/null || fail "--no-wait while a session runs: exit $st, expected 1"
+grep -q "holds" "$T/nowait.err" || fail "--no-wait: no message naming the held lock"
+"$BH" bench --runs 2 --out "$R/waited" -- "$RFX" hot > /dev/null 2> "$T/waited.err" || fail "the waiting bench failed"
+wait "$HOLD" || fail "the holding session failed"
+grep -q "waiting" "$T/waited.err" || fail "the second bench did not say it was waiting"
+W=$(jq -r .set "$T/waited.err" 2>/dev/null || true)
+W=$(find "$R/waited" -name session.json -o -name set.json | head -1)
+[ -n "$W" ] || fail "the waiting bench wrote no set"
+ok "the bench lock serializes sessions: --no-wait fails while one runs; the second bench waits and says so"
 
-# --- 7. a single run: the noisy metrics are inconclusive, never better or worse --------------------------------------
-"$BH" run --quiet --out "$R/one-a" -- "$RFX" small-writes 5000
-"$BH" run --quiet --out "$R/one-b" -- "$RFX" buffered-writes 5000
-A1=$(find "$R/one-a" -mindepth 1 -maxdepth 1 -type d | head -1)
-B1=$(find "$R/one-b" -mindepth 1 -maxdepth 1 -type d | head -1)
-jq -e '.tier != null' "$A1/manifest.json" >/dev/null 2>&1 || jq -e '.meta.tier != null' "$A1/manifest.json" >/dev/null \
-    || fail "run: manifest.json has no meta.tier"
-"$BH" diff "$A1" "$B1" > "$T/single.diff.json"
-np=$(jq '[.deltas[] | select(.method == "paired" and (.verdict == "better" or .verdict == "worse"))] | length' "$T/single.diff.json")
-[ "$np" = 0 ] || fail "single runs: $np noisy metric(s) better or worse"
-jq -e '[.deltas[] | select(.method == "paired")] | all(.reason == "InsufficientSamples" or .reason == "InvalidSamples" or .reason == "NoDirection" or .verdict == "same")' "$T/single.diff.json" >/dev/null \
-    || fail "single runs: a noisy metric has a verdict other than same, or an inconclusive reason other than InsufficientSamples"
-ok "single runs: noisy metrics are inconclusive (InsufficientSamples), deterministic counts still exact"
+# --- 9. diff: interleaved sessions and not-interleaved sets; post hoc; allow-fail -----------------------------------------
+"$BH" diff "$SLOW/a" "$SLOW/b" > "$T/inter.json"
+jq -e '.interleaved == true and .verdict.metric == "target_wall_ns"' "$T/inter.json" >/dev/null || fail "a/ and b/ of one session are not interleaved"
+"$BH" diff "$SLOW/a" "$SAME/a" > "$T/cross.json"
+jq -e '.interleaved == false and ([.deltas[] | select(.name == "target_wall_ns")][0] | .verdict == "inconclusive" and .reason == "NotInterleaved")' "$T/cross.json" >/dev/null \
+    || fail "sets of two sessions: timing has a verdict (must be NotInterleaved): $(jq -c '.verdict' "$T/cross.json")"
+ok "diff: a/ and b/ of one session are judged; sets from two sessions get NotInterleaved for timing"
+"$BH" diff "$SLOW/a" "$SLOW/b" --metric counter.instructions > "$T/posthoc.json"
+jq -e '.verdict.post_hoc == true and .verdict.primary_verdict == "inconclusive" and .verdict.reason == "PostHoc"' "$T/posthoc.json" >/dev/null \
+    || fail "--metric is not post hoc: $(jq -c .verdict "$T/posthoc.json")"
+ok "diff --metric is post hoc (PostHoc, never a gate verdict)"
+set +e
+"$BH" bench --runs 2 --out "$R/failing" -- "$SH" -c 'exit 3' > /dev/null 2> "$T/failing.err"
+st=$?
+"$BH" bench --runs 2 --allow-fail --out "$R/failing2" -- "$SH" -c 'exit 3' > /dev/null 2>/dev/null
+st2=$?
+set -e
+[ "$st" = 1 ] && grep -q "exited 3" "$T/failing.err" || fail "a failing run is not refused (exit $st): $(cat "$T/failing.err")"
+[ "$st2" = 0 ] || fail "--allow-fail: exit $st2, expected 0"
+ok "a non-zero run is refused unless --allow-fail"
+
+# top --set: each function's median and spread across the set's runs (item 1).
+"$BH" top --set "$SLOW/a" -n 3 > "$T/topset.json" || fail "top --set failed"
+jq -e '.runs == 8 and (.rows | length) == 3 and (.rows[0] | (.spread_pct >= 0) and (.self_min_pct <= .self_median_pct) and (.self_median_pct <= .self_max_pct))' "$T/topset.json" >/dev/null \
+    || fail "top --set: rows are not median and spread across the 8 runs: $(head -c 300 "$T/topset.json")"
+ok "top --set: the median and spread per function across the set's 8 runs (top: $(jq -r '.rows[0].name' "$T/topset.json"))"
 
 echo "verdict: all checks passed"

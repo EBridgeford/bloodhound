@@ -1,0 +1,142 @@
+namespace bh_analyze
+
+fn rvals(xs: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    for x in xs { out.push(x) }
+    out
+}
+
+fn gv(gate: str, verdict: str, reason: str) -> GateVerdict {
+    GateVerdict {
+        gate: gate.clone(), primary_verdict: verdict.clone(), reason: reason.clone(), ratio: 1.0, ci_lo: 1.0, ci_hi: 1.0,
+        mde_pct: 0.0, threshold_pct: 2.0, rounds: 10u64, basis: "paired rounds", post_hoc: false,
+    }
+}
+
+fn quiet_floor(mde: f64) -> NoiseFloor {
+    NoiseFloor { metric: "target_wall_ns", mde_pct: mde, rounds: 10u64, verdict: "same", reason: "", unstable: false }
+}
+
+test "gate: instructions is refused with the reason, wall and cycles are the gates" {
+    assert gate_refusal("counter.instructions") != ""
+    assert gate_refusal("target_wall_ns") == ""
+    assert gate_refusal("counter.cycles") == ""
+    assert gate_refusal("minflt") != ""
+}
+
+test "paired rounds: a clear 9% speed-up is faster with the interval below 1" {
+    let base = rvals([100u64, 102u64, 98u64, 101u64, 99u64, 100u64, 103u64, 97u64])
+    let cur = rvals([91u64, 93u64, 89u64, 92u64, 90u64, 91u64, 94u64, 88u64])
+    let v = judge_rounds(cur.view_of(), base.view_of(), 0.0)
+    assert v.verdict == "faster"
+    assert v.ratio < 1.0
+    assert v.ci_hi < 1.0
+    assert v.rounds == 8u64
+}
+
+test "paired rounds: noisy equal rounds are not faster or slower" {
+    let base = rvals([100u64, 110u64, 90u64, 105u64, 95u64, 120u64, 85u64, 100u64])
+    let cur = rvals([101u64, 108u64, 92u64, 104u64, 97u64, 115u64, 88u64, 99u64])
+    let v = judge_rounds(cur.view_of(), base.view_of(), 0.0)
+    assert v.verdict != "faster"
+    assert v.verdict != "slower"
+}
+
+test "paired rounds: too few rounds is InsufficientSamples, never a verdict" {
+    let v = judge_rounds(rvals([50u64, 50u64]).view_of(), rvals([100u64, 100u64]).view_of(), 0.0)
+    assert v.verdict == "inconclusive"
+    assert v.reason == "InsufficientSamples"
+}
+
+test "paired rounds: a zero-width interval is not decisive (ZeroWidthCi)" {
+    let base = rvals([100u64, 100u64, 100u64, 100u64, 100u64, 100u64, 100u64, 100u64])
+    let cur = rvals([50u64, 50u64, 50u64, 50u64, 50u64, 50u64, 50u64, 50u64])
+    let v = judge_rounds(cur.view_of(), base.view_of(), 0.0)
+    assert v.verdict == "inconclusive"
+    assert v.reason == "ZeroWidthCi"
+}
+
+test "BelowNoiseFloor: a 10% speed-up under a 20% noise floor is not a verdict" {
+    let base = rvals([100u64, 102u64, 98u64, 101u64, 99u64, 100u64, 103u64, 97u64])
+    let cur = rvals([91u64, 93u64, 89u64, 92u64, 90u64, 91u64, 94u64, 88u64])
+    let v = judge_rounds(cur.view_of(), base.view_of(), 0.2)
+    assert v.verdict == "inconclusive"
+    assert v.reason == "BelowNoiseFloor"
+}
+
+test "noise floor: an A/A block of equal rounds gives a small floor and is stable" {
+    let a = rvals([100u64, 102u64, 98u64, 101u64, 99u64, 100u64, 103u64, 97u64])
+    let b = rvals([101u64, 100u64, 99u64, 102u64, 98u64, 100u64, 101u64, 99u64])
+    let f = noise_floor("target_wall_ns", b.view_of(), a.view_of())
+    assert !f.unstable
+    assert f.rounds == 8u64
+    assert f.mde_pct >= 0.0
+    assert f.mde_pct < 10.0
+}
+
+test "noise floor: an A/A block that says faster makes the session unstable" {
+    let a = rvals([100u64, 102u64, 98u64, 101u64, 99u64, 100u64, 103u64, 97u64])
+    let fast = rvals([91u64, 93u64, 89u64, 92u64, 90u64, 91u64, 94u64, 88u64])
+    let f = noise_floor("target_wall_ns", fast.view_of(), a.view_of())
+    assert f.unstable
+    let g = gate_verdict("target_wall_ns", fast.view_of(), a.view_of(), f, false, false)
+    assert g.primary_verdict == "inconclusive"
+    assert g.reason == "UnstableEnvironment"
+}
+
+test "gate verdict: multiplexed gate counter and post-hoc naming are never gate verdicts" {
+    let base = rvals([100u64, 102u64, 98u64, 101u64, 99u64, 100u64, 103u64, 97u64])
+    let cur = rvals([91u64, 93u64, 89u64, 92u64, 90u64, 91u64, 94u64, 88u64])
+    let m = gate_verdict("counter.cycles", cur.view_of(), base.view_of(), quiet_floor(0.0), true, false)
+    assert m.primary_verdict == "inconclusive"
+    assert m.reason == "Multiplexed"
+    let p = gate_verdict("target_wall_ns", cur.view_of(), base.view_of(), quiet_floor(0.0), false, true)
+    assert p.primary_verdict == "inconclusive"
+    assert p.reason == "PostHoc"
+    assert p.post_hoc
+    let ok = gate_verdict("target_wall_ns", cur.view_of(), base.view_of(), quiet_floor(0.0), false, false)
+    assert ok.primary_verdict == "faster"
+    assert ok.threshold_pct == 2.0
+}
+
+test "multiplexing: a counter multiplexed in any run, or below 0.95 mux, cannot decide" {
+    assert multiplexed_counter(true, 1.0)
+    assert multiplexed_counter(false, 0.90)
+    assert !multiplexed_counter(false, 1.0)
+}
+
+test "held-out: faster only when both sessions are faster, slower when either is" {
+    let both = combine_heldout(gv("target_wall_ns", "faster", ""), gv("target_wall_ns", "faster", ""))
+    assert both.primary_verdict == "faster"
+    assert both.basis != ""
+    let one = combine_heldout(gv("target_wall_ns", "faster", ""), gv("target_wall_ns", "same", ""))
+    assert one.primary_verdict == "inconclusive"
+    assert one.reason == "HeldOutDisagrees"
+    let slow = combine_heldout(gv("target_wall_ns", "faster", ""), gv("target_wall_ns", "slower", ""))
+    assert slow.primary_verdict == "slower"
+    let inc = combine_heldout(gv("target_wall_ns", "inconclusive", "OverlappingCi"), gv("target_wall_ns", "faster", ""))
+    assert inc.primary_verdict == "inconclusive"
+    assert inc.reason == "OverlappingCi"
+    let mixed = combine_heldout(gv("target_wall_ns", "faster", ""), gv("counter.cycles", "faster", ""))
+    assert mixed.reason == "HeldOutDisagrees"
+}
+
+test "identical code: skipped only when the binaries, the argv and the inputs all match" {
+    assert identical_applies(true, true, true)
+    assert !identical_applies(true, false, true)
+    assert !identical_applies(true, true, false)
+    assert !identical_applies(false, true, true)
+}
+
+test "a timing metric of a diff across sessions is NotInterleaved; an exact count keeps its verdict" {
+    let t = MetricVerdict {
+        name: "target_wall_ns", base: 1.0, current: 0.5, delta: -0.5, pct: -50.0, ratio: 0.5, ci_lo: 0.5, ci_hi: 0.5,
+        verdict: "better", reason: "", method: "paired", n_base: 8u64, n_current: 8u64,
+    }
+    let n = not_interleaved(t.clone())
+    assert n.verdict == "inconclusive"
+    assert n.reason == "NotInterleaved"
+    let c = MetricVerdict { name: "syscalls.calls", method: "exact", verdict: "better", reason: "", ..t.clone() }
+    let k = not_interleaved(c.clone())
+    assert k.verdict == "better"
+}

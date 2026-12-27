@@ -18,6 +18,13 @@ pub struct BenchArgs {
     abba: bool
     run: RunArgs
     cmd_b: Vec<str>
+    // The gate the session judges (target_wall_ns or counter.cycles; bh_analyze.gate_refusal names the rest).
+    gate: str = "target_wall_ns"
+    // The A/A block's rounds (0: the same as runs).
+    aa_rounds: u64 = 0u64
+    allow_fail: bool = false
+    skip_identical: bool = false
+    no_wait: bool = false
 }
 
 // One measured run: its id and directory (plain runs: "" and "plain-N"), its exit status, and the plain runs' rusage
@@ -497,8 +504,101 @@ priv fn make_set_dirs(dir: str, warmup: u64) needs { std.sys.Fs } fails { BenchE
     }
 }
 
-// bench: N runs of one command (observed, or plain with --plain), after K warmup runs, into a set. With --abba, the two
-// commands alternate (A B, B A, ...) and each gets a set, and the diff of the two is printed.
+
+// The session of `bench --abba` (docs/self-optimization.md §5-6). Its order is fixed before the first run: an identical-code
+// probe (one A and one B), then the A/A block (aa/a and aa/b: the floor), then the remaining ABBA rounds (a/ and b/).
+// Every run is kept; the verdict is judged on the paired rounds of a/ and b/ with the noise floor from aa/ (protocol.blood).
+// The session writes session.json (what was pre-registered and measured), diff.json and summary.json, and prints only
+// summary.json's verdict on stdout. The session holds the host's bench lock for its whole length (session_text).
+
+pub const SESSION_SCHEMA: str = "bloodhound.session.v1"
+
+// The pre-registration and the facts of a session (session.json): fixed before the first run, plus what was measured.
+@derive(std.Json)
+pub struct SessionFile {
+    schema: str
+    session_id: str
+    gate: str
+    planned_comparisons: u64
+    rounds: u64
+    aa_rounds: u64
+    command_a: Vec<str>
+    command_b: Vec<str>
+    inputs: Vec<str>
+    session_seq: u64
+    lock_path: str
+    lock_wait_ms: f64
+    loadavg: str
+    identical: bool
+    allow_fail: bool
+    skip_identical: bool
+    sets: Vec<str>
+}
+
+// A secondary metric's judgement: descriptive only, never the session's verdict.
+@derive(std.Json)
+pub struct SecondaryRow {
+    name: str
+    verdict: str
+    reason: str
+    ratio: f64
+    ci_lo: f64
+    ci_hi: f64
+    descriptive: bool
+}
+
+// A finding of a session. measure.noise_floor: the A/A block's floor for the gate metric.
+@derive(std.Json)
+pub struct SessionFinding {
+    code: str
+    metric: str
+    mde_pct: f64
+    rounds: u64
+}
+
+// The session's summary.json: the verdict block (verdict, a GateVerdict), the floor, the secondaries, the findings and the
+// sets' directories. note says what the verdict means when it is not a timing judgement ("no change (identical code)").
+@derive(std.Json)
+pub struct SessionSummary {
+    session_id: str
+    dir: str
+    verdict: bh_analyze.GateVerdict
+    noise_floor: bh_analyze.NoiseFloor
+    identical: bool
+    note: str
+    secondary: Vec<SecondaryRow>
+    findings: Vec<SessionFinding>
+    session_seq: u64
+    lock_wait_ms: f64
+    loadavg: str
+    // Warnings about the session itself (item 4: a pair measured again on this host is named, not hidden).
+    warnings: Vec<str>
+}
+
+// The bench lock's directory: /tmp/bloodhound-UID (the real uid, read from /proc/self/status). One host-wide lock, so two
+// sessions on the same host serialize; the session counter lives beside it.
+priv fn lock_dir() -> str needs { std.sys.Fs } {
+    let uid = "0"
+    for line in read_or_empty("/proc/self/status").lines() {
+        if line.starts_with("Uid:") {
+            let parts = line.split_whitespace()
+            if parts.len() > 1u64 { uid = parts[1u64].clone() }
+        }
+    }
+    "/tmp/bloodhound-${uid}"
+}
+
+// The next session number on this host (session.seq in the lock directory). Held under the bench lock.
+priv fn next_seq(dir: str) -> u64 needs { std.sys.Fs } {
+    let p = "${dir}/session.seq"
+    let n = std.num.parse_u64(read_or_empty(p.clone()).trim()) ?? 0u64
+    let _ = write_text_file(p.clone(), "${n + 1u64}\n")
+    n + 1u64
+}
+
+// bench: N runs of one command (observed, or plain with --plain), after K warmup runs, into a set. With --abba, the session
+// runs instead (session_locked). Either way the host's bench lock is held for the whole run: a second bench waits, saying so
+// on stderr, or fails with --no-wait. The lock wait is recorded.
 pub fn bench_cmd(a: BenchArgs) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals } {
     match try bench_text(a) {
         .Ok(text) => {
@@ -512,8 +612,51 @@ pub fn bench_cmd(a: BenchArgs) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.
     }
 }
 
+// The host's bench lock: an exclusive lock on ${lock_dir()}/bench.lock. Contended, it waits (printing that it waits) or
+// fails with --no-wait.
+priv fn take_lock(no_wait: bool) -> std.sys.Fs.Lock needs { std.sys.Fs, std.sys.Stdio } fails { BenchError } {
+    let dir = lock_dir()
+    let _ = std.sys.Fs.make_dir_all(dir.clone()) ?? ()
+    let path = "${dir}/bench.lock"
+    let got = match try std.sys.Fs.try_lock_path(path.clone()) {
+        .Ok(g) => g,
+        .Err(_) => { fail BenchError { msg: "cannot take the bench lock ${path}" } },
+    }
+    match got {
+        .Some(l) => l,
+        .None => {
+            if no_wait { fail BenchError { msg: "another bench session holds ${path} (--no-wait)" } }
+            std.sys.Stdio.eprintln("bloodhound: waiting for another bench session to finish (lock ${path})")
+            match try std.sys.Fs.lock_path(path.clone()) {
+                .Ok(l) => l,
+                .Err(_) => { fail BenchError { msg: "cannot wait for the bench lock ${path}" } },
+            }
+        },
+    }
+}
+
 priv fn bench_text(a: BenchArgs) -> str needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals } fails { BenchError } {
-    if a.abba { return abba_text(a)? }
+    let t0 = bh_sys.mono_ns()
+    let lock = take_lock(a.no_wait)?
+    let wait_ms = (bh_sys.mono_ns() - t0).to_f64() / 1000000.0
+    let text = match try locked_text(a.clone(), wait_ms) {
+        .Ok(t) => t,
+        .Err(e) => {
+            std.sys.Fs.Lock.release(move lock)
+            fail e
+        },
+    }
+    std.sys.Fs.Lock.release(move lock)
+    text
+}
+
+priv fn locked_text(a: BenchArgs, wait_ms: f64) -> str needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals } fails { BenchError } {
+    if a.abba { return session_locked(a, wait_ms)? }
+    set_locked(a)?
+}
+
+// One set of plain or observed runs of one command (bench without --abba), under the lock.
+priv fn set_locked(a: BenchArgs) -> str needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals } fails { BenchError } {
     let label = a.run.label.clone()
     let set_id = run_id(label.clone(), bh_sys.Sys.clock_ns(CLOCK_REALTIME).to_u64(), 0i32)
     let dir = "${a.run.out}/${set_id}"
@@ -526,53 +669,266 @@ priv fn bench_text(a: BenchArgs) -> str needs { bh_sys.Sys, bh_bpf.Libc, std.tas
     for i in 0u64..a.runs {
         let s = shot(a.run.clone(), a.plain, "${dir}/runs")?
         if a.plain { s.run_id = "plain-${i}" }
+        check_exit(s.clone(), a.run.cmd[0u64].clone(), a.allow_fail)?
         shots.push(s)
     }
     let file = finish_set(dir.clone(), set_id.clone(), label.clone(), a.run.cmd.clone(), a.runs, a.warmup, shots.view_of(), a.plain, exe, a.run.clone())?
     std.json.encode(BenchOut { set: dir.clone(), set_id: set_id.clone(), kind: file.kind.clone(), runs: a.runs, warmup: a.warmup, command: a.run.cmd.clone() })
 }
 
-// ABBA: the two commands run in the palindromic order of build_abba_schedule (A B, B A, A B, ...), so drift in the host
-// cancels across each pair. Each command gets its own set; the diff of the two (A against B) is the result.
-priv fn abba_text(a: BenchArgs) -> str needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals } fails { BenchError } {
+// A/A block: the A command twice, interleaved (aa/a and aa/b), each a set of n runs. Its pairs are the noise floor.
+priv fn aa_pair(a: BenchArgs, dir: str, n: u64, id: str, label: str) -> (SetFile, SetFile) needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals } fails { BenchError } {
+    let fa = run_block(a.run.clone(), a.plain, "${dir}/aa/a", n, 0u64, a.allow_fail, "${label}-aa-a", "${id}-aa-a")?
+    let fb = run_block(a.run.clone(), a.plain, "${dir}/aa/b", n, 0u64, a.allow_fail, "${label}-aa-b", "${id}-aa-b")?
+    (fa, fb)
+}
+
+// The arguments of a command after its program: the program is the binary (same_code), so its path is not part of the argv.
+priv fn argv_tail(cmd: [str]) -> str {
+    let rest: Vec<str> = Vec.new<str>()
+    for i in 1u64..cmd.len() { rest.push(cmd[i].clone()) }
+    join(rest.view_of())
+}
+
+// The session body, under the bench lock. The order is fixed before the first run: an identical-code probe (one A run and one
+// B run), then the A/A block (the floor), then the remaining ABBA rounds of a/ and b/. Identical code (the same binaries, the
+// same argv and the same inputs) skips the A/B rounds, after the A/A block (unless --skip-identical, which stops before it).
+priv fn session_locked(a: BenchArgs, wait_ms: f64) -> str needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals } fails { BenchError } {
+    let seq = next_seq(lock_dir())
     let label = a.run.label.clone()
-    let stamp = run_id(label.clone(), bh_sys.Sys.clock_ns(CLOCK_REALTIME).to_u64(), 0i32)
-    let id_a = "${stamp}-a"
-    let id_b = "${stamp}-b"
-    let dir_a = "${a.run.out}/${id_a}"
-    let dir_b = "${a.run.out}/${id_b}"
+    let session_id = run_id(label.clone(), bh_sys.Sys.clock_ns(CLOCK_REALTIME).to_u64(), 0i32)
+    let dir = "${a.run.out}/${session_id}"
     let ra = a.run.clone()
-    let run_b = a.run.clone()
-    run_b.cmd = a.cmd_b.clone()
-    run_b.label = basename(a.cmd_b[0u64])
-    make_set_dirs(dir_a.clone(), a.warmup)?
-    make_set_dirs(dir_b.clone(), a.warmup)?
+    let rb = a.run.clone()
+    rb.cmd = a.cmd_b.clone()
+    rb.label = basename(a.cmd_b[0u64])
+    let n: u64 = if a.aa_rounds == 0u64 { a.runs } else { a.aa_rounds }
     let exe_a = if a.plain { target_exe(ra.cmd.clone())? } else { "" }
-    let exe_b = if a.plain { target_exe(run_b.cmd.clone())? } else { "" }
-    for _ in 0u64..a.warmup {
-        let _ = shot(ra.clone(), a.plain, "${dir_a}/warmup")?
-        let _ = shot(run_b.clone(), a.plain, "${dir_b}/warmup")?
+    let exe_b = if a.plain { target_exe(rb.cmd.clone())? } else { "" }
+    make_set_dirs("${dir}/a", a.warmup)?
+    make_set_dirs("${dir}/b", a.warmup)?
+    // The pre-registration, written before the first run: the gate, the planned comparisons and the rounds are fixed here.
+    let pre_sets: Vec<str> = Vec.new<str>()
+    pre_sets.push("${dir}/a")
+    pre_sets.push("${dir}/b")
+    pre_sets.push("${dir}/aa/a")
+    pre_sets.push("${dir}/aa/b")
+    let pre = SessionFile {
+        schema: SESSION_SCHEMA, session_id: session_id.clone(), gate: a.gate.clone(), planned_comparisons: 1u64, rounds: a.runs,
+        aa_rounds: n, command_a: ra.cmd.clone(), command_b: rb.cmd.clone(), inputs: ra.inputs.clone(), session_seq: seq,
+        lock_path: "${lock_dir()}/bench.lock", lock_wait_ms: wait_ms, loadavg: loadavg(), identical: false,
+        allow_fail: a.allow_fail, skip_identical: a.skip_identical, sets: pre_sets.clone(),
     }
+    if !write_text_file("${dir}/session.json", std.json.encode(pre)) { fail BenchError { msg: "cannot write ${dir}/session.json" } }
     let shots_a: Vec<Shot> = Vec.new<Shot>()
     let shots_b: Vec<Shot> = Vec.new<Shot>()
+    let aa_a: Vec<bh_analyze.MetricSeries> = Vec.new<bh_analyze.MetricSeries>()
+    let aa_b: Vec<bh_analyze.MetricSeries> = Vec.new<bh_analyze.MetricSeries>()
+    let aa_dirs: Vec<str> = Vec.new<str>()
+    let aa_done = false
+    let identical = false
     let slots = std.perf.stats.build_abba_schedule(2u64, a.runs)
-    for slot in slots {
-        if slot.index == 0u64 {
-            let s = shot(ra.clone(), a.plain, "${dir_a}/runs")?
+    let k: u64 = 0u64
+    while k < slots.len() {
+        if k == 2u64 {
+            if identical && a.skip_identical { break }
+            let pair = aa_pair(a.clone(), dir.clone(), n, session_id.clone(), label.clone())?
+            aa_a = pair.0.metrics.clone()
+            aa_b = pair.1.metrics.clone()
+            for r in pair.0.runs { aa_dirs.push(r.dir.clone()) }
+            for r in pair.1.runs { aa_dirs.push(r.dir.clone()) }
+            aa_done = true
+            if identical { break }
+        }
+        if slots[k].index == 0u64 {
+            let s = shot(ra.clone(), a.plain, "${dir}/a/runs")?
             if a.plain { s.run_id = "plain-${shots_a.len()}" }
+            check_exit(s.clone(), ra.cmd[0u64].clone(), a.allow_fail)?
             shots_a.push(s)
         } else {
-            let s = shot(run_b.clone(), a.plain, "${dir_b}/runs")?
+            let s = shot(rb.clone(), a.plain, "${dir}/b/runs")?
             if a.plain { s.run_id = "plain-${shots_b.len()}" }
+            check_exit(s.clone(), rb.cmd[0u64].clone(), a.allow_fail)?
             shots_b.push(s)
         }
+        if k == 1u64 && !a.plain && shots_a.len() > 0u64 && shots_b.len() > 0u64 {
+            let same_bin = bh_capture.same_code(manifest_or_plain(shots_a[0u64].dir.clone()), manifest_or_plain(shots_b[0u64].dir.clone()))
+            let same_argv = argv_tail(ra.cmd.clone()) == argv_tail(rb.cmd.clone())
+            let same_inputs = join(ra.inputs.view_of()) == join(rb.inputs.view_of())
+            identical = bh_analyze.identical_applies(same_bin, same_argv, same_inputs)
+        }
+        k = k + 1u64
     }
-    let fa = finish_set(dir_a.clone(), id_a.clone(), "${label}-a", ra.cmd.clone(), a.runs, a.warmup, shots_a.view_of(), a.plain, exe_a, ra.clone())?
-    let fb = finish_set(dir_b.clone(), id_b.clone(), "${label}-b", run_b.cmd.clone(), a.runs, a.warmup, shots_b.view_of(), a.plain, exe_b, run_b.clone())?
-    let d = diff_text(dir_a.clone(), dir_b.clone(), "", false)
-    if d.status != 0u8 { fail BenchError { msg: d.err.clone() } }
-    if !write_text_file("${a.run.out}/${stamp}-abba.diff.json", d.text.clone()) { fail BenchError { msg: "cannot write the abba diff" } }
-    let _ = fa
-    let _ = fb
-    d.text
+    if !aa_done && !(identical && a.skip_identical) {
+        let pair = aa_pair(a.clone(), dir.clone(), n, session_id.clone(), label.clone())?
+        aa_a = pair.0.metrics.clone()
+        aa_b = pair.1.metrics.clone()
+        for r in pair.0.runs { aa_dirs.push(r.dir.clone()) }
+        for r in pair.1.runs { aa_dirs.push(r.dir.clone()) }
+    }
+    let fa = finish_set("${dir}/a", "${session_id}-a", "${label}-a", ra.cmd.clone(), shots_a.len(), a.warmup, shots_a.view_of(), a.plain, exe_a, ra.clone())?
+    let fb = finish_set("${dir}/b", "${session_id}-b", "${label}-b", rb.cmd.clone(), shots_b.len(), a.warmup, shots_b.view_of(), a.plain, exe_b, rb.clone())?
+    let sets: Vec<str> = Vec.new<str>()
+    sets.push("${dir}/a")
+    sets.push("${dir}/b")
+    sets.push("${dir}/aa/a")
+    sets.push("${dir}/aa/b")
+    let file = SessionFile {
+        schema: SESSION_SCHEMA, session_id: session_id.clone(), gate: a.gate.clone(), planned_comparisons: 1u64, rounds: a.runs,
+        aa_rounds: n, command_a: ra.cmd.clone(), command_b: rb.cmd.clone(), inputs: ra.inputs.clone(), session_seq: seq,
+        lock_path: "${lock_dir()}/bench.lock", lock_wait_ms: wait_ms, loadavg: loadavg(), identical: identical,
+        allow_fail: a.allow_fail, skip_identical: a.skip_identical, sets: sets.clone(),
+    }
+    if !a.plain {
+        let dirs: Vec<str> = Vec.new<str>()
+        for r in fa.runs { dirs.push(r.dir.clone()) }
+        for r in fb.runs { dirs.push(r.dir.clone()) }
+        for d in aa_dirs { dirs.push(d.clone()) }
+        let _ = check_session_env(dirs.view_of())?
+    }
+    let summary = judge_session(a.clone(), session_id.clone(), dir.clone(), fa.clone(), fb.clone(), aa_a.clone(), aa_b.clone(), identical, seq, wait_ms)
+    // The pair registry (host-wide, under the bench lock): how many sessions measured this pair (gate, base and candidate
+    // binary fingerprints) before this one. More than one is a warning: report the session you pre-registered, not the best.
+    let fpa = if fa.runs.len() > 0u64 { binaries_text(manifest_or_plain(fa.runs[0u64].dir.clone()).binaries.clone()) } else { "" }
+    let fpb = if fb.runs.len() > 0u64 { binaries_text(manifest_or_plain(fb.runs[0u64].dir.clone()).binaries.clone()) } else { "" }
+    let key = "${a.gate} ${xxh_str("${fpa}|${fpb}")}"
+    let registry = "${lock_dir()}/pairs.txt"
+    let past = read_or_empty(registry.clone())
+    let prior: u64 = 0u64
+    for line in past.lines() {
+        if line.starts_with(key.clone()) { prior = prior + 1u64 }
+    }
+    let _ = write_text_file(registry.clone(), "${past}${key} ${session_id}\n")
+    if prior > 0u64 {
+        summary.warnings.push("${prior + 1u64} sessions of this pair (gate ${a.gate}, the same base and candidate binaries) on this host, this one included: report the one you pre-registered, not the best of them")
+    }
+    // session.json first: the diff reads it to know that a/ and b/ are one interleaved session.
+    if !write_text_file("${dir}/session.json", std.json.encode(file)) { fail BenchError { msg: "cannot write ${dir}/session.json" } }
+    let diff = diff_text("${dir}/a", "${dir}/b", "", false)
+    if diff.status != 0u8 { fail BenchError { msg: diff.err.clone() } }
+    if !write_text_file("${dir}/diff.json", diff.text.clone()) { fail BenchError { msg: "cannot write ${dir}/diff.json" } }
+    let text = std.json.encode(summary.clone())
+    if !write_text_file("${dir}/summary.json", text.clone()) { fail BenchError { msg: "cannot write ${dir}/summary.json" } }
+    text
+}
+
+priv fn manifest_or_plain(dir: str) -> bh_capture.RunMeta needs { std.sys.Fs } {
+    match manifest_meta(dir.clone()) {
+        .Some(m) => m,
+        .None => bh_capture.plain_meta(),
+    }
+}
+
+// The session's runs must share one environment and one set of inputs (env_hash and the pinned input hashes); otherwise the
+// session is not comparable and is refused, not judged.
+priv fn check_session_env(dirs: [str]) -> str needs { std.sys.Fs } fails { BenchError } {
+    let first_env = ""
+    let first_in = ""
+    let first = true
+    for d in dirs {
+        let m = manifest_or_plain(d.clone())
+        let env = m.env.env_hash.clone()
+        let inp = inputs_text(m.inputs.clone())
+        if first {
+            first_env = env.clone()
+            first_in = inp.clone()
+            first = false
+        } else if env != first_env {
+            fail BenchError { msg: "the session's runs differ in env_hash (${first_env} against ${env} in ${d}): not comparable, refused" }
+        } else if inp != first_in {
+            fail BenchError { msg: "the session's runs differ in their inputs (${first_in} against ${inp} in ${d}): not comparable, refused" }
+        }
+    }
+    first_env
+}
+
+priv fn to_u64s(xs: [f64]) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new<u64>()
+    for x in xs { out.push(std.f64.round(x).to_u64()) }
+    out
+}
+
+// The gate's metric in a set: plain sets have wall_ns where observed sets have target_wall_ns.
+priv fn gate_metric(gate: str, plain: bool) -> str {
+    if plain && gate == "target_wall_ns" { "wall_ns" } else { gate.clone() }
+}
+
+// The smallest mux ratio of a counter over a set's runs (1 when the set has no mux series for it).
+priv fn mux_min(sets: [bh_analyze.MetricSeries], counter: str) -> f64 {
+    let vals = bh_analyze.series_of(sets, "${counter}.mux")
+    if vals.len() == 0u64 { return 1.0 }
+    let m = vals[0u64]
+    for v in vals {
+        if v < m { m = v }
+    }
+    m
+}
+
+// A run's exit status: refused unless --allow-fail (a wrong result gets no speed verdict).
+priv fn check_exit(s: Shot, cmd0: str, allow: bool) fails { BenchError } {
+    if s.exit_code != 0u64 && !allow {
+        fail BenchError { msg: "the run of ${cmd0} exited ${s.exit_code}: refused (--allow-fail keeps it)" }
+    }
+}
+
+// One set of n runs of one command into dir (the A/A block's streams): its set.json through finish_set.
+priv fn run_block(ra: RunArgs, plain: bool, dir: str, n: u64, warmup: u64, allow: bool, label: str, id: str) -> SetFile needs { bh_sys.Sys, bh_bpf.Libc, std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Signals } fails { BenchError } {
+    make_set_dirs(dir.clone(), warmup)?
+    let exe = if plain { target_exe(ra.cmd.clone())? } else { "" }
+    let shots: Vec<Shot> = Vec.new<Shot>()
+    for i in 0u64..n {
+        let s = shot(ra.clone(), plain, "${dir}/runs")?
+        if plain { s.run_id = "plain-${i}" }
+        check_exit(s.clone(), ra.cmd[0u64].clone(), allow)?
+        shots.push(s)
+    }
+    finish_set(dir.clone(), id.clone(), label.clone(), ra.cmd.clone(), n, warmup, shots.view_of(), plain, exe, ra.clone())?
+}
+
+// The verdict of a session: the gate judged on the paired rounds with the noise floor from the A/A block, the secondary
+// metrics (descriptive only), the findings (measure.noise_floor) and the note. An identical-code session is "same" with the
+// note "no change (identical code)" and no timing judgement.
+priv fn judge_session(a: BenchArgs, session_id: str, dir: str, fa: SetFile, fb: SetFile, aa_a: [bh_analyze.MetricSeries], aa_b: [bh_analyze.MetricSeries], identical: bool, seq: u64, wait_ms: f64) -> SessionSummary needs { std.sys.Fs } {
+    let gm = gate_metric(a.gate.clone(), a.plain)
+    let va = to_u64s(bh_analyze.series_of(fa.metrics.view_of(), gm.clone()))
+    let vb = to_u64s(bh_analyze.series_of(fb.metrics.view_of(), gm.clone()))
+    let floor = bh_analyze.noise_floor(gm.clone(), to_u64s(bh_analyze.series_of(aa_b, gm.clone())).view_of(), to_u64s(bh_analyze.series_of(aa_a, gm.clone())).view_of())
+    let mux = std.f64.min(mux_min(fa.metrics.view_of(), gm.clone()), mux_min(fb.metrics.view_of(), gm.clone()))
+    let gv = if identical {
+        bh_analyze.GateVerdict {
+            gate: a.gate.clone(), primary_verdict: "same", reason: "", ratio: 1.0, ci_lo: 1.0, ci_hi: 1.0, mde_pct: floor.mde_pct,
+            threshold_pct: bh_analyze.EFFECT * 100.0, rounds: va.len(), basis: "identical code", post_hoc: false,
+        }
+    } else {
+        bh_analyze.gate_verdict(a.gate.clone(), vb.view_of(), va.view_of(), floor.clone(), bh_analyze.multiplexed_counter(false, mux), false)
+    }
+    let names: Vec<str> = Vec.new<str>()
+    names.push("counter.instructions")
+    names.push("counter.task_clock_ns")
+    names.push("user_ns")
+    names.push("sys_ns")
+    names.push("minflt")
+    names.push("majflt")
+    names.push("maxrss_kb")
+    names.push("counter.cycles")
+    let secondary: Vec<SecondaryRow> = Vec.new<SecondaryRow>()
+    for name in names {
+        if name == gm { continue }
+        let bv = to_u64s(bh_analyze.series_of(fa.metrics.view_of(), name.clone()))
+        let cv = to_u64s(bh_analyze.series_of(fb.metrics.view_of(), name.clone()))
+        if bv.len() == 0u64 || cv.len() == 0u64 { continue }
+        let rv = bh_analyze.judge_rounds(cv.view_of(), bv.view_of(), 0.0)
+        let muxed = name.starts_with("counter.") && bh_analyze.multiplexed_counter(false, std.f64.min(mux_min(fa.metrics.view_of(), name.clone()), mux_min(fb.metrics.view_of(), name.clone())))
+        secondary.push(SecondaryRow {
+            name: name.clone(), verdict: if muxed { "inconclusive" } else { rv.verdict.clone() }, reason: if muxed { "Multiplexed" } else { rv.reason.clone() },
+            ratio: rv.ratio, ci_lo: rv.ci_lo, ci_hi: rv.ci_hi, descriptive: true,
+        })
+    }
+    let findings: Vec<SessionFinding> = Vec.new<SessionFinding>()
+    findings.push(SessionFinding { code: "measure.noise_floor", metric: gm.clone(), mde_pct: floor.mde_pct, rounds: floor.rounds })
+    SessionSummary {
+        session_id: session_id.clone(), dir: dir.clone(), verdict: gv, noise_floor: floor.clone(), identical: identical,
+        note: if identical { "no change (identical code)" } else { "" }, secondary, findings, session_seq: seq, lock_wait_ms: wait_ms,
+        loadavg: loadavg(), warnings: Vec.new<str>(),
+    }
 }

@@ -149,6 +149,16 @@ The busiest thread did at least twice the mean on-CPU work of the threads that r
 bottleneck: split the work into chunks sized for the number of cores, or pipeline it. The subject is
 the thread (`tid` and comm).
 
+## Measurement
+
+### `measure.noise_floor`
+Written by `bench --abba` for every session (`summary.json`, `findings`). The session's A/A block (the same command on both
+sides, interleaved, `--aa-rounds`) gives the noise floor of the gate metric: `mde_pct` is the larger distance of the A/A
+time ratio's interval bounds from 1, in percent. An A/B delta smaller than it is `BelowNoiseFloor`: it is not a
+difference this host can show. `rounds` is the A/A block's rounds. When the A/A block itself says faster or slower the
+session is `UnstableEnvironment`: the host is not quiet enough, and nothing in that session is judged. Finding fields:
+`metric`, `mde_pct`, `rounds`. Read the floor before the verdict: a `faster` of 3% on a 26% floor is not a result.
+
 ## Data quality
 
 ### `data.lost`

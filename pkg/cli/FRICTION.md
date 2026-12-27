@@ -87,3 +87,32 @@ Blood 0.0.23. Entries are written as they were hit; the symbolize entries apply 
 24. **`bh_analyze.hex_u64` is not fixed width** (`hex_u64(1)` is `"1"`, `hex_u64(255)` is `"ff"`), so `"xxh64:${hex_u64(h)}"` is not a comparable hash text. `fingerprint.blood` has `hex16` and `hash_text` (16 digits); `build_id_of`'s xxh64 fallback now uses them too. Repro: `bh_analyze.hex_u64(1u64)`.
 25. **A test that reads files needs `provide { std.sys.Host } { ... }`.** My first draft used `provide { std.sys.Fs.Empty }`, which replaces the filesystem with a stub; I did not check what the stub returns, so I switched to `Host`, as `sys_tests.blood` and `elf_tests.blood` do.
 26. **A `str` parameter stored into an owned struct must be `move` (`moved_read_param`).** `fn mf(name: str, value: str) -> MetaField { MetaField { name: name, value: value, .. } }` is refused; write `move name: str` and the same for `value`, and pass the literals or `.clone()`. The same rule applies to the test helpers in `env_warnings_tests.blood`.
+
+## verdict2 (Blood 0.0.23)
+
+Found while building the bench sessions (verdict2). Each entry: the gap, a minimal repro, what was done instead.
+
+## 1. No stdout redirect for a spawned workload (blocks per-run log files)
+
+`bench` must send each run's stdout to a log file so the session's verdict line is the only stdout (docs/self-optimization.md
+item 8). bh_sys's `spawn_inherit` and `fork_held` pass the child the parent's descriptors; there is no dup2 of a file into
+the child (Child has read_raw, close_raw, execve_raw, exit_raw, sigprocmask_raw only).
+Repro: `bloodhound bench --abba --runs 4 -- out/fixtures/rfx hot --vs out/fixtures/rfx hot` writes a workload's own output to
+bench's stdout (the session verdict is then not the only line). Instead: the spin fixtures in scripts/test.d/verdict.sh print
+to stderr. Fix needed in pkg/sys (a `dup2_raw` in Child and a log-fd argument to the spawn).
+
+## 2. No directory listing in std.sys.Fs
+
+`blood map 'std.sys.Fs.*' --sig` has no read_dir / list_dir. The "same pair measured before" warning therefore uses a
+registry file (`pairs.txt` in the lock directory, one line per session: gate, a hash of the two binary fingerprints,
+session id), read and appended under the bench lock.
+
+## 3. str has no rfind / trim_end_matches; .to_string() is refused on str
+
+`"a/b".rfind("/")` and `p.trim_end_matches("/")` are unbound (`[check] rejected dot_call`); `"x".to_string()` is refused
+("use .clone() on str"). Instead: a byte scan with `p.byte(i) == 47u8` (as `basename` in args.blood) and `.clone()`.
+
+## 4. Result.is_ok() and read_text's errors
+
+`std.sys.Fs.read_text(path).is_ok()` in a plain function is refused: read_text raises IoError and Malformed, which must be
+handled (`try`, `??`, or a helper). Instead: `read_or_empty(path) != ""` (run.blood).
