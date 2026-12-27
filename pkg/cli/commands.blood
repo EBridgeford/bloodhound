@@ -3,7 +3,7 @@ namespace bloodhound
 pub const USAGE: str = r#"usage: bloodhound <command> [options]
 
   run [--out DIR] [--label NAME] [--baseline SUMMARY.json] [--hz N] [--counter-ms N]
-      [--no-offcpu] [--fault-stacks] [--keep-raw] [--quiet] -- CMD ARGS...
+      [--no-offcpu] [--cpu-clock] [--fault-stacks] [--keep-raw] [--quiet] -- CMD ARGS...
       Observe CMD (its stdout and stderr pass through). Writes the run directory DIR/<run_id>/ (DIR defaults to
       runs/; run_id is <label>-<UTC>-<4 hex>) and prints its summary on stdout unless --quiet. Exits with CMD's status.
       e.g. bloodhound run -- out/fixtures/rfx hot

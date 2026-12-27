@@ -251,7 +251,7 @@ pub fn observe(a: RunArgs) -> Observed needs { bh_sys.Sys, bh_bpf.Libc, std.task
     // Ctrl-C reaches the target through the process group already; a signal sent to bloodhound (kill -TERM, a
     // script) is forwarded to the target while it runs (bh_sys.SignalForwarder: only signals a process sent).
     let sig_fd = bh_sys.SignalForwarder.fd(fwd)
-    let opts = bh_perf.Options { hz: a.hz, off_cpu: a.offcpu, fault_stacks: a.faults, regs_stack: a.unwind == "cfi", stack_bytes: a.stack_bytes, ..bh_perf.Options.default() }
+    let opts = bh_perf.Options { hz: a.hz, cycles: !a.cpu_clock, off_cpu: a.offcpu, fault_stacks: a.faults, regs_stack: a.unwind == "cfi", stack_bytes: a.stack_bytes, ..bh_perf.Options.default() }
     let probes = Vec.new<bh_bpf.ProbeSpec>()
     for v in a.probes.clone() { probes.push(probe_spec(v, exe.clone())) }
     let bopts = bh_bpf.BpfOptions { syscalls: true, off_cpu: a.offcpu, events: !a.aggregate_only, aggregate_only: a.aggregate_only, syscall_stacks: a.syscall_stacks, probes }

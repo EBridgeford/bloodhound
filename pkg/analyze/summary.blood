@@ -17,6 +17,20 @@ pub struct CollectorNote {
     reason: str
 }
 
+// The sampling facts of the run: the event (cycles:u or cpu-clock:u), what the collector recorded (the requested rate,
+// the cpus, any refusal), the samples and two rates, each with its base, and the losses that cut the sample count.
+@derive(Show, Eq, std.Json)
+pub struct SamplingNote {
+    event: str
+    detail: str
+    requested_hz: u64
+    samples: u64
+    effective_hz_per_cpu_s: f64
+    effective_hz_per_wall_s: f64
+    throttled: u64
+    lost: u64
+}
+
 @derive(Show, Eq, std.Json)
 pub struct RunSummary {
     id: str
@@ -28,6 +42,7 @@ pub struct RunSummary {
     wall_ms: f64
     collectors: Vec<str>
     inactive: Vec<CollectorNote>
+    sampling: SamplingNote
 }
 
 @derive(Show, Eq, std.Json)
@@ -186,12 +201,30 @@ pub fn summarize(r: bh_model.Report, dir: str, baseline: Option<Summary>) -> Sum
 fn run_summary(r: bh_model.Report) -> RunSummary {
     let collectors: Vec<str> = []
     let inactive: Vec<CollectorNote> = []
+    let event = ""
+    let detail = ""
     for c in r.run.collectors {
         if c.active {
             collectors.push(c.name.clone())
         } else {
             inactive.push(CollectorNote { name: c.name.clone(), reason: c.detail.clone() })
         }
+        if c.name == "perf.sampling" { event = c.detail.clone() }
+        if c.name == "perf.on_cpu" { detail = c.detail.clone() }
+    }
+    let h = headline_of(r.clone())
+    let cpu_s = (h.user_ms + h.sys_ms) / 1000.0
+    let per_cpu = if cpu_s > 0.0 { h.samples_on_cpu.to_f64() / cpu_s } else { 0.0 }
+    let per_wall = if h.wall_ms > 0.0 { h.samples_on_cpu.to_f64() / (h.wall_ms / 1000.0) } else { 0.0 }
+    let sampling = SamplingNote {
+        event: event.clone(),
+        detail: detail.clone(),
+        requested_hz: r.run.sample_hz,
+        samples: h.samples_on_cpu,
+        effective_hz_per_cpu_s: round3(per_cpu),
+        effective_hz_per_wall_s: round3(per_wall),
+        throttled: h.throttled,
+        lost: r.lost,
     }
     RunSummary {
         id: r.run.id.clone(),
@@ -203,6 +236,7 @@ fn run_summary(r: bh_model.Report) -> RunSummary {
         wall_ms: round3(ms(r.run.wall_ns)),
         collectors,
         inactive,
+        sampling,
     }
 }
 

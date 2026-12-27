@@ -173,6 +173,7 @@ pub fn gather(pid: i32, options: bh_perf.Options, state: std.sync.Atomic<u64>, s
         .Ok(s) => {
             state.store(1u64, std.sync.Ordering.Release)
             bh_capture.write_faults(dir.clone(), bh_perf.Session.fault_ids(s).view_of())
+            bh_capture.write_sampling(dir.clone(), bh_perf.Session.weight_ns(s))
             let flushed = std.sync.Atomic.new(0u64)
             let finished = std.sync.Atomic.new(false)
             let sources = Vec.new_linear<bh_perf.Session>()

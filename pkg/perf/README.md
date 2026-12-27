@@ -109,3 +109,31 @@ Each trailer (non-SAMPLE records, sample_id_all with TID|TIME|CPU|IDENTIFIER) is
   (open to exit, collector on a worker): median 705 ms vs 716 ms (1.6%); an earlier run gave 726 vs 744 ms (2.5%).
   The remaining cost is the kernel's sampling interrupts, plus whatever CPU time the collector thread takes
   (it runs on its own worker, so on a busy machine it competes with the target).
+
+## Sample rate
+
+The on-CPU event is `cycles:u` (hardware, user mode, pinned so the counter groups' rotation never takes its slot) when
+the PMU takes it, else `cpu-clock:u`. `--cpu-clock` asks for the software event. Both are frequency mode at the requested
+hz; the kernel adjusts the period once a tick. The collector detail names the event, the rate and any refusal; the summary's
+`run.sampling` gives the event, the samples, the rates per CPU-second and per wall-second (each with its base), throttles
+and lost records.
+
+Why cpu-clock fell short (measured on this host, 16 CPUs, HZ 1000, perf_event_max_sample_rate 100000, perf_cpu_time_max_percent 25):
+
+- **Excluded kernel time.** cpu-clock is a timer. With exclude_kernel (set by bloodhound, and by perf for a non-root user
+  at paranoid 2), a timer tick taken in kernel mode is dropped, so the rate is hz times the user-mode share of the CPU
+  time. A Python loop that calls clock_gettime (61% sys) got 1955 samples in 1 s at 4999 Hz; `perf record -e cpu-clock`
+  got the same 1955, and `cycles:u` got 5197. The W2 deficit (104 samples in 65 ms at 4999 Hz, 45 ms of CPU, so about
+  half) is this effect for a syscall-heavy compiler.
+- **Not the cause:** the frequency mode (both events use it and converge within a run of 8 ms or more), the fork and
+  exec inheritance (4 forked children that never exec get the same per-CPU-second rate as the parent; 20 short execs
+  in sequence and in parallel are at 4944 to 5011 Hz), the ring size (64 pages per CPU; no LOST records), throttling
+  (THROTTLE count 0 in every run; at HZ 1000 the limit is 100 samples per tick, and 4999 Hz needs about 5), the
+  perf_cpu_time_max_percent limit (no kernel message was readable: `dmesg | grep perf` printed nothing), and the enable
+  timing (the events are enabled on exec of the held pid; no short run lost its start, but no direct test isolated it).
+- **Multiplexing:** a sampling event that is not pinned rotates with the counter groups on the 6 PMU slots, so it
+  loses samples to them. Pinned, the sampling event keeps its slot and the counters carry the mux ratio (0.33 minimum here).
+
+With cycles:u a sample is one 1/hz of CPU time (user and sys), but only samples taken in user mode carry a stack. The
+weight of a sample is the nominal interval 1e9/hz ns (the period is in cycles, not ns); `sampling.txt` in the capture
+keeps it for a re-seal. A run's samples per CPU-second are about 1.00 to 1.05 of hz (scripts/test.d/rate.sh).
