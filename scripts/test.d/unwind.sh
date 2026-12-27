@@ -15,7 +15,7 @@ if [[ -e "$WARN" ]]; then
     exit 1
 fi
 
-blood test pkg/unwind
+BLOOD_NO_VERDICT_CACHE=1 blood test pkg/unwind
 blood build bh_unwind_tool.main --release --symbols -o out/unwind-tool
 
 if [[ ! -x out/fixtures/rfx || ! -x out/fixtures/bfx ]]; then

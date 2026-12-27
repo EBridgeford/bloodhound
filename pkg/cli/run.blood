@@ -341,7 +341,7 @@ pub fn observe(a: RunArgs) -> Observed needs { bh_sys.Sys, bh_bpf.Libc, std.task
         return Observed { status: 70u8, dir: "", id: "" }
     }
     // runs/last names the newest run, for `last` in the query commands.
-    let _ = write_text("${a.out}/last", id.clone())
+    let _ = write_text("${a.out}/last", "${id}\n")
     if !a.quiet { emit(files.text.clone()) }
     note(a.quiet, "wrote ${rd}")
     let t_an = bh_sys.mono_ns()
