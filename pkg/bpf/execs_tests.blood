@@ -52,7 +52,7 @@ test "span records are skipped by the exec decoder" {
 }
 
 test "the exec program assembles to whole instructions" {
-    let f = Fds { targets: 1u64, inflight: 2u64, stats: 3u64, stacks: 4u64, stacks2: 5u64, events: 6u64, drops: 7u64, offcpu_start: 8u64, offcpu: 9u64, uentry: 10u64, ustats: 11u64, negcache: 12u64 }
+    let f = Fds { targets: 1u64, inflight: 2u64, stats: 3u64, stacks: 4u64, stacks2: 5u64, events: 6u64, drops: 7u64, offcpu_start: 8u64, offcpu: 9u64, uentry: 10u64, ustats: 11u64, negcache: 12u64, blk_inflight: 13u64 }
     let insns = sys_enter_exec_prog(f)?
     assert(insns.len() > 0u64)
     assert(insns.len() % 8u64 == 0u64)

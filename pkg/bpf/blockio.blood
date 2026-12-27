@@ -1,0 +1,260 @@
+namespace bh_bpf
+
+// Block I/O latency: two raw tracepoints, block_rq_issue (args[0] = struct request *) and block_rq_complete (args[0] =
+// the request, args[1] = blk_status_t, args[2] = bytes completed by this call). The issue program keeps the request's
+// start, its device, op flags, sector and byte count, and the issuing thread (tid, tgid, and whether the tgid is a
+// target), in bh_blk_inflight keyed by the request pointer. A completion adds its bytes; the request is finished when
+// the bytes done reach the bytes asked, and then one BLK_RECORD_BYTES record goes to the events ring (layout in README.md).
+// A request that never completes stays in the map (it is not a record). Requests issued before the run are not
+// in the map, so their completion has no record: the observer counts none of them.
+
+pub const BLK_RECORD_BYTES: u64 = 64u64
+pub const BLK_VALUE_BYTES: u64 = 56u64
+pub const DROP_KEY_BLOCK: i64 = 2i64
+
+// The byte offsets the block programs read: struct request's __sector, __data_len, cmd_flags and part, and
+// struct block_device's bd_dev (the device number, MKDEV's encoding).
+pub struct BlockOffsets {
+    sector: u64
+    data_len: u64
+    cmd_flags: u64
+    part: u64
+    bd_dev: u64
+}
+
+pub fn block_offsets(move btf: std.bytes.Bytes) -> BlockOffsets fails { BpfError } {
+    let rq_names = Vec.new<str>()
+    rq_names.push("__sector")
+    rq_names.push("__data_len")
+    rq_names.push("cmd_flags")
+    rq_names.push("part")
+    let rq = struct_offsets(btf.clone(), "request", rq_names)?
+    let dev_names = Vec.new<str>()
+    dev_names.push("bd_dev")
+    let dev = struct_offsets(btf, "block_device", dev_names)?
+    BlockOffsets { sector: rq[0u64], data_len: rq[1u64], cmd_flags: rq[2u64], part: rq[3u64], bd_dev: dev[0u64] }
+}
+
+// One completed request, as the probe wrote it: the issuing thread and its process (tgid), the device (MKDEV), the op
+// flags (cmd_flags; the op is the low byte), the start sector, the bytes asked, the start time and the time from issue
+// to the completion that finished it (CLOCK_MONOTONIC ns), the status (blk_status_t; 0 is ok), the CPU of the
+// completion, and whether the issuing tgid was a target (issuer_target). An issuer that is not a target (a kernel
+// thread writing back a target's pages, say) is still recorded: the record says so.
+pub struct BlockIo {
+    tid: u32
+    tgid: u32
+    dev: u32
+    cmd_flags: u32
+    sector: u64
+    bytes: u64
+    start_ns: u64
+    dur_ns: u64
+    error: i32
+    cpu: u32
+    issuer_target: bool
+}
+
+// The completed requests of a spool read (as BpfSession.drain_raw framed them): records of BLK_RECORD_BYTES.
+pub fn decode_blocks(d: [u8], n: u64) -> Vec<BlockIo> {
+    let out = Vec.new<BlockIo>()
+    let pos: u64 = 0u64
+    while pos + 4u64 <= n {
+        let len = std.bytes.load_u32_le(d, pos).to_u64()
+        let body = pos + 4u64
+        if body + len > n { break }
+        if len == BLK_RECORD_BYTES {
+            out.push(BlockIo {
+                tid: std.bytes.load_u32_le(d, body),
+                tgid: std.bytes.load_u32_le(d, body + 4u64),
+                dev: std.bytes.load_u32_le(d, body + 8u64),
+                cmd_flags: std.bytes.load_u32_le(d, body + 12u64),
+                sector: std.bytes.load_u64_le(d, body + 16u64),
+                bytes: std.bytes.load_u64_le(d, body + 24u64),
+                start_ns: std.bytes.load_u64_le(d, body + 32u64),
+                dur_ns: std.bytes.load_u64_le(d, body + 40u64),
+                error: std.bytes.load_i32_le(d, body + 48u64),
+                cpu: std.bytes.load_u32_le(d, body + 52u64),
+                issuer_target: std.bytes.load_u32_le(d, body + 56u64) != 0u32,
+            })
+        }
+        pos = pos + (4u64 + len + 7u64) / 8u64 * 8u64
+    }
+    out
+}
+
+// Assembly refusal as an object error (see execs.blood).
+priv fn block_finish(a: bh_bpfasm.Asm) -> Vec<u8> fails { BpfError } {
+    match try bh_bpfasm.Asm.encode(a) {
+        .Ok(v) => v,
+        .Err(e) => fail BpfError.Object { what: bh_bpfasm.AsmError.message(e) },
+    }
+}
+
+// probe_read_kernel of size bytes at (r3 = the request + off, or the part + off) into the frame slot at dst. r6 holds
+// the request in both programs; base is the register that holds the pointer the offset is taken from.
+priv fn read_at(mut a: bh_bpfasm.Asm, base: bh_bpfasm.Reg, off: u64, dst: i64, size: i64) {
+    a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r10())
+    a.add64_imm(bh_bpfasm.r1(), dst)
+    a.mov64_imm(bh_bpfasm.r2(), size)
+    a.mov64_reg(bh_bpfasm.r3(), base)
+    a.add64_imm(bh_bpfasm.r3(), off.to_i64())
+    a.call_helper("probe_read_kernel")
+}
+
+// raw_tracepoint/block_rq_issue (args[0] = the request). The value is built in the frame, zeroed first, so a read that
+// fails leaves zeros; then it is stored under the request pointer. The thread is the current task; its tgid is looked
+// up in bh_targets for issuer_target.
+pub fn block_issue_prog(f: Fds, o: BlockOffsets) -> Vec<u8> fails { BpfError } {
+    let a = bh_bpfasm.Asm.new()
+    let s_key = a.slot(8u64)
+    let s_tgid = a.slot(8u64)
+    let s_part = a.slot(8u64)
+    let s_val = a.slot(BLK_VALUE_BYTES)
+    let notgt = a.label()
+    let nopart = a.label()
+    let done = a.label()
+
+    a.mov64_reg(bh_bpfasm.r7(), bh_bpfasm.r1())
+    a.ldx(.DW, bh_bpfasm.r6(), bh_bpfasm.r7(), 0i64)
+    a.stx(.DW, bh_bpfasm.r10(), s_key, bh_bpfasm.r6())
+    a.zero_slot(s_val, BLK_VALUE_BYTES)
+    a.call_helper("ktime_get_ns")
+    a.stx(.DW, bh_bpfasm.r10(), s_val, bh_bpfasm.r0())
+    a.call_helper("get_current_pid_tgid")
+    a.mov64_reg(bh_bpfasm.r8(), bh_bpfasm.r0())
+    a.stx(.W, bh_bpfasm.r10(), s_val + 8i64, bh_bpfasm.r8())
+    a.mov64_reg(bh_bpfasm.r9(), bh_bpfasm.r8())
+    a.rsh64_imm(bh_bpfasm.r9(), 32i64)
+    a.stx(.W, bh_bpfasm.r10(), s_val + 12i64, bh_bpfasm.r9())
+    a.stx(.DW, bh_bpfasm.r10(), s_tgid, bh_bpfasm.r9())
+    a.lookup(f.targets, s_tgid)
+    a.jmp_imm(.Jeq, bh_bpfasm.r0(), 0i64, notgt)
+    a.st_imm(.W, bh_bpfasm.r10(), s_val + 52i64, 1i64)
+    a.bind(notgt)
+
+    // The device: the request's part (a block_device), its bd_dev. A request without a part keeps dev 0.
+    read_at(mut a, bh_bpfasm.r6(), o.part, s_part, 8i64)
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r10(), s_part)
+    a.jmp_imm(.Jeq, bh_bpfasm.r1(), 0i64, nopart)
+    a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r10())
+    a.add64_imm(bh_bpfasm.r1(), s_val + 16i64)
+    a.mov64_imm(bh_bpfasm.r2(), 4i64)
+    a.ldx(.DW, bh_bpfasm.r3(), bh_bpfasm.r10(), s_part)
+    a.add64_imm(bh_bpfasm.r3(), o.bd_dev.to_i64())
+    a.call_helper("probe_read_kernel")
+    a.bind(nopart)
+    read_at(mut a, bh_bpfasm.r6(), o.cmd_flags, s_val + 20i64, 4i64)
+    read_at(mut a, bh_bpfasm.r6(), o.sector, s_val + 24i64, 8i64)
+    read_at(mut a, bh_bpfasm.r6(), o.data_len, s_val + 32i64, 4i64)
+
+    a.update(f.blk_inflight, s_key, s_val, 0i64)
+    a.bind(done)
+    a.mov64_imm(bh_bpfasm.r0(), 0i64)
+    a.exit()
+    block_finish(a)?
+}
+
+// raw_tracepoint/block_rq_complete (args[0] = the request, args[1] = the status, args[2] = bytes this call completed).
+// An unknown request (issued before the run) does nothing. A partial completion adds its bytes and keeps the entry;
+// the completion that reaches the bytes asked writes the record, then deletes the entry. A failed reserve deletes the
+// entry too and counts in bh_drops[2] (the span drops are unchanged).
+pub fn block_complete_prog(f: Fds) -> Vec<u8> fails { BpfError } {
+    let a = bh_bpfasm.Asm.new()
+    let s_key = a.slot(8u64)
+    let s_k2 = a.slot(8u64)
+    let done = a.label()
+    let dropped = a.label()
+    let skiperr = a.label()
+
+    a.mov64_reg(bh_bpfasm.r7(), bh_bpfasm.r1())
+    a.ldx(.DW, bh_bpfasm.r6(), bh_bpfasm.r7(), 0i64)
+    a.stx(.DW, bh_bpfasm.r10(), s_key, bh_bpfasm.r6())
+    a.lookup(f.blk_inflight, s_key)
+    a.jmp_imm(.Jeq, bh_bpfasm.r0(), 0i64, done)
+    a.mov64_reg(bh_bpfasm.r8(), bh_bpfasm.r0())
+
+    // The status: kept when it is not 0 (a partial completion can fail and the last of them is not ok).
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r7(), 8i64)
+    a.jmp_imm(.Jeq, bh_bpfasm.r1(), 0i64, skiperr)
+    a.stx(.W, bh_bpfasm.r8(), 48i64, bh_bpfasm.r1())
+    a.bind(skiperr)
+
+    // The bytes this call completed (a u32 in an 8-byte argument: the high half is cleared), added to the done count.
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r7(), 16i64)
+    a.lsh64_imm(bh_bpfasm.r1(), 32i64)
+    a.rsh64_imm(bh_bpfasm.r1(), 32i64)
+    a.ldx(.DW, bh_bpfasm.r2(), bh_bpfasm.r8(), 40i64)
+    a.add64_reg(bh_bpfasm.r2(), bh_bpfasm.r1())
+    a.stx(.DW, bh_bpfasm.r8(), 40i64, bh_bpfasm.r2())
+    a.ldx(.DW, bh_bpfasm.r3(), bh_bpfasm.r8(), 32i64)
+    a.jmp_reg(.Jlt, bh_bpfasm.r2(), bh_bpfasm.r3(), done)
+
+    a.ld_map_fd(bh_bpfasm.r1(), f.events)
+    a.mov64_imm(bh_bpfasm.r2(), BLK_RECORD_BYTES.to_i64())
+    a.mov64_imm(bh_bpfasm.r3(), 0i64)
+    a.call_helper("ringbuf_reserve")
+    a.jmp_imm(.Jeq, bh_bpfasm.r0(), 0i64, dropped)
+    a.mov64_reg(bh_bpfasm.r9(), bh_bpfasm.r0())
+
+    a.ldx(.W, bh_bpfasm.r1(), bh_bpfasm.r8(), 8i64)
+    a.stx(.W, bh_bpfasm.r9(), 0i64, bh_bpfasm.r1())
+    a.ldx(.W, bh_bpfasm.r1(), bh_bpfasm.r8(), 12i64)
+    a.stx(.W, bh_bpfasm.r9(), 4i64, bh_bpfasm.r1())
+    a.ldx(.W, bh_bpfasm.r1(), bh_bpfasm.r8(), 16i64)
+    a.stx(.W, bh_bpfasm.r9(), 8i64, bh_bpfasm.r1())
+    a.ldx(.W, bh_bpfasm.r1(), bh_bpfasm.r8(), 20i64)
+    a.stx(.W, bh_bpfasm.r9(), 12i64, bh_bpfasm.r1())
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r8(), 24i64)
+    a.stx(.DW, bh_bpfasm.r9(), 16i64, bh_bpfasm.r1())
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r8(), 32i64)
+    a.stx(.DW, bh_bpfasm.r9(), 24i64, bh_bpfasm.r1())
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r8(), 0i64)
+    a.stx(.DW, bh_bpfasm.r9(), 32i64, bh_bpfasm.r1())
+    a.call_helper("ktime_get_ns")
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r8(), 0i64)
+    a.sub64_reg(bh_bpfasm.r0(), bh_bpfasm.r1())
+    a.stx(.DW, bh_bpfasm.r9(), 40i64, bh_bpfasm.r0())
+    a.ldx(.W, bh_bpfasm.r1(), bh_bpfasm.r8(), 48i64)
+    a.stx(.W, bh_bpfasm.r9(), 48i64, bh_bpfasm.r1())
+    a.call_helper("get_smp_processor_id")
+    a.stx(.W, bh_bpfasm.r9(), 52i64, bh_bpfasm.r0())
+    a.ldx(.W, bh_bpfasm.r1(), bh_bpfasm.r8(), 52i64)
+    a.stx(.W, bh_bpfasm.r9(), 56i64, bh_bpfasm.r1())
+    a.delete(f.blk_inflight, s_key)
+    a.mov64_reg(bh_bpfasm.r1(), bh_bpfasm.r9())
+    a.mov64_imm(bh_bpfasm.r2(), 0i64)
+    a.call_helper("ringbuf_submit")
+    a.ja(done)
+
+    a.bind(dropped)
+    a.delete(f.blk_inflight, s_key)
+    a.st_imm(.DW, bh_bpfasm.r10(), s_k2, DROP_KEY_BLOCK)
+    a.lookup(f.drops, s_k2)
+    a.jmp_imm(.Jeq, bh_bpfasm.r0(), 0i64, done)
+    a.ldx(.DW, bh_bpfasm.r1(), bh_bpfasm.r0(), 0i64)
+    a.add64_imm(bh_bpfasm.r1(), 1i64)
+    a.stx(.DW, bh_bpfasm.r0(), 0i64, bh_bpfasm.r1())
+
+    a.bind(done)
+    a.mov64_imm(bh_bpfasm.r0(), 0i64)
+    a.exit()
+    block_finish(a)?
+}
+
+// The block records the reserve failures took (bh_drops[2]), summed over CPUs; 0 without events.
+pub fn BpfSession.block_drops(s: BpfSession) -> u64 needs { bh_sys.Sys, Libc } fails { BpfError } {
+    if !s.events { return 0u64 }
+    let fd = Maps.fd(s.maps.clone(), "bh_drops")?
+    let key = std.bytes.Bytes.zeroed(4u64)
+    key.put_u32_le(0u64, 2u32)
+    let v = std.bytes.Bytes.zeroed(s.ncpu * 8u64)
+    if !map_lookup(fd, mut key, mut v)? { return 0u64 }
+    let view = v.view_of()
+    let total: u64 = 0u64
+    let c: u64 = 0u64
+    while c < s.ncpu {
+        total = total + std.bytes.load_u64_le(view, c * 8u64)
+        c = c + 1u64
+    }
+    total
+}

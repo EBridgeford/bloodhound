@@ -184,8 +184,8 @@ pub fn parse_top(args: [str]) -> TopArgs fails { UsageError } {
         let x = args[i]
         if x == "--kind" {
             let v = value_after(args, i, x)?
-            if v != "function" && v != "on_cpu" && v != "off_cpu" && v != "syscall" && v != "fault" && v != "processes" && v != "locks" {
-                fail UsageError { msg: "--kind needs function, on_cpu, off_cpu, syscall, fault, processes or locks, got $v" }
+            if v != "function" && v != "on_cpu" && v != "off_cpu" && v != "syscall" && v != "fault" && v != "processes" && v != "locks" && v != "io" {
+                fail UsageError { msg: "--kind needs function, on_cpu, off_cpu, syscall, fault, processes, locks or io, got $v" }
             }
             a.kind = v
             i = i + 2u64

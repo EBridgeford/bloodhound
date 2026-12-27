@@ -27,6 +27,7 @@ priv fn hist_kinds(kind: str) -> Vec<str> {
         out.push("syscall")
         out.push("function")
         out.push("phase")
+        out.push("io")
     } else {
         out.push(kind.clone())
     }
@@ -68,11 +69,11 @@ priv fn window_stats(dir: str, kind: str, name: str, w: Window) -> Option<HistOu
     }
 }
 
-// The kind and the name of a hist NAME. "kind.name" (kind one of syscall, function, phase) names the kind itself, so
+// The kind and the name of a hist NAME. "kind.name" (kind one of syscall, function, phase, io) names the kind itself, so
 // `hist RUN phase.target` and `hist RUN target --kind phase` are the same; a --kind that differs from the prefix
 // leaves the name as given.
 pub fn split_kind(kind: str, name: str) -> (str, str) {
-    for k in ["syscall", "function", "phase"] {
+    for k in ["syscall", "function", "phase", "io"] {
         let head = "${k}."
         if name.starts_with(head.clone()) && (kind.is_empty() || kind == k) {
             return (k.clone(), name[head.len()..name.len()].clone())
@@ -131,7 +132,7 @@ pub fn unescape_name(s: str) -> str {
 
 // The sketch entry of one file name (kind.<escaped name>.kll), or .None for any other file.
 pub fn sketch_entry_of(base: str) -> Option<SketchEntry> {
-    for k in ["syscall", "function", "phase"] {
+    for k in ["syscall", "function", "phase", "io"] {
         let head = "${k}."
         if base.starts_with(head.clone()) && base.ends_with(".kll") && base.len() > head.len() + 4u64 {
             let esc = base[head.len()..base.len() - 4u64].clone()

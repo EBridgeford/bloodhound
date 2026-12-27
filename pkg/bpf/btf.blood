@@ -14,7 +14,7 @@ pub struct TaskOffsets {
 }
 
 // Bytes after the 12-byte type header, by kind (vlen = info & 0xffff).
-priv fn kind_tail(kind: u64, vlen: u64) -> u64 {
+pub fn kind_tail(kind: u64, vlen: u64) -> u64 {
     if kind == 1u64 { return 4u64 }
     if kind == 3u64 { return 12u64 }
     if kind == 4u64 || kind == 5u64 || kind == 15u64 || kind == 19u64 { return vlen * 12u64 }
@@ -24,7 +24,7 @@ priv fn kind_tail(kind: u64, vlen: u64) -> u64 {
 }
 
 // The NUL-terminated string at offset `at` of d (the string section), as text.
-priv fn cstr_text(d: [u8], at: u64) -> str {
+pub fn cstr_text(d: [u8], at: u64) -> str {
     let n = d.len()
     let k = at
     while k < n && d[k] != 0u8 { k = k + 1u64 }
@@ -101,4 +101,51 @@ pub fn task_offsets(move btf: std.bytes.Bytes) -> TaskOffsets fails { BpfError }
         pos = pos + 12u64 + kind_tail(kind, vlen)
     }
     fail BpfError.Btf { what: "task_struct is not in the BTF" }
+}
+
+// The byte offsets of the named members of one struct in a raw BTF blob, in the order of names (the members are
+// found by name; a struct or a member that is not there is a Btf refusal). The block probes read struct request and
+// struct block_device this way; task_offsets is the same walk for task_struct.
+pub fn struct_offsets(move btf: std.bytes.Bytes, type_name: str, move names: Vec<str>) -> Vec<u64> fails { BpfError } {
+    let d = btf.view_of()
+    if d.len() < 24u64 || std.bytes.load_u16_le(d, 0u64) != 0xeb9fu16 {
+        fail BpfError.Btf { what: "not a BTF blob" }
+    }
+    let hdr = std.bytes.load_u32_le(d, 4u64).to_u64()
+    let type_off = hdr + std.bytes.load_u32_le(d, 8u64).to_u64()
+    let type_len = std.bytes.load_u32_le(d, 12u64).to_u64()
+    let str_off = hdr + std.bytes.load_u32_le(d, 16u64).to_u64()
+    if type_off + type_len > d.len() || str_off > d.len() {
+        fail BpfError.Btf { what: "truncated BTF sections" }
+    }
+    let strs = d[str_off..d.len()]
+    let pos: u64 = 0u64
+    while pos + 12u64 <= type_len {
+        let at = type_off + pos
+        let name_off = std.bytes.load_u32_le(d, at).to_u64()
+        let info = std.bytes.load_u32_le(d, at + 4u64)
+        let kind = ((info >> 24u32) & 31u32).to_u64()
+        let vlen = (info & 65535u32).to_u64()
+        if kind == 4u64 && vlen > 0u64 && cstr_text(strs, name_off) == type_name {
+            let out = Vec.new<u64>()
+            for want in move names {
+                let found: u64 = 0u64
+                let have = false
+                let m: u64 = 0u64
+                while m < vlen {
+                    let mo = at + 12u64 + m * 12u64
+                    if !have && cstr_text(strs, std.bytes.load_u32_le(d, mo).to_u64()) == want {
+                        found = std.bytes.load_u32_le(d, mo + 8u64).to_u64() / 8u64
+                        have = true
+                    }
+                    m = m + 1u64
+                }
+                if !have { fail BpfError.Btf { what: "struct ${type_name} has no member ${want}" } }
+                out.push(found)
+            }
+            return out
+        }
+        pos = pos + 12u64 + kind_tail(kind, vlen)
+    }
+    fail BpfError.Btf { what: "struct ${type_name} is not in the BTF" }
 }

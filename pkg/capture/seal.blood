@@ -756,6 +756,22 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
         .Ok(t) => { rows = rows + t.rows; tables.push(t) },
         .Err(_) => { failed = failed + 1u64 },
     }
+    // The block requests: the blockio table, and the io.latency sketch of their durations (kind io, name latency).
+    let blk = bpf.block_io()
+    let blk_n = blk.len()
+    let io_kinds = Vec.new<str>()
+    let io_names = Vec.new<str>()
+    let io_durs = Vec.new<u64>()
+    for r in blk.clone() {
+        io_kinds.push("io")
+        io_names.push("latency")
+        io_durs.push(r.dur_ns)
+    }
+    let io_sk = write_sketches(run_dir.clone(), io_kinds.view_of(), io_names.view_of(), io_durs.view_of())
+    match try write_blockio(run_dir.clone(), move blk) {
+        .Ok(t) => { rows = rows + t.rows; tables.push(t) },
+        .Err(_) => { failed = failed + 1u64 },
+    }
     // The counter log, written by the collector during the run.
     let raw = std.sys.Fs.read_regular_bounded("${capture.dir}/counters.bin", MAX_SPOOL_FILE) ?? std.bytes.Bytes.new()
     let xs = raw.view_of()
@@ -812,7 +828,7 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
     body = "${body}  \"spool\": {\"files\": ${capture.spool_files}, \"bytes\": ${capture.spool_bytes}, \"write_errors\": ${capture.write_errors}},\n"
     let on = if bpf.active { "true" } else { "false" }
     let src = if bpf.offcpu { "ebpf" } else { "perf" }
-    body = "${body}  \"bpf\": {\"active\": ${on}, \"spans\": ${ncalls}, \"drops\": ${bpf.drops}, \"spool\": {\"files\": ${bpf.files}, \"bytes\": ${bpf.spool_bytes}, \"write_errors\": ${bpf.write_errors}}, \"offcpu\": \"${src}\"},\n"
+    body = "${body}  \"bpf\": {\"active\": ${on}, \"spans\": ${ncalls}, \"drops\": ${bpf.drops}, \"spool\": {\"files\": ${bpf.files}, \"bytes\": ${bpf.spool_bytes}, \"write_errors\": ${bpf.write_errors}}, \"offcpu\": \"${src}\", \"block_io\": {\"requests\": ${blk_n}, \"drops\": ${bpf.blk_drops}, \"sketch_files\": ${io_sk.files}}},\n"
     let uw = "{\"mode\": \"${if unwind.on { "cfi" } else { "fp" }}\", \"samples\": ${unwind.samples}, \"unwound\": ${unwind.unwound}, \"no_regs\": ${unwind.no_regs}, \"stack_bytes\": ${unwind.stack_bytes}, \"stack_truncated\": ${unwind.stack_truncated}, \"frames_cfi\": ${unwind.frames_cfi}, \"frames_fp\": ${unwind.frames_fp}, \"modules\": ${unwind.modules}, \"tables_failed\": ${unwind.tables_failed}}"
     body = "${body}  \"unwind\": ${uw},\n"
     let pj = ""
@@ -822,7 +838,7 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
         pj = "${pj}{\"function\": \"${p.function}\", \"module\": \"${p.module}\", \"calls\": ${p.calls}, \"total_ns\": ${p.total_ns}, \"max_ns\": ${p.max_ns}}"
         pn = pn + 1u64
     }
-    body = "${body}  \"sketches\": {\"files\": ${sk_tally.files}, \"failed\": ${sk_tally.failed}},\n"
+    body = "${body}  \"sketches\": {\"files\": ${sk_tally.files + io_sk.files}, \"failed\": ${sk_tally.failed + io_sk.failed}},\n"
     body = "${body}  \"probes\": [${pj}],\n"
     body = "${body}  \"meta\": ${std.json.encode(meta)},\n"
     body = "${body}  \"processes\": ${pblock},\n"
