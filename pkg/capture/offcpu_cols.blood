@@ -1,0 +1,8 @@
+namespace bh_capture
+
+// The utf8 column of the samples' blocking_args (docs/tables.md, samples): one string per row, "" when the row has none.
+pub fn col_wait_str(vals: [str], from: u64, to: u64) -> arrow.Array fails { arrow.Error } {
+    let b = arrow.StringBuilder.new()
+    for i in from..to { let _ = b.append(vals[i].clone()) ?? () }
+    b.finish()
+}

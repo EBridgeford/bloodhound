@@ -17,7 +17,7 @@ test "offcpu state: a switch-out is classified by the kernel's state and the pre
     assert(!offcpu_preempted(2u64))
 }
 
-test "offcpu layout: the off-CPU record layout: key 40 bytes, start record 32 bytes" {
-    assert(OFFCPU_KEY_BYTES == 40u64)
-    assert(OFFCPU_START_BYTES == 32u64)
+test "offcpu layout: the off-CPU record layout: key 56 bytes (tgid, tid, stack, raw state, syscall, arg0, arg1), start record 48 bytes" {
+    assert(OFFCPU_KEY_BYTES == 56u64)
+    assert(OFFCPU_START_BYTES == 48u64)
 }

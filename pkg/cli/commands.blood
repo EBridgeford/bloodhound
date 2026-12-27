@@ -11,7 +11,7 @@ pub const USAGE: str = r#"usage: bloodhound <command> [options]
       Re-seal a capture kept with run --keep-raw (CAPTURE is the run's capture/ directory) into a new run directory
       DIR/<run_id>/ (DIR defaults to runs/), with the same content as the run's own seal. The capture is not changed.
       Refuses, naming the piece, when a binary the run mapped is gone or its build-id changed. e.g. bloodhound seal runs/<id>/capture
-  top RUN [--kind function|on_cpu|off_cpu|syscall|fault|processes|locks|io] [--pid N] [--exe SUBSTR] [--stacks FUNCTION] [--by self|total|count|time] [-n N] [--from-ms MS] [--to-ms MS]
+  top RUN [--kind function|on_cpu|off_cpu|syscall|fault|processes|locks|io] [--pid N] [--exe SUBSTR] [--stacks FUNCTION] [--by self|total|count|time|syscall|syscall_stack] [-n N] [--from-ms MS] [--to-ms MS]
       The hottest rows of a run, as compact JSON. RUN is a run directory, or last (the newest run under runs/). Each
       row has function_id and stack_id (its heaviest stack: explain takes it). --from-ms/--to-ms rank only the samples
       in that window (milliseconds from the run's start).
@@ -181,6 +181,11 @@ pub struct TopRow {
     // (waiting). Both are in ms, for the same self/total basis as value; 0 for other kinds.
     preempted_ms: f64 = 0.0
     blocked_ms: f64 = 0.0
+    // Off-CPU rows with --by self: the state and the blocking syscall of the row's largest blocked wait ("" when none),
+    // and every wait of its self samples, largest first (offcpu_top.blood). Empty for other kinds and --by total.
+    state: str = ""
+    syscall: str = ""
+    waits: Vec<WaitMs> = []
 }
 
 @derive(std.Json)
@@ -311,6 +316,7 @@ pub fn top_cmd(call: TopCall) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     if a.stacks != "" { return stacks_cmd(dir.clone(), w.clone(), a.stacks.clone(), a.kind.clone(), a.n) }
     if a.kind == "fault" { return fault_top_cmd(dir.clone(), w.clone(), a.n) }
+    if a.kind == "off_cpu" && (a.by == "syscall" || a.by == "syscall_stack") { return off_syscall_cmd(dir.clone(), w.clone(), a.n, a.by.clone(), filter_spec(call.win.clone())) }
     let rows = Vec.new<TopRow>()
     if a.kind == "syscall" {
         if w.active {
@@ -345,6 +351,7 @@ pub fn top_cmd(call: TopCall) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         let off = a.kind == "off_cpu"
         let base = Tree.total_count(t, false)
         let base_f = if base == 0u64 { 1.0 } else { base.to_f64() }
+        let waits = if off && a.by == "self" { off_wait_map(dir.clone(), w.clone(), t.clone()) } else { Map.new<u64, Vec<WaitMs>>() }
         let totals = fn_totals(t)
         for fid in 0u64..totals.len() {
             let f = totals[fid].clone()
@@ -367,7 +374,9 @@ pub fn top_cmd(call: TopCall) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 let (uf, ul) = Tree.user_at(t, node)
                 let pm = if off { pre_ns.to_f64() / 1000000.0 } else { 0.0 }
                 let bm = if off { blk_ns.to_f64() / 1000000.0 } else { 0.0 }
-                rows.push(TopRow { rank: 0u64, name: Tree.function_name(t, fid), value: v, metric: m.clone(), user_location: place(uf, ul), user_location_kind: Tree.user_kind(t, node), def_location: Tree.def_place(t, fid), function_id: fid, stack_id: node, preempted_ms: pm, blocked_ms: bm })
+                let wl = sort_waits(waits.get(fid) ?? Vec.new<WaitMs>())
+                let (ds, dsy) = dominant_blocked(wl.clone())
+                rows.push(TopRow { rank: 0u64, name: Tree.function_name(t, fid), value: v, metric: m.clone(), user_location: place(uf, ul), user_location_kind: Tree.user_kind(t, node), def_location: Tree.def_place(t, fid), function_id: fid, stack_id: node, preempted_ms: pm, blocked_ms: bm, state: ds, syscall: dsy, waits: wl })
             }
         }
     }
@@ -377,7 +386,7 @@ pub fn top_cmd(call: TopCall) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     for r in sorted {
         if k < a.n {
             k = k + 1u64
-            out.push(TopRow { rank: k, name: r.name.clone(), value: r.value, metric: r.metric.clone(), user_location: r.user_location.clone(), user_location_kind: r.user_location_kind.clone(), def_location: r.def_location.clone(), function_id: r.function_id, stack_id: r.stack_id, preempted_ms: r.preempted_ms, blocked_ms: r.blocked_ms })
+            out.push(TopRow { rank: k, name: r.name.clone(), value: r.value, metric: r.metric.clone(), user_location: r.user_location.clone(), user_location_kind: r.user_location_kind.clone(), def_location: r.def_location.clone(), function_id: r.function_id, stack_id: r.stack_id, preempted_ms: r.preempted_ms, blocked_ms: r.blocked_ms, state: r.state.clone(), syscall: r.syscall.clone(), waits: r.waits.clone() })
         }
     }
     emit(std.json.encode(TopOut { run: dir.clone(), kind: a.kind.clone(), by: a.by.clone(), rows: out }))

@@ -291,7 +291,7 @@ pub fn BpfSession.open(target_pid: i32, options: BpfOptions) -> BpfSession needs
     }
     if want_sched {
         Maps.ensure(mut maps, "bh_offcpu_start", MAP_HASH, 8u32, OFFCPU_START_BYTES.to_u32(), 16384u32, 0u32)?
-        Maps.ensure(mut maps, "bh_offcpu", MAP_HASH, OFFCPU_KEY_BYTES.to_u32(), 8u32, 16384u32, 0u32)?
+        Maps.ensure(mut maps, "bh_offcpu", MAP_HASH, OFFCPU_KEY_BYTES.to_u32(), 8u32, 65536u32, 0u32)?
     }
     if want_probes {
         Maps.ensure(mut maps, "bh_uentry", MAP_HASH, 8u32, 8u32, 16384u32, 0u32)?
@@ -574,12 +574,16 @@ priv fn read_offcpu(m: Maps, mut agg: bh_model.Aggregates) needs { bh_sys.Sys, L
         let tid = std.bytes.load_u64_le(kv, 8u64)
         let stack = std.bytes.load_i64_le(kv, 16u64)
         let raw = std.bytes.load_u64_le(kv, 24u64)
+        let nr = std.bytes.load_i64_le(kv, 32u64)
+        let a0 = std.bytes.load_u64_le(kv, 40u64)
+        let a1 = std.bytes.load_u64_le(kv, 48u64)
         let value = std.bytes.Bytes.zeroed(8u64)
         if map_lookup(fd, mut key, mut value)? {
             let total = std.bytes.load_u64_le(value.view_of(), 0u64)
             let ips = stack_ips(m.clone(), stack)?
             let kind = if offcpu_preempted(raw) { bh_model.SampleKind.OffCpuPreempted } else { bh_model.SampleKind.OffCpu }
-            agg.add_sample(tgid.to_u32(), tid.to_u32(), 0u64, kind, total, ips.view_of())
+            let st = bh_model.wait_code(offcpu_state(raw))
+            agg.add_sample_wait(tgid.to_u32(), tid.to_u32(), 0u64, kind, total, ips.view_of(), st, nr, a0, a1)
         }
         k = k + 1u64
     }
@@ -673,10 +677,12 @@ pub fn BpfSession.offcpu_detail(s: BpfSession) -> Vec<OffCpuDetail> needs { bh_s
         let stack = std.bytes.load_i64_le(kv, 16u64)
         let raw = std.bytes.load_u64_le(kv, 24u64)
         let nr = std.bytes.load_i64_le(kv, 32u64)
+        let a0 = std.bytes.load_u64_le(kv, 40u64)
+        let a1 = std.bytes.load_u64_le(kv, 48u64)
         let value = std.bytes.Bytes.zeroed(8u64)
         if map_lookup(fd, mut key, mut value)? {
             let ips = BpfSession.user_stack(s.clone(), stack)?
-            out.push(OffCpuDetail { tgid: tgid.to_u32(), tid: tid.to_u32(), state: offcpu_state(raw), blocking_nr: nr, ns: std.bytes.load_u64_le(value.view_of(), 0u64), stack: ips })
+            out.push(OffCpuDetail { tgid: tgid.to_u32(), tid: tid.to_u32(), state: offcpu_state(raw), blocking_nr: nr, arg0: a0, arg1: a1, ns: std.bytes.load_u64_le(value.view_of(), 0u64), stack: ips })
         }
         k = k + 1u64
     }
