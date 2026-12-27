@@ -34,8 +34,8 @@ the values have spread, and are exact when they are counts with none. Nothing he
 verdict word. The fields are in docs/tables.md ("Facts").
 
 `Summary` has `schema: "bloodhound.summary.v1"`, `run`, `headline`, `top_syscalls`, `hot_functions`,
-`by_physical`, `off_cpu`, `findings`, `findings_total`, `diff` (null without a baseline), `dir`, `next`, and
-`metrics`. summary.json holds all of them but `metrics` (written as `{}`); the metric map is in `metrics.json`
+`by_physical`, `off_cpu`, `processes` and `process_images` (procs.blood: the top process images by on-CPU), `findings`,
+`findings_total`, `diff` (null without a baseline), `dir`, `next`, and `metrics`. summary.json holds all of them but `metrics` (written as `{}`); the metric map is in `metrics.json`
 beside it, and `Summary.load` reads both. The row ids (`function_id`, `nr`, `next`) are documented in
 `docs/findings.md` (Drill-down).
 
