@@ -1,0 +1,12 @@
+namespace bh_model
+
+// One exec the eBPF tier recorded for a target (bpf/execs.blood): the pid, the time of the execve call (CLOCK_MONOTONIC,
+// as the perf clock), the argv it was started with, and whether that argv was cut short (truncated) or a read failed
+// (unreadable). The processes builder takes it as the argv of the image the exec started (argv_source "bpf").
+pub struct BpfArgv {
+    ts: u64
+    pid: u32
+    argv: Vec<str>
+    truncated: bool
+    unreadable: bool
+}

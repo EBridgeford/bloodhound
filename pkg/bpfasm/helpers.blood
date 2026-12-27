@@ -17,6 +17,8 @@ pub fn helper_id(name: str) -> Option<u64> {
     if name == "get_stackid" { return .Some(27u64) }
     if name == "get_current_task" { return .Some(35u64) }
     if name == "probe_read_kernel" { return .Some(113u64) }
+    if name == "probe_read_user" { return .Some(112u64) }
+    if name == "probe_read_user_str" { return .Some(114u64) }
     if name == "ringbuf_output" { return .Some(130u64) }
     if name == "ringbuf_reserve" { return .Some(131u64) }
     if name == "ringbuf_submit" { return .Some(132u64) }

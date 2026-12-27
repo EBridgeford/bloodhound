@@ -31,6 +31,7 @@ pub struct Fds {
     uentry: u64
     ustats: u64
     negcache: u64
+    blk_inflight: u64
 }
 
 // The syscall numbers whose return value is a byte count (bh_model.syscall_counts_bytes), as a bit set

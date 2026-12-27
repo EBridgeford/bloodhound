@@ -4,7 +4,7 @@ namespace bh_bpf
 // way its listing does. The verifier itself runs in the VM (scripts/test.d/bpf.sh).
 
 pub fn test_fds() -> Fds {
-    Fds { targets: 3u64, inflight: 4u64, stats: 5u64, stacks: 6u64, events: 7u64, drops: 8u64, offcpu_start: 9u64, offcpu: 10u64, uentry: 11u64, ustats: 12u64, negcache: 13u64, stacks2: 14u64 }
+    Fds { targets: 3u64, inflight: 4u64, stats: 5u64, stacks: 6u64, events: 7u64, drops: 8u64, offcpu_start: 9u64, offcpu: 10u64, uentry: 11u64, ustats: 12u64, negcache: 13u64, stacks2: 14u64, blk_inflight: 15u64 }
 }
 
 pub fn test_offs() -> TaskOffsets {

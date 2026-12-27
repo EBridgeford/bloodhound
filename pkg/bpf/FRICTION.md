@@ -50,3 +50,10 @@ Added with the bh_bpfasm port (version: Blood 0.0.23):
 14. **Ringbuf drain returns bytes, and the framing is not visible to the caller.** `drain` decodes into structs, so
     spooling raw records needed a new `drain_raw` that appends the scratch bytes unchanged (`push_bytes(view_range)`).
     Not a language bug, but the decoder had to be exposed separately as `decode_records` for the seal.
+15. **An array literal is refused where a slice is expected.** Blood 0.0.23: `fn f(xs: [str])` called as `f(["a", "b"])` is
+    rejected `type_mismatch: expected [str], found [str; 2]`. The exec probe's test helper takes two `str` arguments instead,
+    and the argv builders use `Vec.new<str>()` and `push`. Repro: `pub fn f(xs: [str]) -> u64 { xs.len() }` then `f(["a"])`.
+
+16. **`for x in xs` over a parameter needs the parameter to be `move`.** Blood 0.0.23: `fn g(names: Vec<str>)` with
+    `for n in names { ... }` is refused `linear_copy` ("needs an xs that this function owns ... a move parameter"); the fix
+    is `fn g(move names: Vec<str>)`. Repro: `fn g(names: Vec<str>) { for n in names { let _ = n } }`.

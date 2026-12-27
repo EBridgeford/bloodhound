@@ -282,7 +282,8 @@ pub fn BpfSession.open(target_pid: i32, options: BpfOptions) -> BpfSession needs
     }
     if events {
         Maps.ensure(mut maps, "bh_events", MAP_RINGBUF, 0u32, 0u32, RING_BYTES.to_u32(), 0u32)?
-        Maps.ensure(mut maps, "bh_drops", MAP_PERCPU_ARRAY, 4u32, 8u32, 1u32, 0u32)?
+        Maps.ensure(mut maps, "bh_drops", MAP_PERCPU_ARRAY, 4u32, 8u32, 3u32, 0u32)?
+        Maps.ensure(mut maps, "bh_blk_inflight", MAP_HASH, 8u32, BLK_VALUE_BYTES.to_u32(), 16384u32, 0u32)?
     }
     if want_sched || stacks_on {
         Maps.ensure(mut maps, "bh_stacks", MAP_STACK_TRACE, 4u32, STACK_VALUE.to_u32(), 4096u32, 0u32)?
@@ -309,6 +310,7 @@ pub fn BpfSession.open(target_pid: i32, options: BpfOptions) -> BpfSession needs
         uentry: maps.fd_or_zero("bh_uentry"),
         ustats: maps.fd_or_zero("bh_ustats"),
         negcache: maps.fd_or_zero("bh_negcache"),
+        blk_inflight: maps.fd_or_zero("bh_blk_inflight"),
     }
     let tg = if want_sys || want_sched {
         task_offsets(read_file(BTF_PATH, 67108864u64)?)?
@@ -320,6 +322,9 @@ pub fn BpfSession.open(target_pid: i32, options: BpfOptions) -> BpfSession needs
         loaded.push(load_one("bh_sys_enter", PROG_RAW_TRACEPOINT, sys_enter_prog(f.clone(), tg.clone(), stacks_on, events)?)?)
         loaded.push(load_one("bh_sys_exit", PROG_RAW_TRACEPOINT, sys_exit_prog(f.clone(), events)?)?)
         loaded.push(load_one("bh_task_newtask", PROG_RAW_TRACEPOINT, task_newtask_prog(f.clone(), tg.clone())?)?)
+        if events {
+            loaded.push(load_one("bh_sys_enter_exec", PROG_RAW_TRACEPOINT, sys_enter_exec_prog(f.clone())?)?)
+        }
     }
     if want_sched {
         loaded.push(load_one("bh_sched_switch", PROG_RAW_TRACEPOINT, sched_switch_prog(f.clone(), tg.clone(), true)?)?)
@@ -327,6 +332,15 @@ pub fn BpfSession.open(target_pid: i32, options: BpfOptions) -> BpfSession needs
     if want_probes {
         loaded.push(load_one("bh_uprobe_entry", PROG_KPROBE, uprobe_entry_prog(f.clone())?)?)
         loaded.push(load_one("bh_uprobe_ret", PROG_KPROBE, uprobe_ret_prog(f.clone(), events)?)?)
+    }
+    // The block I/O programs (blockio.blood) load on their own: a refusal is that collector's report, not the session's.
+    let blk = Vec.new<Loaded>()
+    let block_err = "the events ring is off (aggregate-only or --no-ebpf)"
+    if events {
+        match try load_block(f.clone(), read_file(BTF_PATH, 67108864u64)?) {
+            .Ok(v) => { blk = v },
+            .Err(e) => { block_err = BpfError.message(e) },
+        }
     }
     track_pid(maps.clone(), target_pid)?
     let collect = Vec.new<bh_model.Collector>()
@@ -336,6 +350,11 @@ pub fn BpfSession.open(target_pid: i32, options: BpfOptions) -> BpfSession needs
     let ring_fd: u64 = 0u64
     if want_sys {
         let a = attach_raw(loaded.clone(), "ebpf.syscalls", [("bh_sys_enter", "sys_enter"), ("bh_sys_exit", "sys_exit"), ("bh_task_newtask", "task_newtask")])
+        collect.push(a.report)
+        extend_fds(mut fds, a.fds)
+    }
+    if events {
+        let a = attach_raw(loaded.clone(), "ebpf.exec", [("bh_sys_enter_exec", "sys_enter")])
         collect.push(a.report)
         extend_fds(mut fds, a.fds)
     }
@@ -352,6 +371,13 @@ pub fn BpfSession.open(target_pid: i32, options: BpfOptions) -> BpfSession needs
     } else if want_sys {
         collect.push(collector("ebpf.spans", false, "aggregate-only: no per-event spans"))
     }
+    if blk.len() == 2u64 {
+        let a = attach_raw(blk.clone(), "ebpf.block_io", [("bh_blk_issue", "block_rq_issue"), ("bh_blk_complete", "block_rq_complete")])
+        collect.push(a.report)
+        extend_fds(mut fds, a.fds)
+    } else {
+        collect.push(collector("ebpf.block_io", false, block_err))
+    }
     if want_probes {
         let utype = first_number(read_text_file("/sys/bus/event_source/devices/uprobe/type")?)
         let rbit = first_number(read_text_file("/sys/bus/event_source/devices/uprobe/format/retprobe")?)
@@ -365,6 +391,15 @@ pub fn BpfSession.open(target_pid: i32, options: BpfOptions) -> BpfSession needs
         }
     }
     BpfSession { pid: target_pid, syscalls: want_sys, off_cpu: want_sched, events: events, maps: maps, fds: fds, probes: options.probes.clone(), collect: collect, ncpu: ncpu, ring_cons: ring_cons, ring_prod: ring_prod, ring_fd: ring_fd, scratch: std.bytes.Bytes.zeroed(DRAIN_BYTES) }
+}
+
+// The two block I/O programs, loaded together (blockio.blood): their offsets come from the kernel's BTF.
+priv fn load_block(f: Fds, move btf: std.bytes.Bytes) -> Vec<Loaded> needs { bh_sys.Sys, Libc } fails { BpfError } {
+    let o = block_offsets(btf)?
+    let out = Vec.new<Loaded>()
+    out.push(load_one("bh_blk_issue", PROG_RAW_TRACEPOINT, block_issue_prog(f.clone(), o)?)?)
+    out.push(load_one("bh_blk_complete", PROG_RAW_TRACEPOINT, block_complete_prog(f.clone())?)?)
+    out
 }
 
 // Loads one program from its bytes (license GPL), as name.

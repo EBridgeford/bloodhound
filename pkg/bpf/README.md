@@ -53,10 +53,28 @@ flags as immediates. The verifier checks the result at load.
   `bh_offcpu_start`. At switch-in the blocked time is added to (tgid, tid, stack, raw state, blocking syscall) in
   `offcpu`. The next task's pid and tgid are read at the BTF offsets. A preempted switch (still runnable) is
   reported as `off_cpu_preempted`, a blocked one as `off_cpu`.
+- **Exec argv** (events on; execs.blood): a second raw sys_enter program, for a target's `execve` (59) and `execveat`
+  (322). At the call (before the kernel replaces the image) it copies the argv: the pointer from pt_regs (rsi, or rdx for
+  execveat), then the first 32 strings, each read with `probe_read_user_str` into a 256-byte slot. A string of 255 bytes or
+  more, or more than 32 entries, sets the truncated flag. A read that fails sets the unreadable flag. The record goes to the
+  events ring; a failed reserve counts in `bh_drops[1]`.
+- **Block I/O** (events on; blockio.blood): raw tracepoints `block_rq_issue` and `block_rq_complete`. Issue stores the
+  request's start, device (part->bd_dev), op flags, sector, bytes and the issuing thread in `bh_blk_inflight`, keyed by the
+  request pointer. Each completion adds its bytes; the one that reaches the bytes asked writes a 64-byte record and deletes the
+  entry. A failed reserve deletes the entry and counts in `bh_drops[2]`.
 - **Uprobes**: entry stores the time per thread; return adds the duration to the probe's row in `ustats`
   (per CPU, the cookie is the probe's index).
 
 ## Maps
+
+The map table below lists the maps the events and block programs use as well:
+
+| Name | Type | Key | Value | Holds |
+|---|---|---|---|---|
+| bh_blk_inflight | hash | u64 request pointer | 56 bytes | block requests in flight: start, tid, tgid, dev, cmd_flags, sector, bytes asked, bytes done, status, target flag (blockio.blood) |
+
+`bh_drops` (percpu array, 3 entries): index 0 the span drops (the events ring's reserve failures for syscalls), 1 the exec records' drops (`exec_drops`), 2 the block records' drops (`block_drops`). The span count and drops still add up to the in-kernel count, since indices 1 and 2 are not spans.
+
 
 | Name | Type | Key | Value | Holds |
 |---|---|---|---|---|
@@ -75,6 +93,39 @@ flags as immediates. The verifier checks the result at load.
 
 The programs use only the maps their session created (a map that was not created has fd 0 and is not
 referenced). A session creates `bh_events` and `bh_drops` only in events mode.
+
+## The exec record (ringbuf, 8224 bytes)
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u32 | tid |
+| 4 | u32 | pid (tgid) |
+| 8 | u32 | nr (59 execve, 322 execveat) |
+| 12 | u32 | cpu |
+| 16 | u64 | start_ns (CLOCK_MONOTONIC, at sys_enter) |
+| 24 | u32 | argc: the entries read (at most 32) |
+| 28 | u32 | flags: bit 0 truncated (more than 32 entries, or a string at the 255-byte limit), bit 1 unreadable |
+| 32 | 32 x 256 bytes | argv strings, NUL-terminated in their slot (zeroed first) |
+
+Decoded by `decode_execs` (ExecArgs). The span decoder skips it (its length is not 80).
+
+## The block record (ringbuf, 64 bytes)
+
+| Offset | Type | Field |
+|---|---|---|
+| 0 | u32 | tid (the issuing thread) |
+| 4 | u32 | tgid |
+| 8 | u32 | dev (MKDEV: major << 20 \| minor) |
+| 12 | u32 | cmd_flags |
+| 16 | u64 | sector |
+| 24 | u64 | bytes asked (the request's `__data_len` at issue) |
+| 32 | u64 | start_ns (the issue time) |
+| 40 | u64 | dur_ns (the issue to the completion that finished the request) |
+| 48 | i32 | error (blk_status_t; a nonzero status from any completion is kept) |
+| 52 | u32 | cpu of the finishing completion |
+| 56 | u32 | issuer_target (1 when the issuing tgid was a target at issue) |
+
+Decoded by `decode_blocks` (BlockIo). Partial completions do not write records: the request is one row.
 
 ## Off-CPU state and the blocking syscall
 
@@ -133,10 +184,22 @@ stack id at 24, a0..a3 at 32..56 (events only), tgid at 64.
 
 ## BTF
 
+The block programs also read `struct request` (`__sector`, `__data_len`, `cmd_flags`, `part`) and
+`struct block_device` (`bd_dev`) through `struct_offsets` (btf.blood, the same walk as task_offsets). A kernel whose BTF lacks
+them refuses the block collector only (`ebpf.block_io`): the syscall, exec and off-CPU collectors still run.
+
+## BTF (task_struct)
+
+
 `/sys/kernel/btf/vmlinux` is parsed in Blood (`btf.blood`): the `task_struct` members `pid`, `tgid` and
 `real_parent` and `__state` (prev_state) and their byte offsets; a kernel without `__state` (or `state`) is a BTF refusal. They become immediates in the programs.
 
 ## Limits
+
+- Block requests are device-wide: a request another task issued is recorded with `issuer_target` 0, and its `tid` names that
+  task (a kernel thread for writeback). The probes do not filter them by target.
+- A request issued before the run has no issue entry, so its completion makes no record. Insert and queue time are not captured.
+- The exec probe reads at most 32 arguments of 255 bytes each (the sizes W3's execs fit; see execs.blood); execveat's argv is its third argument (rdx), as the x86_64 ABI gives it.
 
 - The programs are for x86_64: the syscall arguments come from pt_regs offsets for that ABI.
 - Uprobes fire in the target process only (perf events are filtered to its pid); the syscall and

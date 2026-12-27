@@ -89,6 +89,8 @@ priv fn finish_ebpf(move agg0: bh_model.Aggregates, move sessions: Vec<bh_bpf.Bp
             .Err(e) => { collectors.push(bh_model.Collector { name: "ebpf.finish", active: false, detail: bh_bpf.BpfError.message(e) }) },
         }
         bcap.drops = bh_bpf.BpfSession.drops(s.clone()) ?? 0u64
+        bcap.exec_drops = bh_bpf.BpfSession.exec_drops(s.clone()) ?? 0u64
+        bcap.blk_drops = bh_bpf.BpfSession.block_drops(s.clone()) ?? 0u64
         let ids = match try bh_bpf.BpfSession.stack_ids(s.clone()) {
             .Ok(v) => v,
             .Err(_) => {

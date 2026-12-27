@@ -1,0 +1,147 @@
+namespace bloodhound
+
+// top --kind io RUN: the block requests of an eBPF run, from the blockio table (capture/blockio_table.blood). One row per
+// (device, op): the requests, their bytes, how many the target issued (issuer "target") and how many another task did
+// (issuer "other": writeback, say), how many failed (status not 0), the summed latency (issue to the completion that
+// finished each request: total_ms), and nearest-rank p50, p99 and max of those latencies in microseconds. Ranked by
+// total_ms, largest first; n rows. Whole-run only: the table keeps no window, so --from-ms, --to-ms, --pid and --exe do
+// not apply. A run with no block request (or sealed before the table) has no rows, and the note says so.
+
+@derive(std.Json)
+pub struct IoTop {
+    rank: u64
+    dev: str
+    op: str
+    requests: u64
+    bytes: u64
+    target_requests: u64
+    other_requests: u64
+    errors: u64
+    total_ms: f64
+    p50_us: f64
+    p99_us: f64
+    max_us: f64
+}
+
+@derive(std.Json)
+pub struct IoTopOut {
+    run: str
+    kind: str
+    by: str
+    note: str
+    total_ms: f64
+    rows: Vec<IoTop>
+}
+
+// The block requests of the table as flat columns, one entry per request in table order.
+struct IoRows {
+    dev: Vec<str>
+    op: Vec<str>
+    dur: Vec<u64>
+    bytes: Vec<u64>
+    target: Vec<bool>
+    failed: Vec<bool>
+}
+
+// Nearest-rank percentile p (0..100) of sorted durations (ns), as microseconds; 0 for none.
+priv fn nearest_rank_us(sorted: [u64], p: u64) -> f64 {
+    let n = sorted.len()
+    if n == 0u64 { return 0.0 }
+    let rank = (n * p + 99u64) / 100u64
+    let idx = if rank == 0u64 { 0u64 } else { rank - 1u64 }
+    sorted[idx].to_f64() / 1000.0
+}
+
+// The table's requests. Absent table is an error (the caller treats it as no rows).
+priv fn io_rows(dir: str) -> IoRows needs { std.sys.Fs } fails { std.sys.IoError, arrow.Error } {
+    let out = IoRows { dev: Vec.new<str>(), op: Vec.new<str>(), dur: Vec.new<u64>(), bytes: Vec.new<u64>(), target: Vec.new<bool>(), failed: Vec.new<bool>() }
+    for b in table_batches(dir.clone(), "blockio", whole_run())? {
+        let dev = dict_col(b.clone(), "dev")?
+        let op = dict_col(b.clone(), "op")?
+        let issuer = dict_col(b.clone(), "issuer")?
+        let dur = u64_col(b.clone(), "dur_ns")?
+        let bytes = u64_col(b.clone(), "bytes")?
+        let err = int_col(b.clone(), "error")?
+        for i in 0u64..dur.len() {
+            out.dev.push(dev[i].clone())
+            out.op.push(op[i].clone())
+            out.dur.push(dur[i])
+            out.bytes.push(bytes[i])
+            out.target.push(issuer[i] == "target")
+            out.failed.push(err[i] != 0u64)
+        }
+    }
+    out
+}
+
+// top --kind io RUN: the (device, op) groups by total latency, n of them. Groups are found in first-seen order, and
+// each group's pass over the requests is linear, so the cost is requests times groups (a run has few groups).
+pub fn io_top_cmd(dir: str, w: Window, n: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if w.active || w.filtered {
+        std.sys.Stdio.eprintln("bloodhound: --kind io is whole-run: the blockio table has no window or process filter, so --from-ms, --to-ms, --pid and --exe do not apply")
+        return 2u8
+    }
+    let found: Option<IoRows> = try { Option.Some(io_rows(dir.clone())?) } catch { _ => Option.None }
+    let note = ""
+    let rows = match found {
+        .Some(r) => r,
+        .None => {
+            note = "no blockio table in this run: the eBPF tier was off, or no block request was captured (see the collector ebpf.block_io)"
+            IoRows { dev: Vec.new<str>(), op: Vec.new<str>(), dur: Vec.new<u64>(), bytes: Vec.new<u64>(), target: Vec.new<bool>(), failed: Vec.new<bool>() }
+        },
+    }
+    let keys_dev = Vec.new<str>()
+    let keys_op = Vec.new<str>()
+    let at = Vec.new<u64>()
+    for i in 0u64..rows.dev.len() {
+        let g: u64 = keys_dev.len()
+        let k: u64 = 0u64
+        while k < keys_dev.len() {
+            if keys_dev[k] == rows.dev[i] && keys_op[k] == rows.op[i] { g = k }
+            k = k + 1u64
+        }
+        if g == keys_dev.len() {
+            keys_dev.push(rows.dev[i].clone())
+            keys_op.push(rows.op[i].clone())
+        }
+        at.push(g)
+    }
+    let total: f64 = 0.0
+    let out_rows = Vec.new<IoTop>()
+    for g in 0u64..keys_dev.len() {
+        let durs = Vec.new<u64>()
+        let bytes: u64 = 0u64
+        let target: u64 = 0u64
+        let failed: u64 = 0u64
+        let sum: u64 = 0u64
+        for i in 0u64..at.len() {
+            if at[i] == g {
+                durs.push(rows.dur[i])
+                bytes = bytes + rows.bytes[i]
+                sum = sum + rows.dur[i]
+                if rows.target[i] { target = target + 1u64 }
+                if rows.failed[i] { failed = failed + 1u64 }
+            }
+        }
+        std.Vec.sort_by_key(mut durs, |d| d)
+        let max = if durs.len() == 0u64 { 0u64 } else { durs[durs.len() - 1u64] }
+        total = total + sum.to_f64() / 1000000.0
+        out_rows.push(IoTop {
+            rank: 0u64, dev: keys_dev[g].clone(), op: keys_op[g].clone(), requests: durs.len(), bytes,
+            target_requests: target, other_requests: durs.len() - target, errors: failed,
+            total_ms: sum.to_f64() / 1000000.0, p50_us: nearest_rank_us(durs.view_of(), 50u64),
+            p99_us: nearest_rank_us(durs.view_of(), 99u64), max_us: max.to_f64() / 1000.0,
+        })
+    }
+    std.Vec.sort_by_key(mut out_rows, |r| (std.u64.MAX - (r.total_ms * 1000000.0).to_u64(), r.dev.clone(), r.op.clone()))
+    let top = Vec.new<IoTop>()
+    let k: u64 = 0u64
+    for r in move out_rows {
+        if k < n {
+            k = k + 1u64
+            top.push(IoTop { rank: k, ..r })
+        }
+    }
+    emit(std.json.encode(IoTopOut { run: dir.clone(), kind: "io", by: "total_ms", note: note.clone(), total_ms: total, rows: top }))
+    0u8
+}

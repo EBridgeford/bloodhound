@@ -103,6 +103,14 @@ pub fn Aggregates.set_root_exit(mut a: Aggregates, pid: u32, code: u64) {
 // without an exec keeps the parent's exe (exe_source "fork"). A pid's last image ends at its last thread exit, and
 // an image ends where the next exec in its pid begins. Duplicate records (the same pid and time) count once.
 pub fn build_processes(agg: Aggregates, snaps: [ProcSnap]) -> Vec<ProcImage> {
+    build_processes_bpf(agg, snaps, mut Vec.new<BpfArgv>())
+}
+
+// build_processes with the eBPF exec records of the run (bpf/execs.blood). An image takes the last record of its pid
+// whose time is after the pid's previous image's start and at or before its own start: the execve that started it.
+// Its argv is then exact (argv_source "bpf"; "bpf_truncated" or "bpf_partial" when the probe flagged it). Without a
+// record, the image keeps the argv of a procfs snapshot inside its window, or none.
+pub fn build_processes_bpf(agg: Aggregates, snaps: [ProcSnap], mut recs: Vec<BpfArgv>) -> Vec<ProcImage> {
     let evs = Vec.new<ProcEv>()
     for f in agg.forks {
         evs.push(ProcEv { ts: f.ts, kind: EV_FORK, pid: f.pid, ppid: f.ppid, path: "" })
@@ -170,8 +178,18 @@ pub fn build_processes(agg: Aggregates, snaps: [ProcSnap]) -> Vec<ProcImage> {
         idxs.push(k)
         by_pid.insert(snaps[k].pid, idxs)
     }
+    std.Vec.sort_by_key(mut recs, |r| r.ts)
+    let bpf_by_pid = Map.new<u32, Vec<u64>>()
+    for k in 0u64..recs.len() {
+        let idxs = bpf_by_pid.get(recs[k].pid) ?? Vec.new<u64>()
+        idxs.push(k)
+        bpf_by_pid.insert(recs[k].pid, idxs)
+    }
+    let last_start = Map.new<u32, u64>()
     let out = Vec.new<ProcImage>()
     for im in images {
+        let prev_start = last_start.get(im.pid) ?? 0u64
+        last_start.insert(im.pid, im.start_ns)
         let is_last = (cur.get(im.pid) ?? 0u64) == im.proc_id
         let end = im.end_ns
         let code = im.exit_code
@@ -187,9 +205,27 @@ pub fn build_processes(agg: Aggregates, snaps: [ProcSnap]) -> Vec<ProcImage> {
             .Some(t) => t.comm.clone(),
             .None => "",
         }
-        let (argv, asrc) = match first_snap(snaps, by_pid.get(im.pid) ?? Vec.new<u64>(), im.start_ns, end) {
-            .Some(k) => (std.json.encode(snaps[k].argv.clone()), "procfs"),
-            .None => ("[]", "none"),
+        let pick: u64 = 0u64
+        match bpf_by_pid.get_view(im.pid) {
+            .Some(idxs) => {
+                let j: u64 = 0u64
+                while j < idxs.len() {
+                    let t = recs[idxs[j]].ts
+                    if t > prev_start && t <= im.start_ns { pick = idxs[j] + 1u64 }
+                    j = j + 1u64
+                }
+            },
+            .None => {},
+        }
+        let (argv, asrc) = if pick > 0u64 {
+            let r = recs[pick - 1u64].clone()
+            let src = if r.truncated { "bpf_truncated" } else if r.unreadable { "bpf_partial" } else { "bpf" }
+            (std.json.encode(r.argv.clone()), src)
+        } else {
+            match first_snap(snaps, by_pid.get(im.pid) ?? Vec.new<u64>(), im.start_ns, end) {
+                .Some(k) => (std.json.encode(snaps[k].argv.clone()), "procfs"),
+                .None => ("[]", "none"),
+            }
         }
         out.push(ProcImage { end_ns: end, exit_code: code, exit_source: src, comm, argv, argv_source: asrc, ..im })
     }
@@ -206,17 +242,27 @@ priv fn first_snap(snaps: [ProcSnap], idxs: Vec<u64>, start: u64, end: u64) -> O
 }
 
 // The processes block of manifest.json: the image count by source, and the argv scan's counts.
-pub fn processes_block(rows: [ProcImage], scan: ScanStats) -> str {
+// bpf_execs and bpf_drops are the exec records the probe wrote and the exec reserves it could not take (bh_drops[1]).
+pub fn processes_block(rows: [ProcImage], scan: ScanStats, bpf_execs: u64, bpf_drops: u64) -> str {
     let perf_exe: u64 = 0u64
     let fork_exe: u64 = 0u64
     let none_exe: u64 = 0u64
     let argv_proc: u64 = 0u64
     let argv_none: u64 = 0u64
+    let argv_bpf: u64 = 0u64
+    let argv_trunc: u64 = 0u64
+    let argv_partial: u64 = 0u64
     for r in rows {
         if r.exe_source == "perf_mmap" { perf_exe = perf_exe + 1u64 } else if r.exe_source == "fork" { fork_exe = fork_exe + 1u64 } else { none_exe = none_exe + 1u64 }
-        if r.argv_source == "procfs" { argv_proc = argv_proc + 1u64 } else { argv_none = argv_none + 1u64 }
+        if r.argv_source == "procfs" { argv_proc = argv_proc + 1u64 }
+        else if r.argv_source == "bpf" { argv_bpf = argv_bpf + 1u64 }
+        else if r.argv_source == "bpf_truncated" { argv_trunc = argv_trunc + 1u64 }
+        else if r.argv_source == "bpf_partial" { argv_partial = argv_partial + 1u64 }
+        else { argv_none = argv_none + 1u64 }
     }
-    "{\"images\": ${rows.len()}, \"exe\": {\"perf_mmap\": ${perf_exe}, \"fork\": ${fork_exe}, \"none\": ${none_exe}}, \"argv\": {\"procfs\": ${argv_proc}, \"none\": ${argv_none}}, \"scans\": ${scan.scans}, \"pids_seen\": ${scan.pids}, \"reads_gone\": ${scan.gone}, \"snapshots\": ${scan.snapshots}}"
+    let matched = argv_bpf + argv_trunc + argv_partial
+    let unmatched = if bpf_execs > matched { bpf_execs - matched } else { 0u64 }
+    "{\"images\": ${rows.len()}, \"exe\": {\"perf_mmap\": ${perf_exe}, \"fork\": ${fork_exe}, \"none\": ${none_exe}}, \"argv\": {\"procfs\": ${argv_proc}, \"bpf\": ${argv_bpf}, \"bpf_truncated\": ${argv_trunc}, \"bpf_partial\": ${argv_partial}, \"none\": ${argv_none}}, \"bpf\": {\"execs\": ${bpf_execs}, \"matched\": ${matched}, \"unmatched\": ${unmatched}, \"drops\": ${bpf_drops}}, \"scans\": ${scan.scans}, \"pids_seen\": ${scan.pids}, \"reads_gone\": ${scan.gone}, \"snapshots\": ${scan.snapshots}}"
 }
 
 // Finds the process image of a pid at a time: the last image of the pid that started at or before ts (0 when the pid
