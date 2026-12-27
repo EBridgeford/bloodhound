@@ -61,3 +61,19 @@ lose when writing Rust. No change requested.
 here". Workaround used: `assert agg.cells.contains(k) == false`. Also worth knowing: `?? default` on `get` is the idiom
 the package already uses. No change requested; the message names the fix, but the `.is_none()` spelling reads like an
 Option and is not one here.
+
+## 5. Options is Copy, so it cannot hold a str
+
+`@derive(Copy, Show, Eq) pub struct Options { cpu: CpuId }` with `CpuId { vendor: str, ... }` is refused: a str field is
+not Copy. Workaround: Options holds the numbers and a bool (`cpu_family`, `cpu_model`, `cpu_amd`), and open_topdown
+rebuilds the CpuId from them.
+
+## 6. A struct field read after the parse moves the name: use clone
+
+`CpuId { vendor: vendor, known: family > 0u64 && vendor != "" }` is refused: `vendor` moved at the first field
+(use_after_move). Workaround: `vendor: vendor.clone()`.
+
+## 7. try with two failure kinds needs the Option form
+
+`match try std.sys.Fs.read_text(path) { .Ok(t) => ..., .Err(_) => ... }` is refused: "try wraps exactly one failure into a
+Result: this call names 2". Workaround: `let text: Option<str> = try std.sys.Fs.read_text(path)` and match on the Option.

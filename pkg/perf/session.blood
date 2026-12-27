@@ -30,10 +30,17 @@ pub struct Options {
     // (REGS_USER, STACK_USER), so the replay can unwind it with .eh_frame.
     regs_stack: bool = false
     stack_bytes: u64 = 16384u64
+    // --topdown: the top-down level 1 group (pkg/perf/pmu_tables.blood) takes the PMCs; the cycles and instructions pair is not
+    // opened, and the on-CPU sampling event is cpu-clock:u (cycles:u would need a PMC the group holds).
+    topdown: bool = false
+    // The CPU the table is picked for (run fills these from host_cpu when topdown is on; zero and false when unknown).
+    cpu_family: u64 = 0u64
+    cpu_model: u64 = 0u64
+    cpu_amd: bool = false
 }
 
 pub fn Options.default() -> Options {
-    Options { hz: 999u64, ring_pages: 64u64, max_stack: 127u64, off_cpu: true, fault_stacks: false, counters: true, cycles: true, regs_stack: false, stack_bytes: 16384u64 }
+    Options { hz: 999u64, ring_pages: 64u64, max_stack: 127u64, off_cpu: true, fault_stacks: false, counters: true, cycles: true, regs_stack: false, stack_bytes: 16384u64, topdown: false, cpu_family: 0u64, cpu_model: 0u64, cpu_amd: false }
 }
 
 @derive(Show, Eq)
@@ -370,6 +377,11 @@ priv fn open_all(mut b: Builder, pid: i32, options: Options) -> () needs { bh_sy
     } else {
         b.collectors.push(bh_model.Collector { name: "perf.page_faults", active: false, detail: "refused: ${errno_name(b.fault_errno)}" })
     }
+    // The top-down group (or the reason it is not open) is opened first: its PMCs come before the pair's, which --topdown skips.
+    let td = open_topdown(pid, options)
+    let TopdownOpen { group: td_group, active: td_active, collector: td_collector } = move td
+    b.collectors.push(td_collector)
+    if td_active { b.groups.push(td_group) }
     if options.counters {
         // The PMU pair (cycles, instructions) is one counter group: the kernel schedules the two together, so their
         // ratio is coherent. A refused member leaves the group without it; the first member that opens leads it.
@@ -377,7 +389,9 @@ priv fn open_all(mut b: Builder, pid: i32, options: Options) -> () needs { bh_sy
         let leader: i32 = -1i32
         for spec in counter_specs() {
             let cname = "perf.counter.${spec.name}"
-            if spec.pair {
+            if spec.pair && options.topdown {
+                b.collectors.push(bh_model.Collector { name: cname, active: false, detail: "not opened: --topdown takes the PMCs for the top-down group" })
+            } else if spec.pair {
                 let bytes = Attr.encode(grouped_counter_attr(spec.kind, spec.config, leader < 0i32))
                 let r = bh_sys.Sys.perf_event_open(bytes, pid, -1i32, leader, PERF_FLAG_FD_CLOEXEC)
                 if r < 0i64 {

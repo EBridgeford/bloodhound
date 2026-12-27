@@ -13,6 +13,7 @@ Schema version: `bloodhound.tables.v1` (in `manifest.json`).
 runs/<run_id>/                 run_id = <label>-<UTC yyyymmddThhmmss>-<4 hex>; --out DIR replaces runs/
   manifest.json                table row counts and per-batch min/max ts (time-range skips)
   summary.json                 headline metrics, hot functions, findings (bloodhound.summary.v1)
+                                 (summary.json also has `topdown`: mode level1, fallback or absent with the reason; docs/topdown.md)
   tables/*.arrow               the sealed facts and dimensions (this file)
   sketches/                    KLL latency sketches per span name (`sketches` below)
   capture/                     raw logs (and binaries.txt: each mapped binary's build-id and content hash); deleted after a successful seal unless run --keep-raw

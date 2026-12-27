@@ -152,6 +152,14 @@ What moved out: the metric map (metrics.json), `file_line`/`lang` and `avg_*` on
 - Error findings carry counts only: the errno is not in the report (use `strace -e trace=NAME`).
 - A missing collector means its metrics are absent, not zero; `diff` skips metrics one side lacks.
 - Summary `next` hints name bloodhound's own commands (`top`, `report`); the summary's `dir` is the run directory.
+
+## Top-down block (topdown.blood)
+
+`topdown_of(report)` (also `topdown_from(counters, collectors)`) gives the `topdown` block of summary.json: mode `level1`
+(the four fractions of the slots, slots = 6 x td_cycles, their sum, the five counts and their mux ratios), `fallback`
+(cycles, instructions, IPC, with the reason) or `absent`. `Summary.topdown` is an `Option`: a summary written before the
+block has none, and still loads as a baseline. Formulas and provenance: docs/topdown.md.
+
 ## Cost
 
 - `summarize` takes the report by borrow and computes the hottest sample of each kind and leaf in one pass (`hottest_table`,
