@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# W3 (cold `blood build` of bloodhound, with its child processes): the observations the W3 section cites. Run in the devshell
+# from the worktree. Each measurement is one run: nothing runs at the same time.
+#   scripts/bloodc/analyze-w3-runs host LABEL    perf tier, fresh scratch (cold prep), `bloodhound run` of the build (--hz ${W3_HZ:-999})
+#   scripts/bloodc/analyze-w3-runs jobs LABEL    the same with BLOOD_JOBS=${W3_JOBS:-1} in the environment
+#   scripts/bloodc/analyze-w3-runs trace LABEL  perf tier, the build with --self-profile-trace (selfprofile-trace.json in the run)
+#   scripts/bloodc/analyze-w3-runs vm LABEL      eBPF tier inside the KVM VM (scripts/vm-run); needs out/bloodc/inputs (staged)
+#   scripts/bloodc/analyze-w3-runs seal RUNDIR   re-seal the run's capture/ into a scratch dir, timed (wall and peak RSS)
+#   scripts/bloodc/analyze-w3-runs oracle-perf   W3_ORACLE_N (2) cold builds under perf record -F 999 (flat, callchains: see below)
+#   scripts/bloodc/analyze-w3-runs oracle-blood  W3_ORACLE_N (2) cold builds under blood profile --sample --lines
+#   scripts/bloodc/analyze-w3-runs oracle-strace one cold build under strace -f (file traffic with bytes, out/bloodc/oracles-w3/)
+# Runs go to $W3_RUNS (default ~/.cache/bloodhound/bloodc/runs/w3); oracle output under out/bloodc/oracles-w3/.
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+cd "$ROOT"
+RUNS=${W3_RUNS:-$HOME/.cache/bloodhound/bloodc/runs/w3}
+MODE=${1:?usage: analyze-w3-runs host|jobs|vm|seal|oracle-perf|oracle-blood [LABEL|RUNDIR]}
+LABEL=${2:-w3}
+HZ=${W3_HZ:-999}
+IN_VM=0
+if [[ $MODE == vm-inner ]]; then IN_VM=1; MODE=vm; fi
+newest_run() { ls -td "$1"/"$2"-* | head -1; }
+fresh_scratch() { rm -rf "$1"; scripts/bloodc/w3 prep "$1"; }
+
+case $MODE in
+    host | jobs)
+        BH=$(scripts/pinned-bloodhound 2>/dev/null)
+        D=/tmp/opencode/bhw/w3-$LABEL
+        fresh_scratch "$D"
+        mkdir -p "$RUNS"
+        if [[ $MODE == jobs ]]; then export BLOOD_JOBS=${W3_JOBS:-1}; fi
+        "$BH" run --out "$RUNS" --label "$LABEL" --hz "$HZ" --fault-stacks --keep-raw --quiet -- scripts/bloodc/w3 run "$D" > "$D.stdout" 2> "$D.stderr" || echo "rc=$? (see $D.stderr)" >&2
+        newest_run "$RUNS" "$LABEL"
+        ;;
+    trace)
+        # perf tier, the build with --self-profile-trace (the compiler's stages, kept as selfprofile-trace.json)
+        BH=$(scripts/pinned-bloodhound 2>/dev/null)
+        D=/tmp/opencode/bhw/w3-$LABEL
+        fresh_scratch "$D"
+        mkdir -p "$RUNS"
+        "$BH" run --out "$RUNS" --label "$LABEL" --hz "$HZ" --fault-stacks --keep-raw --quiet -- \
+            bash -c 'source "$1/env"; cd "$BLOODC_SRC"; exec "$BLOODC_BIN" --db "$BLOODC_DB" --self-profile-trace "$1/trace.json" build bloodhound.main --release --symbols -o "$BLOODC_OUT/bloodhound"' _ "$D" > "$D.stdout" 2> "$D.stderr" || echo "rc=$? (see $D.stderr)" >&2
+        R=$(newest_run "$RUNS" "$LABEL")
+        cp "$D/trace.json" "$R/selfprofile-trace.json"
+        echo "$R"
+        ;;
+    vm)
+        IN=$ROOT/out/bloodc/inputs
+        if [[ $IN_VM == 0 ]]; then
+            mkdir -p out/bloodc/bin out/vm-runs/w3
+            [[ -d $IN ]] || scripts/bloodc/inputs --stage "$IN" >&2
+            install -m 0755 "$(scripts/pinned-bloodhound)" out/bloodc/bin/bloodhound
+            scripts/vm-run --timeout 1500 -- scripts/bloodc/analyze-w3-runs vm-inner "$LABEL"
+            R=$(newest_run "$ROOT/out/vm-runs/w3" "$LABEL")
+            mkdir -p "$RUNS"; cp -r "$R" "$RUNS/"
+            echo "$RUNS/$(basename "$R")"
+            exit 0
+        fi
+        D=/tmp/opencode/w3-vm-$LABEL
+        rm -rf "$D"; scripts/bloodc/w3 --inputs "$IN" prep "$D"
+        out/bloodc/bin/bloodhound run --out "$ROOT/out/vm-runs/w3" --label "$LABEL" --hz "$HZ" --fault-stacks --keep-raw --quiet -- scripts/bloodc/w3 --inputs "$IN" run "$D"
+        newest_run "$ROOT/out/vm-runs/w3" "$LABEL"
+        ;;
+    seal)
+        RD=${2:?usage: seal RUNDIR}; RD=$(cd "$RD" && pwd -P)
+        BH=$(scripts/pinned-bloodhound 2>/dev/null)
+        S=/tmp/opencode/w3seal; rm -rf "$S"; mkdir -p "$S"
+        T=$(mktemp /tmp/opencode/w3seal-time.XXXXXX)
+        /usr/bin/env time -f "wall_s=%e maxrss_kb=%M user_s=%U sys_s=%S" -o "$T" "$BH" seal "$RD/capture" --out "$S" --label reseal > /dev/null
+        echo "$(basename "$RD") $(cat "$T")"
+        rm -f "$T"
+        ;;
+    oracle-perf)
+        # perf record at -F 999 (the observer's rate), N fresh cold builds, the flat self report per build.
+        O=$ROOT/out/bloodc/oracles-w3/perf; mkdir -p "$O"; N=${W3_ORACLE_N:-2}
+        for i in $(seq 1 "$N"); do
+            D=/tmp/opencode/bhw/w3-oracle-perf
+            fresh_scratch "$D"
+            nix shell nixpkgs#perf -c perf record -F 999 -o "$O/perf-$i.data" -- scripts/bloodc/w3 run "$D" > /dev/null 2> "$O/perf-record-$i.log"
+            nix shell nixpkgs#perf -c perf report -i "$O/perf-$i.data" --no-children --sort symbol -g none -n --stdio 2> /dev/null > "$O/perf-self-$i.txt"
+        done
+        echo "$O"
+        ;;
+    oracle-blood)
+        O=$ROOT/out/bloodc/oracles-w3/blood-profile; mkdir -p "$O"; N=${W3_ORACLE_N:-2}
+        for i in $(seq 1 "$N"); do
+            D=/tmp/opencode/bhw/w3-oracle-bp
+            fresh_scratch "$D"
+            nix shell nixpkgs#perf -c bash -c 'source "$1/env"; cd "$BLOODC_SRC"; exec blood profile --bin "$BLOODC_BIN" --sample --lines --runs 1 --warmup 0 --limit 40 -- --db "$BLOODC_DB" build bloodhound.main --release --symbols -o "$BLOODC_OUT/bloodhound"' _ "$D" > "$O/bp-$i.txt" 2>&1 || true
+        done
+        echo "$O"
+        ;;
+    oracle-strace-t)
+        # strace -f -T of one cold build: the blocking calls (futex, wait4, reads, ...) and their time per call
+        O=$ROOT/out/bloodc/oracles-w3; mkdir -p "$O"; D=/tmp/opencode/bhw/w3-oracle-strace-t
+        fresh_scratch "$D"
+        strace -f -T -qq -e trace=futex,wait4,clone,clone3,read,pread64,openat,nanosleep,clock_nanosleep,poll,epoll_wait,select,sched_yield,write,fsync,fdatasync,rename,unlink -o "$O/strace-w3-t.log" -- scripts/bloodc/w3 run "$D" > /dev/null 2>&1 || true
+        echo "$O/strace-w3-t.log"
+        ;;
+    oracle-strace)
+        O=$ROOT/out/bloodc/oracles-w3; mkdir -p "$O"; D=/tmp/opencode/bhw/w3-oracle-strace
+        fresh_scratch "$D"
+        strace -f -qq -e trace=openat,open,read,pread64,write,pwrite64,close,readlink,newfstatat,statx,getdents64,rename,renameat2,unlink,unlinkat,mkdir,mkdirat,execve,clone,clone3,wait4,futex -o "$O/strace-w3.log" -- scripts/bloodc/w3 run "$D" > /dev/null 2>&1 || true
+        echo "$O/strace-w3.log"
+        ;;
+    *) echo "unknown mode: $MODE" >&2; exit 2 ;;
+esac

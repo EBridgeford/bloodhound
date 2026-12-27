@@ -960,3 +960,329 @@ Where bloodhound was at parity or worse:
 - `scripts/test.d/bloodc.sh` (not edited, not in this piece's files): a syntax gate for `analyze-w2-*` (`bash -n`) would go there.
 - `scripts/bloodc/inputs`, `common.sh`: none.
 - `scripts/pinned-bloodhound`: unchanged, pin `9d3e4ab`.
+
+## W3 (cold `blood build` of bloodhound, with its child processes)
+
+Piece `analysis-w3`. Scripts: `scripts/bloodc/analyze-w3-runs` (the measurements: `host`, `jobs`, `trace`, `vm`, `seal`, and the oracles
+`oracle-perf`, `oracle-blood`, `oracle-strace`, `oracle-strace-t`), `analyze-w3-digest` (one line per run, no `--kind fault`),
+`analyze-w3-procs` (the per-process split by executable), `analyze-w3-pool` (pooled top functions with an `--exe` filter),
+`analyze-w3-stages` (the `--self-profile-trace` spans placed on the observer's timeline). Reused: `analyze-w2-pool` (not used
+for the W3 numbers: it has no `--exe`), `analyze-w2-strace`, `analyze-w2-syscall-time`, `analyze-w2-oracle-pool`,
+`analyze-w1-threads.py`. The observer is the pin `9d3e4ab` (`scripts/pinned-bloodhound`), unchanged. Frozen set `47175141…`
+(`scripts/bloodc/inputs --check`: every file matches), compiler `fa6abb6a…`. Host: Linux 7.4.0, 16 CPUs, 27 GiB. Load (1 min,
+at the start of the runs where it was read) 1.0 to 2.9; other workers were on the host.
+
+### Commands
+
+    scripts/bloodc/inputs --check
+    scripts/bloodc/analyze-w3-runs host w3-host-rN          # perf tier, cold prep, --hz 999 --fault-stacks --keep-raw, N = 1..5
+    scripts/bloodc/analyze-w3-runs jobs w3-jobs1-rN         # BLOOD_JOBS=1, N = 1..2
+    scripts/bloodc/analyze-w3-runs trace w3-trace-rN        # + the build with --self-profile-trace, N = 1..2
+    scripts/bloodc/analyze-w3-runs vm w3-vm-rN              # eBPF tier in the VM: did not finish (below)
+    scripts/bloodc/analyze-w3-runs seal RUNDIR              # re-seal the capture, timed (GNU time, wall and peak RSS)
+    scripts/bloodc/analyze-w3-runs oracle-perf | oracle-blood | oracle-strace | oracle-strace-t
+    scripts/bloodc/analyze-w3-digest RUNDIR...
+    scripts/bloodc/analyze-w3-procs RUNDIR...
+    scripts/bloodc/analyze-w3-pool --kind on_cpu|off_cpu [--exe SUBSTR] -n N RUNDIR...
+    scripts/bloodc/analyze-w3-stages RUNDIR TRACE.json -n 3
+    nix shell nixpkgs#uv -c uv run scripts/bloodc/analyze-w1-threads.py RUNDIR --brief
+
+The build is `scripts/bloodc/w3` (`blood --db DIR/db build bloodhound.main --release --symbols -o DIR/out/bloodhound`). Nothing ran at
+the same time as another measurement, except the digest and pooling of finished runs, which read the run directories only.
+
+### Cache state
+
+Cold, per the Workloads table: `w3 prep` makes a fresh scratch under `/tmp/opencode/bhw/w3-*` (empty `cache`, `objs`, `db`; the package copy),
+and the observed command is the build. The scratch path is fixed for each series (`DIR` decides the binary's bytes, see Workloads).
+Each host run took 13.6 to 15.7 s, so every series is short; sampling at 999 Hz gave 54k to 56k on-CPU samples per run.
+
+### Run ids
+
+| Set | Runs (under `runs/w3/`) |
+|---|---|
+| Host, perf tier, default jobs, `--hz 999` (5) | `w3-host-r1-20261227T073831-42bb`, `…r2-073913-d4e2`, `…r3-073958-803e`, `w3-host-r4-20261227T074750-b7f1`, `…r5-074834-7076` |
+| Host, `BLOOD_JOBS=1` (2) | `w3-jobs1-r1-20261227T075011-a305`, `w3-jobs1-r2-20261227T075130-a81c` |
+| Host, `--self-profile-trace` (2) | `w3-trace-r1-20261227T075358-1fef`, `w3-trace-r2-20261227T075442-e3ca` (each with `selfprofile-trace.json`) |
+| Bare, no observer, GNU `time` (3) | not a run directory: `/tmp/opencode/bhw/bare-r{1,2,3}.time` |
+| VM, eBPF tier | **no run directory**: `out/vm-runs/w3/w3-vm-r1-20261227T075548-05e8` and `out/vm-runs/w3dbg/dbg-20261227T082256-fc77` have a capture but no `run.json`, `summary.json` or tables (below) |
+| Seal re-runs of r1 to r3 | `/tmp/opencode/w3seal/reseal-*` (not kept) |
+
+### Numbers and spread (min to max; median in brackets)
+
+| | host, default jobs (5) | host, `BLOOD_JOBS=1` (2) | host, trace (2) | bare, no observer (3) |
+|---|---|---|---|---|
+| wall (s) | 13.61 to 15.71 [13.83] (r1–r3 13.61–13.83; r4–r5 15.60–15.71) | 53.15, 53.10 | 15.73, 15.75 | 14.91 to 15.31 [14.99] |
+| target wall (s) | 13.60 to 15.70 | 53.13, 53.07 | 15.72, 15.73 | not reported |
+| user / sys (s) | 54.0 to 55.3 / 6.7 to 7.1 | 47.8 / 6.8 | 53.9 to 54.0 / 6.8 | 53.8 to 54.1 / 4.5 to 4.6 |
+| on-CPU samples | 54,405 to 55,801 | 47,977, 48,056 | 54,386, 54,473 | not observed |
+| off-CPU, all threads, sum (s) | 279 to 312 | 946, 967 | 324, 326 | not observed |
+| off-CPU, sum of rows, blocked (s) | 262 to 293 | 878, 914 | 308 | not observed |
+| off-CPU, sum of rows, preempted (s) | 10 to 17 | 24, 34 | 13 to 16 | not observed |
+| max RSS, largest process (MiB) | 718 to 733 | 646, 649 | 711, 720 | 723 to 737 (GNU, the tree's largest) |
+| minor / major faults (tree) | 1,485,855 to 1,492,288 / 692 to 801 | 1,436,789, 1,437,417 / 690 | 1,481,408, 1,488,169 / 694, 695 | not observed |
+| voluntary / involuntary switches | 54,004 to 55,897 / 1,665 to 1,923 | 53,618, 55,457 / 1,590, 1,665 | 56,097, 56,467 / 1,739, 1,745 | not observed |
+| IPC (counters, multiplexed) | 1.59 to 1.63 | 1.81 | not shown | not observed |
+| drops | 78 (r1), 0 (r2–r5) | 0 | 0 | not observed |
+| threads in table / with on-CPU samples | 675–676 / 413–418 | 676 / 398 | not run | – |
+
+Counter multiplexing was on in every host run (`counter_mux_min` 0.50 to 0.50). The 15.6 and 15.7 s runs (r4, r5) came after the 13.6 s runs
+within the same hour; the load at the start of the bare runs was 2.1 to 2.9 (the host runs' load was not recorded), so the load may explain the spread, not shown here. The observer's effect on wall:
+bare 14.9 to 15.3 s (3 runs) against observed 13.6 to 15.7 s (5 runs): no difference beyond that spread was seen (reading: mine,
+three runs are too few to call it).
+
+The earlier Workloads figure for W3 (24.6 s, three rounds) is not reproduced today: the same build takes 15.0 s bare, with about the same user
+CPU (54 s here, 56 s there). The gap is wall time, not work; I did not isolate its cause (load, or the state of the machine then).
+
+### Seal cost (W3)
+
+`bloodhound seal` on r1, r2, r3 (`analyze-w3-runs seal`, GNU time): wall 25.19, 25.22, 25.40 s; user 23.9 to 24.1 s; sys 0.9 s; peak RSS
+1,529,036, 1,534,888, 1,537,072 KiB (1.5 GB). The run it re-seals took 13.6 s. For scale: the `scale` piece's 69 s compiler run
+took about 12 s and 1 GB; this 13.6 s run with 790 processes and 1,464 per-thread spool files takes 25 s and 1.5 GB. Which part of the
+seal spends this is not profiled here (the scale piece's reading: `summarize`/`finding_rows` and `write_run`).
+
+### Facts: on-CPU hotspots (5 host runs; `analyze-w3-pool`)
+
+Two views, each stated with its denominator. (a) All processes, share of the run's samples (sum of rows 93.3 % in r1). (b) `--exe compiler/blood`,
+share of the compiler's own on-CPU samples (sum 100 %, checked). The `--exe` filter changes the denominator (gap G31).
+
+(a) all processes, mean over 5 runs (min to max): `_int_malloc` 2.65 % (2.57 to 2.74), `__memcpy_avx512_unaligned_erms` 1.61 % (1.53 to 1.71),
+`_int_free_create_chunk` 0.97 %, `unlink_chunk.isra.0` 0.90 %, `__libc_malloc` 0.81 %, `__libc_free` 0.75 %,
+`llvm::SmallPtrSetImplBase::insert_imp_big` 0.59 %, `_dl_relocate_object_no_relro` 0.58 %, `do_lookup_x` 0.53 %, `__memcmp_evex_movbe` 0.51 %.
+The rows are from clang (the libc and LLVM symbols) and the compiler; the top of the all-process list is allocator code.
+
+(b) the compiler (`compiler/blood`, mean over 5 runs; share of its own samples; the source line is bloodhound's `user_location`):
+
+| # | function | share % (min to max) | location (the line, from `~/.cache/bloodhound/bloodc/src`) |
+|---|---|---|---|
+| 1 | `__memcpy_avx512_unaligned_erms` | 4.79 (4.51 to 5.01) | `std/bind/pack.blood:367`: `Vec { items: unpack_buf(bytes, mut r)? }` |
+| 2 | `_int_malloc` | 2.80 (2.65 to 2.91) | `std/rt/buf.blood:3252`: `let fresh: u64 = provide { std.rt.RtSys } { std.rt.RtSys.realloc(data, span) };` |
+| 3 | `std.hash.g4_mix` | 1.80 (1.76 to 1.83) | `std/hash.blood:92`: `b = std.simd.u32x4.rotate_right(b ^ c, 7u32)` |
+| 4 | `blood.prove.diff_build_adj` | 1.66 (1.50 to 1.88) | `compiler/prove/kernel/sssp.blood:122`: `sc.adj_head.set(au, ei.to_u32())` |
+| 5 | `blood.prove.verify_bir_own_cfg_stats` | 1.62 (1.50 to 1.76) | `compiler/prove/verify_bir_own.blood:11383` |
+| 6 | `blood.prove.diff_bounds_spfa_with_adj` | 1.46 (1.36 to 1.55) | `compiler/prove/kernel/sssp.blood:174`: `if sc.bell_stamp.get(bu) < base || cand < sc.bell_dist.get(bu) {` |
+| 7 | `bind.enter_record` | 1.36 (1.27 to 1.48) | `std/bind/pack.blood:85`: `if r.depth >= 200 || cost > r.budget { fail Malformed { at: r.at } }` |
+| 8 | `std.compress.zstd.find_sequences_nodict_fast` | 1.34 (1.26 to 1.41) | `std/compress/zstd/encode/match_find.blood:486`: `hs[ks] = fps | pos1` |
+| 9 | `std.hash.g8` | 1.21 (1.17 to 1.28) | `std/hash.blood:752`: `a = (a + x) + b` |
+| 10 | `blood_compiler.StampBuf.get` | 1.09 (0.98 to 1.15) | `compiler/bir/scratch.blood:66` |
+| 11 | `unlink_chunk.isra.0` (libc) | 1.03 | (libc, no user location) |
+| 12 | `std.rt.slab_pop` | 1.01 (0.92 to 1.08) | `std/rt/slab.blood:713` |
+| 13 | `std.compress.zstd.find_sequences_nodict_17` | 0.96 | `std/compress/zstd/encode/match_find.blood:333` |
+| 14 | `std.swar_h2` | 0.87 | `std/map.blood:84` |
+
+The compiler's own on-CPU is 13.0 s per run (the `processes` table's sum for the `compiler/blood` executable). Its top 14 rows are
+about 25 % of that. The list is flat: no single user function is above 5 %, and the allocator (rows 2, 11, and the `free`s in
+`std/rt/buf.blood:118` and `:1845`) is about 6 %. Line numbers are as bloodhound reports them; I did not check each against the
+inlined frame.
+
+### Facts: off-CPU, blocked and preempted (5 host runs, summed over threads, `analyze-w3-pool --kind off_cpu --exe compiler/blood`)
+
+Per-run blocked total: 262 to 293 s (all processes), preempted 10 to 17 s. The compiler's own rows (mean per run, blocked / preempted):
+
+- `std.hash.g8` (`std/hash.blood:760`, `simd<u8, 32> = …`): **122.0 s** (117.8 blocked, 4.2 preempted). 10x the next row. Its stacks in
+  `top --stacks std.hash.g8` are compute frames only: `std.hash.hash_multi_chunk` → `compress_16chunks_into` → `compress_8chunks_x8_blocks` →
+  `mix_block_x8` → `round_x8` → `g8`. A thread cannot block in that code, so I read this as the user frame of a parked worker (G37); unresolved.
+- `std.hash.compress_8chunks_x8_blocks` (`hash.blood:863`) 13.5 s (13.5 blocked); `std.hash.zip32_pair_x8` (`hash.blood:685`) 13.4 s;
+  `std.rt.pool_wake_parked_only_on` (`std/rt/sync.blood:2623`) 4.8 s; `syscall` (`std/rt/futex.blood:447`, the futex wait) 4.7 s; `std.rt.pool_preempt_scan`
+  (`std/rt/sync.blood:1042`) 2.2 s, of which 93 ms preempted.
+- Whole tree, clang's largest off-CPU rows: `do_lookup_x` 0.62 s (0.13 s blocked), `_dl_relocate_object_no_relro` 0.60 s (0.32 s blocked).
+  `ld.lld` (one per run) 1.07 s blocked, 0.09 s preempted, 0.05 s on-CPU: the link is 0.22 s in the trace, so the blocked time is threads
+  waiting in the linker's pool or I/O; not split further.
+
+Cross-check with the oracle (`strace -f -T`, one run, `oracle-strace-t`): `futex` resumed calls 141,700 with 268.7 s summed, `wait4`
+23,487 with 50.4 s summed, `read` 11,824 (0.8 s), `write` 42,243 (0.6 s), `openat` 20,292 (0.3 s). The futex and `wait4` sum (319 s) is the same
+order as bloodhound's blocked sum (262 to 293 s), counted differently (strace counts calls, bloodhound counts thread time). The strace
+time per call cannot be tied to a frame (G21).
+
+### Facts: syscalls and I/O (strace oracle, one cold build, `oracle-strace`; the perf tier has no syscall table)
+
+`analyze-w2-strace` over the `strace -f` log (strace overhead not measured; these are counts and bytes):
+
+| Category | Files (top) | Reads: calls, bytes read |
+|---|---|---|
+| compiler binary (frozen) | `compiler/blood`, 2 opens | 2 calls, 149.1 MB |
+| frozen std-store | `std.names` 19.7 MB, `backing.pack` 18.7 MB, `std.sources` 11.8 MB, `std.front` 10.3 MB | 253 calls, 73.8 MB |
+| store cache (`db/k2-cache`) | `build/cursor/backing` (scratch) | 301 calls, 18.7 MB |
+| other tmp (`/tmp/nix-shell.*`, the link's `out/.b2-link-*`) | the link temp 14.3 MB | 1,118 calls, 58.2 MB |
+| nix store (libs, tools, headers) | `gconv-modules-extra.conf` and the clang libraries | 5,481 calls, 13.0 MB; 20,053 opens |
+| package cache (scratch) | pkg sources | 488 calls, 6.7 MB |
+| source copy | the checkout | 422 calls, 1.9 MB |
+| `/dev/null` | not explained (see below) | 18,387 calls, 70.2 MB |
+| untracked fds | not attributed (G33) | 13,583 calls, 45.4 MB |
+
+Totals: 58,689 write calls, 372.6 MB written (the helper gives writes as one total, not per file), 16,057 failed opens (not broken down).
+The `/dev/null` row is unexplained: the helper's byte count for it is 70 MB, and reads of `/dev/null` return nothing, so the helper's byte
+rule for that row needs a check (not done). The write audit in the Workloads section (no write under `~/.cache/blood`) is not contradicted here,
+but the per-file write split is missing, so it is not confirmed for this run either.
+
+Blocking calls from `strace -f -T` (`analyze-w2-syscall-time`, plus my pairing of `<... name resumed>`): `fdatasync` 7 calls, 88 ms
+total (12.6 ms average, not a maximum); `fsync` 14 calls, 61 ms (4.3 ms average); `clone` 198 calls, 25 ms; `clone3` 26, 1.4 ms; `openat` 22,508 direct
+calls, 183 ms. The syncs are small; the time is in the waits (futex and `wait4`).
+
+### Facts: per-process split (5 host runs, `analyze-w3-procs`, mean per run)
+
+| Executable | processes per run | on-CPU (s) | blocked (s) | preempted (s) | minor faults |
+|---|---|---|---|---|---|
+| `compiler/blood` (the inputs' frozen binary) | 158 | 13.06 (root process 13.04) | 234.9 (all threads, summed) | 7.7 | 284,128 |
+| `clang-21` | 158 | 41.42 | 0.29 | 4.62 | 1,000,354 |
+| `bash` (the nix clang wrapper) | 641 | 0.51 | 43.9 | 2.05 | 92,165 |
+| `coreutils` (`mktemp`, `rm`) | 317 | 0.07 | 0.01 | 0.00 | 36,494 |
+| `ld.lld` | 1 | 0.05 | 1.07 | 0.09 | 10,019 |
+| `expand-response-params` | 1 | 0.00 | 0.00 | 0.00 | 58 |
+
+Reading (mine): the `compiler/blood` row is one root process doing 13 s of on-CPU work and 157 short re-execs of the same binary that
+together do about 16 ms; the 158 clang processes do 41 s, which is three quarters of the tree's on-CPU. The `bash` count (641) is the
+nix wrapper's own shell steps. I did not check what each of the 157 re-execs is (the `ppid` is not in the table).
+
+### Facts: page faults and RSS
+
+- Tree: 1.49 M minor faults and 0.7 k major per run. clang: 1.00 M (6.3 k per process on average, 7 k to 22 k); the compiler: 284 k (root 286 k).
+- Largest process RSS 718 to 733 MiB (headline); GNU time's figure for the tree is 723 to 737 MiB (740,448 to 755,092 KiB).
+- `top --kind fault` (`--fault-stacks` on) did not finish: killed after 400 s on r1 (G28). The fault ranking is not available for W3.
+
+### Facts: thread balance under BLOOD_JOBS (`analyze-w1-threads.py --brief`)
+
+| | default jobs (r2) | `BLOOD_JOBS=1` (r1) |
+|---|---|---|
+| threads in table | 676 | 676 |
+| with on-CPU samples | 413 | 398 |
+| busiest thread's share of samples | 4.51 % | **19.29 %** |
+| threads for 90 % of samples | 84 | 83 |
+| wall (s) | 13.67 | 53.15 |
+
+The source gives the default as `min(cores, max(1, ram_gib / 2))` (`compiler/drive/session/root_key.blood:10`), which is 13 on this host:
+that is from the comment, not measured here. With `BLOOD_JOBS=1` the busiest thread takes a fifth of the samples and the wall is 3.9x the
+default (a serial bottleneck). The default's busiest thread is 4.5 %, so the parallel work is spread. The `--self-profile-trace` stages
+(next) show where the parallel part is.
+
+### Facts: stages (`--self-profile-trace`, 2 runs, `analyze-w3-stages` and the trace's `dur`)
+
+The trace's durations, ms (r1 / r2): `discover` 0.5 / 0.5 and 81.4 / 27.9 (the second span of `discover`); `read` 16.4 / 23.5; `open_store`
+28.1 / 30.2; `stage` 124.2 / 122.2; `prepare` 10.1 / 10.0; `select` 14.9 / 14.7; **`dispatch` 2,153.0 / 2,130.2**; `checkout_publish` 27.9 / 28.0;
+`artifact_prep` 15.9 / 15.4; `close` 200.8 / 198.5; `product_prep` 11.5 / 11.6; `release_for_emit` 67.0 / 68.9; **`emit` 12,596.7 / 12,619.4**;
+of which `clang` 11,517.2 / 11,539.4 (from 3,742 ms to 15,274 ms into the run); `link` 215.0 / 220.3; `render` 0.3. The trace's metadata
+has `peak_rss_bytes`, `stage_ns`, `wall_ns`, `slowest`.
+
+Alignment with the samples (`analyze-w3-stages`, approximate, run r1): the origin is the trace's `target` phase start; the `attach`
+phase is 15.2 ms wide, so the error bound is that. Within the `emit` window, the on-CPU top is the allocator (`_int_malloc` 2.7 %,
+`__memcpy` 1.1 %, `_int_free_create_chunk` 1.0 % of the window's samples) and it is clang's code, as the `clang` window shows;
+within `dispatch` it is `__memcpy` 4.2 %, `std.hash.g4_mix` 2.2 %, `blood.prove.diff_build_adj` 2.0 %; within `checkout_publish`
+and `close` it is zstd's `find_sequences_nodict_fast` (31 % of the windows). The windows are whole milliseconds (G1), so the
+short stages (`discover`, `receipt_read`, `render`) carry 0 to 1 samples and are not read.
+
+Reading (mine): 2.15 s of `dispatch` is the compiler's own work (the prover shows in it), and `emit` is 12.6 s of which 11.5 s is the
+clang stage, which runs with about 3.6 cores on average (41.4 s of clang's CPU over 11.5 s of wall). So about 85 % of the wall is the
+clang stage. The clang stage is therefore the first place to look, before the front end.
+
+### Oracles
+
+Same workload (cold build, `w3 run`), `perf record -F 999` (`cycles:u`, 2 runs, 63.7 k samples each) and `blood profile --sample --lines`
+(2 runs, 288 samples each). `nix shell nixpkgs#perf` for perf (perf_event_paranoid 2 allows the user-space profile).
+
+Top 10 on-CPU functions, all processes (bloodhound: 5 runs, share of the run's samples; perf: 2 runs, share of the run's samples):
+
+| # | bloodhound | % | perf (`cycles:u`) | % |
+|---|---|---|---|---|
+| 1 | `_int_malloc` | 2.65 | `_int_malloc` | 2.36 |
+| 2 | `__memcpy_avx512_unaligned_erms` | 1.61 | `__memmove_avx512_unaligned_erms` | 1.60 |
+| 3 | `_int_free_create_chunk` | 0.97 | `malloc` | 0.77 |
+| 4 | `unlink_chunk.isra.0` | 0.90 | `cfree@GLIBC_2.2.5` | 0.70 |
+| 5 | `__libc_malloc` | 0.81 | `__memcmp_evex_movbe` | 0.68 |
+| 6 | `__libc_free` | 0.75 | `llvm::SmallPtrSetImplBase::insert_imp_big` | 0.66 |
+| 7 | `llvm::SmallPtrSetImplBase::insert_imp_big` | 0.59 | `_int_free_create_chunk` | 0.66 |
+| 8 | `_dl_relocate_object_no_relro` | 0.58 | `do_lookup_x` | 0.55 |
+| 9 | `do_lookup_x` | 0.53 | `_dl_lookup_symbol_x` | 0.51 |
+| 10 | `__memcmp_evex_movbe` | 0.51 | `unlink_chunk.isra.0` | 0.50 |
+
+The two lists agree on the set and nearly the order; the shares differ by up to 0.3 points, within the spread (perf has 16 % more
+samples per run). Also the `blood profile` run: its top is `start_thread` 19.5 % (16.3 to 22.7) and `__GI___clone3` 7.8 %, which
+are thread-entry frames as leaves, so the flat list does not rank user code (G38).
+
+What bloodhound showed that the oracles did not (each: the fact, and whether perf or `blood profile` could produce it):
+
+1. **Per-process on-CPU, blocked, preempted and faults, with the executable and the argv-sourced process list.** perf can give on-CPU
+   per pid with `perf report --sort pid,comm` (parity for on-CPU). Blocked and preempted per process need `perf sched` (not tried).
+   `blood profile` cannot.
+2. **Off-CPU time by function, split blocked/preempted, summed over threads** (262 to 293 s of blocked time per run). perf needs the
+   `sched:sched_switch` tracepoints (not tried); `blood profile` does not have it. The strace oracle gives the same order (319 s) but no frames.
+3. **The stage windows against samples** (`dispatch` vs `emit`/clang). perf cannot see the compiler's stages; the trace plus bloodhound's
+   samples can (`analyze-w3-stages`), with the caveat of the origin.
+4. **Thread balance**: parity (perf can `--sort tid`); the `BLOOD_JOBS=1` busiest-thread share (19.3 %) is the same fact.
+
+Where bloodhound was at parity or worse:
+- **On-CPU shares**: parity with perf for the top 10 (same functions, shares within 0.3 points), and fewer samples per run (55 k against
+  64 k). Not a reason to prefer either.
+- **`blood profile`**: worse here: the top is thread-entry frames, and 288 samples per run.
+- **Off-CPU attribution to a frame**: worse than `strace -T`: the largest blocked row (`std.hash.g8`, 122 s) has compute frames only, and no
+  call can be tied to it (G21, G37).
+- **Syscalls and file traffic**: none on the perf tier; the eBPF tier did not finish (below), so bytes come from strace only.
+- **Faults by function**: `top --kind fault` did not finish (G28); `perf record -e page-faults` would give per-function faults (not tried).
+
+### The eBPF tier in the VM (did not finish)
+
+- `analyze-w3-runs vm` (`scripts/vm-run --timeout 1500`, 2 vCPU, 2048 MiB): the build printed `ok: built bloodhound.main`; the capture was written
+  (`bpf-*.bin`, `perf-*.bin`, `procs.jsonl`, `procscan.json`; the last write at the target's exit); the VM powered off only at the 1,500 s timeout
+  (`vm-run: timed out after 1500s`). No `run.json`, no `summary.json`, no tables. A second attempt was killed by hand after 1 min.
+- Diagnostic: `vm-run --timeout 600` of `bloodhound run` with the same build, with the stderr kept: the observer had not returned after 5 min
+  (`observer-rc` was not printed), no `run.json`. `bloodhound seal` on the r1 capture refused: `the capture is incomplete: …/run.json is missing`.
+- Not isolated: the W1 and W2 VM runs did finish (earlier sections), so the difference is W3's size (about 158 compiler and 158 clang
+  execs, 1,464 perf spool files, 13.6 s of build) or the end-of-run drain of the eBPF tier. The VM's RAM was not the limit: the build
+  alone needs 731 MiB, and the seal (1.5 GB) was never reached.
+- So for W3 there is no eBPF table, no `top_syscalls`, and no seal in the VM. The VM is not used further here (G29).
+
+### Candidate optimization targets (changing nothing; the agent's readings)
+
+1. **The clang stage** (`emit`, 12.6 s of 15.6 s; `clang` 11.5 s, about 3.6 cores). Evidence: the trace spans, the process split (41 s of clang
+   CPU, 158 processes), `BLOOD_JOBS=1` at 53 s. Location: `compiler/emit/cc/stage.blood:70` (`emit_stage_jobs`) and `:200`
+   (`emit_libllvm_objs`). A reading: the width of the clang stage is the lever, not the front end.
+2. **Per-clang startup cost**: `_dl_relocate_object_no_relro`, `do_lookup_x`, `_dl_lookup_symbol_x` are about 1.6 % of all samples (about
+   0.9 s of CPU per run), and clang's faults are 6.3 k per process (1.0 M per run). Evidence: the all-process top 10 and the per-process
+   table. Candidates: fewer clang launches per object (the 158), or a link mode with less relocation (`-z now` off / prelinked, or
+   a static clang). The clang command line is built in `compiler/emit/cc/`; I did not read it.
+3. **The allocator in the compiler**: `_int_malloc` 2.8 % of its own samples; the `std.rt.buf` path (`std/rt/buf.blood:3252` realloc; `:1845`
+   the cache-class choice; `:118` free). Evidence: the `--exe` list and the all-process list agree. A candidate is a slab or arena for
+   the common sizes (`std.rt.slab` exists: `std/rt/slab.blood:713` is 1.0 %).
+4. **The hash in `std/hash.blood`**: `g4_mix` (92) 1.8 %, `g8` (752) 1.2 % of on-CPU, and the 122 s of `g8` off-CPU. The off-CPU part is the
+   largest single fact of this run, and I do not know its cause (G37). First step: find the waiter (a `strace -f -T -e futex` split by the
+   thread that waits in `hash_multi_chunk`).
+5. **zstd in the store writes** (`checkout_publish`, `close`: 200 ms and 28 ms; `find_sequences_nodict_fast` 31 % of those windows;
+   `std/compress/zstd/encode/match_find.blood:486`). A reading: the compression level for the store's artefacts is a candidate.
+6. **The prover in `dispatch`** (2.15 s, on the front end's path; `sssp.blood:122` and `:174`, `verify_bir_own.blood:11383`, together about 4.7 %
+   of the compiler's own samples). Whether it is on the critical path is not shown: the clang stage starts at 3.7 s, and the dispatch ends at 2.4 s.
+
+### Gaps found (W3 additions, continuing G1 to G27 above)
+
+- **G28. `top --kind fault` does not finish on a W3 run.** r1 (13.6 s, 1.49 M faults, `--fault-stacks`): killed after 400 s, no output
+  (`timeout 400 bloodhound top <run> --kind fault -n 5`). Impact: no per-function faults for the build. Workaround: the processes table and the
+  headline; `perf record -e page-faults` not tried. `top --kind on_cpu` (770 ms) and `off_cpu` (785 ms) on the same run do finish.
+- **G29. The eBPF tier does not finish a W3 run in the VM.** The capture is written up to the target's exit; `run.json` never appears; the
+  observer does not return (VM `timed out after 1500s`; a 600 s diagnostic). `seal` refuses (`capture is incomplete`). Impact: no syscall
+  table, no seal, in the VM for W3. Workaround: none. Repro: `scripts/bloodc/analyze-w3-runs vm w3-vm-r1` inside the devshell.
+- **G30. `top --kind processes` reports `threads: 0` for every process** (G27 restated for W3, 790 processes in 5 runs). Impact: no per-process
+  thread count; the balance is only for the tree (`analyze-w1-threads.py`).
+- **G31. `top --exe X` changes the denominator.** The shares are of X's own samples (checked: `--exe compiler/blood` sums to 100 %), while the
+  unfiltered `__memcpy` is 1.61 % and the compiler's is 4.79 %. Impact: a table that mixes the two is wrong by a factor of 3 for some rows.
+  Workaround: `analyze-w3-pool` writes the filter into its output; say the denominator in every table.
+- **G32. `analyze-w2-syscall-time` cannot name resumed calls.** `<... futex resumed>` lines are counted as `<...`: 240,596 lines, 321 s summed,
+  with no name. Impact: the blocking calls by name need a pairing. Workaround: my pairing (`grep` over `resumed>`, summed per name, in this section).
+- **G33. `analyze-w2-strace` leaves 45 MB in `untracked fd` rows** (13,583 calls): fds opened before the trace or inherited. Impact: about a
+  seventh of the bytes are not attributed. Workaround: none; reported as untracked.
+- **G34. The perf tier has no syscall facts for W3** (`syscalls: 0`, `top_syscalls` empty; G7 and G24 restated). Impact: file traffic and
+  blocking calls are strace-only.
+- **G35. Seal cost: 25.2 s and 1.53 GB for a 13.6 s run.** Three re-seals, GNU time. Impact: the seal is 1.9x the run and needs more RAM than the
+  VM's default; no phase breakdown is in the output. Workaround: none here.
+- **G36. Stage windows are whole ms** (G1 restated): spans under 1 ms (`discover`, `receipt_read`, `render`) carry 0 to 1 samples. Workaround:
+  round outward (`analyze-w3-stages`).
+- **G37. An off-CPU row whose frames are all compute.** `std.hash.g8` (`hash.blood:760`) is 122 s per run of blocked time, and its stacks
+  (`top --stacks std.hash.g8`) are `hash_multi_chunk` → `compress_16chunks_into` → `compress_8chunks_x8_blocks` → `mix_block_x8` → `round_x8` → `g8`.
+  Impact: the largest blocked row cannot be a computation's block; either the wait's frame is lost, or the frame is the parked worker's
+  last user frame (G21). Workaround: none yet; `strace -f -T -e futex` split by thread is the test.
+- **G38. `blood profile` (oracle) puts 16 % of self samples in `start_thread`** (288 samples per run, `--sample --lines`, `perf_event_paranoid 2`
+  retry). Impact: the flat list is the thread-entry frames; the oracle is weak for this workload. Not bloodhound's; recorded for the comparison.
+- **G39. Drops and multiplexing.** 78 samples dropped in r1 (0 in r2 to r5), and the counters were multiplexed (`counter_mux_min` 0.50) in every host
+  run, so the IPC is a scaled value. Impact: a small one for the shares; the IPC claim needs care.
+
+### Requests (shared files, not changed here)
+
+- `scripts/test.d/bloodc.sh` (not edited): a `bash -n` line for `analyze-w3-*` would go there.
+- `scripts/pinned-bloodhound`: unchanged, pin `9d3e4ab`.
+- `scripts/vm-run` / `docs/vm.md`: the W3 eBPF hang (G29) is for whoever owns the eBPF tier; the VM is not changed here.

@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# W3 digest: one JSON line per run directory (headline, off-CPU split, drops, multiplexing, top on-CPU self, processes by
+# exe). Reads summary.json and `bloodhound top` only. Skips `top --kind fault`: on a W3 run it takes minutes (gap G-W3-2).
+#   scripts/bloodc/analyze-w3-digest RUNDIR...     (BH overrides the observer: default the pinned one)
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+BH=${BH:-$(cd "$ROOT" && scripts/pinned-bloodhound 2>/dev/null)}
+for run in "$@"; do
+    run=$(cd "$run" && pwd -P)
+    jq -c --arg run "$(basename "$run")" '{
+        run: $run,
+        wall_ms: .headline.wall_ms, target_wall_ms: .headline.target_wall_ms,
+        user_ms: .headline.user_ms, sys_ms: .headline.sys_ms,
+        maxrss_mib: (.headline.maxrss_kb / 1024 | floor),
+        faults_minor: .headline.page_faults_minor, faults_major: .headline.page_faults_major,
+        samples_on_cpu: .headline.samples_on_cpu, off_cpu_ms: .headline.off_cpu_ms,
+        ctx_voluntary: .headline.ctx_switches_voluntary, ctx_involuntary: .headline.ctx_switches_involuntary,
+        drops: .headline.drops, counters_mux_min: .headline.counter_mux_min, ipc: .headline.ipc
+    }' "$run/summary.json"
+    "$BH" top "$run" --kind on_cpu --by self -n 12 | jq -c '[.rows[] | {name, self_pct: (.value * 100 | round / 100), at: .user_location}]' | sed 's/^/  on_cpu_self12: /'
+    "$BH" top "$run" --kind off_cpu -n 5000 | jq -c '[.rows[] | (.blocked_ms // 0)] | add' | sed 's/^/  off_cpu_blocked_ms_sum: /'
+    "$BH" top "$run" --kind off_cpu -n 5000 | jq -c '[.rows[] | (.preempted_ms // 0)] | add' | sed 's/^/  off_cpu_preempted_ms_sum: /'
+    "$BH" top "$run" --kind off_cpu -n 5 | jq -c '[.rows[] | {name, value, blocked_ms, preempted_ms}]' | sed 's/^/  off_cpu5: /'
+done
