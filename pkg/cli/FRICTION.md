@@ -116,3 +116,9 @@ session id), read and appended under the bench lock.
 
 `std.sys.Fs.read_text(path).is_ok()` in a plain function is refused: read_text raises IoError and Malformed, which must be
 handled (`try`, `??`, or a helper). Instead: `read_or_empty(path) != ""` (run.blood).
+
+## 5. A loop over a call's result cannot push its items into a `move` parameter
+
+`for w in after_dashes_warnings(second.view_of()) { run.warnings.push(w) }` is refused (`convention_mismatch`, bloodhound.parse_bench):
+the loop variable is a view, and `Vec.push` takes its argument by `move`. Instead: bind the result first, then
+`for w in ws { run.warnings.push(w.clone()) }` (the `.clone()` makes the item owned). Found in pkg/cli/args.blood (verdict3).

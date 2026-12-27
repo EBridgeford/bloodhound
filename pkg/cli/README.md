@@ -56,8 +56,12 @@ CURRENT of `diff` are run directories or set directories (a run is a set of one)
   `target_wall_ns`; the facts), `diff.json`, and `summary.json` (the verdict block). stdout carries only the summary.
 - `--gate` takes `target_wall_ns` or `counter.cycles`. `counter.instructions` is refused with the reason: it counts work,
   not time, and it is a secondary metric (descriptive) in every session.
+- An option name after `--` (`--input`, `--gate`, `--binary`, ...) is passed to the target as typed and named in a warning on
+  stderr; it is not refused, because the target may take it.
 - Identical code (same binaries by build fingerprint, same argv after the program, same inputs) is `no change (identical
   code)`: the A/B rounds are skipped; the A/A block still runs unless `--skip-identical`.
+- The band is `max(3 x mde_pct, 0.5)` % from the A/A floor (`band_formula`, `band_pct` in the verdict); `--band-pct X`
+  fixes it (`band_formula: fixed`). `threshold_pct` is a deprecated alias of `band_pct`.
 - A session's runs must share one `env_hash` and their inputs; otherwise it is refused.
 - `--cpus` is refused: pinning needs an affinity binding bh_sys does not have. Pin the whole bench with `taskset -c LIST`
   (the target inherits the affinity of the bench).
@@ -68,9 +72,11 @@ CURRENT of `diff` are run directories or set directories (a run is a set of one)
 
 ## `verdict`
 
-`bloodhound verdict MAIN HELDOUT`: the held-out combination of two sessions (their `summary.json`): `faster` only when
-both are faster on the same gate, `slower` when either is, `same` when both are, otherwise `HeldOutDisagrees` or the
-main's reason. Exit 1 when a session cannot be read.
+`bloodhound verdict MAIN HELDOUT [--rule noninferior|both-faster]`: the held-out combination of two sessions (their
+`summary.json`) on one gate. The default `noninferior` keeps (`keep: true`) only when the main is `faster` and the held-out
+session is not slower (its `ci_hi` under 1 + its band); `both-faster` is the earlier rule. The combined `verdict` is
+`faster` when kept, `slower` when either is, otherwise inconclusive (`MainNotFaster`, `HeldOutInferior`). Exit 2 for
+sessions on different gates or band formulas (refused); 1 when a session cannot be read.
 
 ## `top`
 

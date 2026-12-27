@@ -327,7 +327,9 @@ writes `DIR/<session_id>/`:
 - `session.json`: the pre-registration and the facts. `schema`, `session_id`, `gate` (the gate metric, fixed before
   the first run), `planned_comparisons` (1: one gate verdict per session), `rounds`, `aa_rounds`, `command_a`,
   `command_b`, `inputs`, `session_seq` (the host's count of sessions), `lock_path`, `lock_wait_ms` (how long the bench lock
-  took), `loadavg` (at the end), `identical`, `allow_fail`, `skip_identical`, `sets`.
+  took), `loadavg` (at the end), `identical`, `allow_fail`, `skip_identical`, `sets`, and the band (`schema` is
+  `bloodhound.session.v2`): `band_formula` (`max(3 x mde_pct, 0.5)`, or `fixed` with `band_fixed_pct`), `band_mult` (3) and
+  `band_min_pct` (0.5) are pre-registered; `band_pct` and `mde_pct` are measured and written at the end.
 - `diff.json`: the diff of `a/` against `b/` (the same document as `bloodhound diff`, with `interleaved: true`).
 - `summary.json`: the verdict (below), the noise floor, the secondaries, the findings and the warnings.
 
@@ -338,8 +340,9 @@ code probe (one A run and one B run), then the A/A block, then the remaining rou
 
 - `verdict`: the gate's verdict block: `gate` (`target_wall_ns`, the default, or `counter.cycles`), `primary_verdict`
   (`faster`, `slower`, `same` or `inconclusive`), `reason` (why it is inconclusive, `""` otherwise), `ratio` (the time
-  ratio B/A: below 1, B is faster), `ci_lo`, `ci_hi` (its 95% interval), `mde_pct` (the noise floor), `threshold_pct` (the
-  practical effect, 2%: the band a `same` interval must lie inside), `rounds`, `basis` (`paired rounds`, or `identical
+  ratio B/A: below 1, B is faster), `ci_lo`, `ci_hi` (its 95% interval), `mde_pct` (the noise floor), `band_pct` (the practical band,
+  in percent: a `same` interval must lie inside it), `band_formula` (how it was made: `max(3 x mde_pct, 0.5)` or `fixed`),
+  `threshold_pct` (a deprecated alias of `band_pct`, the same value, kept for one schema version), `rounds`, `basis` (`paired rounds`, or `identical
   code`), and `post_hoc` (always false here; a verdict named after the fact is a `diff`, see below).
 - `noise_floor`: `{metric, mde_pct, rounds, verdict, reason, unstable}` from the A/A block (see measure.noise_floor in
   docs/findings.md).
@@ -357,7 +360,10 @@ code probe (one A run and one B run), then the A/A block, then the remaining rou
 Rules a session applies (`pkg/analyze/protocol.blood`):
 
 - A verdict is decided from the interval only, never from the point estimate. `faster` or `slower` needs the whole interval
-  on one side of 1 past the 2% band; `same` needs the whole interval inside the band.
+  on one side of 1 past the band (`band_pct`); `same` needs the whole interval inside the band.
+- The band is `band_pct = max(3 x mde_pct, 0.5)`: three of the session's own A/A floors, and at least 0.5 %. A quiet host
+  therefore decides a 0.5 % effect, and a noisy one needs three times its floor. `--band-pct X` fixes the band instead
+  (`band_formula: fixed`). A delta closer to 1 than the floor (`mde_pct`) is still `BelowNoiseFloor`.
 - The judge is std's `analyze_ns` on the per-round pairs: a percentile bootstrap of the **median of the per-round ratios**.
   Not a ratio of medians: a slow round stays one outlier in a median of ratios, where it moves numerator and denominator
   separately in a ratio of medians. The round pair also cancels the host's drift inside it.
@@ -370,9 +376,15 @@ Rules a session applies (`pkg/analyze/protocol.blood`):
 - Every run must exit zero unless `--allow-fail` is given.
 - `instructions` is refused as a gate (`bench --gate counter.instructions` exits 2 with the reason).
 
-`bloodhound verdict MAIN HELDOUT` combines two sessions' `summary.json` on one gate (`HeldOutDisagrees` when the
-held-out session does not agree): `faster` only when both are faster, `slower` when either is slower, `same` when both
-are same, otherwise the main's own inconclusive reason. It prints `{main, held, main_session, held_session, verdict}`.
+`bloodhound verdict MAIN HELDOUT` combines two sessions' `summary.json` on one gate, with the rule `noninferior` (the
+default, `--rule noninferior`): `keep` is true only when the main session is `faster` (past its band) and the held-out
+session is **not slower**, meaning its time-ratio interval's upper end (`held_ci_hi`) is under its bound (`held_bound`:
+1 + the held-out session's band). A `same` or `inconclusive` held-out session passes while its upper end is under the
+bound; a `slower` one does not, and neither does a held-out session with no judged interval. The combined `verdict` is
+`faster` when kept, `slower` when either session is `slower`, otherwise `inconclusive` with `MainNotFaster` (the main is not
+`faster`) or `HeldOutInferior` (the held-out bound fails). `--rule both-faster` is the earlier rule: `faster` only when both
+are faster, `HeldOutDisagrees` otherwise. Sessions on different gates, or with different `band_formula`s, are refused (exit
+2, the reason named). It prints `{main, held, main_session, held_session, rule, keep, held_ci_hi, held_bound, verdict}`.
 
 ## Verdicts (`bloodhound diff`)
 
