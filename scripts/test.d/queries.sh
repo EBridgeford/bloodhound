@@ -65,4 +65,9 @@ grep -q "seal takes the capture/ directory" "$T/seal-nocap.err" || fail "seal wi
 mv "$T/capture-moved" "$RUN/capture"
 ok "seal RUN_DIR without capture/ says that seal takes the capture/ directory"
 
+# 6. The attach phase: the wait for the collector's sessions is its own phase, between setup and target.
+P=$("$BH" hist "$RUN" phase.attach) || fail "hist RUN phase.attach (the attach phase)"
+echo "$P" | jq -e '.kind == "phase" and .name == "attach" and .count >= 1' >/dev/null || fail "hist phase.attach fields: $P"
+ok "attach phase: hist phase.attach"
+
 echo "queries: all checks passed"

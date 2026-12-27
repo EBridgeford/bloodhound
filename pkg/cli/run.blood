@@ -310,6 +310,8 @@ pub fn observe(a: RunArgs) -> Observed needs { bh_sys.Sys, bh_bpf.Libc, std.task
     if !ok { note(a.quiet, "perf tier off: ${error}") }
     let phases = [
         bh_capture.Phase { name: "setup", begin_ns: t0, end_ns: t_start },
+        // attach: from the collector's start to the release, the wait for its sessions to be live (the target is held).
+        bh_capture.Phase { name: "attach", begin_ns: t_start, end_ns: t_rel },
         bh_capture.Phase { name: "target", begin_ns: t_rel, end_ns: t_exit },
     ]
     bh_capture.Capture.write_meta(capture, phases)
