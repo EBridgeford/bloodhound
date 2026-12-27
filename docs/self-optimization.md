@@ -192,6 +192,23 @@ before-build that reads the captures. Two ways to get one, neither taken:
 
 The v1 keep is therefore unchecked under v2. Nothing was reverted: the report decides.
 
+### Re-check (amendment, run once): iteration 2's change, BASE' against CAND, under v2
+
+Run once, as registered by the 2026-12-26 amendment, N = 30 on both sets. Artefacts: `out/selfopt/measure-a-amendment.json`,
+sessions under `out/selfopt/measure-a/20261227T025051/`. No re-run.
+
+- Gate (`target_wall_ns`), main: ratio 0.865 [0.863, 0.867], noise floor 0.3%, verdict `faster`
+  (base median 223.0 ms, CAND 192.8 ms).
+- Gate, held-out: ratio 0.999 [0.997, 1], noise floor 0.1%, verdict `same`.
+- Combined (`bloodhound verdict`): `inconclusive` (`HeldOutDisagrees`). `keep`: false.
+- Secondary (descriptive): `counter.instructions` main ratio 0.674 (`faster`), held-out 0.985 (`same`).
+- Result: the v1 change is **not** confirmed under v2. The main workload is faster by about 13.5%, which is well outside the
+  noise floor, but the held-out set does not agree (within 0.1% of 1). Under the keep rule this is a revert. Per the amendment,
+  the change is not reverted automatically: the report decides. Nothing was committed to the branch for BASE'.
+- Reading (not a judgment): the held-out inputs (`rfx threads 4 6000`, `bfx hot 100`, and the cfi capture of `bfx hot`) may not
+  exercise `fn_totals` on a large tree, so the change's effect is visible only on the main inputs. This is a hypothesis; it
+  has not been checked.
+
 ## Iterations (v2)
 
 No iteration has run under v2 yet. The six are fixed by the protocol: lanes A, A, C, A, C, A, one change each. Every
