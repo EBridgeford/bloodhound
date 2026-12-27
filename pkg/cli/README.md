@@ -13,10 +13,10 @@ bloodhound run [--out DIR] [--label NAME] [--baseline SUMMARY.json] [--hz N] [--
                [--no-offcpu] [--fault-stacks] [--keep-raw] [--quiet] -- CMD ARGS...
 bloodhound bench [--runs N] [--warmup K] [--plain] [--abba] [--out DIR] [--label NAME] [run options]
                -- CMD ARGS... [--vs CMD2 ARGS...]
-bloodhound top RUN [--kind function|off_cpu|syscall] [--by self|total|count|time] [-n N] [--from-ms MS] [--to-ms MS]
+bloodhound top RUN [--kind function|off_cpu|syscall|fault] [--stacks FUNCTION] [--by self|total|count|time] [-n N] [--from-ms MS] [--to-ms MS]
 bloodhound explain RUN STACK_ID [--kind on_cpu|off_cpu]
 bloodhound hot-path RUN [--kind on_cpu|off_cpu] [--min-pct P] [-n N] [--from-ms MS] [--to-ms MS]
-bloodhound hist RUN NAME [--kind syscall|function|phase] [--from-ms MS] [--to-ms MS]
+bloodhound hist RUN [NAME] [--kind syscall|function|phase] [--from-ms MS] [--to-ms MS]
 bloodhound report RUN
 bloodhound diff BASE CURRENT [--metric NAME] [--force]
 bloodhound doctor
@@ -96,6 +96,9 @@ samples of the kind); `explain` takes it. A syscall row names no function (`func
 - `--from-ms`/`--to-ms` rank only the samples (and spans) in the window, milliseconds from the run's origin; the
   windowed rows are computed from the stack tree, so the whole run as a window gives the same rows as no window.
 
+- `--kind fault` ranks the page-faulting functions (the run needs `run --fault-stacks`). `--stacks FUNCTION` lists the
+  function's heaviest stacks with their `hash` and `path_hash`, counts, share and names from the root (`faults.blood`).
+
 ## `explain`, `hot-path`, `hist`
 
 - `explain RUN STACK_ID`: one trie node as JSON. `frames` run root first: `function`, `module`, `file`, `line`,
@@ -107,7 +110,8 @@ samples of the kind); `explain` takes it. A syscall row names no function (`func
   (`stack_id` of the step's heaviest node, `function`, `location`, `user_location`, `pct_of_parent`, `pct_of_total`);
   `fanout` lists the `-n` heaviest functions below the node where the walk stops (default 5).
 - `hist RUN NAME`: count, min, p50, p90, p99, p999, max and total, in ns, from the run's KLL sketch of NAME
-  (`docs/tables.md` "sketches"). Without `--kind` the kinds are tried in the order syscall, function, phase.
+  (`docs/tables.md` "sketches"). Without `--kind` the kinds are tried in the order syscall, function, phase. NAME may be
+  `kind.name` (`phase.target`); `hist RUN` with no NAME lists the run's sketches. Field names: docs/tables.md "Query output".
 
 ## `report`, `diff`, `doctor`
 
@@ -169,7 +173,8 @@ samples, comparability, function shares).
 
 ## seal
 
-`bloodhound seal CAPTURE [--out DIR] [--label NAME]` (seal.blood): re-seals a capture kept with `run --keep-raw` into
+`bloodhound seal CAPTURE [--out DIR] [--label NAME] [--binaries DIR]` (seal.blood; CAPTURE may be a run directory whose
+`capture/` was kept; `--binaries DIR` finds a mapped binary that moved, by its recorded build-id or content hash): re-seals a capture kept with `run --keep-raw` into
 DIR/<run_id>/ (DIR defaults to runs/), prints its summary, and returns 0; a refusal is named on stderr, exit 1. The
 shared tail of `run` is `write_run` (seal.blood): the report from the run facts, the aggregates and the symbolization,
 then summary.json, metrics.json and findings.json. `run` and `seal` both end there, so a re-seal rebuilds the run's

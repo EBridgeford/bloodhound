@@ -15,7 +15,7 @@ runs/<run_id>/                 run_id = <label>-<UTC yyyymmddThhmmss>-<4 hex>; -
   summary.json                 headline metrics, hot functions, findings (bloodhound.summary.v1)
   tables/*.arrow               the sealed facts and dimensions (this file)
   sketches/                    KLL latency sketches per span name (`sketches` below)
-  capture/                     raw logs; deleted after a successful seal unless run --keep-raw
+  capture/                     raw logs (and binaries.txt: each mapped binary's build-id and content hash); deleted after a successful seal unless run --keep-raw
 ```
 
 runs/last holds the id of the newest run (the query commands accept `last` for it). The capture is removed by
@@ -81,7 +81,7 @@ The hardware pair `cycles` and `instructions` is one counter group, so both have
 
 ### spans
 
-Run phases (`kind` = `phase`, tid 0: `setup`, `target`), one span per thread lifetime (`kind` = `thread`, first to
+Run phases (`kind` = `phase`, tid 0: `setup`, `attach`, `target`; `attach` is the wait for the collector's sessions, from the collector's start to the release), one span per thread lifetime (`kind` = `thread`, first to
 last event, named by the thread's comm), and the eBPF tier's spans: `syscall` (one per call, named by the syscall;
 `a0`..`a3` and `ret` are its arguments and return value) and `function` (uprobe-timed calls, named by the probed
 function). `stack_id` is the call's trie node (0 without a stack). `parent_span_id` and `depth` nest the spans per thread.
@@ -427,6 +427,128 @@ Each metric's `verdict` is one of:
 
 Single runs: a noisy metric is `inconclusive` with `InsufficientSamples` (and a timing metric `NotInterleaved`); a
 deterministic count is still exact.
+
+## Query output
+
+The query commands print one JSON document on stdout (compact, one line), and their errors on stderr with exit status 1
+(a refusal of the command line is 2). `RUN` is a run directory, or `last` (the id in runs/last). Times in `--from-ms`
+and `--to-ms` count from the run's origin (the start of the `target` phase, manifest `origin_ns`). Field names below are
+the JSON names; `u64::MAX` (18446744073709551615) stands for "none" where a row names no function.
+
+### top
+
+`top RUN [--kind function|on_cpu|off_cpu|syscall|fault] [--by self|total|count|time] [-n N] [--from-ms MS] [--to-ms MS]`
+prints `TopOut`: `run` (the directory), `kind`, `by`, and `rows`, largest first. Each row:
+
+| field | type | meaning |
+|---|---|---|
+| `rank` | u64 | 1 for the largest row, then 2, ... |
+| `name` | str | the function's demangled name (`rfx::hot_spin`), or the syscall's name |
+| `value` | f64 | the measure, in the unit of `metric` |
+| `metric` | str | `self_pct` or `total_pct` (function, on_cpu: percent of the on-CPU samples), `self_off_cpu_ms` or `total_off_cpu_ms` (off_cpu), `calls` or `total_ms` (syscall, by count or time), `faults` (fault: the count of page-fault samples) |
+| `user_location` | str | `file:line` of the innermost user frame of the row's heaviest stack ("" when unknown) |
+| `function_id` | u64 | the function's id in the run (`functions`); u64::MAX for a syscall row |
+| `stack_id` | u64 | the row's heaviest stack (the trie node `explain` takes); 0 when it has none |
+
+`--kind fault` needs the run's page-fault stacks (`run --fault-stacks`): without them it is refused with that hint. Its
+rows are the functions whose leaf samples are page faults; `value` is the count.
+
+`top RUN --stacks FUNCTION [--kind function|off_cpu|fault] [-n N]` prints `StacksOut`: `run`, `function` (the name as
+given), `kind`, `total` (the function's count of the kind, over its leaf samples), and `stacks`, its heaviest stacks
+first. Each stack:
+
+| field | type | meaning |
+|---|---|---|
+| `rank` | u64 | 1 for the heaviest |
+| `stack_id` | u64 | the trie node (`explain` takes it) |
+| `hash` | u64 | the stack's `hash` (`stacks`): same-build identity; joins stacks of runs with one `target_build_id` |
+| `path_hash` | u64 | the stack's `path_hash`: the cross-build identity (function keys only) |
+| `count` | u64 | the stack's count of the kind |
+| `share_pct` | f64 | `count` as a percent of `total` |
+| `path` | [str] | the function names from the root to the stack's leaf, outermost first |
+
+Several stacks can share one `path_hash` (the same functions reached at different call sites): they are listed apart. An
+unknown function is refused, naming the function.
+
+`top --set SET` (no RUN) prints `SetTopOut`: `set`, `kind`, `runs`, and `rows` (`SetTopRow`: `key`, `name`, `runs`,
+`self_median_pct`, `self_min_pct`, `self_max_pct`, `spread_pct`, `total_median_pct`), each function's median and spread
+over the set's runs (a run that did not see a function counts it as 0).
+
+### explain
+
+`explain RUN STACK_ID [--kind on_cpu|off_cpu]` prints `ExplainOut`: `run`, `stack_id`, `kind`, `unit` (the kind's unit:
+samples or ns), `self_count` and `total_count` (the node's own and subtree counts), `self_pct` and `total_pct` (of the kind's
+total), `user_file` and `user_line` (the innermost user frame), and `frames`, the stack's frames root first. Each frame
+(`FrameOut`): `depth`, `stack_id`, `function`, `module`, `file`, `line`, `inline_depth` (0 = innermost), `inlined_into`
+(the caller's function when this frame is inlined, "" otherwise), `user_file` and `user_line`.
+
+### hot-path
+
+`hot-path RUN [--kind on_cpu|off_cpu] [--min-pct P] [-n N] [--from-ms MS] [--to-ms MS]` prints `HotPathOut`: `run`, `kind`,
+`unit`, `total_count` (the kind's total), `min_pct` (P), `path` (the steps followed from the root while each keeps at least P
+percent of its parent), `stop_stack_id` (where the path stops), and `fanout` (the N heaviest groups of children of that
+node). Each step (`PathOut`): `stack_id` (the group's heaviest node), `depth`, `function`, `location` (the frame's place as the
+trie records it, file:line when known), `user_location`, `total_count`, `nodes` (how many trie nodes the function covers
+there: one function at several call sites is several nodes), `pct_of_total` and `pct_of_parent`.
+
+### hist
+
+`hist RUN NAME [--kind syscall|function|phase] [--from-ms MS] [--to-ms MS]` (NAME may be `kind.name`, e.g. `phase.target`)
+prints `HistOut`: `run`, `kind`, `name`, `source` (`sketch`: the run's KLL sketch; `window`: rebuilt from the spans in the
+window), `count`, `min_ns`, `p50_ns`, `p90_ns`, `p99_ns`, `p999_ns`, `max_ns` (floats, ns), and `total_ns` (exact).
+`hist RUN` with no NAME prints `HistList`: `run` and `sketches`, one `SketchEntry` per sketch file (`kind`, `name`, `file`).
+The phases a run has are `setup`, `attach` (the wait for the collector's sessions, between the target's setup and its
+release) and `target`.
+
+### report
+
+`report RUN` prints the run's `summary.json` (`bloodhound.summary.v1`, the same text `seal` and `run` print); `metrics.json`
+and `findings.json` are written next to it. Top-level fields: `schema`; `run` (`id`, `label`, `argv`, `cwd`, `exe`, `wall_ns`,
+`target_wall_ns`, `exit_code`, `signalled`, `sample_hz`, `collectors`, `bloodhound_version`, `kernel`); `headline` (one
+object: `wall_ms`, `target_wall_ms`, `user_ms`, `sys_ms`, `cpu_util`, `maxrss_kb`, `syscalls`, `syscall_errors`,
+`syscall_ms`, `ctx_switches_voluntary`, `ctx_switches_involuntary`, `page_faults_minor`, `page_faults_major`,
+`samples_on_cpu`, `off_cpu_ms`, `ipc`, `counters_multiplexed`, `counter_mux_min`, `drops`, `throttled`);
+`top_syscalls` and `by_physical` and `off_cpu` (arrays of the rows the summary ranks); `hot_functions` (rows with
+`function_id`, `stack_id`, `function`, `self_pct`, `total_pct`, `user_location`, `inlined_into`); `findings` (the
+ranked findings: `code`, `severity`, `subject`, `title`, `value`, `threshold`, `function_id`, `nr`, `stack_id`, `next`),
+`all_findings` and `findings_total`; `diff` (null unless the run had a baseline: see `diff` below); `dir` (the run
+directory); `next` (the suggested next commands, as text); and `metrics` (the flat metrics that `diff` and `bench` read).
+The summary has no phase list: the phases are in `hist` and in the `spans` table.
+
+### seal
+
+`seal CAPTURE` (a `capture/` directory, or a run directory whose capture was kept) writes a new run and prints its summary
+(as `report` does). `--binaries DIR` finds a mapped binary that has moved, by the build-id or the content hash recorded
+in `capture/binaries.txt`; a module found under another file name keeps the name it is found under (`functions.key`).
+
+### diff
+
+`diff BASE CURRENT [--metric NAME] [--force]` prints `DiffOut`: `base` and `current` (the run directories), `base_runs` and
+`current_runs` (the runs each side aggregates: 1 for a run directory), `comparable` (`ok`, `forced`, `refused` (the fields
+that differ), `warnings`), `verdict` (`PrimaryOut`: `metric`, `found`, `why`, `method`, `primary_verdict`, `verdict`,
+`reason`, `base`, `current`, `ratio`, `ci_lo`, `ci_hi`, `n_base`, `n_current`, `post_hoc`), `deltas` (one verdict per
+metric), `functions` (the functions paired on `key`: `functions`, `collisions`, `note`, `unsymbolized_base`,
+`unsymbolized_current`; see "Verdicts" below), `stacks` (the top stacks of both runs, paired on `hash` or on `path_hash`:
+`method`, `paired`, `added`, `removed`, `base_samples`, `cur_samples`, `multi_base`, `multi_cur`, `note`, `stacks`), and
+`interleaved` (the interleaved-run fields). A run sealed before the keyed `functions` table existed is refused for the
+pairing with "seal it again".
+
+### bench, verdict
+
+`bench` prints `BenchOut`: `set` (the set's directory), `set_id`, `kind`, `runs`, `warmup` and `command` (the measured command
+line). The sessions it writes are described in "Sessions" below. `verdict` prints the combined verdict of two sessions
+(see "Verdicts" below).
+
+### doctor, last
+
+`doctor` prints the environment checks as JSON (`Doctor`: `kernel`, `perf_event_paranoid`, `perf_sampling_on_child`, `perf_detail`, `ebpf_active`, `ebpf_detail`). `runs/last` holds the newest run's id and a trailing newline; the query
+commands read it for `last`.
+
+### events
+
+No query command reads the `events` table yet. Its `page_fault` rows are read by `top --kind fault` (with the `samples`
+table, which holds the same faults with their weights); the others (`switch_out`, `fork`, `exit`, `exec`) are for the
+reader of the table.
 
 ## Reading the tables
 
