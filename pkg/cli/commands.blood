@@ -11,7 +11,7 @@ pub const USAGE: str = r#"usage: bloodhound <command> [options]
       Re-seal a capture kept with run --keep-raw (CAPTURE is the run's capture/ directory) into a new run directory
       DIR/<run_id>/ (DIR defaults to runs/), with the same content as the run's own seal. The capture is not changed.
       Refuses, naming the piece, when a binary the run mapped is gone or its build-id changed. e.g. bloodhound seal runs/<id>/capture
-  top RUN [--kind function|on_cpu|off_cpu|syscall|fault|processes] [--pid N] [--exe SUBSTR] [--stacks FUNCTION] [--by self|total|count|time] [-n N] [--from-ms MS] [--to-ms MS]
+  top RUN [--kind function|on_cpu|off_cpu|syscall|fault|processes|locks] [--pid N] [--exe SUBSTR] [--stacks FUNCTION] [--by self|total|count|time] [-n N] [--from-ms MS] [--to-ms MS]
       The hottest rows of a run, as compact JSON. RUN is a run directory, or last (the newest run under runs/). Each
       row has function_id and stack_id (its heaviest stack: explain takes it). --from-ms/--to-ms rank only the samples
       in that window (milliseconds from the run's start).
@@ -277,6 +277,7 @@ pub fn top_cmd(call: TopCall) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     let w = with_procs(resolve_window(call.win.clone(), run_origin(dir.clone())), dir.clone(), call.win.clone())
     if a.kind == "processes" { return processes_top_cmd(dir.clone(), w.clone(), a.n) }
+    if a.kind == "locks" { return locks_top_cmd(dir.clone(), w.clone(), a.n) }
     if w.filtered && (a.kind == "syscall" || a.kind == "fault") {
         std.sys.Stdio.eprintln("bloodhound: --pid and --exe filter the samples; syscall and fault rows carry no process attribution yet")
         return 2u8

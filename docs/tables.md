@@ -26,7 +26,8 @@ leaves `capture/bpf-*.bin` behind (about 10 MB per run), so delete that director
 ## Tables
 
 Fact tables are sorted by `(tid, ts)` (samples, spans) or `(counter_id, ts)` (counters). Dimension tables
-(`functions`, `frames`, `stacks`) have no time column. Ids are per run: join across runs on `functions.key`
+(`functions`, `frames`, `stacks`) have no time column. `links` (causality between spans) and `locks` (futex contention) are
+written only when the run captured a futex span; they are documented under the `spans` table. Ids are per run: join across runs on `functions.key`
 (the cross-build function identity, below), never on the numeric ids.
 
 ### events
@@ -115,6 +116,68 @@ function). `stack_id` is the call's trie node (0 without a stack). `parent_span_
 | `a0`..`a3` | uint64 | syscall args (zero for now) |
 | `ret` | int64 | return value (zero for now) |
 | `proc_id` | uint64 | the process image (`processes`) of the span's thread (its pid) at `start_ns`; 0 for phases (tid 0) and when the pid had no image yet |
+
+### links
+
+Causality between spans: each row links a contended futex wait (`dst_span_id`, a `spans` row) to the call that released
+it (`src_span_id`, another `spans` row). Written only when the run captured a futex call (eBPF tier); an absent table means
+no futex span, not zero contention. `kind` is `futex-wake` (a `FUTEX_WAIT`/`WAIT_BITSET` released by a `WAKE`, `WAKE_OP` or
+`WAKE_BITSET` that returned the count it woke) or `handoff` (a `LOCK_PI` released by `UNLOCK_PI`). Nothing else is linked yet:
+no scheduler wakeup, pipe or exit links.
+
+A contended wait is one that slept: it returned 0 (woken), `ETIMEDOUT` or `EINTR`. The release is the earliest wake on
+the same address that started inside the wait (start in [wait start, wait end]), ran on another thread, and still had
+capacity: a wake that returned N has N units, an `UNLOCK_PI` one. Waits are matched in order of their end. A woken
+wait with no such wake (a join's thread-exit wake, which no syscall makes) is unlinked, and a link's `candidates` count
+says how many wakes started inside the wait, capacity or not.
+
+| column | type | meaning |
+|---|---|---|
+| `link_id` | uint64 | dense from 1 |
+| `kind` | dictionary<utf8> | `futex-wake` or `handoff` |
+| `src_span_id` | uint64 | the releasing call (`spans.span_id`) |
+| `dst_span_id` | uint64 | the contended wait (`spans.span_id`) |
+| `src_tid` | uint32 | the releasing thread |
+| `dst_tid` | uint32 | the waiting thread |
+| `start_ns` | uint64 | the wait's start (the same as its `spans` row) |
+| `candidates` | uint64 | wakes on the address that started inside the wait |
+| `latency_ns` | uint64 | the wait's end minus the release's start (the release's entry; the waiter can return before the waker's syscall exits) |
+
+The releasing call's stack is its `spans.stack_id` (with `--syscall-stacks`), so `links` joined to `spans` on
+`src_span_id` names the waker's stack.
+
+### locks
+
+Futex contention per address and per waiter stack, from the `spans` rows of `syscall` futex (nr 202). Written with
+`links` (same condition). Rows have `scope`: `addr` (one per futex word; `key` is its address, the `uaddr` argument) or
+`stack` (one per waiter's trie node; `key` is the `stack_id`, 0 without `--syscall-stacks`). The stack rows partition the
+address rows' waits. Fields that do not apply to a scope are 0.
+
+`waits` counts every wait call (`WAIT`, `WAIT_BITSET`, `LOCK_PI`, `WAIT_REQUEUE_PI`, `LOCK_PI2`). `eagain` (the value had
+changed, so nothing slept), `contended` (slept: woken, `timedout` or `interrupted`), `wait_ns` (the sum of the contended
+waits' durations), and `p50_ns` and `p99_ns` (nearest rank over the contended waits). `wakes` counts the release calls
+(`WAKE`, `WAKE_OP`, `WAKE_BITSET`, `UNLOCK_PI`), `woken` the sum of their returns, `linked` and `unlinked` the
+contended waits with and without a release (so `linked + unlinked = contended`). `top_waker_tid` is the thread that
+released the most of the address's waits and `top_waker_links` its count (0 on stack rows).
+
+| column | type | meaning |
+|---|---|---|
+| `scope` | dictionary<utf8> | `addr` or `stack` |
+| `key` | uint64 | the futex address, or the stack's trie node |
+| `waits` | uint64 | wait calls |
+| `contended` | uint64 | waits that slept |
+| `eagain` | uint64 | waits that found the value changed |
+| `timedout` | uint64 | waits that timed out |
+| `interrupted` | uint64 | waits interrupted by a signal (`EINTR`) |
+| `wait_ns` | uint64 | the contended waits' total duration |
+| `p50_ns`, `p99_ns` | uint64 | nearest-rank percentiles of the contended waits' durations |
+| `wakes` | uint64 | release calls on the address |
+| `woken` | uint64 | the release calls' returns, summed |
+| `linked`, `unlinked` | uint64 | contended waits with and without a release (see `links`) |
+| `top_waker_tid` | uint32 | the thread that released the most waits (addr rows) |
+| `top_waker_links` | uint64 | its link count |
+
+Timestamps are not in this table: `top --kind locks` is whole-run and refuses `--from-ms`, `--to-ms`, `--pid` and `--exe`.
 
 ### threads
 
@@ -516,6 +579,15 @@ Syscall counts and times per process are not attributed yet (the spans carry no 
 `--pid N` keeps the samples of the image(s) whose pid is N; `--exe SUBSTR` keeps those whose exe contains SUBSTR. Both
 apply to `top` (function, on_cpu, off_cpu, processes) and `hot-path`, whose percentages are then of the selected samples.
 `hist` has no per-process sketches, so it refuses them. `explain` and `report` do not take them yet.
+
+### top --kind locks
+
+`top RUN --kind locks [-n N]` prints `LocksTopOut`: `run`, `kind` (`locks`), `by` (`wait_ms`), `note` (empty, or why
+the run has no locks table), `total_wait_ms` (the contended waits of all addresses), and two lists of at most `N`
+rows, largest contended wait time first: `addrs` (scope `addr`) and `stacks` (scope `stack`). Each row: `rank`, `scope`,
+`key`, the `locks` counts (`waits`, `contended`, `eagain`, `timedout`, `interrupted`, `wakes`, `woken`, `linked`,
+`unlinked`, `top_waker_tid`, `top_waker_links`), `wait_ms`, and `p50_us` and `p99_us`. The rows are whole-run, so
+`--from-ms`, `--to-ms`, `--pid` and `--exe` are refused. The links themselves are in `links`: join on the span ids.
 
 ### explain
 

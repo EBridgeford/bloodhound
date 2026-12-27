@@ -55,13 +55,15 @@ pub struct FutexSpan {
 }
 
 // A link from the wake (src span) to the wait it released (dst span). kind: "futex-wake" for a wait released by a
-// wake, "handoff" for a PI lock released by UNLOCK_PI. latency_ns: the wait's end minus the wake's end.
+// wake, "handoff" for a PI lock released by UNLOCK_PI. start_ns: the wait's start. latency_ns: the wait's end minus the
+// wake's start (the wake's entry; a woken waiter can return before the waker's syscall exits).
 pub struct FutexLink {
     kind: str
     src: u64
     dst: u64
     src_tid: u32
     dst_tid: u32
+    start_ns: u64
     candidates: u64
     latency_ns: u64
 }
@@ -152,21 +154,6 @@ fn count_lt(cands: [WakeCand], x: u64) -> u64 {
     lo
 }
 
-// The waker of one contended wait: the latest candidate that ended inside the wait and ran on another thread.
-// Returns the candidate count and the chosen candidate's position, or u64::MAX for none.
-fn pick_waker(s: [FutexSpan], cands: [WakeCand], i: u64) -> (u64, u64) {
-    let start = s[i].start
-    let end = s[i].start + s[i].dur
-    let first = count_lt(cands, start)
-    let after = count_le(cands, end)
-    let j = after
-    while j > first {
-        j = j - 1u64
-        if s[cands[j].idx].tid != s[i].tid { return (after - first, cands[j].idx) }
-    }
-    (after - first, std.u64.MAX)
-}
-
 // The contended-wait durations of one group are sorted, then summarized.
 fn wait_summary(mut slept: Vec<u64>) -> (u64, u64, u64) {
     slept.sort_by({ (a: u64, b: u64) -> std.Ordering => a.cmp(b) })
@@ -183,6 +170,12 @@ struct GroupOut {
 }
 
 // One address group: spans [lo, hi) of the sorted spans, all with the same uaddr.
+//
+// The matching: a woken wait (ret 0) is released by a wake that STARTED inside the wait (its start in [wait start, wait
+// end]) and ran on another thread. A WAKE family call with ret N releases up to N waiters, so each wake has N units of
+// capacity (UNLOCK_PI: one), and the waits are matched in order of their end, each to the earliest wake with capacity
+// left. A woken wait with no wake left in its window (the thread-exit wake of a join, a wake that was not captured) is
+// unlinked. The candidates count is the number of wakes that started inside the wait, capacity or not.
 fn addr_group(s: [FutexSpan], lo: u64, hi: u64) -> GroupOut {
     let eagain = 0u64
     let contended = 0u64
@@ -198,21 +191,25 @@ fn addr_group(s: [FutexSpan], lo: u64, hi: u64) -> GroupOut {
     let slept = Vec.new<u64>()
     let wait_cands = Vec.new<WakeCand>()
     let pi_cands = Vec.new<WakeCand>()
-    let by_tid = Map.new<u64, u64>()
+    let ends = Vec.new<WakeCand>()
     for i in lo..hi {
         let cmd = s[i].cmd
         if futex_is_wake(cmd) {
             wakes = wakes + 1u64
             if cmd == 7u64 {
-                pi_cands.push(WakeCand { key: s[i].start + s[i].dur, idx: i })
+                pi_cands.push(WakeCand { key: s[i].start, idx: i })
             } else if s[i].ret > 0i64 {
                 woken = woken + s[i].ret.to_u64()
-                wait_cands.push(WakeCand { key: s[i].start + s[i].dur, idx: i })
+                wait_cands.push(WakeCand { key: s[i].start, idx: i })
             }
         }
     }
     std.Vec.sort_by_key(mut wait_cands, |c| c.key)
     std.Vec.sort_by_key(mut pi_cands, |c| c.key)
+    let wait_left = Vec.filled<u64>(wait_cands.len(), 0u64)
+    for k in 0u64..wait_cands.len() { wait_left[k] = s[wait_cands[k].idx].ret.to_u64() }
+    let pi_left = Vec.filled<u64>(pi_cands.len(), 1u64)
+    let top_by = Map.new<u64, u64>()
     for i in lo..hi {
         let cmd = s[i].cmd
         if !futex_is_wait(cmd) { continue }
@@ -223,27 +220,45 @@ fn addr_group(s: [FutexSpan], lo: u64, hi: u64) -> GroupOut {
         if ret == FUTEX_ETIMEDOUT { timedout = timedout + 1u64 }
         if ret == FUTEX_EINTR { interrupted = interrupted + 1u64 }
         waits.push(WaitRec { stack: s[i].stack, dur: s[i].dur, slept: is_slept })
-        if !is_slept { continue }
-        contended = contended + 1u64
-        slept.push(s[i].dur)
-        let cands = if futex_is_pi(cmd) { pi_cands.view_of() } else { wait_cands.view_of() }
-        let (n_cand, pick) = pick_waker(s, cands, i)
+        if is_slept {
+            contended = contended + 1u64
+            slept.push(s[i].dur)
+            ends.push(WakeCand { key: s[i].start + s[i].dur, idx: i })
+        }
+    }
+    std.Vec.sort_by_key(mut ends, |w| w.key)
+    for e in 0u64..ends.len() {
+        let w = ends[e].idx
+        let is_pi = futex_is_pi(s[w].cmd)
+        let cands = if is_pi { pi_cands.view_of() } else { wait_cands.view_of() }
+        let left = if is_pi { pi_left.view_of() } else { wait_left.view_of() }
+        let first = count_lt(cands, s[w].start)
+        let after = count_le(cands, s[w].start + s[w].dur)
+        let pick = std.u64.MAX
+        let j = first
+        while j < after {
+            if s[cands[j].idx].tid != s[w].tid && left[j] > 0u64 {
+                pick = j
+                break
+            }
+            j = j + 1u64
+        }
         if pick == std.u64.MAX {
             unlinked = unlinked + 1u64
             continue
         }
+        if is_pi { pi_left[pick] = pi_left[pick] - 1u64 } else { wait_left[pick] = wait_left[pick] - 1u64 }
         linked = linked + 1u64
-        let wake_end = s[pick].start + s[pick].dur
-        let wait_end = s[i].start + s[i].dur
-        let kind = if futex_is_pi(cmd) { "handoff" } else { "futex-wake" }
-        links.push(FutexLink { kind, src: s[pick].id, dst: s[i].id, src_tid: s[pick].tid, dst_tid: s[i].tid, candidates: n_cand, latency_ns: wait_end - wake_end })
-        let tid = s[pick].tid.to_u64()
-        by_tid.insert(tid, (by_tid.get_cloned(tid) ?? 0u64) + 1u64)
+        let src = cands[pick].idx
+        let kind = if is_pi { "handoff" } else { "futex-wake" }
+        links.push(FutexLink { kind, src: s[src].id, dst: s[w].id, src_tid: s[src].tid, dst_tid: s[w].tid, start_ns: s[w].start, candidates: after - first, latency_ns: s[w].start + s[w].dur - s[src].start })
+        let tid = s[src].tid.to_u64()
+        top_by.insert(tid, (top_by.get_cloned(tid) ?? 0u64) + 1u64)
     }
     let top_tid = 0u64
     let top_n = 0u64
-    for t in by_tid.keys() {
-        let c = by_tid.get_cloned(t) ?? 0u64
+    for t in top_by.keys() {
+        let c = top_by.get_cloned(t) ?? 0u64
         if c > top_n || (c == top_n && t < top_tid) {
             top_n = c
             top_tid = t

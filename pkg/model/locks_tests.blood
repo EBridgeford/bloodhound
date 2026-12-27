@@ -60,13 +60,13 @@ test "futex analysis: waits, outcomes, links and the percentiles over the slept 
     assert(l0.src == 2u64)
     assert(l0.dst == 1u64)
     assert(l0.candidates == 1u64)
-    assert(l0.latency_ns == 5u64)
+    assert(l0.latency_ns == 10u64)  // the wait ends at 150, the wake started at 140
     let l1 = r.links[1u64]
     assert(l1.kind == "handoff")
     assert(l1.src == 6u64)
     assert(l1.dst == 5u64)
     assert(l1.src_tid == 6u32)
-    assert(l1.latency_ns == 0u64)
+    assert(l1.latency_ns == 10u64)  // the waiter ends at 400, the UNLOCK_PI started at 390
     // Waits come from stacks 7 (two waits), 9, 10 and 11: four stack rows.
     assert(r.stacks.len() == 4u64)
     assert(r.stacks[0u64].stack == 7u64)
@@ -87,4 +87,20 @@ test "futex percentiles: nearest rank over an ascending list" {
     assert(nearest_rank([10u64, 20u64, 30u64, 40u64], 50u64) == 20u64)
     assert(nearest_rank([10u64, 20u64, 30u64, 40u64], 99u64) == 40u64)
     assert(nearest_rank([], 50u64) == 0u64)
+}
+
+test "futex analysis: a wake's capacity is its return; a woken wait with no wake left stays unlinked" {
+    let v = Vec.new<FutexSpan>()
+    // One WAKE returns 1 (one waiter woken); two waiters end inside its window. The first to end takes it; the second is
+    // the thread-exit kind (no wake in its window with capacity left): unlinked.
+    v.push(fspan(1u64, 2u32, 100u64, 50u64, 0u64, 64u64, 0i64, 0u64))
+    v.push(fspan(2u64, 3u32, 100u64, 60u64, 0u64, 64u64, 0i64, 0u64))
+    v.push(fspan(3u64, 1u32, 120u64, 5u64, 1u64, 64u64, 1i64, 0u64))
+    let r = futex_analyze(mut v)
+    let a = r.addrs[0u64]
+    assert(a.contended == 2u64)
+    assert(a.woken == 1u64)
+    assert(a.linked == 1u64)
+    assert(a.unlinked == 1u64)
+    assert(r.links.len() == 1u64)
 }
