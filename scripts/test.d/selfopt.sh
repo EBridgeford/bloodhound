@@ -63,7 +63,7 @@ else
     bad "harness: does not match HARNESS.sha256: $(cat "$T/harness.log")"
 fi
 git worktree add --detach --quiet "$FRESH" HEAD
-if (cd "$FRESH" && scripts/selfopt/harness --check > "$T/fresh-harness.log" 2>&1 && scripts/selfopt/inputs --check > "$T/fresh-inputs.log" 2>&1); then
+if (cd "$FRESH" && scripts/selfopt/harness --check > "$ROOT_DIR/$T/fresh-harness.log" 2>&1 && scripts/selfopt/inputs --check > "$ROOT_DIR/$T/fresh-inputs.log" 2>&1); then
     ok "fresh worktree of HEAD: $(tail -n 1 "$T/fresh-harness.log"); $(tail -n 1 "$T/fresh-inputs.log")"
 else
     bad "fresh worktree of HEAD does not verify (commit the harness first): $(cat "$T/fresh-harness.log" 2> /dev/null) $(cat "$T/fresh-inputs.log" 2> /dev/null)"
