@@ -181,7 +181,11 @@ pub struct Summary {
 // Builds the summary of a derived report (call derive first). `dir` is the run directory. `baseline` adds a diff
 // section.
 pub fn summarize(r: bh_model.Report, dir: str, baseline: Option<Summary>) -> Summary {
-    let nodes = stack_nodes(r)
+    summarize_nodes(r, dir, baseline, stack_nodes(r))
+}
+
+// summarize with the trie node of each stack given (seal built the trie: the map stack_nodes gives, without a second build).
+pub fn summarize_nodes(r: bh_model.Report, dir: str, baseline: Option<Summary>, nodes: Map<u64, u64>) -> Summary {
     let leaves = stack_leaves(r)
     let picks = hottest_table(r, leaves)
     let s = Summary {

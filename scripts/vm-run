@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# scripts/vm-run [--dir DIR] [--timeout SECS] -- CMD ARGS...
+# scripts/vm-run [--dir DIR] [--timeout SECS] [--mem MIB] [--cpus N] -- CMD ARGS...
 #
 # Runs CMD as root in the bloodhound KVM test VM (nix/vm.nix) and returns its stdout, stderr and exit
 # code. DIR (default: the git top level of the cwd, else the cwd) is shared read-write at the same
 # absolute path, and the cwd must lie inside it. /nix/store is shared read-only, and CMD gets the
-# caller's PATH. Output comes back when the VM powers off. Environment: VM_CPUS (2), VM_MEM (2048 MiB),
+# caller's PATH. Output comes back when the VM powers off. --mem MIB sets the guest RAM (default VM_MEM, else 2048);
+# --cpus N sets the vCPUs (default VM_CPUS, else 2). Environment: VM_CPUS (2), VM_MEM (2048 MiB),
 # VM_RUN_TIMING=1 (print timings), VM_RUN_KEEP=1 (keep the job dir). Exit status: CMD's; 124 on
 # timeout; 125 if the VM did not report a result; 2 on bad usage.
 set -uo pipefail
@@ -17,10 +18,14 @@ usage() {
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P) || exit 2
 DIR=""
 TIMEOUT=300
+MEM=""
+CPUS=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --dir) [ $# -ge 2 ] || usage; DIR=$2; shift 2 ;;
     --timeout) [ $# -ge 2 ] || usage; TIMEOUT=$2; shift 2 ;;
+    --mem) [ $# -ge 2 ] || usage; MEM=$2; shift 2 ;;
+    --cpus) [ $# -ge 2 ] || usage; CPUS=$2; shift 2 ;;
     --) shift; break ;;
     -h | --help) usage ;;
     *) echo "vm-run: unexpected argument '$1' (options go before --)" >&2; exit 2 ;;
@@ -28,6 +33,10 @@ while [ $# -gt 0 ]; do
 done
 [ $# -ge 1 ] || { echo "vm-run: no command after --" >&2; exit 2; }
 case "$TIMEOUT" in '' | *[!0-9]*) echo "vm-run: --timeout takes whole seconds" >&2; exit 2 ;; esac
+[ -n "$MEM" ] || MEM=${VM_MEM:-2048}
+[ -n "$CPUS" ] || CPUS=${VM_CPUS:-2}
+case "$MEM" in '' | *[!0-9]*) echo "vm-run: --mem takes whole MiB" >&2; exit 2 ;; esac
+case "$CPUS" in '' | *[!0-9]*) echo "vm-run: --cpus takes a whole number" >&2; exit 2 ;; esac
 
 T0=$(date +%s%N)
 CWD=$(pwd -P)
@@ -88,7 +97,7 @@ APPEND="init=$TOP/init console=ttyS0 panic=-1"
 
 T2=$(date +%s%N)
 timeout -k 10 "$TIMEOUT" "$VM/qemu" -accel kvm -cpu host \
-  -smp "${VM_CPUS:-2}" -m "${VM_MEM:-2048}" \
+  -smp "$CPUS" -m "$MEM" \
   -kernel "$TOP/kernel" -initrd "$TOP/initrd" -append "$APPEND" \
   -virtfs "local,path=/nix/store,security_model=none,mount_tag=nix-store,readonly=on" \
   -virtfs "local,path=$JOB,security_model=none,mount_tag=bh-job" \

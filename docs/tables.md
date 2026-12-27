@@ -26,7 +26,7 @@ leaves `capture/bpf-*.bin` behind (about 10 MB per run), so delete that director
 ## Tables
 
 Fact tables are sorted by `(tid, ts)` (samples, spans) or `(counter_id, ts)` (counters). Dimension tables
-(`functions`, `frames`, `stacks`) have no time column. `links` (causality between spans) and `locks` (futex contention) are
+(`functions`, `frames`, `stacks`, `stack_totals`) have no time column. `links` (causality between spans) and `locks` (futex contention) are
 written only when the run captured a futex span; they are documented under the `spans` table. Ids are per run: join across runs on `functions.key`
 (the cross-build function identity, below), never on the numeric ids.
 
@@ -354,6 +354,31 @@ id, so one forward pass sees parents first; depth follows the parent; `hash` and
 "samples under function F" is "the frame of F is on that path", computed in one forward pass over `stacks`.
 
 Runs sealed before `hash` and `path_hash` existed have the first four columns only; `bloodhound diff` says so ("seal it again") rather than pairing stacks it cannot.
+
+### stack_totals: the per-stack aggregates
+
+One row per trie node (`stacks.stack_id`) and event kind that has samples, written at seal with no time column. Rows are
+sorted by `stack_id`, then by kind in `SampleKind` order (on_cpu, off_cpu, page_fault, syscall, off_cpu_preempted). The
+counts come from the run's per-(stack, kind) aggregates, so they cover every sample the run kept, as the `samples` table does.
+
+| column | type | meaning |
+|---|---|---|
+| `stack_id` | uint64 | the trie node (`stacks.stack_id`); 0 is the empty stack |
+| `kind` | dictionary<utf8> | the event kind, named as `samples.event` names it |
+| `self_samples` | uint64 | samples of this kind whose stack is this node (the leaf) |
+| `self_weight` | uint64 | their weight: ns for `on_cpu`, `off_cpu` and `off_cpu_preempted` (the sample period, or the off-CPU time); 1 per fault for `page_fault`; ns in the syscall for `syscall` |
+| `total_samples` | uint64 | `self_samples` plus the samples of this kind below this node in the trie: every sample whose call path runs through the node (callee-inclusive) |
+| `total_weight` | uint64 | the same sum over `self_weight` |
+
+A row exists for each (node, kind) pair where any of the four values is non-zero. Invariants: `total_* >= self_*` in each
+row; per kind, the sum of `self_samples` equals the `samples` table's rows of that kind, and so does the sum of
+`self_weight` over its weight; the totals of the depth-1 nodes (the children of the root) equal the self counts of all
+nodes below the root, since every non-empty stack has one depth-1 ancestor. `scripts/test.d/stack_totals_check.py` checks
+these (run by `scripts/test.d/sealperf.sh`).
+
+Per-function self and total stay in `functions` (`self_on_cpu`, `total_on_cpu` and their off-CPU columns, where a sample
+counts once per function on its stack). `stack_totals` is per call path: the node's own samples and the samples under it, so
+one stack's cost is one row, not a walk over the trie. The query commands do not read it yet.
 
 ### Derived by readers
 
