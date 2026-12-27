@@ -103,7 +103,7 @@ pub fn judge_rounds(cur: [u64], base: [u64], mde: f64) -> RoundVerdict {
         _ => "",
     }
     if decided != "" {
-        if t_lo == t_hi {
+        if std.f64.abs(t_hi - t_lo) < 0.000000001 {
             out.reason = "ZeroWidthCi"
             return out
         }

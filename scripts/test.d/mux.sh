@@ -121,7 +121,8 @@ uv run "$T/check_counters.py" "$D" || fail "the counters table check failed"
 # 5. A/A: the same binary on both sides of bench --abba, N=20, on the fixture. The instruction ratio must be 1 +/- 0.01.
 "$BH" bench --abba --runs 20 --warmup 1 --out "$T/aa" --label mux-aa -- "$RFX" hot 300 --vs "$RFX" hot 300 \
     > "$T/aa.json" 2> "$T/aa.err" || fail "bench --abba exited non-zero (see $T/aa.err)"
-read -r ratio verdict < <(jq -r '.verdict | "\(.ratio) \(.verdict)"' "$T/aa.json")
+# The session's verdict is on target_wall_ns; counter.instructions is a secondary (descriptive) row.
+read -r ratio verdict < <(jq -r '.secondary[] | select(.name == "counter.instructions") | "\(.ratio) \(.verdict)"' "$T/aa.json")
 awk -v r="$ratio" 'BEGIN { d = r - 1; if (d < 0) d = -d; exit !(d <= 0.01) }' \
     || fail "A/A counter.instructions ratio $ratio is outside 1 +/- 0.01 ($verdict)"
 case "$verdict" in

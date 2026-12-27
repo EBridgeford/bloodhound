@@ -162,8 +162,9 @@ SMALL=$(rundir "$T/small")
 BUF=$(rundir "$T/buffered")
 "$BH" diff "$SMALL" "$BUF" > "$T/small-vs-buffered.json"
 sysv=$(jq -r '[.deltas[] | select(.name == "sys_ns")][0] | "\(.verdict) \(.reason)"' "$T/small-vs-buffered.json")
-case "$sysv" in "inconclusive InsufficientSamples") ok "diff small-writes vs buffered-writes (one run each): sys_ns $sysv" ;;
-    *) fail "diff small-writes vs buffered-writes: sys_ns is '$sysv', expected inconclusive InsufficientSamples" ;;
+# sys_ns is a timing metric: two runs are not one interleaved session, so it gets no timing verdict (NotInterleaved).
+case "$sysv" in "inconclusive NotInterleaved") ok "diff small-writes vs buffered-writes (one run each): sys_ns $sysv" ;;
+    *) fail "diff small-writes vs buffered-writes: sys_ns is '$sysv', expected inconclusive NotInterleaved" ;;
 esac
 # --- signals: a signal sent to bloodhound by a process reaches the target; bloodhound waits, writes the run
 # directory and exits with the target's status (128 + signal). The helper runs in the background; bloodhound runs

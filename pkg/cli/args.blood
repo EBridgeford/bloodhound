@@ -238,6 +238,11 @@ pub fn parse_bench(args: [str]) -> BenchArgs fails { UsageError } {
     let warmup: u64 = 1u64
     let plain = false
     let abba = false
+    let gate = "target_wall_ns"
+    let aa_rounds: u64 = 0u64
+    let allow_fail = false
+    let skip_identical = false
+    let no_wait = false
     let flags: Vec<str> = Vec.new<str>()
     let i: u64 = 0u64
     let found = false
@@ -266,6 +271,28 @@ pub fn parse_bench(args: [str]) -> BenchArgs fails { UsageError } {
         } else if x == "--abba" {
             abba = true
             i = i + 1u64
+        } else if x == "--gate" {
+            gate = value_after(args, i, x)?
+            let why = bh_analyze.gate_refusal(gate.clone())
+            if why != "" { fail UsageError { msg: why } }
+            i = i + 2u64
+        } else if x == "--aa-rounds" {
+            let v = value_after(args, i, x)?
+            let n = std.num.parse_u64(v) ?? 0u64
+            if n == 0u64 || n > 10000u64 { fail UsageError { msg: "--aa-rounds needs a count from 1 to 10000, got $v" } }
+            aa_rounds = n
+            i = i + 2u64
+        } else if x == "--allow-fail" {
+            allow_fail = true
+            i = i + 1u64
+        } else if x == "--skip-identical" {
+            skip_identical = true
+            i = i + 1u64
+        } else if x == "--no-wait" {
+            no_wait = true
+            i = i + 1u64
+        } else if x == "--cpus" {
+            fail UsageError { msg: "--cpus is not built yet: pinning needs an affinity binding that bh_sys does not have; pin the whole bench with taskset instead (taskset -c LIST bloodhound bench ...)" }
         } else if x == "--baseline" {
             fail UsageError { msg: "--baseline is not for bench: diff two sets instead" }
         } else if is_run_value_flag(x) {
@@ -316,5 +343,5 @@ pub fn parse_bench(args: [str]) -> BenchArgs fails { UsageError } {
         full.push(c.clone())
     }
     let run = parse_run(full.view_of())?
-    BenchArgs { runs: runs, warmup: warmup, plain: plain, abba: abba, run: run, cmd_b: second }
+    BenchArgs { runs: runs, warmup: warmup, plain: plain, abba: abba, run: run, cmd_b: second, gate: gate, aa_rounds: aa_rounds, allow_fail: allow_fail, skip_identical: skip_identical, no_wait: no_wait }
 }
