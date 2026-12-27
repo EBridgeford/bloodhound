@@ -19,6 +19,10 @@ pub struct DwarfSections {
 // One frame of a symbolized address. `function` is the linkage (mangled) name when the DWARF has
 // one, else the plain name; `name` is always the plain name. `inline_depth` is 0 for the
 // out-of-line function and grows by one per level of inlining (the innermost frame has the deepest).
+// `line_approx` is true when the line is not the line table's row at the pc: the row had line 0 (a
+// compiler artefact) and the line is the nearest non-zero row of the same function, or the call site
+// of the inlined callee. `def_file`/`def_line` are the function's own declaration (DW_AT_decl_file and
+// decl_line, followed through its abstract origin or specification); "" and 0 when DWARF has none.
 @derive(Show, Eq) pub struct Location {
     pub function: str,
     pub name: str,
@@ -26,6 +30,9 @@ pub struct DwarfSections {
     pub line: u64,
     pub column: u64,
     pub inline_depth: u64,
+    pub line_approx: bool,
+    pub def_file: str,
+    pub def_line: u64,
 }
 
 // A compilation unit as indexed at load time: header, root DIE facts and its code ranges.

@@ -435,12 +435,21 @@ priv fn write_code(run_dir: str, frames: Vec<bh_model.Frame>, trie: bh_model.Sta
     let off = Vec.new<u64>()
     // The cross-build key of each function (bh_demangle.function_key), taken at the function's first frame.
     let keys = Vec.new<str>()
+    // The declaration of each function (DW_AT_decl_file, decl_line), taken at the function's first frame that has one.
+    let def_files = Vec.new<str>()
+    let def_lines = Vec.new<u64>()
+    let approx = Vec.new<u64>()
     for f in frames {
         let fnid = fns.id(bh_model.frame_label(f.clone()))
-        while keys.len() <= fnid { keys.push("") }
+        while keys.len() <= fnid { keys.push(""); def_files.push(""); def_lines.push(0u64) }
         if keys[fnid].is_empty() {
             keys[fnid] = if f.function == "" && f.symbol == "" { "" } else { bh_demangle.function_key(f.module.clone(), f.symbol.clone(), f.function.clone()) }
         }
+        if def_lines[fnid] == 0u64 && f.def_line != 0u64 {
+            def_files[fnid] = f.def_file.clone()
+            def_lines[fnid] = f.def_line
+        }
+        approx.push(if f.line_approx { 1u64 } else { 0u64 })
         fid.push(f.id)
         fn_of.push(fnid)
         mod_of.push(mods.id(f.module.clone()))
@@ -463,6 +472,8 @@ priv fn write_code(run_dir: str, frames: Vec<bh_model.Frame>, trie: bh_model.Sta
     fs.push(field_u64("total_on_cpu"))
     fs.push(field_u64("self_off_cpu_ns"))
     fs.push(field_u64("total_off_cpu_ns"))
+    fs.push(field_dict("def_file"))
+    fs.push(field_u64("def_line"))
     let schema = arrow.Schema.new(fs)
     let cols = Vec.new<arrow.Array>()
     cols.push(col_u64(ids.view_of(), 0u64, nf))
@@ -475,6 +486,11 @@ priv fn write_code(run_dir: str, frames: Vec<bh_model.Frame>, trie: bh_model.Sta
     cols.push(col_u64(fst.total_on.view_of(), 0u64, nf))
     cols.push(col_u64(fst.self_off_ns.view_of(), 0u64, nf))
     cols.push(col_u64(fst.total_off_ns.view_of(), 0u64, nf))
+    let dfid = bh_model.Interner.new()
+    let dfk = Vec.new<u64>()
+    for i in 0u64..nf { dfk.push(dfid.id(def_files[i].clone())) }
+    cols.push(col_dict(dfk.view_of(), 0u64, nf, dfid.clone())?)
+    cols.push(col_u64(def_lines.view_of(), 0u64, nf))
     let batches = Vec.new<arrow.RecordBatch>()
     if nf > 0u64 { batches.push(arrow.RecordBatch.new(schema.clone(), cols)?) }
     out.push(finish_table(run_dir, "functions", schema, batches, no_ts_batches(nf), nf))
@@ -489,6 +505,7 @@ priv fn write_code(run_dir: str, frames: Vec<bh_model.Frame>, trie: bh_model.Sta
     fs2.push(field_u64("inline_depth"))
     fs2.push(field_u64("addr"))
     fs2.push(field_u64("offset"))
+    fs2.push(field_u64("line_approx"))
     let schema2 = arrow.Schema.new(fs2)
     let b2 = Vec.new<arrow.RecordBatch>()
     let c2 = Vec.new<arrow.Array>()
@@ -500,6 +517,7 @@ priv fn write_code(run_dir: str, frames: Vec<bh_model.Frame>, trie: bh_model.Sta
     c2.push(col_u64(depth.view_of(), 0u64, nfr))
     c2.push(col_u64(addr.view_of(), 0u64, nfr))
     c2.push(col_u64(off.view_of(), 0u64, nfr))
+    c2.push(col_u64(approx.view_of(), 0u64, nfr))
     if nfr > 0u64 { b2.push(arrow.RecordBatch.new(schema2.clone(), c2)?) }
     out.push(finish_table(run_dir, "frames", schema2, b2, no_ts_batches(nfr), nfr))
     // stacks: one row per trie node; node 0 is the empty stack

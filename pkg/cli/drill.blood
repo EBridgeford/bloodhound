@@ -17,6 +17,12 @@ pub struct FrameOut {
     inlined_into: str
     user_file: str
     user_line: u64
+    // Whether the line is approximate (the line table had line 0 at the pc): see docs/tables.md, Query output.
+    line_approx: bool
+    // "definition" or "call_site": where user_file:user_line is (see Tree.user_kind); "" when there is none.
+    user_location_kind: str
+    // The function's declaration as file:line ("" when DWARF has none).
+    def_location: str
 }
 
 @derive(std.Json)
@@ -31,6 +37,7 @@ pub struct ExplainOut {
     total_pct: f64
     user_file: str
     user_line: u64
+    user_location_kind: str
     frames: Vec<FrameOut>
 }
 
@@ -47,6 +54,7 @@ pub fn is_off_kind(kind: str) -> bool {
 // The frame of a node as an output row (depth is the node's depth in the trie).
 priv fn frame_out(t: Tree, node: u64) -> FrameOut {
     let (uf, ul) = Tree.user_at(t.clone(), node)
+    let uk = Tree.user_kind(t.clone(), node)
     match Tree.frame_row(t.clone(), node) {
         .Some(f) => FrameOut {
             depth: t.depth[node],
@@ -59,6 +67,9 @@ priv fn frame_out(t: Tree, node: u64) -> FrameOut {
             inlined_into: Tree.inlined_into(t.clone(), node),
             user_file: uf,
             user_line: ul,
+            line_approx: f.line_approx,
+            user_location_kind: uk,
+            def_location: Tree.def_place(t.clone(), f.function_id),
         },
         .None => FrameOut {
             depth: t.depth[node],
@@ -71,6 +82,9 @@ priv fn frame_out(t: Tree, node: u64) -> FrameOut {
             inlined_into: "",
             user_file: uf,
             user_line: ul,
+            line_approx: false,
+            user_location_kind: uk,
+            def_location: "",
         },
     }
 }
@@ -122,6 +136,7 @@ pub fn explain_cmd(run: str, node: u64, kind: str) -> u8 needs { std.sys.Fs, std
     }
     let (uf, ul) = Tree.user_at(t.clone(), node)
     let out = ExplainOut {
+        user_location_kind: Tree.user_kind(t.clone(), node),
         run: dir.clone(),
         stack_id: node,
         kind: kind.clone(),

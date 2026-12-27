@@ -79,11 +79,11 @@ priv fn small_tree() -> Tree {
     let self_on = [0u64, 0u64, 4u64, 6u64].to_vec()
     let self_off = [0u64, 0u64, 0u64, 0u64].to_vec()
     let frames = Map.new<u64, FrameRow>()
-    frames.insert(1u64, FrameRow { function_id: 0u64, module: "m", file: "/rustc/x/library/std/src/rt.rs", line: 9u64, inline_depth: 0u64, addr: 16u64 })
-    frames.insert(2u64, FrameRow { function_id: 1u64, module: "m", file: "src/main.rs", line: 40u64, inline_depth: 0u64, addr: 32u64 })
-    frames.insert(3u64, FrameRow { function_id: 1u64, module: "m", file: "src/main.rs", line: 52u64, inline_depth: 0u64, addr: 48u64 })
+    frames.insert(1u64, FrameRow { function_id: 0u64, module: "m", file: "/rustc/x/library/std/src/rt.rs", line: 9u64, inline_depth: 0u64, addr: 16u64, line_approx: false })
+    frames.insert(2u64, FrameRow { function_id: 1u64, module: "m", file: "src/main.rs", line: 40u64, inline_depth: 0u64, addr: 32u64, line_approx: false })
+    frames.insert(3u64, FrameRow { function_id: 1u64, module: "m", file: "src/main.rs", line: 52u64, inline_depth: 0u64, addr: 48u64, line_approx: false })
     let names = ["rfx::main", "rfx::hot_spin"].to_vec()
-    build_tree(parent, frame, depth, self_on, self_off, frames, names, Map.new<str, u64>())
+    build_tree(parent, frame, depth, self_on, self_off, frames, names, Vec.new<str>(), Vec.new<u64>(), Map.new<str, u64>())
 }
 
 test "build_tree adds subtrees into parents and totals the leaves" {

@@ -115,6 +115,10 @@ pub struct TopRow {
     value: f64
     metric: str
     user_location: str
+    // "definition" or "call_site": what user_location is (see docs/tables.md, Query output); "" when there is none.
+    user_location_kind: str
+    // The function's declaration as file:line ("" when DWARF has none).
+    def_location: str
     // The function's id (u64::MAX for a syscall row, which names no function).
     function_id: u64
     // The trie node of the row's heaviest stack (explain takes it); 0 when the row has none.
@@ -246,7 +250,7 @@ pub fn top_cmd(call: TopCall) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             for s in span_totals(dir.clone(), "syscall", w.clone()) {
                 let v = if a.by == "count" { s.calls.to_f64() } else { s.total_ns.to_f64() / 1000000.0 }
                 let m = if a.by == "count" { "calls" } else { "total_ms" }
-                rows.push(TopRow { rank: 0u64, name: s.name.clone(), value: v, metric: m.clone(), user_location: "", function_id: std.u64.MAX, stack_id: s.best_stack })
+                rows.push(TopRow { rank: 0u64, name: s.name.clone(), value: v, metric: m.clone(), user_location: "", user_location_kind: "", def_location: "", function_id: std.u64.MAX, stack_id: s.best_stack })
             }
         } else {
             let s = match load_summary(dir.clone()) {
@@ -260,7 +264,7 @@ pub fn top_cmd(call: TopCall) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             for r in s.top_syscalls.clone() {
                 let v = if a.by == "count" { r.calls.to_f64() } else { r.total_ms }
                 let m = if a.by == "count" { "calls" } else { "total_ms" }
-                rows.push(TopRow { rank: 0u64, name: r.name.clone(), value: v, metric: m.clone(), user_location: "", function_id: std.u64.MAX, stack_id: stack_named(spans.clone(), r.name.clone()) })
+                rows.push(TopRow { rank: 0u64, name: r.name.clone(), value: v, metric: m.clone(), user_location: "", user_location_kind: "", def_location: "", function_id: std.u64.MAX, stack_id: stack_named(spans.clone(), r.name.clone()) })
             }
         }
     } else {
@@ -293,7 +297,7 @@ pub fn top_cmd(call: TopCall) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             if v > 0.0 {
                 let node = if off { f.best_off } else { f.best_on }
                 let (uf, ul) = Tree.user_at(t.clone(), node)
-                rows.push(TopRow { rank: 0u64, name: Tree.function_name(t.clone(), fid), value: v, metric: m.clone(), user_location: place(uf, ul), function_id: fid, stack_id: node })
+                rows.push(TopRow { rank: 0u64, name: Tree.function_name(t.clone(), fid), value: v, metric: m.clone(), user_location: place(uf, ul), user_location_kind: Tree.user_kind(t.clone(), node), def_location: Tree.def_place(t.clone(), fid), function_id: fid, stack_id: node })
             }
         }
     }
@@ -303,7 +307,7 @@ pub fn top_cmd(call: TopCall) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     for r in sorted {
         if k < a.n {
             k = k + 1u64
-            out.push(TopRow { rank: k, name: r.name.clone(), value: r.value, metric: r.metric.clone(), user_location: r.user_location.clone(), function_id: r.function_id, stack_id: r.stack_id })
+            out.push(TopRow { rank: k, name: r.name.clone(), value: r.value, metric: r.metric.clone(), user_location: r.user_location.clone(), user_location_kind: r.user_location_kind.clone(), def_location: r.def_location.clone(), function_id: r.function_id, stack_id: r.stack_id })
         }
     }
     emit(std.json.encode(TopOut { run: dir.clone(), kind: a.kind.clone(), by: a.by.clone(), rows: out }))

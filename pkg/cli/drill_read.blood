@@ -25,6 +25,7 @@ pub struct FrameRow {
     line: u64
     inline_depth: u64
     addr: u64
+    line_approx: bool
 }
 
 // The stack trie of a run with its counts. Node 0 is the root (no frame). A node's self counts are the samples whose
@@ -41,6 +42,9 @@ pub struct Tree {
     sub_off: Vec<u64>
     frames: Map<u64, FrameRow>
     fn_names: Vec<str>
+    // The declaration of each function id (its file and line; "" and 0 when the run has none).
+    fn_def_file: Vec<str>
+    fn_def_line: Vec<u64>
     by_level: Map<str, u64>
     total_on: u64
     total_off: u64
@@ -59,6 +63,26 @@ priv fn u64_col(b: arrow.RecordBatch, name: str) -> Vec<u64> fails { arrow.Error
         .None => fail arrow.Error.UnsupportedType,
     }
     out
+}
+
+// A u64 column, or n zeros when the table has no such column (a run sealed before the column existed).
+priv fn opt_u64_col(b: arrow.RecordBatch, name: str, n: u64) -> Vec<u64> fails { arrow.Error } {
+    match b.column_by_name(name.clone()) {
+        .Some(_) => u64_col(b, name)?,
+        .None => zeros_u64(n),
+    }
+}
+
+// A dictionary column, or n empty strings when the table has no such column.
+priv fn opt_dict_col(b: arrow.RecordBatch, name: str, n: u64) -> Vec<str> fails { arrow.Error } {
+    match b.column_by_name(name.clone()) {
+        .Some(_) => dict_col(b, name)?,
+        .None => {
+            let out = Vec.new<str>()
+            for i in 0u64..n { out.push("") }
+            out
+        },
+    }
 }
 
 // The strings of a dictionary column of a record batch.
@@ -176,8 +200,18 @@ pub fn load_tree(dir: str, w: Window) -> Option<Tree> needs { std.sys.Fs } {
 
 priv fn load_tree_or_fail(dir: str, w: Window) -> Tree needs { std.sys.Fs } fails { std.sys.IoError, arrow.Error } {
     let fn_names = Vec.new<str>()
+    let fn_def_file = Vec.new<str>()
+    let fn_def_line = Vec.new<u64>()
     for b in table_batches(dir.clone(), "functions", whole_run())? {
-        for s in move dict_col(b, "name")? { fn_names.push(s) }
+        let names = dict_col(b.clone(), "name")?
+        let nrows = names.len()
+        let dfs = opt_dict_col(b.clone(), "def_file", nrows)?
+        let dls = opt_u64_col(b.clone(), "def_line", nrows)?
+        for i in 0u64..nrows {
+            fn_names.push(names[i].clone())
+            fn_def_file.push(dfs[i].clone())
+            fn_def_line.push(dls[i])
+        }
     }
     let frames = Map.new<u64, FrameRow>()
     let by_level = Map.new<str, u64>()
@@ -189,9 +223,10 @@ priv fn load_tree_or_fail(dir: str, w: Window) -> Tree needs { std.sys.Fs } fail
         let line = u64_col(b.clone(), "line")?
         let level = u64_col(b.clone(), "inline_depth")?
         let addr = u64_col(b.clone(), "addr")?
+        let approx = opt_u64_col(b.clone(), "line_approx", fid.len())?
         for i in 0u64..fid.len() {
             by_level.insert("${module[i]}|${addr[i]}|${level[i]}", fnid[i])
-            frames.insert(fid[i], FrameRow { function_id: fnid[i], module: module[i].clone(), file: file[i].clone(), line: line[i], inline_depth: level[i], addr: addr[i] })
+            frames.insert(fid[i], FrameRow { function_id: fnid[i], module: module[i].clone(), file: file[i].clone(), line: line[i], inline_depth: level[i], addr: addr[i], line_approx: approx[i] != 0u64 })
         }
     }
     let parent = Vec.new<u64>()
@@ -221,12 +256,12 @@ priv fn load_tree_or_fail(dir: str, w: Window) -> Tree needs { std.sys.Fs } fail
             }
         }
     }
-    build_tree(parent, frame, depth, self_on, self_off, frames, fn_names, by_level)
+    build_tree(parent, frame, depth, self_on, self_off, frames, fn_names, fn_def_file, fn_def_line, by_level)
 }
 
 // The tree with its subtree counts and totals. Every node's parent comes before it (the trie's invariant), so one
 // backward pass adds each subtree into its parent.
-pub fn build_tree(move parent: Vec<u64>, move frame: Vec<u64>, move depth: Vec<u64>, move self_on: Vec<u64>, move self_off: Vec<u64>, move frames: Map<u64, FrameRow>, move fn_names: Vec<str>, move by_level: Map<str, u64>) -> Tree {
+pub fn build_tree(move parent: Vec<u64>, move frame: Vec<u64>, move depth: Vec<u64>, move self_on: Vec<u64>, move self_off: Vec<u64>, move frames: Map<u64, FrameRow>, move fn_names: Vec<str>, move fn_def_file: Vec<str>, move fn_def_line: Vec<u64>, move by_level: Map<str, u64>) -> Tree {
     let n = parent.len()
     let sub_on = self_on.clone()
     let sub_off = self_off.clone()
@@ -243,7 +278,7 @@ pub fn build_tree(move parent: Vec<u64>, move frame: Vec<u64>, move depth: Vec<u
         sub_on[p] = sub_on[p] + sub_on[i]
         sub_off[p] = sub_off[p] + sub_off[i]
     }
-    Tree { parent, frame, depth, self_on, self_off, sub_on, sub_off, frames, fn_names, by_level, total_on, total_off }
+    Tree { parent, frame, depth, self_on, self_off, sub_on, sub_off, frames, fn_names, fn_def_file, fn_def_line, by_level, total_on, total_off }
 }
 
 // The number of nodes (node ids are 0 .. n-1).
@@ -292,6 +327,29 @@ pub fn Tree.user_at(t: Tree, node: u64) -> (str, u64) {
         cur = t.parent[cur]
     }
     ("", 0u64)
+}
+
+// Where Tree.user_at found the user location: "definition" when the node's own frame is in the program's sources,
+// "call_site" when it is an outer frame's (the node is runtime or library code called from there), "" when none.
+pub fn Tree.user_kind(t: Tree, node: u64) -> str {
+    let cur = node
+    let own = true
+    while cur != 0u64 {
+        match Tree.frame_row(t.clone(), cur) {
+            .Some(f) => {
+                if bh_analyze.is_user_file(f.file.clone()) { return if own { "definition" } else { "call_site" } }
+            },
+            .None => {},
+        }
+        own = false
+        cur = t.parent[cur]
+    }
+    ""
+}
+
+// The declaration of a function id as a place ("" when the run has none).
+pub fn Tree.def_place(t: Tree, fid: u64) -> str {
+    if fid < t.fn_def_line.len() && t.fn_def_line[fid] != 0u64 { place(t.fn_def_file[fid].clone(), t.fn_def_line[fid]) } else { "" }
 }
 
 // The function that a node's frame is inlined into ("" when it is not inlined).

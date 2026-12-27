@@ -50,6 +50,8 @@ pub fn run(args: [str]) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process
         fork(num_arg(args, 1u64, 200u64)?)?
     } else if name == "mixed" {
         mixed()?
+    } else if name == "clone-loop" {
+        let _ = clone_loop(num_arg(args, 1u64, 1000000u64)?)
     } else if name == "noop" {
         ()
     } else {
