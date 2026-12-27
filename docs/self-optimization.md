@@ -115,7 +115,36 @@ Log template:
 
 ## Iteration log
 
-_Empty. Iterations are appended here, newest last._
+_Iterations are appended here, newest last._
+
+### Iteration 5: lane A, reverted (pkg/dwarf/unit.blood: `read_fn` moves `av` instead of cloning it)
+- Finding: `top out/selfopt/prof/r{1,2,3}/taskset-*  --kind on_cpu -n 10` (pinned observer e7c1c2c, workload-a main, 999 Hz,
+  ~104 samples a run): rank 1 is `bh_dwarf.read_fn` at `pkg/dwarf/unit.blood:99` with 9.6, 9.9 and 10.1 % self in the three runs.
+  `hot-path` of its stack: `bloodhound.seal` -> `symbolize` -> `resolve_module` -> `Dwarf.lookup_many` -> `locate_indexed`
+  -> `Dwarf.ensure` -> `parse_unit` -> `read_fn`. Rank 2 `UnitCode.find_fn` 4.8-5.0 %. The whole DIE walk is eager per unit.
+- Change: `read_fn` passed `av.clone()` to `str_of`, `num_of`, `ref_of`, `addr_of` and to `high_av`/`ranges` in
+  exclusive `if` branches; each now moves `av` (12 call sites, +12/-12 in one file). The clones are one per attribute of every
+  function DIE. Output checked unchanged: `blood check` ok; `BLOOD_NO_VERDICT_CACHE=1 blood test` 276/276 passed;
+  `cli`, `trace`, `drill` and `reseal` scripts exit 0; `workload-a` on cand exit 0 for main and heldout, so each sealed
+  run's row counts and top-3 functions match `reference.json`.
+- Measurements: `measure-a out/selfopt/base/bloodhound out/selfopt/cand/bloodhound 30`, once (log in
+  `out/selfopt/measure-a/20261227T044830/`). Main: wall_ns 1.002 [0.999, 1.004], n 30/30, floor 0.4 %; target_wall_ns 1.000
+  [0.999, 1.001], floor 0.3 %; cpu-side: user_ns 1.003 [0.974, 1.018], sys_ns 1.000 [0.980, 1.029]; instructions 0.992 (descriptive).
+  Held-out: wall_ns 1.000 [0.997, 1.005], target_wall_ns 1.001 [0.999, 1.004], floor 0.5 %. same_code true, identical true,
+  comparability.differing only `argv` (the role-token path, as designed). The row that was meant to move,
+  `fn.bh_dwarf.read_fn.self_pct`, is 0.947 [0.811, 1.164], bimodal, so it does not show a change. `fn.bh_dwarf.UnitCode.find_fn`
+  reads 1.34 [1.27, 1.38], but that is a share of the total, and the total shrank, so it is not a time increase.
+- Decision: revert (`git checkout -- pkg/dwarf/unit.blood`). Judged on wall_ns, the metric the loop judges lane A on: the ratio
+  is 1.002 with an interval inside the 0.4 % floor, and held-out agrees (1.000). The clones were cheap next to the cost of the
+  whole eager walk, so removing them does not change the walk's time. The real cost is the per-unit eager parse of every
+  DIE (a lazy or narrower walk), which is a bigger change than one optimization, so this entry stops here. Not re-measured.
+- Tooling feedback: 42 (`top` on a run directory under `--out`: `last` is a text pointer there, and `top <out>/last` fails
+  with `no readable stack tables`; pass the run directory). 43 (the pinned observer e7c1c2c lacks `top --stacks`, which item 18
+  marks fixed in e71b443; base has it. Profile with the observer that has the feature, or note the pin). 44 (`measure-a`'s
+  `fn.*.self_pct` is a share of the total, so a ratio of 1.34 reads as a regression when the total shrank; label it as a share).
+  45 (a self row on a function's declaration line, such as `read_fn` at line 99, does not localize the hot statement; a
+  per-line split of the self count would have shown which attribute or struct copy costs).
+
 
 ## Tooling feedback
 
@@ -164,4 +193,8 @@ code at `56b379d` and the commits named.
 40. open: a newer capture fails in an older build with "sealing ... failed for N table(s)", naming no table and no format version (pkg/cli/seal.blood:186).
 41. fixed here (measure-a, measure-c): the refusal names bench's exit and that bench refuses a non-zero target, then the stderr head.
 H1. partly fixed (e71b443): `seal` needs each mapped binary at its recorded path (pkg/cli/seal.blood:165). New captures record build-id and xxh64 (binaries.txt), and `seal --binaries DIR` finds moved binaries. The frozen captures predate that, so the staging symlink stays.
+45. open: a self row on a function's declaration line (`read_fn` at `unit.blood:99`) does not show which statement costs; a per-line split of the self count would localize it.
+44. open: `measure-a`'s `fn.*.self_pct` metrics are shares of the total, so a ratio can read as a regression when the total shrank. Label them as shares.
+43. open: the pinned observer (e7c1c2c) lacks `top --stacks`, which item 18 marks fixed (e71b443 is not in the pin). The pin and the notes disagree.
+42. open: `top <out>/last` fails with `no readable stack tables` when the run was written with `--out`; `last` is a text pointer there. Pass the run directory.
 H2. moot: a session's observer had to be the commit that wrote its verdict; there are no verdicts now.
