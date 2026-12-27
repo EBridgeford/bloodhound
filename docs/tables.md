@@ -504,24 +504,31 @@ over the set's runs (a run that did not see a function counts it as 0).
 ### top --kind processes
 
 `top RUN --kind processes [-n N] [--from-ms MS] [--to-ms MS] [--pid N] [--exe SUBSTR]` prints `ProcTopOut`: `run`, `kind`
-(`processes`), `by` (`on_cpu`), `total_on_cpu_ms` (the on-CPU total of the window and filter), and `rows`, one per process
+(`processes`), `by` (`on_cpu`), `filter` (the filter as given, "" for none), `run_on_cpu_ms` (the run's on-CPU total in the window), `total_on_cpu_ms` (the filter's), and `rows`, one per process
 image, largest on-CPU first. Each row: `rank`, `proc_id`, `pid`, `ppid`, `parent_proc_id`, `exec_seq`, `exe`, `exe_source`,
 `comm`, `argv` (the JSON array), `argv_source`, `start_ms` and `end_ms` (from the run's origin; `end_ms` 0 when unknown),
 `on_cpu_ms` (and `on_cpu_ns`), `off_blocked_ms` and `off_preempted_ms` (the samples' off-CPU time, split as in `top`),
-`faults` (the page-fault samples of the image, with `--fault-stacks`), and `threads` (the threads of its pid, counted on the
-pid's first image; the later images of the pid show 0). The sum of `on_cpu_ns` over all rows is the run's on-CPU total.
+`faults` (the page-fault samples of the image, with `--fault-stacks`), and `threads` (the threads of its pid: every image of a
+pid shows the pid's count, from the `threads` table). `pct_run_on_cpu` is the row's share (0 to 100) of the run's on-CPU time
+in the window, and `pct_filter_on_cpu` its share of the filter's (the rows listed); the header's `run_on_cpu_ms` is the
+run's total and `total_on_cpu_ms` the filter's. Without a filter the two shares are equal. The sum of `on_cpu_ns` over all rows
+is the filter's on-CPU total.
 Syscall counts and times per process are not attributed yet (the spans carry no `proc_id`): `top --kind syscall` with
 `--pid` or `--exe` is refused with that reason.
 
 `--pid N` keeps the samples of the image(s) whose pid is N; `--exe SUBSTR` keeps those whose exe contains SUBSTR. Both
 apply to `top` (function, on_cpu, off_cpu, processes) and `hot-path`, whose percentages are then of the selected samples.
-`hist` has no per-process sketches, so it refuses them. `explain` and `report` do not take them yet.
+`hist` has no per-process sketches, so it refuses them. `explain` takes them too (its counts are the filter's, with `pct_base`), and `report` adds a `filter` object (see below).
+A fork image that has not exec'd yet (`exec_seq` 0) carries its parent's exe, so `--exe` counts it; its on-CPU is in the image it execs into.
 
 ### explain
 
-`explain RUN STACK_ID [--kind on_cpu|off_cpu]` prints `ExplainOut`: `run`, `stack_id`, `kind`, `unit` (the kind's unit:
-samples or ns), `self_count` and `total_count` (the node's own and subtree counts), `self_pct` and `total_pct` (of the kind's
-total), `user_file` and `user_line` (the innermost user frame), and `frames`, the stack's frames root first. Each frame
+`explain RUN STACK_ID [--kind on_cpu|off_cpu] [--pid N] [--exe SUBSTR] [--from-ms MS] [--to-ms MS]` prints `ExplainOut`: `run`,
+`stack_id`, `kind`, `unit` (the kind's unit: samples or ns), `pct_base` ("filter" when --pid or --exe is given, else "run"),
+`filter` (as given, "" for none), `run_total` and `filter_total` (the kind's totals in the window, without and with the filter),
+`self_count` and `total_count` (the node's own and subtree counts, of the pct_base), `self_pct` and `total_pct` (of pct_base),
+`self_pct_run` and `total_pct_run` (always of `run_total`), `user_file` and `user_line` (the innermost user frame), and `frames`,
+the stack's frames root first. Each frame
 (`FrameOut`): `depth`, `stack_id`, `function`, `module`, `file`, `line`, `inline_depth` (0 = innermost), `inlined_into`
 (the caller's function when this frame is inlined, "" otherwise), `user_file` and `user_line`.
 
@@ -545,7 +552,9 @@ release) and `target`.
 
 ### report
 
-`report RUN` prints the run's `summary.json` (`bloodhound.summary.v1`, the same text `seal` and `run` print); `metrics.json`
+`report RUN [--pid N] [--exe SUBSTR]` prints the run's `summary.json`; with a filter it prints `{"filter": {spec, processes, on_cpu_ms,
+run_on_cpu_ms, pct_base ("run"), pct_run_on_cpu}, "summary": ...}`, the filter's processes and their on-CPU share of the run. The
+summary's `processes` block (below) is the run's, not the filter's. The unfiltered output is the summary itself (`bloodhound.summary.v1`, the same text `seal` and `run` print); `metrics.json`
 and `findings.json` are written next to it. Top-level fields: `schema`; `run` (`id`, `label`, `argv`, `cwd`, `exe`, `wall_ns`,
 `target_wall_ns`, `exit_code`, `signalled`, `sample_hz`, `collectors`, `bloodhound_version`, `kernel`); `headline` (one
 object: `wall_ms`, `target_wall_ms`, `user_ms`, `sys_ms`, `cpu_util`, `maxrss_kb`, `syscalls`, `syscall_errors`,
@@ -558,7 +567,15 @@ ranked findings: `code`, `severity`, `subject`, `title`, `value`, `threshold`, `
 directory); `next` (the suggested next commands, as text); and `metrics` (the flat metrics that `diff` and `bench` read).
 The summary has no phase list: the phases are in `hist` and in the `spans` table.
 
+The `processes` block (`ProcRow`, at most 3; `process_images` counts the run's images) is the per-process view that fits the
+4.5 KB budget: the process images with the most on-CPU time, in rank order, each with `rank`, `proc_id`, `pid`, `exe`, `argv` (its
+first arguments, joined by spaces, within 60 bytes; "(+N not shown)" counts the ones left out), `on_cpu_ms`, `blocked_ms`,
+`preempted_ms`, `faults`, `threads`, and `pct_run_on_cpu` (percent of the run's on-CPU time in the window; the base is the run).
+Images with no on-CPU time are left out. It is read back from the tables of the same seal, so `seal` and `run` agree. The
+budget trims `processes` last among the listed rows (after findings, `by_physical` and `off_cpu`), always keeping one.
+
 ### seal
+
 
 `seal CAPTURE` (a `capture/` directory, or a run directory whose capture was kept) writes a new run and prints its summary
 (as `report` does). `--binaries DIR` finds a mapped binary that has moved, by the build-id or the content hash recorded

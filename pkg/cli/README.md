@@ -14,10 +14,10 @@ bloodhound run [--out DIR] [--label NAME] [--baseline SUMMARY.json] [--hz N] [--
 bloodhound bench [--runs N] [--warmup K] [--plain] [--abba] [--aa-rounds N] [--out DIR] [--label NAME] [run options]
                -- CMD ARGS... [--vs CMD2 ARGS...]
 bloodhound top RUN [--kind function|off_cpu|syscall|fault] [--stacks FUNCTION] [--by self|total|count|time] [-n N] [--from-ms MS] [--to-ms MS]
-bloodhound explain RUN STACK_ID [--kind on_cpu|off_cpu]
+bloodhound explain RUN STACK_ID [--kind on_cpu|off_cpu] [--pid N] [--exe SUBSTR]
 bloodhound hot-path RUN [--kind on_cpu|off_cpu] [--min-pct P] [-n N] [--from-ms MS] [--to-ms MS]
 bloodhound hist RUN [NAME] [--kind syscall|function|phase] [--from-ms MS] [--to-ms MS]
-bloodhound report RUN
+bloodhound report RUN [--pid N] [--exe SUBSTR]
 bloodhound diff BASE CURRENT
 bloodhound compare SESSION [SESSION...]
 bloodhound doctor
