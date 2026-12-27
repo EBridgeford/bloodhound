@@ -70,6 +70,16 @@ priv fn dispatch(argv: Vec<str>) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.task
             },
         }
     }
+    if cmd == "disasm" {
+        match try parse_disasm(rest) {
+            .Ok(a) => return disasm_cmd(a),
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bloodhound: ${e.msg}")
+                std.sys.Stdio.eprintln(USAGE)
+                return 2u8
+            },
+        }
+    }
     if cmd == "lines" {
         match try parse_lines(rest) {
             .Ok(a) => return lines_cmd(a),

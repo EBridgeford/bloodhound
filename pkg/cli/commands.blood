@@ -29,6 +29,11 @@ pub const USAGE: str = r#"usage: bloodhound <command> [options]
       lines"). self: its own leaves, at their own line (its self row, by line); call_site and inlined_own: leaves in
       code inlined into it, at the call line in it and at their own line. pcs: its own instructions, by address.
       -n N keeps N lines (default 20; 0 for all). e.g. bloodhound lines last hot_spin -n 5
+  disasm RUN FUNCTION [--kind on_cpu|off_cpu] [--text] [--from-ms MS] [--to-ms MS] [--pid N] [--exe SUBSTR]
+      A function's machine code, as JSON (--text: one line per instruction): bytes, mnemonic and operands (Intel
+      syntax), the source line (DWARF), the samples at each address (skid: see the skid field) and the call and jump
+      targets. The length comes from binfmt, the text from pkg/disasm; an opcode with no text is shown as (unknown).
+      e.g. bloodhound disasm last bfx.hot_spin --text
   hot-path RUN [--kind on_cpu|off_cpu] [--min-pct P] [-n N] [--from-ms MS] [--to-ms MS]
       Where the time goes, as JSON: from the root, follow the heaviest child while it keeps at least P % (default 80)
       of its parent, then list the N heaviest children (default 5) of the node where it stops.

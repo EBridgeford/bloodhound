@@ -1,0 +1,61 @@
+namespace bh_disasm
+
+// The bytes of a named ELF section, empty when it is missing or cannot be decoded.
+priv fn section_bytes(e: bh_elf.Elf, name: str) -> Vec<u8> {
+    match e.section_by_name(name) {
+        .Some(s) => {
+            let idx = s.index
+            match try bh_elf.Elf.section_data(e, idx) {
+                .Ok(v) => v,
+                .Err(_) => Vec.new<u8>(),
+            }
+        },
+        .None => Vec.new<u8>(),
+    }
+}
+
+// The DWARF of an ELF file, loaded as bh_symbolize loads it (its .debug_* sections). .None when it has none that
+// the reader accepts. A separate debug file is not followed here: the lines of a stripped module are then empty.
+priv fn load_dwarf(e: bh_elf.Elf) -> Option<bh_dwarf.Dwarf> {
+    if e.section_by_name(".debug_info") is .None { return .None }
+    let s = bh_dwarf.DwarfSections {
+        info: section_bytes(e, ".debug_info"),
+        abbrev: section_bytes(e, ".debug_abbrev"),
+        line: section_bytes(e, ".debug_line"),
+        str: section_bytes(e, ".debug_str"),
+        line_str: section_bytes(e, ".debug_line_str"),
+        str_offsets: section_bytes(e, ".debug_str_offsets"),
+        addr: section_bytes(e, ".debug_addr"),
+        ranges: section_bytes(e, ".debug_ranges"),
+        rnglists: section_bytes(e, ".debug_rnglists"),
+        aranges: section_bytes(e, ".debug_aranges"),
+        loclists: section_bytes(e, ".debug_loclists"),
+    }
+    match try bh_dwarf.Dwarf.load(move s) {
+        .Ok(d) => .Some(d),
+        .Err(_) => .None,
+    }
+}
+
+// The innermost source file and line of each address (the first DWARF location there), "" and 0 where DWARF has
+// none. One entry per address, in order.
+pub fn source_of(e: bh_elf.Elf, addrs: [u64]) -> Vec<(str, u64)> {
+    let out = Vec.new<(str, u64)>()
+    match load_dwarf(e) {
+        .Some(d0) => {
+            let mut_d = d0
+            let locs = bh_dwarf.Dwarf.lookup_many(mut mut_d, addrs)
+            for ls in locs {
+                if ls.len() == 0u64 {
+                    out.push(("", 0u64))
+                } else {
+                    out.push((ls[0u64].file.clone(), ls[0u64].line))
+                }
+            }
+        },
+        .None => {
+            for a in addrs { out.push(("", 0u64)) }
+        },
+    }
+    out
+}

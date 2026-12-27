@@ -1,0 +1,669 @@
+namespace bh_disasm
+
+// The x86-64 text of instructions, in Intel syntax with llvm-objdump -M intel's mnemonics (the oracle in
+// scripts/test.d/disasm.sh). The LENGTH of each instruction comes from binfmt.decode_instruction (its instruction
+// boundaries); the mnemonic and operands come from here, for the integer, branch, move and scalar/packed SSE forms
+// listed in README.md. An opcode with no text here is reported decoded = false, never guessed. When this decoder's
+// length disagrees with binfmt's, the instruction is also not decoded and len_mismatch says so.
+
+// One instruction. offset is its index in the code it was decoded from; len its bytes (binfmt's length, 1 for a
+// byte binfmt cannot decode, shown as "(bad)"). target_kind is "branch" (a direct call or jump: target is the
+// absolute address), "rip" (a rip-relative operand: target is the address it names) or "" (no target).
+@derive(Show, Eq)
+pub struct Insn {
+    pub offset: u64
+    pub len: u64
+    pub decoded: bool
+    pub bad: bool
+    pub len_mismatch: bool
+    pub mnemonic: str
+    pub operands: str
+    // "call", "jmp", "jcc", "ret" or "" for an instruction that does not transfer control.
+    pub flow: str
+    pub target_kind: str
+    pub target: u64
+}
+
+// The internal ModRM operand: its reg field, its register or its memory text, and a rip-relative displacement.
+priv struct Mrm {
+    len: u64
+    reg: u64
+    is_reg: bool
+    rm: u64
+    mem: str
+    rip: bool
+    rip_neg: bool
+    rip_mag: u64
+}
+
+// The byte at p, or 0 past the end (the length check against binfmt catches a read past the code).
+priv fn byte_at(code: [u8], p: u64) -> u64 {
+    if p < code.len() { code[p].to_u64() } else { 0u64 }
+}
+
+// The little-endian unsigned value of size bytes at p (0 past the end).
+priv fn le(code: [u8], p: u64, size: u64) -> u64 {
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < size {
+        v = v | (byte_at(code, p + i) << (i * 8u64))
+        i = i + 1u64
+    }
+    v
+}
+
+// A value of size bytes read as signed: its sign and magnitude.
+priv fn signed_of(v: u64, size: u64) -> (bool, u64) {
+    let bits = size * 8u64
+    if v >= (1u64 << (bits - 1u64)) { (true, (1u64 << bits) - v) } else { (false, v) }
+}
+
+// Lower-case hex with a 0x prefix.
+pub fn hx(v: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let started = false
+    for i in 0u64..16u64 {
+        let d = (v >> ((15u64 - i) * 4u64)) & 15u64
+        if d != 0u64 || started || i == 15u64 {
+            started = true
+            out.push_byte("0123456789abcdef".byte(d))
+        }
+    }
+    let s = out.to_str() ?? "0"
+    "0x${s}"
+}
+
+// A signed immediate: "-0x8" or "0x8".
+priv fn imm_text(v: u64, size: u64, signed: bool) -> str {
+    if !signed { return hx(v) }
+    let (neg, mag) = signed_of(v, size)
+    if neg { "-${hx(mag)}" } else { hx(mag) }
+}
+
+priv fn size_ptr(size: u64) -> str {
+    if size == 1u64 { "byte ptr" } else if size == 2u64 { "word ptr" } else if size == 4u64 { "dword ptr" }
+    else if size == 8u64 { "qword ptr" } else { "xmmword ptr" }
+}
+
+// The name of general register n at size bytes (8, 4, 2 or 1). Byte registers 4..7 are ah..bh without a REX prefix.
+priv fn reg_name(n: u64, size: u64, rex: bool) -> str {
+    if size == 8u64 {
+        let r: Vec<str> = ["rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13", "r14", "r15"]
+        r[n].clone()
+    } else if size == 4u64 {
+        let r: Vec<str> = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi", "r8d", "r9d", "r10d", "r11d", "r12d", "r13d", "r14d", "r15d"]
+        r[n].clone()
+    } else if size == 2u64 {
+        let r: Vec<str> = ["ax", "cx", "dx", "bx", "sp", "bp", "si", "di", "r8w", "r9w", "r10w", "r11w", "r12w", "r13w", "r14w", "r15w"]
+        r[n].clone()
+    } else {
+        if n < 8u64 && !rex {
+            let r: Vec<str> = ["al", "cl", "dl", "bl", "ah", "ch", "dh", "bh"]
+            r[n].clone()
+        } else {
+            let r: Vec<str> = ["al", "cl", "dl", "bl", "spl", "bpl", "sil", "dil", "r8b", "r9b", "r10b", "r11b", "r12b", "r13b", "r14b", "r15b"]
+            r[n].clone()
+        }
+    }
+}
+
+// The operand of a ModRM r/m field at size bytes: a register, or the size and the memory text.
+priv fn rm_text(m: Mrm, size: u64, rex: bool) -> str {
+    if m.is_reg { reg_name(m.rm, size, rex) } else { "${size_ptr(size)} ${m.mem}" }
+}
+
+// The operand of a ModRM r/m field as an xmm register or a memory reference of size_bytes.
+priv fn xrm_text(m: Mrm, size_bytes: u64) -> str {
+    if m.is_reg { "xmm${m.rm}" } else { "${size_ptr(size_bytes)} ${m.mem}" }
+}
+
+// The ModRM byte at p, with its SIB and displacement: the reg field (REX.R applied), the register or the memory text
+// ("[base + index*scale + disp]", with any segment override), and a rip-relative displacement.
+priv fn modrm(code: [u8], p: u64, rexr: u64, rexx: u64, rexb: u64, seg: str) -> Mrm {
+    let m = byte_at(code, p)
+    let md = m >> 6u64
+    let reg = ((m >> 3u64) & 7u64) + rexr
+    let rm = m & 7u64
+    if md == 3u64 {
+        return Mrm { len: 1u64, reg: reg, is_reg: true, rm: rm + rexb, mem: "", rip: false, rip_neg: false, rip_mag: 0u64 }
+    }
+    let len: u64 = 1u64
+    let base_s = ""
+    let index_s = ""
+    let has_base = true
+    let rip = false
+    let disp_size: u64 = 0u64
+    if rm == 4u64 {
+        let s = byte_at(code, p + 1u64)
+        len = len + 1u64
+        let ix = (s >> 3u64) & 7u64
+        let bs = s & 7u64
+        if !(ix == 4u64 && rexx == 0u64) {
+            let sc = 1u64 << (s >> 6u64)
+            let ir = reg_name(ix + rexx, 8u64, true)
+            index_s = "${ir}*${sc}"
+        }
+        if bs == 5u64 && md == 0u64 {
+            has_base = false
+            disp_size = 4u64
+        } else {
+            base_s = reg_name(bs + rexb, 8u64, true)
+        }
+    } else if md == 0u64 && rm == 5u64 {
+        rip = true
+        has_base = false
+        disp_size = 4u64
+    } else {
+        base_s = reg_name(rm + rexb, 8u64, true)
+    }
+    if md == 1u64 { disp_size = 1u64 } else if md == 2u64 { disp_size = 4u64 }
+    let dneg = false
+    let dmag: u64 = 0u64
+    if disp_size != 0u64 {
+        let v = le(code, p + len, disp_size)
+        len = len + disp_size
+        let (n, mg) = signed_of(v, disp_size)
+        dneg = n
+        dmag = mg
+    }
+    let inner = ""
+    if rip { inner = "rip" }
+    if base_s != "" { inner = base_s }
+    if index_s != "" {
+        if inner == "" { inner = index_s } else { inner = "${inner} + ${index_s}" }
+    }
+    if disp_size != 0u64 {
+        let h = hx(dmag)
+        if inner == "" {
+            inner = if dneg { "-${h}" } else { h }
+        } else if dneg {
+            inner = "${inner} - ${h}"
+        } else {
+            inner = "${inner} + ${h}"
+        }
+    }
+    let _ = has_base
+    Mrm { len: len, reg: reg, is_reg: false, rm: rm + rexb, mem: "${seg}[${inner}]", rip: rip, rip_neg: dneg, rip_mag: dmag }
+}
+
+priv fn alu_name(i: u64) -> str {
+    let r: Vec<str> = ["add", "or", "adc", "sbb", "and", "sub", "xor", "cmp"]
+    r[i].clone()
+}
+
+priv fn shift_name(i: u64) -> str {
+    let r: Vec<str> = ["rol", "ror", "rcl", "rcr", "shl", "shr", "shl", "sar"]
+    r[i].clone()
+}
+
+priv fn cc_name(i: u64) -> str {
+    let r: Vec<str> = ["o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns", "p", "np", "l", "ge", "le", "g"]
+    r[i].clone()
+}
+
+// The instruction at at, when the bytes read as a known form and the form's length is its own. Its len is the
+// length this decoder read (checked against binfmt by decode_text); mnemonic is "" for an opcode with no text here.
+priv fn known(code: [u8], at: u64, base: u64) -> Insn {
+    let n = code.len()
+    let p = at
+    let opsz = false
+    let rep: u64 = 0u64
+    let seg = ""
+    let going = true
+    while going && p < n {
+        let b = code[p]
+        if b == 0x66u8 {
+            opsz = true
+        } else if b == 0xF2u8 || b == 0xF3u8 {
+            rep = b.to_u64()
+        } else if b == 0x64u8 {
+            seg = "fs:"
+        } else if b == 0x65u8 {
+            seg = "gs:"
+        } else if b == 0xF0u8 || b == 0x2Eu8 || b == 0x36u8 || b == 0x3Eu8 || b == 0x26u8 {
+            // lock and the ignored segment overrides: no text of their own
+        } else {
+            going = false
+        }
+        if going { p = p + 1u64 }
+    }
+    let rex: u64 = 0u64
+    if p < n && (code[p] & 0xF0u8) == 0x40u8 {
+        rex = code[p].to_u64()
+        p = p + 1u64
+    }
+    let rexw = (rex & 8u64) != 0u64
+    let has_rex = rex != 0u64
+    let rexr: u64 = if (rex & 4u64) != 0u64 { 8u64 } else { 0u64 }
+    let rexx: u64 = if (rex & 2u64) != 0u64 { 8u64 } else { 0u64 }
+    let rexb: u64 = if (rex & 1u64) != 0u64 { 8u64 } else { 0u64 }
+    let osz: u64 = if rexw { 8u64 } else if opsz { 2u64 } else { 4u64 }
+    let immz: u64 = if opsz && !rexw { 2u64 } else { 4u64 }
+    let mn = ""
+    let ops = ""
+    let flow = ""
+    let tk = ""
+    let tneg = false
+    let tmag: u64 = 0u64
+    let mm_rip = false
+    if p >= n { return Insn { offset: at, len: 0u64, decoded: false, bad: false, len_mismatch: false, mnemonic: "", operands: "", flow: "", target_kind: "", target: 0u64 } }
+    let op = code[p].to_u64()
+    p = p + 1u64
+
+    if op < 0x40u64 && (op & 7u64) < 6u64 {
+        let kind = op & 7u64
+        mn = alu_name(op >> 3u64)
+        if kind == 4u64 {
+            ops = "al, ${hx(le(code, p, 1u64))}"
+            p = p + 1u64
+        } else if kind == 5u64 {
+            let reg = reg_name(0u64, osz, has_rex)
+            ops = "${reg}, ${imm_text(le(code, p, immz), immz, rexw)}"
+            p = p + immz
+        } else {
+            let size = if (kind & 1u64) == 0u64 { 1u64 } else { osz }
+            let m = modrm(code, p, rexr, rexx, rexb, seg)
+            p = p + m.len
+            if m.rip { mm_rip = true; tk = "rip"; tneg = m.rip_neg; tmag = m.rip_mag }
+            let ev = rm_text(m.clone(), size, has_rex)
+            let gv = reg_name(m.reg, size, has_rex)
+            ops = if kind < 2u64 { "${ev}, ${gv}" } else { "${gv}, ${ev}" }
+        }
+    } else if op >= 0x50u64 && op <= 0x5Fu64 {
+        mn = if op < 0x58u64 { "push" } else { "pop" }
+        ops = reg_name((op & 7u64) + rexb, 8u64, true)
+    } else if op == 0x63u64 && rexw {
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        p = p + m.len
+        if m.rip { mm_rip = true; tk = "rip"; tneg = m.rip_neg; tmag = m.rip_mag }
+        mn = "movsxd"
+        ops = "${reg_name(m.reg, 8u64, true)}, ${rm_text(m.clone(), 4u64, has_rex)}"
+    } else if op == 0x68u64 || op == 0x6Au64 {
+        let sz = if op == 0x68u64 { immz } else { 1u64 }
+        mn = "push"
+        ops = imm_text(le(code, p, sz), sz, true)
+        p = p + sz
+    } else if op == 0x69u64 || op == 0x6Bu64 {
+        let sz = if op == 0x69u64 { immz } else { 1u64 }
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        p = p + m.len
+        if m.rip { mm_rip = true; tk = "rip"; tneg = m.rip_neg; tmag = m.rip_mag }
+        mn = "imul"
+        ops = "${reg_name(m.reg, osz, has_rex)}, ${rm_text(m.clone(), osz, has_rex)}, ${imm_text(le(code, p, sz), sz, true)}"
+        p = p + sz
+    } else if op >= 0x70u64 && op <= 0x7Fu64 {
+        mn = "j${cc_name(op & 15u64)}"
+        flow = "jcc"
+        tk = "branch"
+        let (ng, mg) = signed_of(le(code, p, 1u64), 1u64)
+        tneg = ng
+        tmag = mg
+        p = p + 1u64
+    } else if op == 0x80u64 || op == 0x81u64 || op == 0x83u64 {
+        let size = if op == 0x80u64 { 1u64 } else { osz }
+        let isz = if op == 0x81u64 { immz } else { 1u64 }
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        p = p + m.len
+        if m.rip { mm_rip = true; tk = "rip"; tneg = m.rip_neg; tmag = m.rip_mag }
+        mn = alu_name(m.reg & 7u64)
+        ops = "${rm_text(m.clone(), size, has_rex)}, ${imm_text(le(code, p, isz), isz, op != 0x80u64)}"
+        p = p + isz
+    } else if op == 0x84u64 || op == 0x85u64 || op == 0x86u64 || op == 0x87u64 || op == 0x88u64 || op == 0x89u64 || op == 0x8Au64 || op == 0x8Bu64 {
+        let size = if (op & 1u64) == 0u64 { 1u64 } else { osz }
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        p = p + m.len
+        if m.rip { mm_rip = true; tk = "rip"; tneg = m.rip_neg; tmag = m.rip_mag }
+        mn = if op <= 0x85u64 { "test" } else if op <= 0x87u64 { "xchg" } else { "mov" }
+        let ev = rm_text(m.clone(), size, has_rex)
+        let gv = reg_name(m.reg, size, has_rex)
+        ops = if op == 0x8Au64 || op == 0x8Bu64 { "${gv}, ${ev}" } else { "${ev}, ${gv}" }
+    } else if op == 0x8Du64 {
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        p = p + m.len
+        if m.rip { mm_rip = true; tk = "rip"; tneg = m.rip_neg; tmag = m.rip_mag }
+        mn = "lea"
+        ops = "${reg_name(m.reg, osz, has_rex)}, ${m.mem}"
+    } else if op == 0x8Fu64 {
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        p = p + m.len
+        if m.rip { mm_rip = true; tk = "rip"; tneg = m.rip_neg; tmag = m.rip_mag }
+        mn = "pop"
+        ops = rm_text(m.clone(), 8u64, has_rex)
+    } else if op == 0x90u64 {
+        if rep == 0xF3u64 {
+            mn = "pause"
+        } else if rexb != 0u64 {
+            mn = "xchg"
+            ops = "${reg_name(8u64, osz, has_rex)}, ${reg_name(0u64, osz, has_rex)}"
+        } else if opsz {
+            mn = "xchg"
+            ops = "ax, ax"
+        } else {
+            mn = "nop"
+        }
+    } else if op >= 0x91u64 && op <= 0x97u64 {
+        mn = "xchg"
+        ops = "${reg_name((op & 7u64) + rexb, osz, has_rex)}, ${reg_name(0u64, osz, has_rex)}"
+    } else if op == 0x98u64 {
+        mn = if rexw { "cdqe" } else if opsz { "cbw" } else { "cwde" }
+    } else if op == 0x99u64 {
+        mn = if rexw { "cqo" } else if opsz { "cwd" } else { "cdq" }
+    } else if op == 0xA8u64 {
+        mn = "test"
+        ops = "al, ${hx(le(code, p, 1u64))}"
+        p = p + 1u64
+    } else if op == 0xA9u64 {
+        mn = "test"
+        ops = "${reg_name(0u64, osz, has_rex)}, ${imm_text(le(code, p, immz), immz, rexw)}"
+        p = p + immz
+    } else if op >= 0xB0u64 && op <= 0xB7u64 {
+        mn = "mov"
+        ops = "${reg_name((op & 7u64) + rexb, 1u64, has_rex)}, ${hx(le(code, p, 1u64))}"
+        p = p + 1u64
+    } else if op >= 0xB8u64 && op <= 0xBFu64 {
+        let reg = reg_name((op & 7u64) + rexb, osz, has_rex)
+        if rexw {
+            mn = "movabs"
+            ops = "${reg}, ${hx(le(code, p, 8u64))}"
+            p = p + 8u64
+        } else {
+            mn = "mov"
+            ops = "${reg}, ${hx(le(code, p, immz))}"
+            p = p + immz
+        }
+    } else if op == 0xC0u64 || op == 0xC1u64 || op == 0xD0u64 || op == 0xD1u64 || op == 0xD2u64 || op == 0xD3u64 {
+        let size = if (op & 1u64) == 0u64 { 1u64 } else { osz }
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        p = p + m.len
+        if m.rip { mm_rip = true; tk = "rip"; tneg = m.rip_neg; tmag = m.rip_mag }
+        mn = shift_name(m.reg & 7u64)
+        let ev = rm_text(m.clone(), size, has_rex)
+        if op == 0xC0u64 || op == 0xC1u64 {
+            ops = "${ev}, ${hx(le(code, p, 1u64))}"
+            p = p + 1u64
+        } else if op == 0xD0u64 || op == 0xD1u64 {
+            ops = "${ev}, 1"
+        } else {
+            ops = "${ev}, cl"
+        }
+    } else if op == 0xC2u64 {
+        mn = "ret"
+        flow = "ret"
+        ops = hx(le(code, p, 2u64))
+        p = p + 2u64
+    } else if op == 0xC3u64 {
+        mn = "ret"
+        flow = "ret"
+    } else if op == 0xC6u64 || op == 0xC7u64 {
+        let size = if op == 0xC6u64 { 1u64 } else { osz }
+        let isz = if op == 0xC6u64 { 1u64 } else { immz }
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        p = p + m.len
+        if m.rip { mm_rip = true; tk = "rip"; tneg = m.rip_neg; tmag = m.rip_mag }
+        if (m.reg & 7u64) == 0u64 {
+            mn = "mov"
+            ops = "${rm_text(m.clone(), size, has_rex)}, ${imm_text(le(code, p, isz), isz, op == 0xC7u64)}"
+            p = p + isz
+        }
+    } else if op == 0xC9u64 {
+        mn = "leave"
+    } else if op == 0xCCu64 {
+        mn = "int3"
+    } else if op == 0xCDu64 {
+        mn = "int"
+        ops = hx(le(code, p, 1u64))
+        p = p + 1u64
+    } else if op == 0xE8u64 || op == 0xE9u64 {
+        mn = if op == 0xE8u64 { "call" } else { "jmp" }
+        flow = if op == 0xE8u64 { "call" } else { "jmp" }
+        tk = "branch"
+        let (ng, mg) = signed_of(le(code, p, 4u64), 4u64)
+        tneg = ng
+        tmag = mg
+        p = p + 4u64
+    } else if op == 0xEBu64 {
+        mn = "jmp"
+        flow = "jmp"
+        tk = "branch"
+        let (ng, mg) = signed_of(le(code, p, 1u64), 1u64)
+        tneg = ng
+        tmag = mg
+        p = p + 1u64
+    } else if op == 0xF4u64 {
+        mn = "hlt"
+    } else if op == 0xF6u64 || op == 0xF7u64 {
+        let size = if op == 0xF6u64 { 1u64 } else { osz }
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        p = p + m.len
+        if m.rip { mm_rip = true; tk = "rip"; tneg = m.rip_neg; tmag = m.rip_mag }
+        let g = m.reg & 7u64
+        let ev = rm_text(m.clone(), size, has_rex)
+        if g <= 1u64 {
+            let isz = if size == 1u64 { 1u64 } else { immz }
+            mn = "test"
+            ops = "${ev}, ${imm_text(le(code, p, isz), isz, size != 1u64)}"
+            p = p + isz
+        } else {
+            let names: Vec<str> = ["test", "test", "not", "neg", "mul", "imul", "div", "idiv"]
+            mn = names[g].clone()
+            ops = ev
+        }
+    } else if op == 0xFEu64 || op == 0xFFu64 {
+        let size = if op == 0xFEu64 { 1u64 } else { osz }
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        p = p + m.len
+        if m.rip { mm_rip = true; tk = "rip"; tneg = m.rip_neg; tmag = m.rip_mag }
+        let g = m.reg & 7u64
+        if g == 0u64 {
+            mn = "inc"
+            ops = rm_text(m.clone(), size, has_rex)
+        } else if g == 1u64 {
+            mn = "dec"
+            ops = rm_text(m.clone(), size, has_rex)
+        } else if op == 0xFFu64 && g == 2u64 {
+            mn = "call"
+            flow = "call"
+            ops = rm_text(m.clone(), 8u64, has_rex)
+        } else if op == 0xFFu64 && g == 4u64 {
+            mn = "jmp"
+            flow = "jmp"
+            ops = rm_text(m.clone(), 8u64, has_rex)
+        } else if op == 0xFFu64 && g == 6u64 {
+            mn = "push"
+            ops = rm_text(m.clone(), 8u64, has_rex)
+        }
+    } else if op == 0x0Fu64 {
+        let o2 = byte_at(code, p)
+        p = p + 1u64
+        let r = known2(code, p, o2, rep, opsz, rexw, has_rex, rexr, rexx, rexb, seg, osz, immz)
+        mn = r.mnemonic.clone()
+        ops = r.operands.clone()
+        flow = r.flow.clone()
+        p = p + r.len
+        if r.target_kind == "rip" { mm_rip = true; tk = "rip"; tneg = r.target_neg; tmag = r.target_mag }
+        if r.target_kind == "branch" { tk = "branch"; tneg = r.target_neg; tmag = r.target_mag }
+    }
+    let total = p - at
+    let end = base + p
+    let target: u64 = 0u64
+    if tk == "rip" || tk == "branch" {
+        target = if tneg { if tmag > end { 0u64 } else { end - tmag } } else { end + tmag }
+    }
+    let _ = mm_rip
+    Insn { offset: at, len: total, decoded: mn != "", bad: false, len_mismatch: false, mnemonic: mn, operands: ops, flow: flow, target_kind: tk, target: target }
+}
+
+// The result of a two-byte (0F) form: its text, the bytes it read after the 0F opcode byte, and a relative target.
+priv struct Two {
+    mnemonic: str
+    operands: str
+    flow: str
+    len: u64
+    target_kind: str
+    target_neg: bool
+    target_mag: u64
+}
+
+priv fn two(mnemonic: str, operands: str, len: u64) -> Two {
+    Two { mnemonic: mnemonic.clone(), operands: operands.clone(), flow: "", len: len, target_kind: "", target_neg: false, target_mag: 0u64 }
+}
+
+// The 0F map: the opcode o2 at p (after 0F). Mnemonic "" for an opcode with no text here.
+priv fn known2(code: [u8], p: u64, o2: u64, rep: u64, opsz: bool, rexw: bool, has_rex: bool, rexr: u64, rexx: u64, rexb: u64, seg: str, osz: u64, immz: u64) -> Two {
+    let none = Two { mnemonic: "", operands: "", flow: "", len: 0u64, target_kind: "", target_neg: false, target_mag: 0u64 }
+    let sfx = if rep == 0xF3u64 { "ss" } else if rep == 0xF2u64 { "sd" } else if opsz { "pd" } else { "ps" }
+    if o2 == 0x05u64 { return two("syscall", "", 0u64) }
+    if o2 == 0x0Bu64 { return two("ud2", "", 0u64) }
+    if o2 == 0x31u64 { return two("rdtsc", "", 0u64) }
+    if o2 == 0xA2u64 { return two("cpuid", "", 0u64) }
+    if o2 == 0x1Eu64 && rep == 0xF3u64 && byte_at(code, p) == 0xFAu64 { return two("endbr64", "", 1u64) }
+    if o2 == 0x1Eu64 && rep == 0xF3u64 && byte_at(code, p) == 0xFBu64 { return two("endbr32", "", 1u64) }
+    if o2 == 0x1Eu64 || o2 == 0x1Fu64 {
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        return Two { mnemonic: "nop", operands: rm_text(m.clone(), osz, has_rex), flow: "", len: m.len, target_kind: if m.rip { "rip" } else { "" }, target_neg: m.rip_neg, target_mag: m.rip_mag }
+    }
+    if o2 == 0x10u64 || o2 == 0x11u64 {
+        let mn = if rep == 0xF3u64 { "movss" } else if rep == 0xF2u64 { "movsd" } else if opsz { "movupd" } else { "movups" }
+        let sz = if rep == 0xF3u64 { 4u64 } else if rep == 0xF2u64 { 8u64 } else { 16u64 }
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        let v = "xmm${m.reg}"
+        let w = xrm_text(m.clone(), sz)
+        let ops = if o2 == 0x10u64 { "${v}, ${w}" } else { "${w}, ${v}" }
+        return Two { mnemonic: mn, operands: ops, flow: "", len: m.len, target_kind: if m.rip { "rip" } else { "" }, target_neg: m.rip_neg, target_mag: m.rip_mag }
+    }
+    if o2 == 0x28u64 || o2 == 0x29u64 {
+        let mn = if opsz { "movapd" } else { "movaps" }
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        let v = "xmm${m.reg}"
+        let w = xrm_text(m.clone(), 16u64)
+        let ops = if o2 == 0x28u64 { "${v}, ${w}" } else { "${w}, ${v}" }
+        return Two { mnemonic: mn, operands: ops, flow: "", len: m.len, target_kind: if m.rip { "rip" } else { "" }, target_neg: m.rip_neg, target_mag: m.rip_mag }
+    }
+    if o2 == 0x2Au64 {
+        if rep != 0xF3u64 && rep != 0xF2u64 { return none }
+        let mn = if rep == 0xF3u64 { "cvtsi2ss" } else { "cvtsi2sd" }
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        let isz = if rexw { 8u64 } else { 4u64 }
+        return Two { mnemonic: mn, operands: "xmm${m.reg}, ${rm_text(m.clone(), isz, has_rex)}", flow: "", len: m.len, target_kind: if m.rip { "rip" } else { "" }, target_neg: m.rip_neg, target_mag: m.rip_mag }
+    }
+    if o2 == 0x2Cu64 || o2 == 0x2Du64 {
+        if rep != 0xF3u64 && rep != 0xF2u64 { return none }
+        let t = if o2 == 0x2Cu64 { "cvtt" } else { "cvt" }
+        let mn = if rep == 0xF3u64 { "${t}ss2si" } else { "${t}sd2si" }
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        let wsz = if rep == 0xF3u64 { 4u64 } else { 8u64 }
+        let gsz = if rexw { 8u64 } else { 4u64 }
+        return Two { mnemonic: mn, operands: "${reg_name(m.reg, gsz, has_rex)}, ${xrm_text(m.clone(), wsz)}", flow: "", len: m.len, target_kind: if m.rip { "rip" } else { "" }, target_neg: m.rip_neg, target_mag: m.rip_mag }
+    }
+    if o2 == 0x2Eu64 || o2 == 0x2Fu64 {
+        let mn = if o2 == 0x2Eu64 { "ucomis" } else { "comis" }
+        let mn2 = if opsz { "${mn}d" } else { "${mn}s" }
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        let sz = if opsz { 8u64 } else { 4u64 }
+        return Two { mnemonic: mn2, operands: "xmm${m.reg}, ${xrm_text(m.clone(), sz)}", flow: "", len: m.len, target_kind: if m.rip { "rip" } else { "" }, target_neg: m.rip_neg, target_mag: m.rip_mag }
+    }
+    if o2 >= 0x40u64 && o2 <= 0x4Fu64 {
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        return Two { mnemonic: "cmov${cc_name(o2 & 15u64)}", operands: "${reg_name(m.reg, osz, has_rex)}, ${rm_text(m.clone(), osz, has_rex)}", flow: "", len: m.len, target_kind: if m.rip { "rip" } else { "" }, target_neg: m.rip_neg, target_mag: m.rip_mag }
+    }
+    if o2 == 0x51u64 || o2 == 0x58u64 || o2 == 0x59u64 || o2 == 0x5Cu64 || o2 == 0x5Du64 || o2 == 0x5Eu64 || o2 == 0x5Fu64 {
+        let base = if o2 == 0x51u64 { "sqrt" } else if o2 == 0x58u64 { "add" } else if o2 == 0x59u64 { "mul" } else if o2 == 0x5Cu64 { "sub" } else if o2 == 0x5Du64 { "min" } else if o2 == 0x5Eu64 { "div" } else { "max" }
+        let sz = if rep == 0xF3u64 { 4u64 } else if rep == 0xF2u64 { 8u64 } else { 16u64 }
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        return Two { mnemonic: "${base}${sfx}", operands: "xmm${m.reg}, ${xrm_text(m.clone(), sz)}", flow: "", len: m.len, target_kind: if m.rip { "rip" } else { "" }, target_neg: m.rip_neg, target_mag: m.rip_mag }
+    }
+    if o2 == 0x54u64 || o2 == 0x55u64 || o2 == 0x56u64 || o2 == 0x57u64 || o2 == 0x14u64 {
+        if rep == 0xF3u64 || rep == 0xF2u64 { return none }
+        let base = if o2 == 0x54u64 { "and" } else if o2 == 0x55u64 { "andn" } else if o2 == 0x56u64 { "or" } else if o2 == 0x57u64 { "xor" } else { "unpckl" }
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        return Two { mnemonic: "${base}${sfx2(opsz)}", operands: "xmm${m.reg}, ${xrm_text(m.clone(), 16u64)}", flow: "", len: m.len, target_kind: if m.rip { "rip" } else { "" }, target_neg: m.rip_neg, target_mag: m.rip_mag }
+    }
+    if o2 == 0x6Eu64 && opsz {
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        let isz = if rexw { 8u64 } else { 4u64 }
+        return Two { mnemonic: if rexw { "movq" } else { "movd" }, operands: "xmm${m.reg}, ${rm_text(m.clone(), isz, has_rex)}", flow: "", len: m.len, target_kind: if m.rip { "rip" } else { "" }, target_neg: m.rip_neg, target_mag: m.rip_mag }
+    }
+    if o2 == 0x7Eu64 && opsz {
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        let isz = if rexw { 8u64 } else { 4u64 }
+        return Two { mnemonic: if rexw { "movq" } else { "movd" }, operands: "${rm_text(m.clone(), isz, has_rex)}, xmm${m.reg}", flow: "", len: m.len, target_kind: if m.rip { "rip" } else { "" }, target_neg: m.rip_neg, target_mag: m.rip_mag }
+    }
+    if o2 == 0x7Eu64 && rep == 0xF3u64 {
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        return Two { mnemonic: "movq", operands: "xmm${m.reg}, ${xrm_text(m.clone(), 8u64)}", flow: "", len: m.len, target_kind: if m.rip { "rip" } else { "" }, target_neg: m.rip_neg, target_mag: m.rip_mag }
+    }
+    if (o2 == 0x6Fu64 || o2 == 0x7Fu64) && (opsz || rep == 0xF3u64) {
+        let mn = if opsz { "movdqa" } else { "movdqu" }
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        let v = "xmm${m.reg}"
+        let w = xrm_text(m.clone(), 16u64)
+        let ops = if o2 == 0x6Fu64 { "${v}, ${w}" } else { "${w}, ${v}" }
+        return Two { mnemonic: mn, operands: ops, flow: "", len: m.len, target_kind: if m.rip { "rip" } else { "" }, target_neg: m.rip_neg, target_mag: m.rip_mag }
+    }
+    if o2 == 0xD6u64 && opsz {
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        return Two { mnemonic: "movq", operands: "${xrm_text(m.clone(), 8u64)}, xmm${m.reg}", flow: "", len: m.len, target_kind: if m.rip { "rip" } else { "" }, target_neg: m.rip_neg, target_mag: m.rip_mag }
+    }
+    if o2 == 0xEFu64 && opsz {
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        return Two { mnemonic: "pxor", operands: "xmm${m.reg}, ${xrm_text(m.clone(), 16u64)}", flow: "", len: m.len, target_kind: if m.rip { "rip" } else { "" }, target_neg: m.rip_neg, target_mag: m.rip_mag }
+    }
+    if o2 >= 0x80u64 && o2 <= 0x8Fu64 {
+        let (ng, mg) = signed_of(le(code, p, 4u64), 4u64)
+        return Two { mnemonic: "j${cc_name(o2 & 15u64)}", operands: "", flow: "jcc", len: 4u64, target_kind: "branch", target_neg: ng, target_mag: mg }
+    }
+    if o2 >= 0x90u64 && o2 <= 0x9Fu64 {
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        return Two { mnemonic: "set${cc_name(o2 & 15u64)}", operands: rm_text(m.clone(), 1u64, has_rex), flow: "", len: m.len, target_kind: if m.rip { "rip" } else { "" }, target_neg: m.rip_neg, target_mag: m.rip_mag }
+    }
+    if o2 == 0xAFu64 || o2 == 0xA3u64 || o2 == 0xB6u64 || o2 == 0xB7u64 || o2 == 0xBEu64 || o2 == 0xBFu64 || o2 == 0xB8u64 || o2 == 0xBCu64 || o2 == 0xBDu64 {
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        let g = reg_name(m.reg, osz, has_rex)
+        let mn = if o2 == 0xAFu64 { "imul" } else if o2 == 0xA3u64 { "bt" } else if o2 == 0xB6u64 || o2 == 0xB7u64 { "movzx" } else if o2 == 0xBEu64 || o2 == 0xBFu64 { "movsx" } else if o2 == 0xB8u64 { "popcnt" } else if o2 == 0xBCu64 { if rep == 0xF3u64 { "tzcnt" } else { "bsf" } } else { if rep == 0xF3u64 { "lzcnt" } else { "bsr" } }
+        let src_size = if o2 == 0xB6u64 || o2 == 0xBEu64 { 1u64 } else if o2 == 0xB7u64 || o2 == 0xBFu64 { 2u64 } else { osz }
+        let ops = if o2 == 0xA3u64 { "${rm_text(m.clone(), osz, has_rex)}, ${g}" } else { "${g}, ${rm_text(m.clone(), src_size, has_rex)}" }
+        return Two { mnemonic: mn, operands: ops, flow: "", len: m.len, target_kind: if m.rip { "rip" } else { "" }, target_neg: m.rip_neg, target_mag: m.rip_mag }
+    }
+    if o2 == 0xB0u64 || o2 == 0xB1u64 || o2 == 0xC0u64 || o2 == 0xC1u64 {
+        let size = if (o2 & 1u64) == 0u64 { 1u64 } else { osz }
+        let m = modrm(code, p, rexr, rexx, rexb, seg)
+        let mn = if o2 <= 0xB1u64 { "cmpxchg" } else { "xadd" }
+        return Two { mnemonic: mn, operands: "${rm_text(m.clone(), size, has_rex)}, ${reg_name(m.reg, size, has_rex)}", flow: "", len: m.len, target_kind: if m.rip { "rip" } else { "" }, target_neg: m.rip_neg, target_mag: m.rip_mag }
+    }
+    if o2 >= 0xC8u64 && o2 <= 0xCFu64 {
+        return two("bswap", reg_name((o2 & 7u64) + rexb, osz, has_rex), 0u64)
+    }
+    none
+}
+
+// The packed-single or packed-double suffix for the logic opcodes (ps or pd).
+priv fn sfx2(opsz: bool) -> str {
+    if opsz { "pd" } else { "ps" }
+}
+
+// The instruction at offset at in code, which is the function's bytes with base the address of code[0]. Its length is
+// binfmt.decode_instruction's; the text is this file's, when the two agree on the length.
+pub fn decode_text(code: [u8], at: u64, base: u64) -> Insn {
+    let blen = binfmt.decode_instruction(code, at).len
+    if blen == 0u64 {
+        return Insn { offset: at, len: 1u64, decoded: false, bad: true, len_mismatch: false, mnemonic: "(bad)", operands: "", flow: "", target_kind: "", target: 0u64 }
+    }
+    let k = known(code, at, base)
+    if k.mnemonic == "" || k.len != blen {
+        let mm = k.len != blen && k.mnemonic != ""
+        return Insn { offset: at, len: blen, decoded: false, bad: false, len_mismatch: mm, mnemonic: "(unknown)", operands: "", flow: "", target_kind: "", target: 0u64 }
+    }
+    Insn { offset: at, len: blen, decoded: true, bad: false, len_mismatch: false, mnemonic: k.mnemonic, operands: k.operands, flow: k.flow, target_kind: k.target_kind, target: k.target }
+}
+
+// The whole of code, instruction by instruction from offset 0 (base is the address of code[0]).
+pub fn disassemble(code: [u8], base: u64) -> Vec<Insn> {
+    let out = Vec.new<Insn>()
+    let at: u64 = 0u64
+    while at < code.len() {
+        let i = decode_text(code, at, base)
+        at = at + i.len
+        out.push(i)
+    }
+    out
+}

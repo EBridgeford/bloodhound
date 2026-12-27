@@ -1,0 +1,11 @@
+Package {
+    name: "bh_disasm"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "binfmt", source: .Blood }
+        Dep { name: "bh_elf", source: .Path { path: "../elf" } }
+        Dep { name: "bh_dwarf", source: .Path { path: "../dwarf" } }
+    ]
+}
