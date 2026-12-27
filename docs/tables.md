@@ -41,7 +41,7 @@ Instants, one row each, sorted by (tid, ts). Built at seal from the perf tier's 
 | `kind` | dictionary<utf8> | `switch_out`, `fork`, `exit`, `exec` or `page_fault` |
 | `stack_id` | uint64 | the trie node of the faulting stack (`page_fault` with `--fault-stacks`); 0 otherwise |
 | `a0` | uint64 | `switch_out`: 1 when the thread was preempted (still runnable), 0 when it blocked; `fork` and `exit`: the pid; else 0 |
-| `a1`..`a3` | uint64 | zero (reserved for the eBPF events) |
+| `a1`, `a2`, `a3` | uint64 | zero (reserved for the eBPF events) |
 | `proc_id` | uint64 | the process image (`processes`) of the thread's pid at `ts_ns`; 0 when the pid had none yet |
 
 - `switch_out` is perf's context-switch record for a thread leaving a CPU (the preempt flag is the kernel's MISC bit). Off-CPU
@@ -125,8 +125,11 @@ function). `stack_id` is the call's trie node (0 without a stack). `parent_span_
 | `parent_span_id` | uint64 | 0 (no nesting yet) |
 | `depth` | uint64 | 0 |
 | `stack_id` | uint64 | 0 |
-| `a0`..`a3` | uint64 | syscall args (zero for now) |
-| `ret` | int64 | return value (zero for now) |
+| `a0` | uint64 | the first argument of a syscall or probed call; zero for phases and thread spans |
+| `a1` | uint64 | the second argument (as `a0`) |
+| `a2` | uint64 | the third argument (as `a0`) |
+| `a3` | uint64 | the fourth argument (as `a0`) |
+| `ret` | int64 | the return value of a syscall or probed call; zero for phases and thread spans |
 | `proc_id` | uint64 | the process image (`processes`) of the span's thread (its pid) at `start_ns`; 0 for phases (tid 0) and when the pid had no image yet |
 
 ### links
@@ -279,6 +282,37 @@ and reads `/proc/PID/cmdline`; it writes a snapshot when a process's cmdline cha
 
 The per-process queries are in `top --kind processes` (below). Samples and events carry `proc_id`; spans do not yet
 (their syscall spans are eBPF-only), so syscall counts and times are not attributed to a process.
+
+### threads
+
+One row per thread with an aggregate, sorted by `tid`. Built at seal from the thread aggregates (the perf tier's fork, exit and switch records). The counts are the thread's own.
+
+| column | type | meaning |
+|---|---|---|
+| `tid` | uint32 | thread |
+| `pid` | uint32 | its process |
+| `comm` | dictionary<utf8> | its comm (the program name the kernel reports) |
+| `first_ns` | uint64 | its first event (CLOCK_MONOTONIC ns, as in `samples`) |
+| `last_ns` | uint64 | its last event |
+| `switches_voluntary` | uint64 | switch-outs while it was blocked (the switches less the preempted ones) |
+| `switches_involuntary` | uint64 | switch-outs while it was still runnable (preempted) |
+
+### syscall_totals
+
+One row per syscall number the eBPF tier counted, from its in-kernel per-CPU counters: the counts are exact whatever
+the ring dropped (`drops` in the manifest). Without the eBPF tier the table has no rows. The durations are the
+syscall's own, from entry to exit.
+
+| column | type | meaning |
+|---|---|---|
+| `nr` | uint64 | the syscall number |
+| `name` | dictionary<utf8> | its name |
+| `calls` | uint64 | calls, all CPUs |
+| `errors` | uint64 | calls that returned an errno (a negative return above -4096) |
+| `total_ns` | uint64 | the summed duration of the calls |
+| `min_ns`, `max_ns` | uint64 | the shortest and the longest call |
+| `bytes` | uint64 | the summed return values of the byte-count calls (read, write and the others `bh_model` lists as byte counts); zero for the rest |
+| `hist` | dictionary<utf8> | the log2 duration histogram: 64 comma-separated counts |
 
 ### functions
 
