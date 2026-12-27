@@ -145,3 +145,10 @@ DIR/<run_id>/ (DIR defaults to runs/), prints its summary, and returns 0; a refu
 shared tail of `run` is `write_run` (seal.blood): the report from the run facts, the aggregates and the symbolization,
 then summary.json, metrics.json and findings.json. `run` and `seal` both end there, so a re-seal rebuilds the run's
 summary. `build_report` and the run's facts are gone from run.blood; observe writes capture/run.json and calls write_run.
+
+## Fingerprint (`fingerprint.blood`, `provenance.blood`)
+
+`binary_id`, `input_id`, `tracepoint_ids` and `env_facts` collect the run's pins; `pin_run(pid)` reads the held child's affinity
+and the load average before the target runs (plain sets: `pin_self`). `run --binary PATH` and `--input PATH` are repeatable and
+also work under `bench`. The environment reads `/proc`, `/sys` and tracefs only; nothing here runs in the target's time except
+the affinity read, which happens while the child is held.

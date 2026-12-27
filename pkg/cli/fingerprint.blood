@@ -1,0 +1,296 @@
+namespace bloodhound
+
+// What a run is pinned to (correction item 7, item 4): its binaries, inputs, tracepoints and environment, recorded as the
+// meta of manifest.json (bh_capture.RunMeta). Collection reads and hashes files under /proc, /sys and tracefs. It runs
+// after the target has exited, except pin_run and pin_self, which read the target's affinity while it is held (before it
+// runs) and the load average at the start.
+
+// The lowercase hex of n, as 16 digits.
+pub fn hex16(n: u64) -> str {
+    let v = n
+    let digits: Vec<u8> = Vec.new()
+    let i: u64 = 0u64
+    while i < 16u64 {
+        digits.push("0123456789abcdef".byte(v % 16u64))
+        v = v / 16u64
+        i = i + 1u64
+    }
+    let out = std.bytes.Bytes.new()
+    let k: u64 = 16u64
+    while k > 0u64 {
+        k = k - 1u64
+        out.push_byte(digits[k])
+    }
+    out.to_str() ?? ""
+}
+
+// The text of a hash: "xxh64:" and its 16 hex digits.
+pub fn hash_text(h: u64) -> str {
+    "xxh64:${hex16(h)}"
+}
+
+// The text hash (xxh64, seed 0) of bytes.
+pub fn xxh_text(bytes: [u8]) -> str {
+    hash_text(std.hash.xxh64(bytes, 0u64))
+}
+
+// The text hash of a string's bytes.
+pub fn xxh_str(s: str) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    xxh_text(b.view_of())
+}
+
+// The value of a hex number (leading "0x" skipped; other characters count as 0).
+pub fn hex_value(text: str) -> u64 {
+    let s = if text.starts_with("0x") { text[2u64..text.len()] } else { text }
+    let v: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i).to_u64()
+        let d: u64 = if c >= 48u64 && c <= 57u64 { c - 48u64 } else if c >= 97u64 && c <= 102u64 { c - 87u64 } else { 0u64 }
+        v = v * 16u64 + d
+        i = i + 1u64
+    }
+    v
+}
+
+// The identity of one binary: its whole-file hash, its .text, its allocated sections and its build fingerprint
+// (bh_capture.BinaryId). A file that is not ELF has its file hash only.
+pub fn binary_id(role: str, path: str) -> bh_capture.BinaryId needs { std.sys.Fs } {
+    let bytes = match try std.sys.Fs.read_regular_bounded(path.clone(), std.u64.MAX) {
+        .Ok(b) => b,
+        .Err(_) => return bh_capture.BinaryId { role: role.clone(), path: path.clone(), readable: false },
+    }
+    let size = bytes.len()
+    let file_hash = xxh_text(bytes.view_of())
+    let elf = match try bh_elf.Elf.parse(std.bytes.Bytes.into_vec(move bytes)) {
+        .Ok(e) => e,
+        .Err(_) => return bh_capture.BinaryId { role: role.clone(), path: path.clone(), size: size, readable: true, file_hash: file_hash },
+    }
+    let build_id = match bh_elf.Elf.build_id(elf) {
+        .Some(id) => hex_of(id.view_of()),
+        .None => "",
+    }
+    let hs = match try bh_elf.Elf.section_hashes(elf) {
+        .Ok(h) => h,
+        .Err(_) => return bh_capture.BinaryId { role: role.clone(), path: path.clone(), size: size, readable: true, file_hash: file_hash, build_id: build_id },
+    }
+    let text = ""
+    let sections: Vec<bh_capture.SectionId> = Vec.new()
+    for h in hs.clone() {
+        if h.name == ".text" { text = hash_text(h.hash) }
+        sections.push(bh_capture.SectionId { name: h.name.clone(), size: h.size, hash: hash_text(h.hash) })
+    }
+    bh_capture.BinaryId {
+        role: role.clone(), path: path.clone(), size: size, readable: true, file_hash: file_hash, build_id: build_id,
+        build_fingerprint: hash_text(bh_elf.fingerprint_of(hs.view_of())), text_hash: text, sections: sections,
+    }
+}
+
+// The path of a file under root, as the directory walk names it (root stripped, no leading slash).
+priv fn relative_to(root: str, p: str) -> str {
+    if p.starts_with(root.clone()) {
+        let r = p[root.len()..p.len()]
+        if r.starts_with("/") { return r[1u64..r.len()].clone() }
+        return r.clone()
+    }
+    p.clone()
+}
+
+// A regular file's input record.
+priv fn file_input(path: str) -> bh_capture.InputId needs { std.sys.Fs } {
+    match try std.sys.Fs.read_regular_bounded(path.clone(), std.u64.MAX) {
+        .Ok(b) => bh_capture.InputId { path: path.clone(), kind: "file", size: b.len(), files: 1u64, hash: xxh_text(b.view_of()) },
+        .Err(_) => bh_capture.InputId { path: path.clone(), kind: "file", hash: "unreadable" },
+    }
+}
+
+// A directory's input record: its files in the walk's order (sorted by name, depth first), each as its relative path,
+// its size and its hash; the hash of the directory is the hash of that list.
+priv fn dir_input(path: str, entries: Vec<std.fs_ops.WalkEntry>) -> bh_capture.InputId needs { std.sys.Fs } {
+    let list = std.bytes.Bytes.new()
+    let total: u64 = 0u64
+    let files: u64 = 0u64
+    for e in entries {
+        if !e.is_dir {
+            let rel = relative_to(path.clone(), e.path.clone())
+            files = files + 1u64
+            match try std.sys.Fs.read_regular_bounded(e.path.clone(), std.u64.MAX) {
+                .Ok(b) => {
+                    let n = b.len()
+                    total = total + n
+                    list.push_str("${rel} ${n} ${xxh_text(b.view_of())}\n")
+                },
+                .Err(_) => { list.push_str("${rel} unreadable\n") },
+            }
+        }
+    }
+    bh_capture.InputId { path: path.clone(), kind: "dir", size: total, files: files, hash: xxh_text(list.view_of()) }
+}
+
+// One --input: a file, or a directory hashed over its sorted file list (bh_capture.InputId).
+pub fn input_id(path: str) -> bh_capture.InputId needs { std.sys.Fs } {
+    match try std.fs_ops.walk_dir(path.clone()) {
+        .Ok(entries) => dir_input(path.clone(), entries),
+        .Err(_) => file_input(path.clone()),
+    }
+}
+
+// The tracepoints the eBPF tier attaches to (bh_bpf session.blood: sys_enter and sys_exit, task_newtask on the syscall
+// collector, sched_switch for off-CPU time), by their tracefs event path. Each is the hash of its format description;
+// "unreadable" when tracefs cannot be read. Empty when the eBPF tier was not active.
+pub fn tracepoint_ids(enabled: bool) -> Vec<bh_capture.TracepointId> needs { std.sys.Fs } {
+    let out: Vec<bh_capture.TracepointId> = Vec.new()
+    if !enabled { return out }
+    for name in ["raw_syscalls/sys_enter", "raw_syscalls/sys_exit", "task/task_newtask", "sched/sched_switch"] {
+        out.push(bh_capture.TracepointId { name: name.clone(), hash: tracepoint_hash(name) })
+    }
+    out
+}
+
+// The hash of one tracepoint's format file (under tracefs, mounted at /sys/kernel/tracing or its debugfs path).
+priv fn tracepoint_hash(event: str) -> str needs { std.sys.Fs } {
+    for root in ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"] {
+        match try std.sys.Fs.read_regular_bounded("${root}/events/${event}/format", 1048576u64) {
+            .Ok(b) => return xxh_text(b.view_of()),
+            .Err(_) => {},
+        }
+    }
+    "unreadable"
+}
+
+// The load average's first three fields ("0.10 0.20 0.30"), or "unknown".
+pub fn loadavg() -> str needs { std.sys.Fs } {
+    let text = read_or_empty("/proc/loadavg").trim()
+    let spaces: u64 = 0u64
+    let i: u64 = 0u64
+    while i < text.len() {
+        if text.byte(i) == 32u8 {
+            spaces = spaces + 1u64
+            if spaces == 3u64 { return text[0u64..i].clone() }
+        }
+        i = i + 1u64
+    }
+    if text.len() == 0u64 { "unknown" } else { text.clone() }
+}
+
+// What is pinned at the start of a run: the target's affinity (its Cpus_allowed_list) and the load average.
+pub struct RunPins {
+    affinity: str
+    load_start: str
+}
+
+// The Cpus_allowed_list of the process whose /proc status file is at path ("unknown" when it is not readable).
+priv fn affinity_at(path: str) -> str needs { std.sys.Fs } {
+    for line in read_or_empty(path).lines() {
+        if line.starts_with("Cpus_allowed_list:") { return after_colon(line).clone() }
+    }
+    "unknown"
+}
+
+// Pins a held child (before it runs): its affinity and the load average.
+pub fn pin_run(pid: i32) -> RunPins needs { std.sys.Fs } {
+    RunPins { affinity: affinity_at("/proc/${pid}/status"), load_start: loadavg() }
+}
+
+// Pins bloodhound itself, for a plain set: its children inherit its affinity.
+pub fn pin_self() -> RunPins needs { std.sys.Fs } {
+    RunPins { affinity: affinity_at("/proc/self/status"), load_start: loadavg() }
+}
+
+// The cpufreq governor of CPUs 0 .. ncpu-1, summarized: "performance x8", "mixed: performance x4, powersave x4", or
+// "unreadable" when no CPU has one.
+priv fn governor_summary(ncpu: u64) -> str needs { std.sys.Fs } {
+    let names: Vec<str> = Vec.new()
+    let counts: Vec<u64> = Vec.new()
+    let i: u64 = 0u64
+    while i < ncpu {
+        match read_opt("/sys/devices/system/cpu/cpu${i}/cpufreq/scaling_governor") {
+            .Some(g) => {
+                let g2 = g.trim().clone()
+                let found = false
+                let k: u64 = 0u64
+                while k < names.len() {
+                    if names[k] == g2 {
+                        counts[k] = counts[k] + 1u64
+                        found = true
+                    }
+                    k = k + 1u64
+                }
+                if !found {
+                    names.push(g2.clone())
+                    counts.push(1u64)
+                }
+            },
+            .None => {},
+        }
+        i = i + 1u64
+    }
+    if names.len() == 0u64 { return "unreadable" }
+    if names.len() == 1u64 { return "${names[0u64]} x${counts[0u64]}" }
+    let out = "mixed:"
+    let k: u64 = 0u64
+    while k < names.len() {
+        out = "${out}${if k == 0u64 { " " } else { ", " }}${names[k]} x${counts[k]}"
+        k = k + 1u64
+    }
+    out
+}
+
+// intel_pstate's no_turbo (1 = turbo off), else cpufreq's boost; "unknown" when neither is readable.
+priv fn turbo_state() -> str needs { std.sys.Fs } {
+    match read_opt("/sys/devices/system/cpu/intel_pstate/no_turbo") {
+        .Some(v) => {
+            if v.trim() == "1" { return "off" }
+            if v.trim() == "0" { return "on" }
+        },
+        .None => {},
+    }
+    match read_opt("/sys/devices/system/cpu/cpufreq/boost") {
+        .Some(v) => {
+            if v.trim() == "1" { return "on" }
+            if v.trim() == "0" { return "off" }
+        },
+        .None => {},
+    }
+    "unknown"
+}
+
+// /sys/devices/system/cpu/smt/active: "on", "off", or "unknown".
+priv fn smt_state() -> str needs { std.sys.Fs } {
+    match read_opt("/sys/devices/system/cpu/smt/active") {
+        .Some(v) => {
+            if v.trim() == "1" { return "on" }
+            if v.trim() == "0" { return "off" }
+            "unknown"
+        },
+        .None => "unknown",
+    }
+}
+
+// Whether bloodhound's personality has ADDR_NO_RANDOMIZE (0x0040000), which a child inherits: the run was under setarch -R.
+priv fn personality_no_random() -> bool needs { std.sys.Fs } {
+    (hex_value(read_or_empty("/proc/self/personality").trim()) / 262144u64) % 2u64 == 1u64
+}
+
+// The host's environment and the run's pinning (bh_capture.EnvMeta). env_hash covers the fields that should match
+// between compared runs: the CPU model, the online CPU count, the governors, turbo, SMT, the isolated and nohz_full
+// CPUs, the target's affinity and the kernel release.
+pub fn env_facts(pins: RunPins) -> bh_capture.EnvMeta needs { std.sys.Fs } {
+    let cpu = host_cpu()
+    let ncpu = host_cpus()
+    let gov = governor_summary(ncpu)
+    let turbo = turbo_state()
+    let smt = smt_state()
+    let isolated = (read_opt("/sys/devices/system/cpu/isolated") ?? "unknown").trim().clone()
+    let nohz = (read_opt("/sys/devices/system/cpu/nohz_full") ?? "unknown").trim().clone()
+    let kern = kernel_release()
+    let hashed = "${cpu}|${ncpu}|${gov}|${turbo}|${smt}|${isolated}|${nohz}|${pins.affinity}|${kern}"
+    bh_capture.EnvMeta {
+        cpu_model: cpu, online_cpus: ncpu, governor: gov, turbo: turbo, smt: smt, isolated: isolated, nohz_full: nohz,
+        affinity: pins.affinity.clone(), kernel: kern, kernel_version: read_or_empty("/proc/sys/kernel/version").trim().clone(),
+        perf_event_paranoid: perf_paranoid(), setarch_no_randomize: personality_no_random(),
+        load_start: pins.load_start.clone(), load_end: loadavg(), env_hash: xxh_str(hashed),
+    }
+}

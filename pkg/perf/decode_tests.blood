@@ -132,6 +132,7 @@ test "lost and throttle are counted, and an unknown record is skipped by its siz
     assert stats.lost == 5u64
     assert agg.lost == 5u64
     assert stats.throttles == 1u64
+    assert agg.throttled == 1u64
     assert stats.records == 3u64
 }
 

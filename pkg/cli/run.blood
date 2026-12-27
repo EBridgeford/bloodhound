@@ -246,6 +246,8 @@ pub fn observe(a: RunArgs) -> Observed needs { bh_sys.Sys, bh_bpf.Libc, std.task
         },
     }
     let pid = child.pid
+    // What the target is pinned to, read while it is held (before it runs): its affinity and the load average.
+    let pins = pin_run(pid)
     // Ctrl-C reaches the target through the process group already; a signal sent to bloodhound (kill -TERM, a
     // script) is forwarded to the target while it runs (bh_sys.SignalForwarder: only signals a process sent).
     let sig_fd = bh_sys.SignalForwarder.fd(fwd)
@@ -318,7 +320,7 @@ pub fn observe(a: RunArgs) -> Observed needs { bh_sys.Sys, bh_bpf.Libc, std.task
     let sym = bh_symbolize.symbolize_warm(g.agg, move warmed)
     // Seal: the tables and manifest into the run directory (replay and symbolize are done). The meta is the run's
     // comparability block; the capture also keeps the run's facts (run.json) so `bloodhound seal` can rebuild the run.
-    let meta = run_meta(a.clone(), exe.clone(), g.ok, g.bpf.active, g.collectors.clone())
+    let meta = run_meta(a.clone(), exe.clone(), g.ok, g.bpf.active, g.collectors.clone(), pins.clone())
     let sealed = bh_capture.seal(g.capture, rd.clone(), g.agg, sym, phases, g.bpf, g.unwind, meta)
     if !sealed.ok { note(a.quiet, "sealing ${rd}: ${sealed.failed} table(s) failed") }
     let cwd = std.sys.Env.var("PWD") ?? ""

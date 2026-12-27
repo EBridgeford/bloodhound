@@ -4,7 +4,7 @@ namespace bloodhound
 // Read once per run, after the target has exited, so none of it is in the target's time.
 
 // Lowercase hex of bytes.
-fn hex_of(xs: [u8]) -> str {
+pub fn hex_of(xs: [u8]) -> str {
     let out = std.bytes.Bytes.new()
     for x in xs {
         let b = x.to_u64()
@@ -15,26 +15,34 @@ fn hex_of(xs: [u8]) -> str {
 }
 
 // The identity of an ELF file and its size in bytes: its GNU build-id (hex), or, when it has none (rustc's default
-// binaries), "xxh64:" and the xxh64 of the file. ("", 0) when the file cannot be read.
+// binaries), "xxh64:" and the xxh64 of the file. The file is hashed only when it has no build-id. ("", 0) when the file
+// cannot be read.
 pub fn build_id_of(path: str) -> (str, u64) needs { std.sys.Fs } {
-    let bytes = match try std.sys.Fs.read_regular_bounded(path, std.u64.MAX) {
+    let bytes = match try std.sys.Fs.read_regular_bounded(path.clone(), std.u64.MAX) {
         .Ok(b) => b,
         .Err(_) => return ("", 0u64),
     }
     let size = bytes.len()
-    let hash = "xxh64:${bh_analyze.hex_u64(std.hash.xxh64(bytes.view_of(), 0u64))}"
     let elf = match try bh_elf.Elf.parse(std.bytes.Bytes.into_vec(move bytes)) {
         .Ok(e) => e,
-        .Err(_) => return (hash, size),
+        .Err(_) => return (file_xxh(path.clone()), size),
     }
     match elf.build_id() {
         .Some(id) => (hex_of(id.view_of()), size),
-        .None => (hash, size),
+        .None => (file_xxh(path.clone()), size),
+    }
+}
+
+// The "xxh64:" text of a whole file's hash ("" when it cannot be read).
+priv fn file_xxh(path: str) -> str needs { std.sys.Fs } {
+    match try std.sys.Fs.read_regular_bounded(path, std.u64.MAX) {
+        .Ok(b) => xxh_text(b.view_of()),
+        .Err(_) => "",
     }
 }
 
 // The text after the first colon of a line, trimmed ("" when there is none).
-fn after_colon(line: str) -> str {
+pub fn after_colon(line: str) -> str {
     let n = line.len()
     let i: u64 = 0u64
     while i < n {
@@ -78,7 +86,7 @@ priv fn host_facts() -> (str, u64, str, str, str) needs { std.sys.Fs } {
 
 // The meta of an observed run: its settings (a: the options it ran with), the target, the host. tier is "ebpf" when the
 // eBPF tier was active, "perf" when only the perf tier ran, and "off" when neither did.
-pub fn run_meta(move a: RunArgs, move exe: str, perf_ok: bool, bpf_active: bool, move collectors: Vec<bh_model.Collector>) -> bh_capture.RunMeta needs { std.sys.Fs } {
+pub fn run_meta(move a: RunArgs, move exe: str, perf_ok: bool, bpf_active: bool, move collectors: Vec<bh_model.Collector>, pins: RunPins) -> bh_capture.RunMeta needs { std.sys.Fs, std.sys.Env } {
     let ebpf_reason = ""
     let names: Vec<str> = Vec.new<str>()
     for c in collectors {
@@ -87,7 +95,8 @@ pub fn run_meta(move a: RunArgs, move exe: str, perf_ok: bool, bpf_active: bool,
     }
     let tier = if bpf_active { "ebpf" } else if perf_ok { "perf" } else { "off" }
     let probes: Vec<str> = if bpf_active { a.probes.clone() } else { Vec.new<str>() }
-    let (tid, tsize) = build_id_of(exe.clone())
+    let bins = binaries_of(exe.clone(), a.binaries.clone())
+    let (tid, tsize) = target_ids(bins[0u64].clone())
     let (bid, _) = build_id_of("/proc/self/exe")
     let (cpu, ncpu, kernel, paranoid, gov) = host_facts()
     bh_capture.RunMeta {
@@ -115,12 +124,17 @@ pub fn run_meta(move a: RunArgs, move exe: str, perf_ok: bool, bpf_active: bool,
         kernel: kernel,
         perf_event_paranoid: paranoid,
         governor: gov,
+        binaries: bins,
+        inputs: inputs_of(a.inputs.clone()),
+        tracepoints: tracepoint_ids(bpf_active),
+        env: env_facts(pins),
     }
 }
 
 // The meta of a plain run (bench --plain): the target and the host, and no observation.
-pub fn plain_run_meta(move argv: Vec<str>, move exe: str) -> bh_capture.RunMeta needs { std.sys.Fs } {
-    let (tid, tsize) = build_id_of(exe.clone())
+pub fn plain_run_meta(move argv: Vec<str>, move exe: str, binaries: Vec<str>, inputs: Vec<str>) -> bh_capture.RunMeta needs { std.sys.Fs, std.sys.Env } {
+    let bins = binaries_of(exe.clone(), binaries)
+    let (tid, tsize) = target_ids(bins[0u64].clone())
     let (bid, _) = build_id_of("/proc/self/exe")
     let (cpu, ncpu, kernel, paranoid, gov) = host_facts()
     let m = bh_capture.plain_meta()
@@ -135,5 +149,35 @@ pub fn plain_run_meta(move argv: Vec<str>, move exe: str) -> bh_capture.RunMeta 
     m.kernel = kernel
     m.perf_event_paranoid = paranoid
     m.governor = gov
+    m.binaries = bins
+    m.inputs = inputs_of(inputs)
+    m.env = env_facts(pin_self())
     m
+}
+
+// The target's identity, then each --binary's (role "binary", absolute path). (The target is read whole, as build_id_of does.)
+pub fn binaries_of(exe: str, extra: Vec<str>) -> Vec<bh_capture.BinaryId> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<bh_capture.BinaryId> = Vec.new()
+    out.push(binary_id("target", exe.clone()))
+    for p in extra {
+        out.push(binary_id("binary", absolute(p.clone())))
+    }
+    out
+}
+
+// The target's (build-id or file hash, size) as target_build_id and target_size record them: its GNU build-id, else its
+// file hash, from the identity binaries_of already read ("", 0) when unreadable.
+pub fn target_ids(b: bh_capture.BinaryId) -> (str, u64) {
+    if !b.readable { return ("", 0u64) }
+    if b.build_id.is_empty() { return (b.file_hash.clone(), b.size) }
+    (b.build_id.clone(), b.size)
+}
+
+// Each --input's identity, as an absolute path.
+pub fn inputs_of(paths: Vec<str>) -> Vec<bh_capture.InputId> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<bh_capture.InputId> = Vec.new()
+    for p in paths {
+        out.push(input_id(absolute(p.clone())))
+    }
+    out
 }

@@ -132,6 +132,8 @@ pub struct Aggregates {
     syscalls: Map<u64, SyscallAgg>
     // Records the kernel dropped because a ring was full (PERF_RECORD_LOST, ringbuf reserve failures).
     lost: u64 = 0
+    // Perf throttle events (PERF_RECORD_THROTTLE): the kernel stopped a sampling event for a while, because the rate was too high.
+    throttled: u64 = 0
     // Samples whose stack could not be read (empty callchain).
     empty_stacks: u64 = 0
     first_ns: u64 = 0
@@ -290,6 +292,10 @@ pub fn Aggregates.add_syscall_totals(mut a: Aggregates, move t: SyscallAgg) {
 
 pub fn Aggregates.add_lost(mut a: Aggregates, n: u64) {
     a.lost = a.lost + n
+}
+
+pub fn Aggregates.add_throttled(mut a: Aggregates, n: u64) {
+    a.throttled = a.throttled + n
 }
 
 // True for syscalls whose positive return is a byte count (read/write family, sendto, recvfrom...).

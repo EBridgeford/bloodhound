@@ -98,7 +98,7 @@ pub fn metric_map(rows: Vec<MetricRow>) -> Map<str, f64> {
 pub fn summary_with(rows: Vec<MetricRow>) -> Summary {
     Summary {
         run: RunSummary { id: "t", label: "t", exe: "", argv: [], exit_code: 0u64, signalled: false, wall_ms: 0.0, collectors: [], inactive: [] },
-        headline: Headline { wall_ms: 0.0, target_wall_ms: 0.0, user_ms: 0.0, sys_ms: 0.0, cpu_util: 0.0, maxrss_kb: 0u64, syscalls: 0u64, syscall_errors: 0u64, syscall_ms: 0.0, ctx_switches_voluntary: 0u64, ctx_switches_involuntary: 0u64, page_faults_minor: 0u64, page_faults_major: 0u64, samples_on_cpu: 0u64, off_cpu_ms: 0.0, ipc: .None, drops: 0u64 },
+        headline: Headline { wall_ms: 0.0, target_wall_ms: 0.0, user_ms: 0.0, sys_ms: 0.0, cpu_util: 0.0, maxrss_kb: 0u64, syscalls: 0u64, syscall_errors: 0u64, syscall_ms: 0.0, ctx_switches_voluntary: 0u64, ctx_switches_involuntary: 0u64, page_faults_minor: 0u64, page_faults_major: 0u64, samples_on_cpu: 0u64, off_cpu_ms: 0.0, ipc: .None, drops: 0u64, throttled: 0u64 },
         top_syscalls: [],
         hot_functions: [],
         off_cpu: [],

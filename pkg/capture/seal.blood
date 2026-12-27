@@ -637,6 +637,9 @@ pub struct Sealed {
     failed: u64
 }
 
+// The manifest.json schema (its top-level schema_version): bloodhound.manifest.v1. Its meta has META_SCHEMA.
+pub const MANIFEST_SCHEMA: str = "bloodhound.manifest.v1"
+
 // Seals the run into run_dir: tables/*.arrow and manifest.json. The aggregates are the decoded run, the
 // symbolization its frames and stacks, phases its run phases, and the capture supplies the counter log, the
 // counter names and the spool totals. Writes are best effort per table: a failed table is counted in failed and
@@ -717,13 +720,13 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
         .Err(_) => { failed = failed + 1u64 },
     }
     let ntables = tables.len()
-    let body = "{\n  \"schema\": \"${TABLES_SCHEMA}\",\n  \"tables\": {\n"
+    let body = "{\n  \"schema_version\": \"${MANIFEST_SCHEMA}\",\n  \"schema\": \"${TABLES_SCHEMA}\",\n  \"tables\": {\n"
     let i: u64 = 0u64
     for t in tables {
         body = "${body}    ${table_json(t)}${if i + 1u64 < ntables { "," } else { "" }}\n"
         i = i + 1u64
     }
-    body = "${body}  },\n  \"lost\": ${agg.lost},\n  \"empty_stacks\": ${agg.empty_stacks},\n  \"origin_ns\": ${origin},\n"
+    body = "${body}  },\n  \"lost\": ${agg.lost},\n  \"throttled\": ${agg.throttled},\n  \"empty_stacks\": ${agg.empty_stacks},\n  \"origin_ns\": ${origin},\n"
     body = "${body}  \"spool\": {\"files\": ${capture.spool_files}, \"bytes\": ${capture.spool_bytes}, \"write_errors\": ${capture.write_errors}},\n"
     let on = if bpf.active { "true" } else { "false" }
     let src = if bpf.offcpu { "ebpf" } else { "perf" }

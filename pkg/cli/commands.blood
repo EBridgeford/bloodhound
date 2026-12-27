@@ -441,7 +441,13 @@ pub fn diff_text(base_run: str, cur_run: str, want: str, force: bool) -> DiffRes
         warnings.push("${f.field}: ${f.base} -> ${f.current} (forced)")
     }
     for f in cmp.warned {
-        warnings.push("${f.field}: ${f.base} -> ${f.current}")
+        // The environment is warned once, by env_warnings below, which names the fields that differ.
+        if !f.field.starts_with("env.") && f.field != "env_hash" {
+            warnings.push("${f.field}: ${f.base} -> ${f.current}")
+        }
+    }
+    for w in bh_analyze.env_warnings(meta_fields(b.clone()).view_of(), meta_fields(c.clone()).view_of()) {
+        warnings.push(w.clone())
     }
     if cmp.missing != "" {
         warnings.push("${cmp.missing}: no run metadata (sealed before the metadata block): settings not checked")

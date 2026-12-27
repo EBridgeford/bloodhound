@@ -339,7 +339,50 @@ pub fn meta_fields(v: SetView) -> Vec<bh_analyze.MetaField> {
     out.push(mf("kernel", m.kernel.clone(), false))
     out.push(mf("perf_event_paranoid", m.perf_event_paranoid.clone(), false))
     out.push(mf("governor", m.governor.clone(), false))
+    // What is pinned (soft: a different binary, input or tracepoint format warns; diff does not refuse for them).
+    out.push(mf("binaries", binaries_text(m.binaries.clone()), false))
+    out.push(mf("inputs", inputs_text(m.inputs.clone()), false))
+    out.push(mf("tracepoints", tracepoints_text(m.tracepoints.clone()), false))
+    // The environment: env_hash, and the fields it covers (bh_analyze.env_warnings names the ones that differ).
+    out.push(mf("env_hash", m.env.env_hash.clone(), false))
+    out.push(mf("env.cpu_model", m.env.cpu_model.clone(), false))
+    out.push(mf("env.online_cpus", "${m.env.online_cpus}", false))
+    out.push(mf("env.governor", m.env.governor.clone(), false))
+    out.push(mf("env.turbo", m.env.turbo.clone(), false))
+    out.push(mf("env.smt", m.env.smt.clone(), false))
+    out.push(mf("env.isolated", m.env.isolated.clone(), false))
+    out.push(mf("env.nohz_full", m.env.nohz_full.clone(), false))
+    out.push(mf("env.affinity", m.env.affinity.clone(), false))
+    out.push(mf("env.kernel", m.env.kernel.clone(), false))
     out
+}
+
+// The binaries as "role=build fingerprint" (none for a binary without one).
+priv fn binaries_text(bs: Vec<bh_capture.BinaryId>) -> str {
+    let out = ""
+    for b in bs {
+        let fp = if b.build_fingerprint.is_empty() { "none" } else { b.build_fingerprint.clone() }
+        out = "${out}${b.role}=${fp} "
+    }
+    out.trim()
+}
+
+// The inputs as "path=hash".
+priv fn inputs_text(xs: Vec<bh_capture.InputId>) -> str {
+    let out = ""
+    for x in xs {
+        out = "${out}${x.path}=${x.hash} "
+    }
+    out.trim()
+}
+
+// The tracepoints as "name=format hash".
+priv fn tracepoints_text(xs: Vec<bh_capture.TracepointId>) -> str {
+    let out = ""
+    for x in xs {
+        out = "${out}${x.name}=${x.hash} "
+    }
+    out.trim()
 }
 
 // The target as an absolute path, resolved the way the observed run resolves it.
@@ -400,7 +443,7 @@ priv fn shot(ra: RunArgs, plain: bool, runs_dir: str) -> Shot needs { bh_sys.Sys
 
 // Writes a set directory's set.json from its runs. Observed runs contribute their summaries, manifests and function
 // tables; plain runs their rusage. Fails when a run's summary or manifest cannot be read.
-priv fn finish_set(dir: str, set_id: str, label: str, command: Vec<str>, requested: u64, warmup: u64, shots: [Shot], plain: bool, exe: str) -> SetFile needs { std.sys.Fs } fails { BenchError } {
+priv fn finish_set(dir: str, set_id: str, label: str, command: Vec<str>, requested: u64, warmup: u64, shots: [Shot], plain: bool, exe: str, ra: RunArgs) -> SetFile needs { std.sys.Fs, std.sys.Env } fails { BenchError } {
     let refs: Vec<RunRef> = Vec.new<RunRef>()
     let dirs: Vec<str> = Vec.new<str>()
     let sums: Vec<bh_analyze.Summary> = Vec.new<bh_analyze.Summary>()
@@ -415,7 +458,7 @@ priv fn finish_set(dir: str, set_id: str, label: str, command: Vec<str>, request
         }
     }
     let meta = if plain {
-        plain_run_meta(command.clone(), exe.clone())
+        plain_run_meta(command.clone(), exe.clone(), ra.binaries.clone(), ra.inputs.clone())
     } else {
         match manifest_meta(dirs[0u64].clone()) {
             .Some(m) => m,
@@ -485,7 +528,7 @@ priv fn bench_text(a: BenchArgs) -> str needs { bh_sys.Sys, bh_bpf.Libc, std.tas
         if a.plain { s.run_id = "plain-${i}" }
         shots.push(s)
     }
-    let file = finish_set(dir.clone(), set_id.clone(), label.clone(), a.run.cmd.clone(), a.runs, a.warmup, shots.view_of(), a.plain, exe)?
+    let file = finish_set(dir.clone(), set_id.clone(), label.clone(), a.run.cmd.clone(), a.runs, a.warmup, shots.view_of(), a.plain, exe, a.run.clone())?
     std.json.encode(BenchOut { set: dir.clone(), set_id: set_id.clone(), kind: file.kind.clone(), runs: a.runs, warmup: a.warmup, command: a.run.cmd.clone() })
 }
 
@@ -524,8 +567,8 @@ priv fn abba_text(a: BenchArgs) -> str needs { bh_sys.Sys, bh_bpf.Libc, std.task
             shots_b.push(s)
         }
     }
-    let fa = finish_set(dir_a.clone(), id_a.clone(), "${label}-a", ra.cmd.clone(), a.runs, a.warmup, shots_a.view_of(), a.plain, exe_a)?
-    let fb = finish_set(dir_b.clone(), id_b.clone(), "${label}-b", run_b.cmd.clone(), a.runs, a.warmup, shots_b.view_of(), a.plain, exe_b)?
+    let fa = finish_set(dir_a.clone(), id_a.clone(), "${label}-a", ra.cmd.clone(), a.runs, a.warmup, shots_a.view_of(), a.plain, exe_a, ra.clone())?
+    let fb = finish_set(dir_b.clone(), id_b.clone(), "${label}-b", run_b.cmd.clone(), a.runs, a.warmup, shots_b.view_of(), a.plain, exe_b, run_b.clone())?
     let d = diff_text(dir_a.clone(), dir_b.clone(), "", false)
     if d.status != 0u8 { fail BenchError { msg: d.err.clone() } }
     if !write_text_file("${a.run.out}/${stamp}-abba.diff.json", d.text.clone()) { fail BenchError { msg: "cannot write the abba diff" } }

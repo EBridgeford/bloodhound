@@ -117,3 +117,9 @@ No regression against the 1.5x limit. Header decoding was not timed on its own.
 - `elf_tests.blood`: unit tests (test builder inside).
 - `fixtures/`: C and BPF sources for the oracle.
 - `pkg/elf_tool/main.blood`: the diagnostic CLI (`info`, `syms`, `funcs`, `lookup`, `section`, `dump`, `relocs`, `notes`, `bench`).
+
+## Section hashes (`hashes.blood`)
+
+`Elf.section_hashes` gives every SHF_ALLOC section's name, size and xxh64 (seed 0); `Elf.section_hash_of` one section's hash by
+name; `fingerprint_of` and `Elf.build_fingerprint` one xxh64 over the loadable sections, with `.note.gnu.build-id` left out (the
+build fingerprint of a binary, bh_capture.BinaryId). Debug sections are not loadable and are not hashed.
