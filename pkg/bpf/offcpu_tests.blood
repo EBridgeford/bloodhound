@@ -1,0 +1,23 @@
+namespace bh_bpf
+
+test "offcpu state: a switch-out is classified by the kernel's state and the preempt flag" {
+    // TASK_INTERRUPTIBLE (S): a sleep, a futex wait, a read on an empty pipe.
+    assert(offcpu_state(1u64) == "interruptible")
+    // TASK_UNINTERRUPTIBLE (D): I/O; a killable wait (TASK_WAKEKILL | TASK_UNINTERRUPTIBLE) is also D.
+    assert(offcpu_state(2u64) == "uninterruptible")
+    assert(offcpu_state(0x402u64) == "uninterruptible")
+    // TASK_STOPPED (0x4) and other non-sleep states are "other".
+    assert(offcpu_state(4u64) == "other")
+    // The preempt flag (bit 32) wins: the thread was still runnable.
+    assert(offcpu_state(4294967296u64 + 1u64) == "preempted")
+    assert(offcpu_state(4294967296u64) == "preempted")
+    // prev_state 0 with no preempt flag: a voluntary yield, still runnable.
+    assert(offcpu_state(0u64) == "preempted")
+    assert(offcpu_preempted(4294967296u64 + 2u64))
+    assert(!offcpu_preempted(2u64))
+}
+
+test "offcpu layout: the off-CPU record layout: key 40 bytes, start record 32 bytes" {
+    assert(OFFCPU_KEY_BYTES == 40u64)
+    assert(OFFCPU_START_BYTES == 32u64)
+}
