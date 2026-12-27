@@ -254,7 +254,7 @@ priv fn bpf_span_rows(bpf: BpfCapture, trie_of: Map<u64, u64>) -> Vec<SpanRow> n
     out
 }
 
-priv fn write_spans(run_dir: str, phases: [Phase], agg: bh_model.Aggregates, move calls: Vec<SpanRow>) -> TableStat needs { std.sys.Fs } fails { arrow.Error } {
+priv fn write_spans(run_dir: str, phases: [Phase], agg: bh_model.Aggregates, move calls: Vec<SpanRow>, pix: bh_model.ProcIndex, pid_of: Map<u32, u32>) -> TableStat needs { std.sys.Fs } fails { arrow.Error } {
     let rows = Vec.new<SpanRow>()
     for p in phases {
         let dur = if p.end_ns > p.begin_ns { p.end_ns - p.begin_ns } else { 0u64 }
@@ -303,6 +303,7 @@ priv fn write_spans(run_dir: str, phases: [Phase], agg: bh_model.Aggregates, mov
     let a3 = Vec.with_capacity<u64>(n)
     let ret = Vec.with_capacity<i64>(n)
     let stack = Vec.with_capacity<u64>(n)
+    let proc = Vec.with_capacity<u64>(n)
     for i in 0u64..n {
         ids.push(i + 1u64)
         tid.push(rows[i].tid)
@@ -315,6 +316,7 @@ priv fn write_spans(run_dir: str, phases: [Phase], agg: bh_model.Aggregates, mov
         a2.push(rows[i].a2)
         a3.push(rows[i].a3)
         ret.push(rows[i].ret)
+        proc.push(pix.at(pid_of.get(rows[i].tid) ?? 0u32, rows[i].start))
         stack.push(rows[i].stack)
     }
     let fs = Vec.new<arrow.Field>()
@@ -332,6 +334,7 @@ priv fn write_spans(run_dir: str, phases: [Phase], agg: bh_model.Aggregates, mov
     fs.push(field_u64("a2"))
     fs.push(field_u64("a3"))
     fs.push(field_i64("ret"))
+    fs.push(field_u64("proc_id"))
     let schema = arrow.Schema.new(fs)
     let batches = Vec.new<arrow.RecordBatch>()
     let stats = Vec.new<BatchStat>()
@@ -353,6 +356,7 @@ priv fn write_spans(run_dir: str, phases: [Phase], agg: bh_model.Aggregates, mov
         cols.push(col_u64(a2.view_of(), from, to))
         cols.push(col_u64(a3.view_of(), from, to))
         cols.push(col_i64(ret.view_of(), from, to))
+        cols.push(col_u64(proc.view_of(), from, to))
         batches.push(arrow.RecordBatch.new(schema.clone(), cols)?)
         stats.push(ts_range(start.view_of(), from, to))
     }
@@ -761,7 +765,7 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
         .Ok(t) => { rows = rows + t.rows; tables.push(t) },
         .Err(_) => { failed = failed + 1u64 },
     }
-    match try write_spans(run_dir.clone(), phases, agg.clone(), calls) {
+    match try write_spans(run_dir.clone(), phases, agg.clone(), calls, pix.clone(), pid_of.clone()) {
         .Ok(t) => { rows = rows + t.rows; tables.push(t) },
         .Err(_) => { failed = failed + 1u64 },
     }

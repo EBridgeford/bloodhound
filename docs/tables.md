@@ -113,6 +113,7 @@ function). `stack_id` is the call's trie node (0 without a stack). `parent_span_
 | `stack_id` | uint64 | 0 |
 | `a0`..`a3` | uint64 | syscall args (zero for now) |
 | `ret` | int64 | return value (zero for now) |
+| `proc_id` | uint64 | the process image (`processes`) of the span's thread (its pid) at `start_ns`; 0 for phases (tid 0) and when the pid had no image yet |
 
 ### threads
 

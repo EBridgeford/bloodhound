@@ -52,3 +52,16 @@ Blood 0.0.23, `arrow` 0.1.0 (f3fc22cb0bea), `sketch` 0.1.0 (not used yet).
 ## Fingerprint block (run metadata v2)
 
 10. **A new field with a default keeps old JSON decoding, but only if the nested struct's own fields all have defaults.** `RunMeta.env: EnvMeta = EnvMeta {}` with every `EnvMeta` field defaulted lets a v1 `manifest.json` (no `env`, `binaries` or `inputs` key) decode with the defaults. Tested in `meta_tests.blood` (a v1 literal). I did not test a nested struct without defaults. Blood 0.0.23.
+
+
+## procs (per-process attribution, Blood 0.0.23)
+
+1. No directory listing: `std.sys.Fs` has no read_dir, and pkg/sys has no getdents wrapper, so enumerating `/proc` is not
+   possible from std. The argv scanner walks the target's tree through `/proc/<pid>/task/<pid>/children` instead (a
+   kernel file present on this host; it misses children forked from a non-main thread). A std `read_dir` would close that.
+2. `std.sys.Fs.read_text` on a procfs file returns an error for a gone process and for invalid UTF-8 alike, so both
+   read as "gone" (`?? ""`). An argv that is not UTF-8 is counted as a gone read in procscan.json.
+3. Struct fields of a `Map<u32, str>` inside `Capture` are fine, but `Capture` literals must list every field: the
+   scanner's fields were added to `Capture.new` (reopen goes through it).
+4. `scope { }`: a `fork` inside the collector needs the collector to be a function with `needs { std.tasks.Tasks }` (see
+   pkg/cli/FRICTION.md, procs 5).
