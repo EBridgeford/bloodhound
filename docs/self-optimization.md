@@ -146,6 +146,39 @@ _Iterations are appended here, newest last._
   per-line split of the self count would have shown which attribute or struct copy costs).
 
 
+### Iteration 6: lane A, kept (pkg/cli/commands.blood, pkg/cli/drill_read.blood: pass `t` by read instead of `t.clone()`)
+- Finding: `top out/selfopt/prof/r1/taskset-20261227T045012-1eeb --kind on_cpu -n 14` (base, workload-a main, 999 Hz, 122 samples; the
+  profile ran under the pinned observer e7c1c2c, queries under base): rank 1 is `__memcpy_avx512_unaligned_erms` at 6.6 % self
+  (`user_location` `pkg/cli/drill_read.blood:348`, `call_site`). Runs 2 and 3: 4.0 % and 4.9 %. `top --stacks` on it shows the
+  copy under `Tree.user_kind` -> `__blood_retain_t_Tree` -> `__blood_retain_t_Buf_f64`: each `t.clone()` of the `Tree` copies its
+  Vec fields. Reading the source: the `top` loop (commands.blood:314-317) runs once per function with self > 0 and calls
+  `Tree.user_at`, `Tree.function_name`, `Tree.user_kind` and `Tree.def_place` with `t.clone()`, four deep copies of the whole tree per row.
+  The helpers take `t: Tree` as a read parameter, so the clone is not needed.
+- Change: the four calls in the `top` row (commands.blood:314, 317) and `Tree.user_kind` and `Tree.inlined_into` (drill_read.blood:348,
+  367) pass `t` instead of `t.clone()` (+4/-4 across two files). The `drill.blood` and `group_out` clones are not
+  touched (one per node in drill, a smaller cost; left for a later iteration). Output checked unchanged: `measure-a` reports
+  `identical: true`, `same_code` as the argv differs only by the role token, and `workload-a` on cand matches `reference.json`
+  (main and heldout).
+- Tests: `blood check` ok; `BLOOD_NO_VERDICT_CACHE=1 blood test` 276 passed, 0 failed; `scripts/test.d/cli.sh`, `trace.sh`
+  (14/14 blood tests inside, pyarrow snippets), `drill.sh`, `reseal.sh` all exit 0 ("all checks passed"); `scripts/selfopt/build
+  out/selfopt/bin/cand` ok; `workload-a` on cand: main ok (4 runs), heldout ok (3 runs). `scripts/test.d/e2e.sh` and the capture
+  scripts were not run: the change is on the query path only, not the capture path, so lane C is not measured.
+- Measurements (every session; one session only, no re-runs): `measure-a out/selfopt/bin/base out/selfopt/bin/cand 30`, facts in
+  `out/selfopt/measure-a/20261227T045216/line.json`, sessions under the same directory. Main: wall_ns 0.978 [0.976, 0.980], n 30/30,
+  noise floor 0.3 %; target_wall_ns 0.978 [0.976, 0.979], floor 0.3 %; user_ns 0.965 [0.934, 1.003] (noisy); sys_ns 0.994
+  [0.951, 1.038] (noisy); samples.on_cpu 0.939 [0.909, 0.971]. Held-out: wall_ns 1.001 [0.998, 1.004], floor 0.3 %; target_wall_ns 1.001
+  [0.999, 1.003], floor 0.2 %; user_ns 0.953 [0.905, 1.014] (noisy). same_code true, identical true, same_inputs true,
+  comparability.differing only `argv` (the role-token path, by design).
+- Decision: keep. Judged on wall_ns (and target_wall_ns, which agrees): the main ratio is 2.2 % faster with an interval of
+  0.976-0.980, about seven times the 0.3 % floor. The held-out set does not move (1.001, inside its floor). The explanation that
+  fits the data is size: the held-out runs have 11-12 functions and 12-20 frames (`ho-bfx-hot`, `ho-rfx-threads`), against 38-66
+  functions in main, so the per-row copies are small there. That is an inference: no held-out run was made to test it. The
+  profile's memcpy share (4-6 %) is the mechanism, but the wall change (2.2 %) is smaller than the memcpy rank alone would
+  predict, because the memcpy row includes other callers (symbolize's section bytes, the capture seal).
+- Tooling feedback: new items 46-48 (below). Item 21 stays open: the same silent `clone` for a read parameter was found again in the
+  `top` loop, and this iteration fixed that loop and the two helpers.
+
+
 ## Tooling feedback
 
 One line per item. Numbers are kept from the earlier list, so references to them still work. Status is checked against the
@@ -171,7 +204,7 @@ code at `56b379d` and the commits named.
 18. fixed (e71b443): `top --stacks FUNCTION` lists the heaviest stacks with hash and counts.
 19. fixed (a64f1ef): trace.sh and unwind.sh run `blood test` with `BLOOD_NO_VERDICT_CACHE=1`.
 20. moot (248e5ac): the zero-width CI verdict went with the verdicts; the facts show the interval as it is.
-21. open (Blood): a `.clone()` passed to a read parameter is silent and costly. Needs a lint.
+21. open (Blood): a `.clone()` passed to a read parameter is silent and costly. Needs a lint. Found again in the `top` loop (commands.blood:317, four copies of the tree per row), fixed in iteration 6; `drill.blood` still clones per node.
 22. moot: as 20.
 23. fixed (e71b443): the same as 18.
 24. fixed (measure-c): only the target is pinned; `taskset` wraps the target inside `run`.
@@ -198,3 +231,6 @@ H1. partly fixed (e71b443): `seal` needs each mapped binary at its recorded path
 43. open: the pinned observer (e7c1c2c) lacks `top --stacks`, which item 18 marks fixed (e71b443 is not in the pin). The pin and the notes disagree.
 42. open: `top <out>/last` fails with `no readable stack tables` when the run was written with `--out`; `last` is a text pointer there. Pass the run directory.
 H2. moot: a session's observer had to be the commit that wrote its verdict; there are no verdicts now.
+46. open: `top` names a `__memcpy` self row at its caller's line (`drill_read.blood:348`, a read call), but the copy is a `.clone()` of a struct with Vec fields, visible only in `top --stacks` as `__blood_retain_t_Tree` -> `__blood_retain_t_Buf_f64`. A row for a copy should name the clone's source line.
+47. open: `top --set DIR` on a directory of run directories is refused with "no set or run called DIR", and the usage does not say what a set is (bench's set directory). Say so, or accept a directory of runs.
+48. open: `measure-a`'s noise_floor lists counters that are zero on both sides (alignment_faults, context_switches, cpu_migrations, major_faults, drops, lost, majflt) with ratio 0.0 and `ci_excludes_one: true` (basis exact). They read as a 0 % floor with a signal, which is false. Drop them or mark them as no signal.

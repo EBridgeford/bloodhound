@@ -311,10 +311,10 @@ pub fn top_cmd(call: TopCall) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             }
             if v > 0.0 {
                 let node = if off { f.best_off } else { f.best_on }
-                let (uf, ul) = Tree.user_at(t.clone(), node)
+                let (uf, ul) = Tree.user_at(t, node)
                 let pm = if off { pre_ns.to_f64() / 1000000.0 } else { 0.0 }
                 let bm = if off { blk_ns.to_f64() / 1000000.0 } else { 0.0 }
-                rows.push(TopRow { rank: 0u64, name: Tree.function_name(t.clone(), fid), value: v, metric: m.clone(), user_location: place(uf, ul), user_location_kind: Tree.user_kind(t.clone(), node), def_location: Tree.def_place(t.clone(), fid), function_id: fid, stack_id: node, preempted_ms: pm, blocked_ms: bm })
+                rows.push(TopRow { rank: 0u64, name: Tree.function_name(t, fid), value: v, metric: m.clone(), user_location: place(uf, ul), user_location_kind: Tree.user_kind(t, node), def_location: Tree.def_place(t, fid), function_id: fid, stack_id: node, preempted_ms: pm, blocked_ms: bm })
             }
         }
     }

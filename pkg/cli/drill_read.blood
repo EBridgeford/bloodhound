@@ -345,7 +345,7 @@ pub fn Tree.user_kind(t: Tree, node: u64) -> str {
     let cur = node
     let own = true
     while cur != 0u64 {
-        match Tree.frame_row(t.clone(), cur) {
+        match Tree.frame_row(t, cur) {
             .Some(f) => {
                 if bh_analyze.is_user_file(f.file.clone()) { return if own { "definition" } else { "call_site" } }
             },
@@ -364,7 +364,7 @@ pub fn Tree.def_place(t: Tree, fid: u64) -> str {
 
 // The function that a node's frame is inlined into ("" when it is not inlined).
 pub fn Tree.inlined_into(t: Tree, node: u64) -> str {
-    match Tree.frame_row(t.clone(), node) {
+    match Tree.frame_row(t, node) {
         .Some(f) => {
             let key = "${f.module}|${f.addr}|${f.inline_depth + 1u64}"
             let fid = t.by_level.get(key) ?? std.u64.MAX
