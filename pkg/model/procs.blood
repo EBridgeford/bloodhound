@@ -49,6 +49,24 @@ pub struct ProcImage {
     argv_source: str
 }
 
+// One argv snapshot of a process (capture/procs.jsonl, a JSON line): taken at ts, the cmdline of pid (parent ppid).
+@derive(Show, Eq, std.Json)
+pub struct ProcSnap {
+    ts: u64
+    pid: u32
+    ppid: u32
+    argv: Vec<str>
+}
+
+// The argv scan's counts (capture/procscan.json): scans run, distinct pids seen, reads of a gone process, snapshots.
+@derive(Show, Eq, std.Json)
+pub struct ScanStats {
+    scans: u64
+    pids: u64
+    gone: u64
+    snapshots: u64
+}
+
 // One entry of the merged timeline the builder walks (forks, execs and executable mappings, by time).
 struct ProcEv {
     ts: u64
@@ -84,7 +102,7 @@ pub fn Aggregates.set_root_exit(mut a: Aggregates, pid: u32, code: u64) {
 // The processes of the run, in start order. An image's exe is its first executable mapping after its exec; a fork
 // without an exec keeps the parent's exe (exe_source "fork"). A pid's last image ends at its last thread exit, and
 // an image ends where the next exec in its pid begins. Duplicate records (the same pid and time) count once.
-pub fn build_processes(agg: Aggregates) -> Vec<ProcImage> {
+pub fn build_processes(agg: Aggregates, snaps: [ProcSnap]) -> Vec<ProcImage> {
     let evs = Vec.new<ProcEv>()
     for f in agg.forks {
         evs.push(ProcEv { ts: f.ts, kind: EV_FORK, pid: f.pid, ppid: f.ppid, path: "" })
@@ -146,6 +164,12 @@ pub fn build_processes(agg: Aggregates) -> Vec<ProcImage> {
         let t = last_exit.get(x.pid) ?? 0u64
         if x.ts > t { last_exit.insert(x.pid, x.ts) }
     }
+    let by_pid = Map.new<u32, Vec<u64>>()
+    for k in 0u64..snaps.len() {
+        let idxs = by_pid.get(snaps[k].pid) ?? Vec.new<u64>()
+        idxs.push(k)
+        by_pid.insert(snaps[k].pid, idxs)
+    }
     let out = Vec.new<ProcImage>()
     for im in images {
         let is_last = (cur.get(im.pid) ?? 0u64) == im.proc_id
@@ -163,7 +187,34 @@ pub fn build_processes(agg: Aggregates) -> Vec<ProcImage> {
             .Some(t) => t.comm.clone(),
             .None => "",
         }
-        out.push(ProcImage { end_ns: end, exit_code: code, exit_source: src, comm, ..im })
+        let (argv, asrc) = match first_snap(snaps, by_pid.get(im.pid) ?? Vec.new<u64>(), im.start_ns, end) {
+            .Some(k) => (std.json.encode(snaps[k].argv.clone()), "procfs"),
+            .None => ("[]", "none"),
+        }
+        out.push(ProcImage { end_ns: end, exit_code: code, exit_source: src, comm, argv, argv_source: asrc, ..im })
     }
     out
+}
+
+// The first snapshot of a pid (an index into snaps, from idxs) taken inside [start, end); an end of 0 is open.
+priv fn first_snap(snaps: [ProcSnap], idxs: Vec<u64>, start: u64, end: u64) -> Option<u64> {
+    for k in idxs {
+        let t = snaps[k].ts
+        if t >= start && (end == 0u64 || t < end) { return .Some(k) }
+    }
+    .None
+}
+
+// The processes block of manifest.json: the image count by source, and the argv scan's counts.
+pub fn processes_block(rows: [ProcImage], scan: ScanStats) -> str {
+    let perf_exe: u64 = 0u64
+    let fork_exe: u64 = 0u64
+    let none_exe: u64 = 0u64
+    let argv_proc: u64 = 0u64
+    let argv_none: u64 = 0u64
+    for r in rows {
+        if r.exe_source == "perf_mmap" { perf_exe = perf_exe + 1u64 } else if r.exe_source == "fork" { fork_exe = fork_exe + 1u64 } else { none_exe = none_exe + 1u64 }
+        if r.argv_source == "procfs" { argv_proc = argv_proc + 1u64 } else { argv_none = argv_none + 1u64 }
+    }
+    "{\"images\": ${rows.len()}, \"exe\": {\"perf_mmap\": ${perf_exe}, \"fork\": ${fork_exe}, \"none\": ${none_exe}}, \"argv\": {\"procfs\": ${argv_proc}, \"none\": ${argv_none}}, \"scans\": ${scan.scans}, \"pids_seen\": ${scan.pids}, \"reads_gone\": ${scan.gone}, \"snapshots\": ${scan.snapshots}}"
 }

@@ -765,7 +765,11 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
         .Ok(t) => { rows = rows + t.rows; tables.push(t) },
         .Err(_) => { failed = failed + 1u64 },
     }
-    match try write_processes(run_dir.clone(), bh_model.build_processes(agg.clone())) {
+    let snaps = read_snaps(capture.dir.clone())
+    let scan = read_scan_stats(capture.dir.clone())
+    let proc_rows = bh_model.build_processes(agg.clone(), snaps.view_of())
+    let pblock = bh_model.processes_block(proc_rows.view_of(), scan)
+    match try write_processes(run_dir.clone(), proc_rows) {
         .Ok(t) => { rows = rows + t.rows; tables.push(t) },
         .Err(_) => { failed = failed + 1u64 },
     }
@@ -799,6 +803,7 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
     body = "${body}  \"sketches\": {\"files\": ${sk_tally.files}, \"failed\": ${sk_tally.failed}},\n"
     body = "${body}  \"probes\": [${pj}],\n"
     body = "${body}  \"meta\": ${std.json.encode(meta)},\n"
+    body = "${body}  \"processes\": ${pblock},\n"
     body = "${body}  \"failed_tables\": ${failed}\n}\n"
     let out = std.bytes.Bytes.new()
     out.push_str(body)
@@ -816,7 +821,7 @@ pub fn remove_raw(c: Capture, bpf_files: u64) -> bool needs { bh_sys.Sys } {
     for n in 0u64..bpf_files {
         let _ = bh_sys.remove_file("${c.dir}/bpf-${n}.bin")
     }
-    for name in ["counters.bin", "meta.txt", "faults.txt", "run.json", "binaries.txt"] {
+    for name in ["counters.bin", "meta.txt", "faults.txt", "run.json", "binaries.txt", "procs.jsonl", "procscan.json"] {
         let _ = bh_sys.remove_file("${c.dir}/${name}")
     }
     bh_sys.remove_dir(c.dir.clone())
