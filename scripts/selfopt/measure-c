@@ -1,19 +1,16 @@
 #!/usr/bin/env bash
-# Lane C's measurement, protocol v2 (docs/self-optimization.md). Run in the devshell.
+# Lane C's measurement, protocol v3 (docs/self-optimization.md). Run in the devshell.
 #   scripts/selfopt/measure-c BASE_BIN CAND_BIN [N=10]
-# The overhead bloodhound's capture adds to the traced program. Two interleaved sessions (bench --abba --runs N: N ABBA
-# rounds and N A/A rounds each), gate target_wall_ns, where the observed command is `BIN run --quiet -- taskset -c CPU
-# TARGET ARGS`: its wall runs from the observer's release to its exit and seal, so it is the traced target's wall plus
-# bloodhound's own setup and seal (the overhead). The target is pinned, the observer is not (only taskset wraps the
-# target):
-#   main      rfx hot 300                 (out/selfopt/input/bin/rfx)
-#   heldout   bfx hot 300                 (another traced target: the Blood fixture, a different program; rfx threads
-#                                         4 2000 was measured too short to judge: 5 ms, 81.9% noise floor)
-# then `bloodhound verdict MAIN HELDOUT`: faster only when both sessions are faster on the gate. Context (not judged):
-# the bare main target's wall (`bench --plain`), each side's overhead over it, and each side's inner target wall (the
-# traced rfx's own target_wall_ns, from the inner runs' metrics.json). Instructions are a descriptive secondary.
-# Prints one JSON line (the same fields as measure-a, plus context). A run that exits non-zero is refused (exit 1).
-# Artefacts are under out/selfopt/measure-c/<stamp>/. Env: SELFOPT_CPU=N as measure-a.
+# The overhead bloodhound's capture adds to the traced program. Two interleaved sessions (bench --abba --runs N), gate
+# target_wall_ns, where the observed command is `BIN run --quiet -- taskset -c CPU TARGET ARGS`: its wall runs from the
+# observer's release to its exit and seal, so it is the traced target's wall plus bloodhound's own setup and seal. The target
+# is pinned, the observer is not (only taskset wraps the target):
+#   main      rfx hot 300      (the frozen inputs' bin/rfx)
+#   heldout   bfx hot 300      (another traced target: the Blood fixture, a different program)
+# then `bloodhound verdict MAIN HELDOUT --rule noninferior` (the rule and the band of measure-a). Context (not judged): the bare
+# main target's wall (`bench --plain`), each side's overhead over it, and each side's inner target wall. Prints one JSON line
+# (the same keys as measure-a, plus context). A run that exits non-zero is refused (exit 1). Artefacts under
+# out/selfopt/measure-c/<stamp>/. Env: SELFOPT_CPU=N as measure-a.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 cd "$ROOT"
@@ -30,7 +27,7 @@ CAND=$(realpath -e -- "$2" 2>/dev/null) || { echo "measure-c: no such binary: $2
 
 warn_check scripts/selfopt/measure-c
 scripts/selfopt/harness --check > /dev/null || { echo "measure-c: the harness does not match scripts/selfopt/HARNESS.sha256 (scripts/selfopt/harness --check)" >&2; exit 1; }
-scripts/selfopt/inputs --check > /dev/null || { echo "measure-c: the frozen inputs do not verify (scripts/selfopt/inputs)" >&2; exit 1; }
+scripts/selfopt/inputs --check > /dev/null || { echo "measure-c: the frozen inputs do not verify (scripts/selfopt/inputs --check)" >&2; exit 1; }
 P=$(scripts/pinned-bloodhound)
 MAN=$SELFOPT_IN/inputs.json
 RFX=$SELFOPT_IN/bin/rfx
@@ -61,7 +58,7 @@ if (( rc_main != 0 || rc_held != 0 )) || [[ -z $S_MAIN || -z $S_HELD ]]; then
         '{lane: "C", gate: "target_wall_ns", verdict: "refused", refused: true, reason: ("bench wrote no session (exit " + $a + " main, " + $b + " heldout): " + $e), dir: $d}'
     exit 1
 fi
-"$P" verdict "$S_MAIN" "$S_HELD" > "$D/verdict.json" 2> "$D/verdict.err" || {
+"$P" verdict "$S_MAIN" "$S_HELD" --rule noninferior > "$D/verdict.json" 2> "$D/verdict.err" || {
     echo "measure-c: bloodhound verdict failed: $(head -c 300 "$D/verdict.err")" >&2; exit 1; }
 
 # Context: the bare target (not observed, pinned like the target), and the inner runs' target walls (median, ms).
@@ -86,22 +83,22 @@ jq -c -n --argjson n "$N" --argjson bare "$bare_ms" --argjson btw "$base_tw" --a
     --arg sm "$S_MAIN" --arg sh "$S_HELD" \
     --slurpfile m "$S_MAIN/summary.json" --slurpfile h "$S_HELD/summary.json" \
     --slurpfile dm "$S_MAIN/diff.json" --slurpfile v "$D/verdict.json" '
-    ($m[0]) as $ms | ($h[0]) as $hs | ($dm[0].verdict) as $dv | ($v[0].verdict) as $c
+    ($m[0]) as $ms | ($h[0]) as $hs | ($dm[0].verdict) as $dv | ($v[0]) as $j | ($j.verdict) as $c
     | (($ms.secondary // []) | map(select(.name == "counter.instructions")) | .[0]) as $mi
     | (($hs.secondary // []) | map(select(.name == "counter.instructions")) | .[0]) as $hi
-    | {lane: "C", gate: $ms.verdict.gate, n: $n, identical: $ms.identical,
+    | {lane: "C", gate: $c.gate, rule: $j.rule, protocol: "v3", n: $n, identical: $ms.identical,
        base_median: $dv.base, cand_median: $dv.current,
-       ratio: $ms.verdict.ratio, ci_lo: $ms.verdict.ci_lo, ci_hi: $ms.verdict.ci_hi,
-       noise_floor_pct: $ms.verdict.mde_pct, threshold_pct: $ms.verdict.threshold_pct,
-       verdict: {main: $ms.verdict.primary_verdict, heldout: $hs.verdict.primary_verdict, combined: $c.primary_verdict},
-       reason: ($c.reason // ""),
+       main: {ratio: $ms.verdict.ratio, ci_lo: $ms.verdict.ci_lo, ci_hi: $ms.verdict.ci_hi,
+              band_pct: $ms.verdict.band_pct, band_formula: $ms.verdict.band_formula,
+              noise_floor_pct: $ms.verdict.mde_pct, verdict: $ms.verdict.primary_verdict, reason: ($ms.verdict.reason // "")},
        heldout: {ratio: $hs.verdict.ratio, ci_lo: $hs.verdict.ci_lo, ci_hi: $hs.verdict.ci_hi,
-                 noise_floor_pct: $hs.verdict.mde_pct, reason: ($hs.verdict.reason // "")},
+                 band_pct: $hs.verdict.band_pct, noise_floor_pct: $hs.verdict.mde_pct, bound: $j.held_bound,
+                 verdict: $hs.verdict.primary_verdict, reason: ($hs.verdict.reason // "")},
+       verdict: $c.primary_verdict, reason: ($c.reason // ""), keep: $j.keep,
        secondary: {"counter.instructions": {main: $mi, heldout: $hi}},
        context: {bare_rfx_wall_ms: $bare,
                  base_overhead_pct: (if $bare == null then null else ((($dv.base / 1000000) / $bare - 1) * 100) end),
                  cand_overhead_pct: (if $bare == null then null else ((($dv.current / 1000000) / $bare - 1) * 100) end),
                  base_target_wall_ms: $btw, cand_target_wall_ms: $ctw},
-       sessions: {main: $sm, heldout: $sh},
-       keep: ($c.primary_verdict == "faster")}' > "$D/line.json"
+       sessions: {main: $sm, heldout: $sh}}' > "$D/line.json"
 jq -c 'if .reason == "" then del(.reason) else . end' "$D/line.json"

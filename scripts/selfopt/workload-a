@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Workload A, the analysis side (docs/self-optimization.md, lane A). Run in the devshell.
+# Workload A, the analysis side (docs/self-optimization.md, lane A, protocol v3). Run in the devshell.
 #   scripts/selfopt/workload-a BIN [main|heldout]
 # BIN is the bloodhound under test. SET selects the frozen captures of that set (default main; protocol v2 judges a
 # change on both). For each frozen capture of the set (scripts/selfopt/inputs), it runs BIN seal into a scratch
@@ -24,8 +24,9 @@ BIN=$(realpath -e -- "$1" 2>/dev/null) || { echo "workload-a: no such binary: $1
 
 IN=$SELFOPT_IN
 REF=$IN/reference.json
-[[ -f $IN/inputs.json && -f $REF ]] || { echo "workload-a: no frozen inputs under out/selfopt/input (run scripts/selfopt/inputs)" >&2; exit 2; }
+[[ -f $IN/inputs.json && -f $REF ]] || { echo "workload-a: no frozen inputs pinned (scripts/selfopt/inputs --check names the set)" >&2; exit 2; }
 
+mkdir -p "$ROOT/out/selfopt"
 S=$(mktemp -d "$ROOT/out/selfopt/workload-a.XXXXXX")
 cleanup() { if [[ ${SELFOPT_KEEP:-0} != 1 ]]; then rm -rf "$S"; fi; }
 trap cleanup EXIT

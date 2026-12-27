@@ -1,86 +1,93 @@
 #!/usr/bin/env bash
-# The frozen inputs of the self-optimization loop (docs/self-optimization.md). Run in the devshell.
-#   scripts/selfopt/inputs            make them if out/selfopt/input/inputs.json is absent; else verify their sha256s
-#   scripts/selfopt/inputs --check    verify only (exit 1 on a mismatch, or when nothing was made)
-#   scripts/selfopt/inputs --force    rebuild the fixtures and recapture everything (this moves the baseline)
-# Two sets (protocol v2, docs/self-optimization.md): "main" (the workload every iteration is judged on) and "heldout"
-# (the same code paths on other data; a keep needs both). Each input is captured by the pinned observer
-# (scripts/pinned-bloodhound, at scripts/pinned-bloodhound.rev) with --keep-raw, into out/selfopt/input/<name>/<run_id>/capture.
-# The target binaries are copied to out/selfopt/input/bin/ first, so seal resolves them and the bytes stay fixed.
-# inputs.json records every sha256 and each input's set; reference.json records the table row counts and top-3
-# functions that the observer's own seal of each capture gives (the workloads' references).
+# The frozen inputs of the self-optimization loop (docs/self-optimization.md, "Shared state"). Run in the devshell.
+#   scripts/selfopt/inputs            create them, once (refused when a set exists, or when the pin names one this machine lacks)
+#   scripts/selfopt/inputs --check    verify them: MANIFEST hashes to the pinned content-sha, and every file matches it
+# The set lives in the cache every worktree shares: $SELFOPT_CACHE/inputs/<content-sha>/ (default
+# ~/.cache/bloodhound/selfopt), read-only once made. MANIFEST lists `<sha256>  <relative path>` for every other file in the
+# set, sorted by path; it holds no run ids, timestamps or absolute paths. The content-sha is the sha256 of MANIFEST, and
+# scripts/selfopt/HARNESS.sha256 pins it. Contents: inputs.json (the inputs and their sets; run ids are descriptive),
+# reference.json (the correctness check's expected row counts and top-3 functions), bin/{rfx,bfx,rfx-nofp} (the targets),
+# captures/<name>/ (one observed capture each, --keep-raw, made by the pinned observer).
+# Creation is one-shot. A capture holds run ids, timestamps and timings, so a second creation is different bytes that cannot
+# match the pin. To use the set on another machine, copy its directory.
+# Staging: a capture records the paths of the binaries it mapped, and seal needs them to exist. So the set is made under
+# $SELFOPT_CACHE/inputs/.stage, which becomes a symlink to the content directory once it is named: the paths still resolve.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 cd "$ROOT"
 
-IN=$SELFOPT_IN
-MANIFEST=$IN/inputs.json
-REF=$IN/reference.json
-MODE=make
+MODE=create
 case "${1:-}" in
     "") ;;
     --check) MODE=check ;;
-    --force) MODE=force ;;
-    *) echo "usage: scripts/selfopt/inputs [--check|--force]" >&2; exit 2 ;;
+    *) echo "usage: scripts/selfopt/inputs [--check]" >&2; exit 2 ;;
 esac
 
-# verify: every recorded sha256 (binaries and capture trees) still matches the bytes on disk.
-verify() {
-    local bad=0 name tgt tsha cap csha
-    while IFS=$'\t' read -r name tgt tsha cap csha; do
-        if [[ "$(sha_of "$IN/$tgt")" != "$tsha" ]]; then echo "inputs: $name: binary $tgt changed" >&2; bad=1; fi
-        if [[ "$(tree_sha "$IN/$cap")" != "$csha" ]]; then echo "inputs: $name: capture $cap changed" >&2; bad=1; fi
-    done < <(jq -r '.inputs[] | [.name, .target, .target_sha256, .capture, .capture_sha256] | @tsv' "$MANIFEST")
-    return $bad
-}
-
 if [[ $MODE == check ]]; then
-    [[ -f $MANIFEST ]] || { echo "inputs: $MANIFEST is missing: run scripts/selfopt/inputs" >&2; exit 1; }
-    verify || exit 1
-    echo "inputs: $(jq '.inputs | length' "$MANIFEST") inputs (main $(jq '[.inputs[] | select(.set == "main")] | length' "$MANIFEST"), heldout $(jq '[.inputs[] | select(.set == "heldout")] | length' "$MANIFEST")), every sha256 matches"
+    pin=$(pinned_content_sha)
+    if [[ -z $pin ]]; then echo "inputs: $HARNESS_PIN names no frozen inputs (make them once, then harness --write)" >&2; exit 1; fi
+    verify_inputs "$SELFOPT_IN" "$pin" || exit 1
+    echo "inputs: $(jq '.inputs | length' "$SELFOPT_IN/inputs.json") inputs (main $(jq '[.inputs[] | select(.set == "main")] | length' "$SELFOPT_IN/inputs.json"), heldout $(jq '[.inputs[] | select(.set == "heldout")] | length' "$SELFOPT_IN/inputs.json")) in $SELFOPT_IN, MANIFEST $pin, every file matches"
     exit 0
 fi
-if [[ $MODE == make && -f $MANIFEST ]]; then
-    verify || { echo "inputs: frozen inputs changed; refusing to recapture (--force rebuilds them)" >&2; exit 1; }
-    echo "inputs: frozen, every sha256 matches ($MANIFEST)"
-    exit 0
+
+# Creation: refused when the pin names a set (it exists: --check; or it is missing here: copy it), or when any set exists.
+pin=$(pinned_content_sha)
+IN_ROOT=$SELFOPT_CACHE/inputs
+if [[ -n $pin ]]; then
+    if [[ -e $SELFOPT_IN ]]; then
+        echo "inputs: $SELFOPT_IN exists (pinned content $pin): creating again is refused; scripts/selfopt/inputs --check verifies it" >&2
+    else
+        echo "inputs: the pin names content $pin, which is not in $IN_ROOT: copy that directory from the machine that made it (a new capture is different bytes and cannot match the pin)" >&2
+    fi
+    exit 1
+fi
+if [[ -d $IN_ROOT ]] && [[ -n $(find "$IN_ROOT" -mindepth 1 -maxdepth 1 -type d ! -name '.*' 2> /dev/null) ]]; then
+    echo "inputs: a frozen set already exists under $IN_ROOT, and the pin names none: refused (remove it, or verify it with --check)" >&2
+    exit 1
 fi
 
 warn_check scripts/selfopt/inputs
+STAGE=$IN_ROOT/.stage
+if [[ -e $STAGE || -L $STAGE ]]; then
+    echo "inputs: $STAGE is left from an earlier creation: remove it, then create again" >&2
+    exit 1
+fi
+mkdir -p "$STAGE/bin" "$STAGE/captures" "$ROOT/out/selfopt"
+
 P=$(scripts/pinned-bloodhound)
 REV=$(git rev-parse --verify --quiet "$(tr -d '[:space:]' < scripts/pinned-bloodhound.rev)^{commit}")
 
-# The fixtures: rfx (frame pointers, as the fixture crate builds it), bfx, and rfx without frame pointers. RUSTFLAGS
+# The targets: rfx (frame pointers, as the fixture crate builds it), bfx, and rfx without frame pointers. RUSTFLAGS
 # overrides .cargo/config.toml's force-frame-pointers=yes; the crate and its profile are the same.
 scripts/build-fixtures >&2
 (cd fixtures/rust && RUSTFLAGS="-C force-frame-pointers=no" CARGO_TARGET_DIR="$ROOT/out/selfopt/rfx-nofp-target" forge build --release >&2)
-rm -rf "$IN/bin" && mkdir -p "$IN/bin"
-install -m 0755 out/fixtures/rfx "$IN/bin/rfx"
-install -m 0755 out/fixtures/bfx "$IN/bin/bfx"
-install -m 0755 out/selfopt/rfx-nofp-target/release/rfx "$IN/bin/rfx-nofp"
+install -m 0755 out/fixtures/rfx "$STAGE/bin/rfx"
+install -m 0755 out/fixtures/bfx "$STAGE/bin/bfx"
+install -m 0755 out/selfopt/rfx-nofp-target/release/rfx "$STAGE/bin/rfx-nofp"
 
-mkdir -p "$ROOT/out/selfopt"
 ENTRIES=$(mktemp "$ROOT/out/selfopt/entries.XXXXXX")
 REFS=$(mktemp "$ROOT/out/selfopt/refs.XXXXXX")
-trap 'rm -f "$ENTRIES" "$REFS"' EXIT
+WORK=$(mktemp -d "$ROOT/out/selfopt/ref.XXXXXX")
+trap 'rm -rf "$ENTRIES" "$REFS" "$WORK"' EXIT
 
-# capture SET NAME BIN UNWIND ARGS...: one observed run with --keep-raw; records its run id and hashes.
+# capture SET NAME BIN UNWIND ARGS...: one observed run of bin with --keep-raw; its capture moves to captures/NAME.
 capture() {
-    local set=$1 name=$2 bin=$3 unwind=$4 id cap args
+    local set=$1 name=$2 bin=$3 unwind=$4 id args run="$STAGE/runs/$2"
     shift 4
-    rm -rf "$IN/$name" && mkdir -p "$IN/$name"
-    if ! "$P" run --keep-raw --quiet --unwind "$unwind" --label "$name" --out "$IN/$name" -- "$IN/bin/$bin" "$@" > /dev/null 2> "$IN/$name.log"; then
-        echo "inputs: capture $name failed:" >&2; cat "$IN/$name.log" >&2; exit 1
+    rm -rf "$run" && mkdir -p "$run"
+    if ! "$P" run --keep-raw --quiet --unwind "$unwind" --label "$name" --out "$run" -- "$STAGE/bin/$bin" "$@" > /dev/null 2> "$run.log"; then
+        echo "inputs: capture $name failed:" >&2; cat "$run.log" >&2; exit 1
     fi
-    id=$(tr -d '[:space:]' < "$IN/$name/last")
-    cap="$name/$id/capture"
+    id=$(tr -d '[:space:]' < "$run/last")
+    mv "$run/$id/capture" "$STAGE/captures/$name"
     args=$(jq -cn '$ARGS.positional' --args "$@")
-    jq -cn --arg set "$set" --arg name "$name" --arg bin "bin/$bin" --arg unwind "$unwind" --arg run "$id" --arg cap "$cap" \
-        --arg tsha "$(sha_of "$IN/bin/$bin")" --arg csha "$(tree_sha "$IN/$cap")" --argjson args "$args" \
-        '{set: $set, name: $name, target: $bin, target_sha256: $tsha, args: $args, unwind: $unwind, run_id: $run, capture: $cap, capture_sha256: $csha}' \
+    jq -cn --arg set "$set" --arg name "$name" --arg target "bin/$bin" --arg tsha "$(sha_of "$STAGE/bin/$bin")" \
+        --arg unwind "$unwind" --arg run "$id" --arg cap "captures/$name" --argjson args "$args" \
+        '{set: $set, name: $name, target: $target, target_sha256: $tsha, args: $args, unwind: $unwind, run_id: $run, capture: $cap}' \
         >> "$ENTRIES"
 }
-# main: the workload every iteration is judged on. heldout: the same code paths on other data (protocol v2).
+# main: the workload every iteration is judged on. heldout: the same code paths on other data (protocol v2 and v3).
 capture main rfx-mixed rfx fp mixed
 capture main rfx-threads rfx fp threads 8 20000
 capture main bfx-mixed bfx fp mixed
@@ -88,24 +95,37 @@ capture main rfx-nofp-cfi rfx-nofp cfi mixed
 capture heldout ho-rfx-threads rfx fp threads 4 6000
 capture heldout ho-bfx-hot bfx fp hot 100
 capture heldout ho-bfx-hot-cfi bfx cfi hot 100
+rm -rf "$STAGE/runs"
 
-# reference: the observer's own re-seal of each capture, with the row counts of its manifest and its top-3 functions.
-rm -rf "$IN/ref" && mkdir -p "$IN/ref"
+# reference: the observer's own seal of each capture, with the row counts of its manifest and its top-3 functions.
 while IFS= read -r line; do
     name=$(jq -r '.name' <<< "$line")
     cap=$(jq -r '.capture' <<< "$line")
-    "$P" seal "$IN/$cap" --out "$IN/ref/$name" --label "$name" > "$IN/ref/$name.json" 2> "$IN/ref/$name.err"
-    run="$IN/ref/$name/$(tr -d '[:space:]' < "$IN/ref/$name/last")"
+    "$P" seal "$STAGE/$cap" --out "$WORK/$name" --label "$name" > "$WORK/$name.json" 2> "$WORK/$name.err"
+    run="$WORK/$name/$(tr -d '[:space:]' < "$WORK/$name/last")"
     rows=$(jq -c '.tables | map_values(.rows)' "$run/manifest.json")
     top3=$("$P" top "$run" -n 3 | jq -c '[.rows[].name]')
     jq -cn --arg name "$name" --argjson rows "$rows" --argjson top3 "$top3" '{($name): {rows: $rows, top3: $top3}}' >> "$REFS"
 done < "$ENTRIES"
-jq -s 'add' "$REFS" > "$REF"
+jq -s 'add' "$REFS" > "$STAGE/reference.json"
 
-jq -s --arg rev "$REV" --arg obin "$(sha_of "$P")" --arg rfxsha "$(sha_of "$IN/bin/rfx")" --arg bfxsha "$(sha_of "$IN/bin/bfx")" \
-    --arg nofp "$(sha_of "$IN/bin/rfx-nofp")" '{
-    schema: "bloodhound.selfopt.inputs.v2",
+jq -s --arg rev "$REV" --arg obin "$(sha_of "$P")" \
+    --arg rfx "$(sha_of "$STAGE/bin/rfx")" --arg bfx "$(sha_of "$STAGE/bin/bfx")" --arg nofp "$(sha_of "$STAGE/bin/rfx-nofp")" '{
+    schema: "bloodhound.selfopt.inputs.v3",
     observer: {rev: $rev, bin_sha256: $obin},
-    fixtures: {rfx_sha256: $rfxsha, bfx_sha256: $bfxsha, rfx_nofp_sha256: $nofp},
-    inputs: .}' "$ENTRIES" > "$MANIFEST"
-echo "inputs: made $(jq '.inputs | length' "$MANIFEST") inputs under $IN (observer $REV)"
+    fixtures: {rfx_sha256: $rfx, bfx_sha256: $bfx, rfx_nofp_sha256: $nofp},
+    inputs: .}' "$ENTRIES" > "$STAGE/inputs.json"
+
+# MANIFEST: every file of the set but itself, sorted by path, with its sha256. It holds no run id, time or path of this host.
+(cd "$STAGE" && find . -type f ! -name MANIFEST | sed 's#^\./##' | LC_ALL=C sort | while IFS= read -r f; do
+    printf '%s  %s\n' "$(sha_of "$f")" "$f"
+done) > "$STAGE/MANIFEST"
+
+content=$(sha_of "$STAGE/MANIFEST")
+DEST=$IN_ROOT/$content
+if [[ -e $DEST ]]; then echo "inputs: $DEST exists: refused (these bytes are already made)" >&2; exit 1; fi
+mv "$STAGE" "$DEST"
+ln -s "$content" "$STAGE"
+chmod -R a-w "$DEST"
+verify_inputs "$DEST" "$content"
+echo "inputs: made $(jq '.inputs | length' "$DEST/inputs.json") inputs in $DEST (content-sha $content, observer $REV); pin it with scripts/selfopt/harness --write after review"

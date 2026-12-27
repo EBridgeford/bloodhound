@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# The pinned observer: prints the path of a release bloodhound built from one commit, as
-# out/pinned/<sha>/bloodhound, for the self-optimization loop (docs/self-observation.md, docs/self-optimization.md).
+# The pinned observer (docs/self-optimization.md, "Shared state"): prints the path of a release bloodhound built from one commit,
+# as $BLOODHOUND_PINNED_CACHE/<sha>/bloodhound (default ~/.cache/bloodhound/pinned/<sha>/bloodhound), with its source tree
+# beside it (<sha>/src, extracted by git archive, not a worktree, so the source paths in its DWARF exist). Shared by every
+# worktree: built once, then only read. Idempotent. A build holds a flock, so two worktrees never build one commit at once.
 #   scripts/pinned-bloodhound [COMMIT]     COMMIT defaults to scripts/pinned-bloodhound.rev
-# The build is idempotent: an existing out/pinned/<sha>/bloodhound is reused. Otherwise the commit is checked out
-# detached into out/pinned/<sha>/src, built there (--release --symbols) and copied to out/pinned/<sha>/bloodhound.
-# The source tree is kept beside the binary, so the source paths in its DWARF (user_location) exist (tooling item 3).
-# Run in the devshell (blood on PATH). Progress goes to stderr; the path is the only stdout.
+# Progress goes to stderr; the path is the only stdout. Run in the devshell.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
 cd "$ROOT"
@@ -24,26 +23,36 @@ if [[ -z "$sha" ]]; then
     exit 2
 fi
 
-dir="out/pinned/$sha"
+PIN_CACHE=${BLOODHOUND_PINNED_CACHE:-$HOME/.cache/bloodhound/pinned}
+case "$PIN_CACHE" in /*) ;; *) echo "pinned-bloodhound: BLOODHOUND_PINNED_CACHE must be absolute: $PIN_CACHE" >&2; exit 2 ;; esac
+dir="$PIN_CACHE/$sha"
 dest="$dir/bloodhound"
-src="$dir/src"
 if [[ -x "$dest" ]]; then
-    echo "$ROOT/$dest"
+    echo "$dest"
     exit 0
 fi
 
-mkdir -p "$dir"
-if [[ ! -e "$src/.git" ]]; then
-    rm -rf "$src"
-    echo "pinned-bloodhound: checking $sha out to $dir/src" >&2
-    git worktree add --detach --quiet "$src" "$sha" >&2
+mkdir -p "$PIN_CACHE"
+exec 9> "$PIN_CACHE/$sha.lock"
+flock 9
+if [[ -x "$dest" ]]; then
+    echo "$dest"
+    exit 0
 fi
+tmp="$(mktemp -d "$PIN_CACHE/.build-$sha.XXXXXX")"
+trap 'rm -rf "$tmp"' EXIT
+mkdir "$tmp/src"
+echo "pinned-bloodhound: extracting $sha" >&2
+git archive "$sha" | tar -x -C "$tmp/src"
 echo "pinned-bloodhound: building $sha" >&2
 (
-    cd "$src"
+    cd "$tmp/src"
     mkdir -p out/bin
     blood build bloodhound.main --release --symbols -o out/bin/bloodhound >&2
 )
-install -m 0755 "$src/out/bin/bloodhound" "$dest.tmp"
-mv -f "$dest.tmp" "$dest"
-echo "$ROOT/$dest"
+install -m 0755 "$tmp/src/out/bin/bloodhound" "$tmp/bloodhound"
+rm -rf "$dir"
+mv "$tmp" "$dir"
+trap - EXIT
+chmod -R a-w "$dir"
+echo "$dest"
