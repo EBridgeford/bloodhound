@@ -23,16 +23,25 @@ pub struct TopdownNote {
     mode: str
     // Why the run is not level1 (the perf.topdown collector's detail); "" in level1.
     reason: str
-    // The table and the group, as the collector named them ("" when there is none).
+    // The table and the group, as the collector named them ("" when there is none; left out of the JSON then).
+    @std.Json(omit_empty)
     table: str
     // What the fractions are of, with the event that gives the base.
     base: str
+    // Left out of the JSON when None (a fallback block has no fractions, so no nulls for them).
+    @std.Json(omit_empty)
     slots: Option<u64>
+    @std.Json(omit_empty)
     frontend_bound: Option<f64>
+    @std.Json(omit_empty)
     bad_speculation: Option<f64>
+    @std.Json(omit_empty)
     backend_bound: Option<f64>
+    @std.Json(omit_empty)
     retiring: Option<f64>
+    @std.Json(omit_empty)
     sum: Option<f64>
+    @std.Json(omit_empty)
     ipc: Option<f64>
     counts: Vec<TopdownCount>
 }
