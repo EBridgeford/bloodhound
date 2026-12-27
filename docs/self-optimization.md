@@ -212,7 +212,27 @@ gate passes and the primary verdict is `better` with its secondaries not worse, 
 same for every lane. Lane A's gate is `workload-a CAND` plus `measure-a BASE CAND 30`. Lane C's is `measure-c BASE CAND
 10`, plus `workload-a CAND` to show nothing else broke.
 
-_No iterations yet._
+### Iteration 1: lane A, reverted (`pkg/dwarf/unit.blood`, `parse_unit` reserves `fns`)
+
+- Finding: `bloodhound top RUN --kind on_cpu -n 12` on one `run --hz 999 -- taskset -c 2 scripts/selfopt/workload-a out/selfopt/bin/base` (run `wa-20261227T000320-7d2d`, 137 on-CPU samples), trimmed:
+  ```
+  1  bh_dwarf.read_fn                       self 8.76%  unit.blood:97    function_id 39  stack_id 256
+  2  __memcpy_avx512_unaligned_erms        self 6.57%  unit.blood:170   function_id 48  stack_id 60
+  3  bh_dwarf.fixed                        self 4.38%  reader.blood:70  function_id 168 stack_id 258
+  ```
+  `explain RUN 60` (2 of the 9 memcpy samples): `bloodhound.main` → `dispatch` → `seal_cmd` → `reseal` (inlined) → `bh_symbolize.symbolize` → `symbolize_warm` → `resolve_module` → `Dwarf.lookup_many` → `locate_addr` → `locate_indexed` → `Dwarf.ensure` → `bh_dwarf.parse_unit` (unit.blood:170, `fns.push(fd)`) → `std.rt.buf_grow_val_slow` → `buf_resize_realloc` → `__libc_realloc` → `__memcpy`. So the memcpy is the per-unit `FnDie` array regrowing by doubling, not a general copy.
+- Hypothesis and change: reserve the per-unit `fns` vector up front, `Vec.with_capacity<FnDie>(hint)` with hint = the unit's DIE bytes / 32, clamped to [16, 65536], so the array is not regrown while the unit parses. Output unchanged. Files: `pkg/dwarf/unit.blood` (+5/-1). Not committed: reverted, patch kept at `out/selfopt/rejected-iteration-1.patch` (ignored by git).
+- Correctness gate: `blood check` ok; `BLOOD_NO_VERDICT_CACHE=1 blood test` 243 of 243 passed; candidate build 3668 FUNC symbols, 18321 inlined subroutines, 8075 line rows (same as base); `scripts/selfopt/workload-a` ok on the candidate for all four inputs; `scripts/test.d/cli.sh`, `trace.sh`, `drill.sh`, `reseal.sh` all exit 0 (`trace.sh` reported 7 of its 9 checks as cached verdicts).
+- Metric: `counter.instructions` (primary), base median 1 873.6 M, cand median 1 859.5 M, ratio (cand/base) 0.992, 95% CI [0.952, 1.027], `inconclusive` (OverlappingCi). Fallback `counter.task_clock_ns`: base 214.58 ms, cand 213.97 ms, ratio 0.997, CI [0.996, 0.998], `same`. The judged verdict is `same`, from the fallback.
+- Secondary: `target_wall_ns` 0.996 [0.995, 0.997] `same`; `minflt` 0.987 `same`; `counter.page_faults` 0.982 `better` (its CI is a single value, [0.982, 0.982]); `maxrss_kb` 1.000 `same`.
+- Decision: **reverted.** The primary is inconclusive and the decisive fallback is `same`, so the rule says revert. The ratio is 0.3 to 0.8%, well under the noise of the instruction count (1 to 3% between identical sides), so it is not the promising case that would justify a larger N, and no re-run was made. Not checked: the candidate's own profile, so whether the 6.57% memcpy row fell is unmeasured. Note that stack 60 was 2 of the row's 9 memcpy samples, so the row's share is mostly from other callers this change does not touch.
+- Tooling feedback:
+  - Item 1 applies: one run has 137 on-CPU samples, so every row here is 1 to 9 samples; the rank of rows 2 and 3 is not stable enough to act on from one run.
+  - New (17): `top` locations for runtime and std helpers are the innermost Blood call line, not the helper's definition. `std.rt.str_alloc`, `std.rt.str_pop_charge`, `std.rt.buf_free_bytes` and `__blood_retain_t_Str_…` all show `pkg/cli/drill_read.blood:359`, which reads as where they are defined.
+  - New (18): `top` aggregates a function over all its stacks, but `explain` takes one stack_id and `top` does not list them. `__memcpy` (6.57% row) resolves to several stacks (stack 60 has 1.46% of 137), and only the one stack was seen. Request: `top --stacks FUNC` or `explain FUNC` listing its top stacks.
+  - New (19): `scripts/test.d/trace.sh` runs `blood test` without `BLOOD_NO_VERDICT_CACHE=1`, so 7 of its 9 checks were cached verdicts from an earlier run. A passing gate can be a cached result. (Tooling, not bloodhound.)
+  - New (20): `measure-a`'s `counter.page_faults` and `minflt` secondaries have a degenerate CI (`ci_lo == ci_hi`), so a `better` there rests on one ratio. Not judged, but it should not be read as a confidence interval.
+
 
 ```
 ### Iteration K: <lane A|C>, <kept|reverted>
@@ -271,6 +291,11 @@ request for bloodhound or a limit recorded here.
     inlined subroutines. Request: the resolved `--opt` in `blood build`'s output.
 16. **The fixture `rfx mixed` takes about 1 s**, not 10 s; the fixture has no duration argument, so the sample count of
     the `mixed` input is small (about 900 samples).
+
+17. **Runtime helpers are located at their caller.** `top` gives `std.rt.str_alloc`, `std.rt.str_pop_charge` and `std.rt.buf_free_bytes` the same location, `pkg/cli/drill_read.blood:359`, the innermost Blood call line. Request: label it as a call site, or give the definition's location.
+18. **A row's stacks are not listed.** `top` aggregates a function over its stacks, and `explain` takes one stack_id. Request: `top --stacks FUNC`, or `explain FUNC` listing its top stacks.
+19. **The test gate can be cached.** `scripts/test.d/trace.sh` runs `blood test` without `BLOOD_NO_VERDICT_CACHE=1`, so some checks are cached verdicts. Tooling, not bloodhound.
+20. **Degenerate CIs for the page-fault secondaries.** `measure-a`'s `counter.page_faults` and `minflt` have `ci_lo == ci_hi`; a `better` there rests on one ratio.
 
 ## 10. Requests in shared files (not edited here)
 
