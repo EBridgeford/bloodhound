@@ -71,3 +71,14 @@ Unit tests (`pkg/dwarf/dwarf_tests.blood`, helpers in `enc_tests.blood`) build D
 sections byte by byte. They cover LEB128, fixed reads, forms, abbreviations, range lists, DWARF 4 and
 5 units with inlining, `lookup_many` order, 64-bit refusal, and every truncation and every
 single-byte corruption of the sample sections.
+
+## Line 0 and declarations (locations)
+
+- A frame's `line` is the line-table row at the pc. When that row has line 0 (a compiler artefact), `line_approx` is
+  true and the line is the nearest non-zero row of the same function (within 64 rows each way, in its sequence). When
+  the innermost frame has no such row, the line is the call site of its inlined callee (`DW_AT_call_file`/`call_line`),
+  or its declaration when the function is not inlined. Outer frames keep the call-site lines they had before.
+  `scripts/test.d/locations.sh` checks this against `llvm-symbolizer --inlining` on bloodhound's own release build: every
+  llvm line agrees with ours, and every llvm line 0 is either approximate here or 0 here too.
+- `def_file`/`def_line` are the function's `DW_AT_decl_file`/`DW_AT_decl_line`, followed through
+  `DW_AT_abstract_origin` and `DW_AT_specification` (a few levels). A helper with no declaration in DWARF has `""` and 0.

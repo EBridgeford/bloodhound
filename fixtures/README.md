@@ -32,6 +32,7 @@ stdout stays silent. Exit status: 0 on success, 2 for a usage error, 1 for anoth
 | `enoent` | `N` [100000] | N `openat` of missing paths | `openat` = N, all ENOENT |
 | `fork` | `N` [200] | N child processes running `true` (from PATH) | `clone` = N (process creation) |
 | `mixed` | none | about 1 s of the above: small-writes 20000, buffered 20 MB, hot 100 (rfx) / 100 (bfx), sleepy 5x10 ms, threads 2x5000, faults 16 MB, enoent 500, fork 5 | sum of the parts |
+| `clone-loop` | `N` [1000000] | bfx only: N copies of a 4 KiB `Bytes` (a `.clone()` passed to a read parameter), each read for its length; the cost is the clone glue's copy (`__memcpy`) at the clone's call site | none (no syscalls; not in `expected.json`) |
 | `noop` | none | returns at once; the baseline for every count | none |
 
 The profile of `hot` is by construction: 7 : 2 : 1 units give self shares of about 70% `hot_spin`, 20%
@@ -56,7 +57,7 @@ Regenerate on the machine that will run the checks: the counts depend on the ker
 
 Both binaries keep the scenario function names, which bloodhound's symbolization tests can assert:
 `hot_spin`, `warm_spin`, `cold_spin`, `hot_path_parent`, `sleepy_wait`, `small_writes`, `buffered_writes`,
-`threads`, `faults`, `enoent`, `fork`. In rfx the names are Rust v0 mangled (`_RNv...3rfx8hot_spin`); in bfx
+`threads`, `faults`, `enoent`, `fork`, and bfx's `clone_loop` (the clone-loop scenario, whose clone line `scripts/test.d/locations.sh` checks). In rfx the names are Rust v0 mangled (`_RNv...3rfx8hot_spin`); in bfx
 they read `blood$bfx_bfx.hot_spin$<hash>`.
 
 ## Limits

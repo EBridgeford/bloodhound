@@ -79,11 +79,11 @@ priv fn small_tree() -> Tree {
     let self_on = [0u64, 0u64, 4u64, 6u64].to_vec()
     let self_off = [0u64, 0u64, 0u64, 0u64].to_vec()
     let frames = Map.new<u64, FrameRow>()
-    frames.insert(1u64, FrameRow { function_id: 0u64, module: "m", file: "/rustc/x/library/std/src/rt.rs", line: 9u64, inline_depth: 0u64, addr: 16u64 })
-    frames.insert(2u64, FrameRow { function_id: 1u64, module: "m", file: "src/main.rs", line: 40u64, inline_depth: 0u64, addr: 32u64 })
-    frames.insert(3u64, FrameRow { function_id: 1u64, module: "m", file: "src/main.rs", line: 52u64, inline_depth: 0u64, addr: 48u64 })
+    frames.insert(1u64, FrameRow { function_id: 0u64, module: "m", file: "/rustc/x/library/std/src/rt.rs", line: 9u64, inline_depth: 0u64, addr: 16u64, line_approx: false })
+    frames.insert(2u64, FrameRow { function_id: 1u64, module: "m", file: "src/main.rs", line: 40u64, inline_depth: 0u64, addr: 32u64, line_approx: false })
+    frames.insert(3u64, FrameRow { function_id: 1u64, module: "m", file: "src/main.rs", line: 52u64, inline_depth: 0u64, addr: 48u64, line_approx: false })
     let names = ["rfx::main", "rfx::hot_spin"].to_vec()
-    build_tree(parent, frame, depth, self_on, self_off, frames, names, Map.new<str, u64>())
+    build_tree(parent, frame, depth, self_on, self_off, frames, names, Vec.new<str>(), Vec.new<u64>(), Map.new<str, u64>())
 }
 
 test "build_tree adds subtrees into parents and totals the leaves" {
@@ -123,4 +123,39 @@ test "pct_of is 0 for an empty total, and place is file:line or empty" {
     assert pct_of(1u64, 4u64) == 25.0
     assert place("src/main.rs", 7u64) == "src/main.rs:7"
     assert place("", 7u64) == ""
+}
+
+// A user function (node 1, src/main.rs, declared at line 3) that calls a runtime helper (node 2, std's rt.rs,
+// declared at line 9). The helper's own line is 9 and the user's call site is line 10.
+priv fn helper_tree() -> Tree {
+    let parent = [0u64, 0u64, 1u64].to_vec()
+    let frame = [0u64, 1u64, 2u64].to_vec()
+    let depth = [0u64, 1u64, 2u64].to_vec()
+    let self_on = [0u64, 0u64, 5u64].to_vec()
+    let self_off = [0u64, 0u64, 0u64].to_vec()
+    let frames = Map.new<u64, FrameRow>()
+    frames.insert(1u64, FrameRow { function_id: 0u64, module: "m", file: "src/main.rs", line: 10u64, inline_depth: 0u64, addr: 16u64, line_approx: false })
+    frames.insert(2u64, FrameRow { function_id: 1u64, module: "m", file: "/rustc/x/library/std/src/rt.rs", line: 9u64, inline_depth: 0u64, addr: 32u64, line_approx: false })
+    let names = ["rfx::main", "std.rt.helper"].to_vec()
+    let dfiles = ["src/main.rs", "/rustc/x/library/std/src/rt.rs"].to_vec()
+    let dlines = [3u64, 9u64].to_vec()
+    build_tree(parent, frame, depth, self_on, self_off, frames, names, dfiles, dlines, Map.new<str, u64>())
+}
+
+test "user_kind: definition when the node's own frame is in the program's sources, call_site when an outer one is" {
+    let t = helper_tree()
+    assert Tree.user_kind(t.clone(), 1u64) == "definition"
+    assert Tree.user_kind(t.clone(), 2u64) == "call_site"
+    assert Tree.user_kind(t.clone(), 0u64) == ""
+    let (f, l) = Tree.user_at(t.clone(), 2u64)
+    assert f == "src/main.rs"
+    assert l == 10u64
+}
+
+test "def_place is the function's declaration as file:line, empty when the run has none" {
+    let t = helper_tree()
+    assert Tree.def_place(t.clone(), 1u64) == "/rustc/x/library/std/src/rt.rs:9"
+    assert Tree.def_place(t.clone(), 0u64) == "src/main.rs:3"
+    assert Tree.def_place(t.clone(), 7u64) == ""
+    assert Tree.def_place(small_tree(), 0u64) == ""
 }

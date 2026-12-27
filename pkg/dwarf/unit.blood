@@ -84,6 +84,8 @@ pub struct FnDie {
     pub call_file: u64,
     pub call_line: u64,
     pub call_col: u64,
+    pub decl_file: u64,
+    pub decl_line: u64,
     pub low: u64,
     pub has_low: bool,
     pub high_av: Av,
@@ -92,7 +94,7 @@ pub struct FnDie {
 
 // Reads a function DIE's attributes.
 @overflow(wrap) fn read_fn(s: DwarfSections, b: Bases, cx: Ctx, mut c: Cur, attrs: [AttrSpec], off: u64, tag: u64, parent: u64, depth: u64) -> FnDie fails { DwarfError } {
-    let fd = FnDie { off: off, tag: tag, depth: depth, parent: parent, name: "", linkage: "", origin: NONE, spec: NONE, call_file: 0u64, call_line: 0u64, call_col: 0u64, low: 0u64, has_low: false, high_av: .Nothing, ranges: .Nothing }
+    let fd = FnDie { off: off, tag: tag, depth: depth, parent: parent, name: "", linkage: "", origin: NONE, spec: NONE, call_file: 0u64, call_line: 0u64, call_col: 0u64, decl_file: 0u64, decl_line: 0u64, low: 0u64, has_low: false, high_av: .Nothing, ranges: .Nothing }
     for a in attrs {
         let av = read_form(s.info, mut c, a.form, a.ic, cx)?
         if a.name == AT_NAME { fd.name = str_of(s, b, av.clone()) ?? "" }
@@ -111,6 +113,8 @@ pub struct FnDie {
         else if a.name == AT_CALL_FILE { fd.call_file = num_of(av.clone()) }
         else if a.name == AT_CALL_LINE { fd.call_line = num_of(av.clone()) }
         else if a.name == AT_CALL_COLUMN { fd.call_col = num_of(av.clone()) }
+        else if a.name == AT_DECL_FILE { fd.decl_file = num_of(av.clone()) }
+        else if a.name == AT_DECL_LINE { fd.decl_line = num_of(av.clone()) }
     }
     fd
 }
@@ -263,7 +267,73 @@ pub fn UnitCode.file_name(c: UnitCode, idx: u64) -> str {
     ""
 }
 
+// How far (in line rows) the line fallback looks for a non-zero row, each way.
+const LINE_SCAN: u64 = 64u64
+
+// The index of the line row covering `addr` (the last row at or before it), or NONE when there is none or
+// that row ends a sequence.
+pub fn row_index(rows: [LineRow], addr: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = rows.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if rows[mid].addr <= addr { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 { return NONE }
+    if rows[lo - 1u64].end { return NONE }
+    lo - 1u64
+}
+
+// Whether `addr` lies in one of the pc ranges of function DIE `idx`.
+pub fn UnitCode.covers(c: UnitCode, idx: u64, addr: u64) -> bool {
+    for j in stab(c.pcs, c.pc_max, addr) {
+        if c.pcs[j].idx == idx { return true }
+    }
+    false
+}
+
+// The index of the nearest row to row `ri` (within LINE_SCAN rows each way, in its sequence) that has a
+// non-zero line and an address inside function `idx`; the nearer one wins. NONE when there is none.
+pub fn UnitCode.line_near(c: UnitCode, ri: u64, addr: u64, idx: u64) -> u64 {
+    let back = NONE
+    let k = ri
+    let steps: u64 = 0u64
+    while k > 0u64 && steps < LINE_SCAN && back == NONE {
+        k = k - 1u64
+        steps = steps + 1u64
+        if c.rows[k].end { break }
+        if c.rows[k].line != 0u64 && UnitCode.covers(c, idx, c.rows[k].addr) { back = k }
+    }
+    let fwd = NONE
+    let m = ri + 1u64
+    steps = 0u64
+    while m < c.rows.len() && steps < LINE_SCAN && fwd == NONE {
+        if c.rows[m].end { break }
+        if c.rows[m].line != 0u64 && UnitCode.covers(c, idx, c.rows[m].addr) { fwd = m }
+        m = m + 1u64
+        steps = steps + 1u64
+    }
+    if back == NONE { return fwd }
+    if fwd == NONE { return back }
+    if addr - c.rows[back].addr <= c.rows[fwd].addr - addr { back } else { fwd }
+}
+
+// The declaration of function DIE `idx` (its decl_file index and decl_line), following the abstract origin
+// and the specification a few levels. (NONE, 0) when DWARF has none.
+pub fn UnitCode.decl_walk(c: UnitCode, idx: u64, depth: u64) -> (u64, u64) {
+    if idx == NONE || depth > 4u64 { return (NONE, 0u64) }
+    let f = c.fns[idx]
+    if f.decl_line != 0u64 { return (f.decl_file, f.decl_line) }
+    let (of, ol) = UnitCode.decl_walk(c, UnitCode.find_fn(c, f.origin), depth + 1u64)
+    if ol != 0u64 { return (of, ol) }
+    UnitCode.decl_walk(c, UnitCode.find_fn(c, f.spec), depth + 1u64)
+}
+
 // Symbolizes `addr` in this unit, innermost frame first. Empty when the unit does not cover it.
+// The innermost frame's line is the line row at the pc. When that row has line 0, the line is the nearest
+// non-zero row of the same function, else the call site of the innermost inlined callee (or its declaration
+// when it is not inlined); line_approx marks either. Each outer frame's line is the call site of the frame
+// inlined into it.
 pub fn UnitCode.locate(c: UnitCode, addr: u64) -> Vec<Location> {
     let out = Vec.new<Location>()
     let best: u64 = NONE
@@ -284,42 +354,73 @@ pub fn UnitCode.locate(c: UnitCode, addr: u64) -> Vec<Location> {
         chain.push(k)
         k = c.fns[k].parent
     }
-    let has_row = false
+    let ri = row_index(c.rows, addr)
+    let has_row = ri != NONE
     let row_file = ""
     let row_line: u64 = 0u64
     let row_col: u64 = 0u64
-    if find_row(c.rows, addr) is .Some(r) {
-        has_row = true
+    let row_approx = false
+    if has_row {
+        let r = c.rows[ri]
         row_file = UnitCode.file_name(c, r.file)
         row_line = r.line
         row_col = r.col
+        if row_line == 0u64 && best != NONE {
+            let nr = UnitCode.line_near(c, ri, addr, best)
+            if nr != NONE {
+                row_file = UnitCode.file_name(c, c.rows[nr].file)
+                row_line = c.rows[nr].line
+                row_col = c.rows[nr].col
+                row_approx = true
+            }
+        }
     }
-    if chain.len() == 0u64 {
+    let n = chain.len()
+    if n == 0u64 {
         if has_row {
-            out.push(Location { function: "", name: "", file: row_file, line: row_line, column: row_col, inline_depth: 0u64 })
+            out.push(Location { function: "", name: "", file: row_file, line: row_line, column: row_col, inline_depth: 0u64, line_approx: false, def_file: "", def_line: 0u64 })
         }
         return out
     }
-    let n = chain.len()
+    if row_line == 0u64 {
+        if n > 1u64 {
+            let callee = c.fns[chain[0]]
+            row_file = UnitCode.file_name(c, callee.call_file)
+            row_line = callee.call_line
+            row_col = callee.call_col
+        } else {
+            let (df, dl) = UnitCode.decl_walk(c, chain[0], 0u64)
+            if dl != 0u64 {
+                row_file = UnitCode.file_name(c, df)
+                row_line = dl
+                row_col = 0u64
+            }
+        }
+        row_approx = row_line != 0u64
+    }
     let i: u64 = 0u64
     while i < n {
         let fi = chain[i]
         let function = UnitCode.label_of(c, fi)
         let name = UnitCode.name_of(c, fi)
+        let (df, dl) = UnitCode.decl_walk(c, fi, 0u64)
+        let def_file = if dl == 0u64 { "" } else { UnitCode.file_name(c, df) }
         let file = ""
         let line: u64 = 0u64
         let col: u64 = 0u64
+        let approx = false
         if i == 0u64 {
             file = row_file.clone()
             line = row_line
             col = row_col
+            approx = row_approx
         } else {
             let inner = c.fns[chain[i - 1u64]]
             file = UnitCode.file_name(c, inner.call_file)
             line = inner.call_line
             col = inner.call_col
         }
-        out.push(Location { function: function, name: name, file: file, line: line, column: col, inline_depth: n - 1u64 - i })
+        out.push(Location { function: function, name: name, file: file, line: line, column: col, inline_depth: n - 1u64 - i, line_approx: approx, def_file: def_file, def_line: dl })
         i = i + 1u64
     }
     out

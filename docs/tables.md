@@ -121,6 +121,8 @@ function). `stack_id` is the call's trie node (0 without a stack). `parent_span_
 | `total_on_cpu` | uint64 | on-CPU samples with this function anywhere on the stack, counted once per sample |
 | `self_off_cpu_ns` | uint64 | blocked time (off-CPU sample weights, ns) with this function as the leaf |
 | `total_off_cpu_ns` | uint64 | blocked time with this function anywhere on the stack |
+| `def_file` | dictionary<utf8> | the function's declaration file (DWARF `DW_AT_decl_file`, followed through its abstract origin or specification); "" when DWARF has none |
+| `def_line` | uint64 | the declaration line (`DW_AT_decl_line`); 0 when DWARF has none |
 
 `bloodhound top` reads these four columns: shares are `self_on_cpu / sum(self_on_cpu)` and so on. A perf-tier
 off-CPU sample has no stack of its own (it carries the last on-CPU stack, which is empty for a program that never
@@ -156,6 +158,7 @@ One row per symbolized location. An address inside inlined code gives one frame 
 | `inline_depth` | uint64 | 0 = innermost |
 | `addr` | uint64 | runtime address |
 | `offset` | uint64 | offset in the module file |
+| `line_approx` | uint64 | 1 when `line` is approximate (0 or 1): the line table's row at the pc had line 0, so the line is the nearest non-zero row of the function, or the call site of the inlined callee. 0 otherwise, and for runs sealed before this column existed (see "Query output"). |
 
 ### stacks: the prefix trie
 
@@ -512,3 +515,67 @@ shape: (3, 3)
 ```
 
 `bloodhound top` gives the same self and total numbers from the same tables.
+
+## Query output
+
+The JSON of the query commands. Each command's own options are in `pkg/cli/README.md`. A run sealed before a field
+existed has no column for it: the field reads as its empty value (`""`, `0` or `false`), never as an error.
+
+### top
+
+`{run, kind, by, rows: [...]}`, the rows sorted by `value` (largest first) and numbered from `rank` 1.
+
+| field | type | meaning |
+|---|---|---|
+| `rank` | uint64 | 1-based position in the sorted rows |
+| `name` | str | the function's demangled name (`function`, `off_cpu`); the span name for `syscall` rows |
+| `value` | f64 | in the unit of `metric` |
+| `metric` | str | `self_pct` or `total_pct` (percent of on-CPU samples); `self_off_cpu_ms` or `total_off_cpu_ms` (blocked time); `calls` or `total_ms` for `syscall` rows |
+| `user_location` | str | `file:line` of the nearest frame in the program's own sources, from the row's heaviest stack (`stack_id`), at that frame or outward toward the root; `""` when there is none |
+| `user_location_kind` | str | what `user_location` is. `definition`: the row's own function is in the program's sources, so the line is in its own code. `call_site`: the function is outside the program's sources (Blood std, the runtime, a library), so the line is where the program called it. `""` when there is no `user_location` |
+| `def_location` | str | the function's own declaration as `file:line` (`functions.def_file`, `def_line`); `""` when DWARF has none, and for `syscall` rows |
+| `function_id` | uint64 | into `functions`; `18446744073709551615` (u64::MAX) for a `syscall` row, which names no function |
+| `stack_id` | uint64 | the trie node of the row's heaviest stack; `explain` takes it; 0 when the row has none |
+
+A runtime helper row (`std.rt.buf_free_bytes`, say) is the case that needs both: its `user_location` is the call site
+in the program (`call_site`), and its `def_location` is where the helper is declared.
+
+### explain
+
+`{run, stack_id, kind, unit, self_count, total_count, self_pct, total_pct, user_file, user_line, user_location_kind, frames: [...]}`.
+The counts are the node's own and its subtree's, in `unit` (`samples` for on_cpu, `ns` of blocked time for off_cpu);
+`self_pct` and `total_pct` are their shares of the kind's total.
+
+| field | type | meaning |
+|---|---|---|
+| `run` | str | the run directory |
+| `stack_id` | uint64 | the trie node explained |
+| `kind` | str | `on_cpu` or `off_cpu` |
+| `unit` | str | `samples` or `ns` |
+| `self_count`, `total_count` | uint64 | the node's own and subtree counts, in `unit` |
+| `self_pct`, `total_pct` | f64 | their shares of the kind's total, in percent |
+| `user_file`, `user_line` | str, uint64 | the nearest frame in the program's own sources, at the node or outward; `""` and 0 when none |
+| `user_location_kind` | str | `definition` or `call_site` for `user_file:user_line`, as in `top`; `""` when none |
+| `frames` | array | the node's path from the root, root first; `frames[-1]` is the node itself |
+
+Each entry of `frames`:
+
+| field | type | meaning |
+|---|---|---|
+| `depth` | uint64 | the trie depth of this frame (number of frames from the root) |
+| `stack_id` | uint64 | the trie node of the path up to this frame |
+| `function` | str | the function's demangled name |
+| `module` | str | the module (binary or shared object) |
+| `file`, `line` | str, uint64 | the source location of this frame: for an innermost inline level, the line-table row at the pc; for an outer one, the call site of the frame inlined into it. `0` when unknown |
+| `line_approx` | bool | true when `line` is approximate. The row at the pc had line 0 (a compiler artefact), so `line` is the nearest non-zero row of the same function or, when there is none, the call site of the inlined callee (or the declaration of a function that is not inlined). `file` goes with it |
+| `inline_depth` | uint64 | 0 for the innermost inline level; grows outward |
+| `inlined_into` | str | the function this inline level sits in (`""` when not inlined) |
+| `user_file`, `user_line` | str, uint64 | the nearest frame in the program's own sources, at this frame or outward (`""`, 0 when none) |
+| `user_location_kind` | str | `definition` (the frame is in the program's sources) or `call_site` (the location is an outer frame's); `""` when none |
+| `def_location` | str | this frame's function declaration as `file:line`; `""` when DWARF has none |
+
+### Columns behind these fields
+
+`frames.line_approx` (uint64, 0 or 1) carries `line_approx`. `functions.def_file` and `functions.def_line` carry
+`def_location`: the function's `DW_AT_decl_file` and `DW_AT_decl_line`, followed through its abstract origin or
+specification. The kind of a user location is not stored: it follows from the frame's own file (see above).

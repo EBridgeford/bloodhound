@@ -3,7 +3,7 @@ namespace bh_analyze
 // Hand-built reports and summaries for the tests (shared by the *_tests.blood files).
 
 pub fn fr(id: u64, function: str, file: str, line: u64) -> bh_model.Frame {
-    bh_model.Frame { id, addr: 4194304u64 + id * 16u64, module: "app", offset: id * 16u64, function: function.clone(), symbol: "", file: file.clone(), line, lang: .Rust, inline_depth: 0u64 }
+    bh_model.Frame { id, addr: 4194304u64 + id * 16u64, module: "app", offset: id * 16u64, function: function.clone(), symbol: "", file: file.clone(), line, lang: .Rust, inline_depth: 0u64, line_approx: false, def_file: "", def_line: 0u64 }
 }
 
 pub fn st(id: u64, frames: Vec<u64>) -> bh_model.StackRow {

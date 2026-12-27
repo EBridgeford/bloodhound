@@ -43,6 +43,28 @@ pub fn buffered_writes(n: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     }
 }
 
+// The size of each copy in clone_loop.
+pub const CLONE_BYTES: u64 = 4096u64
+
+// Reads the length of its argument; the argument is a copy made by the caller.
+@inline(never)
+fn read_len(b: std.bytes.Bytes) -> u64 {
+    b.len()
+}
+
+// Item 21 (docs/self-optimization.md): a costly .clone() passed to a read parameter. Each iteration copies
+// CLONE_BYTES into a temporary that read_len only reads, so the cost is the clone glue's copy. The clone's
+// call site is this line, and bloodhound's explain of the clone glue must name it.
+@inline(never)
+pub fn clone_loop(n: u64) -> u64 {
+    let src = std.bytes.Bytes.zeroed(CLONE_BYTES)
+    let total: u64 = 0u64
+    for _ in 0..n {
+        total = total + read_len(src.clone())
+    }
+    total
+}
+
 // CPU kernel: an LCG with a black_box per step so the loop survives optimisation. Wrapping
 // arithmetic, so the multiply never traps.
 @overflow(wrap)

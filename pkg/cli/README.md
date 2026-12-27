@@ -83,7 +83,7 @@ sessions on different gates or band formulas (refused); 1 when a session cannot 
 `top --set SET` (no RUN): each function's median, min, max and spread of its self share across a set's runs (the largest
 median first; `-n` rows). The per-run shares are the set's functions table (docs/tables.md, "Run sets").
 
-Compact JSON: `{run, kind, by, rows: [{rank, name, value, metric, user_location, function_id, stack_id}]}`.
+Compact JSON: `{run, kind, by, rows: [{rank, name, value, metric, user_location, user_location_kind, def_location, function_id, stack_id}]}`. Every field is in docs/tables.md, "Query output".
 `stack_id` is the trie node of the row's heaviest stack (the node labelled with the function that carries the most
 samples of the kind); `explain` takes it. A syscall row names no function (`function_id` is u64::MAX).
 
@@ -92,15 +92,13 @@ samples of the kind); `explain` takes it. A syscall row names no function (`func
   blocked time in ms (`self_off_cpu_ms`, `total_off_cpu_ms`).
 - `syscall` reads the summary's syscall rows (`--by count` is calls, `--by time` is total ms). There are no syscall
   rows on the perf tier.
-- `user_location` is the nearest frame in the program's own sources from the row's heaviest stack.
+- `user_location` is the nearest frame in the program's own sources from the row's heaviest stack. `user_location_kind` says whether it is the function's own line (`definition`) or the call site of a function outside the program's sources (`call_site`). `def_location` is the function's declaration (DWARF), so a runtime helper reads as its call site with its definition beside it.
 - `--from-ms`/`--to-ms` rank only the samples (and spans) in the window, milliseconds from the run's origin; the
   windowed rows are computed from the stack tree, so the whole run as a window gives the same rows as no window.
 
 ## `explain`, `hot-path`, `hist`
 
-- `explain RUN STACK_ID`: one trie node as JSON. `frames` run root first: `function`, `module`, `file`, `line`,
-  `inline_depth`, `inlined_into` (the function this inline level sits in), `user_file`/`user_line` (the nearest frame
-  in the program's own sources, at the frame or outward). `self_count`/`total_count` are the node's own and subtree
+- `explain RUN STACK_ID`: one trie node as JSON. `frames` run root first: `function`, `module`, `file`, `line`, `line_approx` (the line is the nearest non-zero row or the call site, not the row at the pc), `inline_depth`, `inlined_into` (the function this inline level sits in), `user_file`/`user_line` and `user_location_kind` (the nearest frame in the program's own sources, at the frame or outward), and `def_location` (the function's declaration). `self_count`/`total_count` are the node's own and subtree
   counts, with `self_pct`/`total_pct` of the kind's total (samples for on_cpu, blocked ns for off_cpu).
 - `hot-path RUN`: from the root, follow the heaviest function while it keeps at least `--min-pct` (default 80) of the
   count it is under. The call sites of one function are one step (`nodes` counts them). `path` lists the steps
