@@ -228,6 +228,10 @@ uv run --quiet "$T/check.py" summary "$RUN_A" "$T/top.json" || fail "clang tree:
 SID=$("$BH" top "$RUN_A" --kind on_cpu -n 1 | jq -r '.rows[0].stack_id')
 (cd "$T" && "$BH" explain "$RUN_A" "$SID" > explain-run.json && "$BH" explain "$RUN_A" "$SID" --exe ld.lld > explain-lld.json) || fail "explain of stack $SID failed"
 uv run --quiet "$T/check.py" filter "$RUN_A" "$T/top-lld.json" "$T/report-lld.json" "$T/explain-lld.json" "$T/explain-run.json" || fail "--exe ld.lld: top, report and explain"
+"$BH" hot-path "$RUN_A" --exe ld.lld --min-pct 1 > "$T/hot-lld.json" || fail "hot-path --exe ld.lld failed"
+jq -e --argjson r "$(jq .run_total "$T/explain-run.json")" '.pct_base == "filter" and .filter == "exe ld.lld" and .run_total == $r and .total_count <= .run_total' "$T/hot-lld.json" > /dev/null \
+    || fail "hot-path --exe ld.lld: its base is not the filter, with the run's total"
+echo "procs: ok: hot-path --exe ld.lld carries pct_base filter and the run's total"
 
 # (b) a blood build of bfx under run: blood's process tree (its bash wrappers, clang-21 and ld.lld) under blood.
 # Run from the repo root, as scripts/build-fixtures does. The build is not cached, so the tree is real.

@@ -211,7 +211,12 @@ pub struct HotPathOut {
     run: str
     kind: str
     unit: str
+    // The base of the percentages ("filter" with --pid or --exe, else "run"); total_count and run_total are the kind's
+    // totals under the filter and in the window (equal without a filter).
+    pct_base: str
+    filter: str
     total_count: u64
+    run_total: u64
     min_pct: f64
     path: Vec<PathOut>
     stop_stack_id: u64
@@ -312,7 +317,8 @@ pub fn hot_path_cmd(run: str, kind: str, min_pct: f64, fanout: u64, win: WindowA
             return 1u8
         },
     }
-    let w = with_procs(resolve_window(win.clone(), run_origin(dir.clone())), dir.clone(), win)
+    let base_w = resolve_window(win.clone(), run_origin(dir.clone()))
+    let w = with_procs(base_w.clone(), dir.clone(), win.clone())
     let t = match load_tree(dir.clone(), w) {
         .Some(x) => x,
         .None => {
@@ -322,6 +328,8 @@ pub fn hot_path_cmd(run: str, kind: str, min_pct: f64, fanout: u64, win: WindowA
     }
     let off = is_off_kind(kind.clone())
     let total = Tree.total_count(t, off)
+    let filtered = win.pid != 0u64 || !win.exe.is_empty()
+    let run_total = if filtered { run_kind_total(dir.clone(), base_w, off) } else { total }
     let path = Vec.new<PathOut>()
     let frontier = Vec.new<u64>()
     frontier.push(0u64)
@@ -346,7 +354,10 @@ pub fn hot_path_cmd(run: str, kind: str, min_pct: f64, fanout: u64, win: WindowA
         run: dir.clone(),
         kind: kind.clone(),
         unit: kind_unit(off).clone(),
+        pct_base: if filtered { "filter" } else { "run" },
+        filter: filter_spec(win.clone()),
         total_count: total,
+        run_total,
         min_pct,
         path,
         stop_stack_id: stop,
@@ -354,6 +365,14 @@ pub fn hot_path_cmd(run: str, kind: str, min_pct: f64, fanout: u64, win: WindowA
     }
     emit(std.json.encode(out))
     0u8
+}
+
+// The kind's total of the window without the process filter (0 when the run's stack tables cannot be read).
+fn run_kind_total(dir: str, w: Window, off: bool) -> u64 needs { std.sys.Fs } {
+    match load_tree(dir, w) {
+        .Some(t) => Tree.total_count(t, off),
+        .None => 0u64,
+    }
 }
 
 // Per syscall name in a window: calls, total ns, and the trie node (stack_id) it was called from most often.
