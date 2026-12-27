@@ -98,6 +98,20 @@ evaluation is about 3 s, and building the closure depends on the binary cache. T
 
 A timed-out run (`--timeout 8 -- sleep 60`) returns 124 after about 8 s.
 
+## The W3 eBPF run needs 4 GiB
+
+`bloodhound run` (the eBPF tier is on by default) of a cold `blood build` (W3, `scripts/bloodc/w3`) does not fit the default 2 GiB guest. Observed
+on 2026-12-27 (pin 9d3e4ab, eBPF tier, `--hz 999`):
+
+- `VM_MEM=2048`: the target ran about 100 s, then the observer's RSS grew from 30 MB to 835 MB and it sat in 9p reads
+  (`p9_virtio_zc_request`, state D) until `--timeout` killed the VM. The run looked hung: no `run.json`, no tables.
+  Nothing was deadlocked; the seal needs about 2.4 GB of RSS, more than the guest has.
+- `VM_MEM=4096`: the run finished (exit 0). Target 128.8 s, symbolize 33 s, analyze 35 s; the seal's RSS peaked at
+  about 2.35 GB with MemAvailable near 1.0 GB. Manifest: 973 span spool files, 37.5 MB; perf spool 1,800 files, 363 MB.
+
+So run it as `VM_MEM=4096 scripts/vm-run --timeout 1500 -- ...`. The observer does not yet detect this itself: under a
+too-small guest it stalls until the `vm-run` timeout (status 124), with no message from bloodhound.
+
 ## Limits
 
 - No networking (`-nic none`). Commands that need the network will fail.
