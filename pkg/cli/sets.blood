@@ -571,6 +571,8 @@ pub struct SessionSummary {
     session_seq: u64
     lock_wait_ms: f64
     loadavg: str
+    // Warnings about the session itself (item 4: a pair measured again on this host is named, not hidden).
+    warnings: Vec<str>
 }
 
 // The bench lock's directory: /tmp/bloodhound-UID (the real uid, read from /proc/self/status). One host-wide lock, so two
@@ -772,6 +774,21 @@ priv fn session_locked(a: BenchArgs, wait_ms: f64) -> str needs { bh_sys.Sys, bh
         let _ = check_session_env(dirs.view_of())?
     }
     let summary = judge_session(a.clone(), session_id.clone(), dir.clone(), fa.clone(), fb.clone(), aa_a.clone(), aa_b.clone(), identical, seq, wait_ms)
+    // The pair registry (host-wide, under the bench lock): how many sessions measured this pair (gate, base and candidate
+    // binary fingerprints) before this one. More than one is a warning: report the session you pre-registered, not the best.
+    let fpa = if fa.runs.len() > 0u64 { binaries_text(manifest_or_plain(fa.runs[0u64].dir.clone()).binaries.clone()) } else { "" }
+    let fpb = if fb.runs.len() > 0u64 { binaries_text(manifest_or_plain(fb.runs[0u64].dir.clone()).binaries.clone()) } else { "" }
+    let key = "${a.gate} ${xxh_str("${fpa}|${fpb}")}"
+    let registry = "${lock_dir()}/pairs.txt"
+    let past = read_or_empty(registry.clone())
+    let prior: u64 = 0u64
+    for line in past.lines() {
+        if line.starts_with(key.clone()) { prior = prior + 1u64 }
+    }
+    let _ = write_text_file(registry.clone(), "${past}${key} ${session_id}\n")
+    if prior > 0u64 {
+        summary.warnings.push("${prior + 1u64} sessions of this pair (gate ${a.gate}, the same base and candidate binaries) on this host, this one included: report the one you pre-registered, not the best of them")
+    }
     // session.json first: the diff reads it to know that a/ and b/ are one interleaved session.
     if !write_text_file("${dir}/session.json", std.json.encode(file)) { fail BenchError { msg: "cannot write ${dir}/session.json" } }
     let diff = diff_text("${dir}/a", "${dir}/b", "", false)
@@ -899,6 +916,6 @@ priv fn judge_session(a: BenchArgs, session_id: str, dir: str, fa: SetFile, fb: 
     SessionSummary {
         session_id: session_id.clone(), dir: dir.clone(), verdict: gv, noise_floor: floor.clone(), identical: identical,
         note: if identical { "no change (identical code)" } else { "" }, secondary, findings, session_seq: seq, lock_wait_ms: wait_ms,
-        loadavg: loadavg(),
+        loadavg: loadavg(), warnings: Vec.new<str>(),
     }
 }

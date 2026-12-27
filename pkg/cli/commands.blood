@@ -225,6 +225,7 @@ priv fn stack_named(rows: [SpanTot], name: str) -> u64 {
 // from the spans of the window; a syscall row names no function (function_id is u64::MAX).
 pub fn top_cmd(call: TopCall) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let a = call.args
+    if a.set != "" { return top_set_cmd(a.set.clone(), a.n) }
     let dir = match resolve_run(a.run.clone()) {
         .Some(d) => d,
         .None => {
@@ -608,4 +609,66 @@ pub fn verdict_cmd(main_dir: str, held_dir: str) -> u8 needs { std.sys.Fs, std.s
     let combined = bh_analyze.combine_heldout(m.verdict.clone(), h.verdict.clone())
     emit(std.json.encode(HeldOutOut { main: main_dir.clone(), held: held_dir.clone(), main_session: m.session_id.clone(), held_session: h.session_id.clone(), verdict: combined }))
     0u8
+}
+
+// One function across a set's runs (top --set): its self share's median, min, max and spread, and its total share's median.
+@derive(std.Json)
+pub struct SetTopRow {
+    key: str
+    name: str
+    runs: u64
+    self_median_pct: f64
+    self_min_pct: f64
+    self_max_pct: f64
+    spread_pct: f64
+    total_median_pct: f64
+}
+
+@derive(std.Json)
+pub struct SetTopOut {
+    set: str
+    kind: str
+    runs: u64
+    rows: Vec<SetTopRow>
+}
+
+// top --set SET: each function's median and spread (the min to max of its self share, in percent of each run's on-CPU samples)
+// across the set's runs, the largest median first. A run's function it did not see counts as 0 (fn_series).
+pub fn top_set_cmd(set: str, n: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let v = match load_view(set.clone()) {
+        .Some(x) => x,
+        .None => {
+            std.sys.Stdio.eprintln("bloodhound: no set or run called ${set}")
+            return 1u8
+        },
+    }
+    let rows: Vec<SetTopRow> = Vec.new<SetTopRow>()
+    for f in v.functions {
+        let sv = f.self_pct.clone()
+        let lo = if sv.len() == 0u64 { 0.0 } else { sv[0u64] }
+        let hi = lo
+        for x in sv.clone() {
+            if x < lo { lo = x }
+            if x > hi { hi = x }
+        }
+        rows.push(SetTopRow {
+            key: f.key.clone(), name: f.name.clone(), runs: sv.len(), self_median_pct: bh_analyze.round3(bh_analyze.median_of(sv.view_of())),
+            self_min_pct: bh_analyze.round3(lo), self_max_pct: bh_analyze.round3(hi), spread_pct: bh_analyze.round3(hi - lo),
+            total_median_pct: bh_analyze.round3(bh_analyze.median_of(f.total_pct.view_of())),
+        })
+    }
+    rows.sort_by { (a: SetTopRow, b: SetTopRow) -> std.Ordering => cmp_set_top(a, b) }
+    let out: Vec<SetTopRow> = Vec.new<SetTopRow>()
+    for i in 0u64..rows.len() {
+        if i < n { out.push(rows[i].clone()) }
+    }
+    emit(std.json.encode(SetTopOut { set: v.dir.clone(), kind: v.kind.clone(), runs: v.runs, rows: out }))
+    0u8
+}
+
+// The largest median first, then the name.
+fn cmp_set_top(a: SetTopRow, b: SetTopRow) -> std.Ordering {
+    if a.self_median_pct > b.self_median_pct { return .Less }
+    if a.self_median_pct < b.self_median_pct { return .Greater }
+    std.text.cmp(a.key, b.key)
 }

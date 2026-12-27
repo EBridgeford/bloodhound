@@ -316,16 +316,75 @@ DIR/<set_id>/
 `bench --abba` writes two sets (`<label>-<stamp>-a` and `-b`) and `<label>-<stamp>-abba.diff.json`, the diff of the
 two. A run directory is a set of one: `diff` reads either.
 
+## Sessions (`bench --abba`: session.json, summary.json)
+
+A session is one `bench --abba` invocation (`pkg/cli/sets.blood`, the protocol in `pkg/analyze/protocol.blood`). It
+writes `DIR/<session_id>/`:
+
+- `a/`, `b/`: the two commands' sets (set.json and runs/), interleaved in ABBA order. Round i pairs A_i with B_i.
+- `aa/a/`, `aa/b/`: the A/A block, the same command twice, interleaved (`--aa-rounds`, default `--runs`). It is the
+  noise floor: its pairs say how far a delta must be before it can be told from drift.
+- `session.json`: the pre-registration and the facts. `schema`, `session_id`, `gate` (the gate metric, fixed before
+  the first run), `planned_comparisons` (1: one gate verdict per session), `rounds`, `aa_rounds`, `command_a`,
+  `command_b`, `inputs`, `session_seq` (the host's count of sessions), `lock_path`, `lock_wait_ms` (how long the bench lock
+  took), `loadavg` (at the end), `identical`, `allow_fail`, `skip_identical`, `sets`.
+- `diff.json`: the diff of `a/` against `b/` (the same document as `bloodhound diff`, with `interleaved: true`).
+- `summary.json`: the verdict (below), the noise floor, the secondaries, the findings and the warnings.
+
+stdout carries only `summary.json`'s content on one line. The session's order is fixed before the first run: an identical-
+code probe (one A run and one B run), then the A/A block, then the remaining rounds.
+
+`summary.json` (schema of `SessionSummary`):
+
+- `verdict`: the gate's verdict block: `gate` (`target_wall_ns`, the default, or `counter.cycles`), `primary_verdict`
+  (`faster`, `slower`, `same` or `inconclusive`), `reason` (why it is inconclusive, `""` otherwise), `ratio` (the time
+  ratio B/A: below 1, B is faster), `ci_lo`, `ci_hi` (its 95% interval), `mde_pct` (the noise floor), `threshold_pct` (the
+  practical effect, 2%: the band a `same` interval must lie inside), `rounds`, `basis` (`paired rounds`, or `identical
+  code`), and `post_hoc` (always false here; a verdict named after the fact is a `diff`, see below).
+- `noise_floor`: `{metric, mde_pct, rounds, verdict, reason, unstable}` from the A/A block (see measure.noise_floor in
+  docs/findings.md).
+- `identical`: true when the two sides are the same code on the same work; then `note` is `no change (identical code)`,
+  the A/B rounds are skipped, and the verdict is `same` with no timing judgement.
+- `secondary`: the other metrics (`counter.instructions`, `counter.task_clock_ns`, `counter.cycles`, `user_ns`, `sys_ns`,
+  `minflt`, `majflt`, `maxrss_kb`), each with `verdict`, `reason`, `ratio`, `ci_lo`, `ci_hi` and `descriptive: true`:
+  they describe the session and never decide it. `counter.instructions` is a secondary, never a gate: it counts work, not
+  time, and multiplexing biases it.
+- `findings`: `[{code: "measure.noise_floor", metric, mde_pct, rounds}]`.
+- `warnings`: a pair measured before on this host (the same gate and binary fingerprints; the host's `pairs.txt` in the
+  lock directory counts them).
+- `session_seq`, `lock_wait_ms`, `loadavg`, `dir`, `session_id`.
+
+Rules a session applies (`pkg/analyze/protocol.blood`):
+
+- A verdict is decided from the interval only, never from the point estimate. `faster` or `slower` needs the whole interval
+  on one side of 1 past the 2% band; `same` needs the whole interval inside the band.
+- The judge is std's `analyze_ns` on the per-round pairs: a percentile bootstrap of the **median of the per-round ratios**.
+  Not a ratio of medians: a slow round stays one outlier in a median of ratios, where it moves numerator and denominator
+  separately in a ratio of medians. The round pair also cancels the host's drift inside it.
+- An interval with zero width is `ZeroWidthCi` (not decisive). A point estimate closer to 1 than the noise floor is
+  `BelowNoiseFloor`. An A/A block that says faster or slower is `UnstableEnvironment`: the whole session is inconclusive.
+- A counter whose run was multiplexed (`counters_multiplexed`, or a mux ratio below 0.95 in any run) is `Multiplexed`.
+- Identical code (`bh_capture.same_code`: every binary's build fingerprint, in the same roles), the same argv after the
+  program, and the same inputs. The same binary with other arguments is another workload: it is judged, not skipped.
+- The session's runs must share one `env_hash` and one set of input hashes; otherwise the session is refused.
+- Every run must exit zero unless `--allow-fail` is given.
+- `instructions` is refused as a gate (`bench --gate counter.instructions` exits 2 with the reason).
+
+`bloodhound verdict MAIN HELDOUT` combines two sessions' `summary.json` on one gate (`HeldOutDisagrees` when the
+held-out session does not agree): `faster` only when both are faster, `slower` when either is slower, `same` when both
+are same, otherwise the main's own inconclusive reason. It prints `{main, held, main_session, held_session, verdict}`.
+
 ## Verdicts (`bloodhound diff`)
 
 `diff BASE CURRENT` (sets or runs) prints one JSON object (`pkg/analyze/verdict.blood`, `pkg/cli/commands.blood`):
 
 - `comparable`: `{ok, forced, refused, warnings}`. A refusal is exit 2 with `{error, base, current, fields, hint}`
   naming the hard fields that differ; `--force` compares anyway and lists them in `warnings`.
-- `verdict`: the primary verdict: `metric`, `why`, `verdict`, `reason`, `method`, the medians (`base`, `current`),
-  `ratio`, `ci_lo`, `ci_hi`, and the run counts. The default metric is the first of `counter.instructions`,
-  `syscalls.calls`, `minflt`, `majflt`, `counter.task_clock_ns`, `user_ns`, `wall_ns` with a usable verdict; `--metric
-  NAME` names another.
+- `interleaved`: true when the two sides are `a/` and `b/` of one session (`session.json` in their parent directory).
+- `verdict`: the primary verdict: `metric`, `why`, `verdict`, `primary_verdict` (the same value, under its protocol
+  name), `reason`, `post_hoc`, `method`, the medians (`base`, `current`), `ratio`, `ci_lo`, `ci_hi`, and the run counts.
+  The primary is the gate `target_wall_ns` by default. `--metric NAME` names another metric, which is **post hoc**: the
+  verdict is `inconclusive` with reason `PostHoc` and `post_hoc: true`; the metric's row is still in `deltas`.
 - `deltas`: every metric both sets have, worst first, each with `name`, `base`, `current` (medians), `delta`, `pct`,
   `ratio` (current over base), `ci_lo`/`ci_hi` (its 95% interval), `verdict`, `reason`, `method`, `n_base`,
   `n_current`.
@@ -333,6 +392,10 @@ two. A run directory is a set of one: `diff` reads either.
   `added`, `removed` or `inconclusive`, `reason`, and `basis`: `band` (two single runs: the noise band of
   the single-run diff) or `runs` (per-run shares: `InsufficientSamples` under six runs, `OverlappingRange` when the
   runs of the two sides overlap and the medians differ).
+
+**Timing across sets.** A timing metric (`target_wall_ns`, `wall_ns`, `user_ns`, `sys_ns`, `counter.task_clock_ns`,
+`counter.cycles`) gets no verdict unless both sides are one interleaved session: otherwise `inconclusive` with reason
+`NotInterleaved`, its ratio and interval kept as description. Exact counts (syscalls, faults, switches) still compare exactly.
 
 Each metric's `verdict` is one of:
 
@@ -343,13 +406,16 @@ Each metric's `verdict` is one of:
 - `same`: the interval lies inside the 2% band (or an exact count is equal).
 - `inconclusive` with `reason`: `InsufficientSamples` (fewer than six runs on a side; every noisy metric of a single
   run), `InvalidSamples` (a zero value in a paired metric: no ratio exists), `OverlappingCi`, `BelowThreshold`,
-  `Noisy` (dispersed pairs), `Bimodal` (two clusters), or `NoDirection` (the metric has no better side).
+  `Noisy` (dispersed pairs), `Bimodal` (two clusters), `NoDirection` (the metric has no better side), `NotInterleaved`
+  (a timing metric across sets), `PostHoc` (the primary named after the fact).
 - `method`: `exact` for a count (`syscall.*.calls`, `.errors`, `.bytes`, the page faults, switches, and any count
   with no spread on either side when each side has two runs): equal is `same`, otherwise `better` or `worse` with a
   degenerate interval (`ci_lo` = `ci_hi` = `ratio`); `paired` for the analyze_ns judge; `none` when there is nothing
   to judge.
 
-Single runs: a noisy metric is `inconclusive` with `InsufficientSamples`, a deterministic count is still exact.
+Single runs: a noisy metric is `inconclusive` with `InsufficientSamples` (and a timing metric `NotInterleaved`); a
+deterministic count is still exact.
+
 ## Reading the tables
 
 ### pyarrow

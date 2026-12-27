@@ -136,6 +136,12 @@ jq -e '.verdict.primary_verdict == "slower"' "$T/ho2.json" >/dev/null || fail "h
 jq -e '.verdict.primary_verdict == "same"' "$T/ho3.json" >/dev/null || fail "held-out: same with same: $(jq -c .verdict "$T/ho3.json")"
 ok "held-out verdict: slower when either session is slower, same when both are same"
 
+# The same pair measured again on this host: a warning names the earlier sessions (no best-of-N).
+SLOW2=$(session slow2 -- "$SH" -c "$SPIN" --vs "$SH" -c "$SPIN3")
+jq -e '.warnings | length == 1 and (.[0] | contains("sessions of this pair"))' "$SLOW2/summary.json" >/dev/null \
+    || fail "a repeated pair: no warning about the earlier session: $(jq -c .warnings "$SLOW2/summary.json")"
+ok "a repeated session of one pair warns (no best-of-N): $(jq -r '.warnings[0]' "$SLOW2/summary.json" | cut -c1-90)..."
+
 # --- 8. the bench lock: one session at a time --------------------------------------------------------------------------
 "$BH" bench --abba --runs 12 --aa-rounds 12 --out "$R/hold" -- "$T/bin/spin-base" 200000000 --vs "$T/bin/spin-alt" 200000000 \
     > "$T/hold.json" 2> "$T/hold.err" &
@@ -175,5 +181,11 @@ set -e
 [ "$st" = 1 ] && grep -q "exited 3" "$T/failing.err" || fail "a failing run is not refused (exit $st): $(cat "$T/failing.err")"
 [ "$st2" = 0 ] || fail "--allow-fail: exit $st2, expected 0"
 ok "a non-zero run is refused unless --allow-fail"
+
+# top --set: each function's median and spread across the set's runs (item 1).
+"$BH" top --set "$SLOW/a" -n 3 > "$T/topset.json" || fail "top --set failed"
+jq -e '.runs == 8 and (.rows | length) == 3 and (.rows[0] | (.spread_pct >= 0) and (.self_min_pct <= .self_median_pct) and (.self_median_pct <= .self_max_pct))' "$T/topset.json" >/dev/null \
+    || fail "top --set: rows are not median and spread across the 8 runs: $(head -c 300 "$T/topset.json")"
+ok "top --set: the median and spread per function across the set's 8 runs (top: $(jq -r '.rows[0].name' "$T/topset.json"))"
 
 echo "verdict: all checks passed"

@@ -47,13 +47,35 @@ CURRENT of `diff` are run directories or set directories (a run is a set of one)
   from before the spawn to the exit, `user_ns`, `sys_ns`, `maxrss_kb`, page faults, switches).
 - Writes `DIR/<set_id>/`: `set.json` (per-run metric vectors for every metric all runs have, the per-function shares,
   the meta, the runs' exit statuses) and `runs/<run_id>/`. Prints `{set, set_id, kind, runs, warmup, command}`.
-- `--abba` with `--vs CMD2`: the two commands run in the order of `build_abba_schedule` (A B, B A, ...), each gets a
-  set, and the diff of A against B is printed and written to `DIR/<label>-<stamp>-abba.diff.json`.
+- Every bench holds the host's bench lock (`/tmp/bloodhound-UID/bench.lock`, an exclusive lock): a second bench waits and
+  says so on stderr; `--no-wait` fails instead. The wait is recorded (`lock_wait_ms`).
+- A run that exits non-zero is refused (exit 1) unless `--allow-fail` is given.
+- `--abba --vs CMD2` is a **session** (docs/tables.md, "Sessions"): an identical-code probe (one A and one B), then an
+  A/A block (`--aa-rounds`, default `--runs`: the noise floor, `measure.noise_floor`), then the ABBA rounds. It writes
+  `DIR/<session_id>/` with `a/`, `b/`, `aa/a/`, `aa/b/`, `session.json` (the pre-registration: `--gate`, default
+  `target_wall_ns`; the facts), `diff.json`, and `summary.json` (the verdict block). stdout carries only the summary.
+- `--gate` takes `target_wall_ns` or `counter.cycles`. `counter.instructions` is refused with the reason: it counts work,
+  not time, and it is a secondary metric (descriptive) in every session.
+- Identical code (same binaries by build fingerprint, same argv after the program, same inputs) is `no change (identical
+  code)`: the A/B rounds are skipped; the A/A block still runs unless `--skip-identical`.
+- A session's runs must share one `env_hash` and their inputs; otherwise it is refused.
+- `--cpus` is refused: pinning needs an affinity binding bh_sys does not have. Pin the whole bench with `taskset -c LIST`
+  (the target inherits the affinity of the bench).
 - `--baseline` is refused here (diff two sets instead). `--plain` ignores the observation options.
-- A run that does not write its run directory fails the bench (exit 1); a target that exits non-zero is recorded in
-  its run's `exit_code` and still counted.
+- A run that does not write its run directory fails the bench (exit 1).
+- Not built yet: the workload's own stdout still reaches bench's stdout (item 8); per-run log files need a stdout
+  redirect in the spawn (bh_sys).
+
+## `verdict`
+
+`bloodhound verdict MAIN HELDOUT`: the held-out combination of two sessions (their `summary.json`): `faster` only when
+both are faster on the same gate, `slower` when either is, `same` when both are, otherwise `HeldOutDisagrees` or the
+main's reason. Exit 1 when a session cannot be read.
 
 ## `top`
+
+`top --set SET` (no RUN): each function's median, min, max and spread of its self share across a set's runs (the largest
+median first; `-n` rows). The per-run shares are the set's functions table (docs/tables.md, "Run sets").
 
 Compact JSON: `{run, kind, by, rows: [{rank, name, value, metric, user_location, function_id, stack_id}]}`.
 `stack_id` is the trie node of the row's heaviest stack (the node labelled with the function that carries the most
@@ -85,9 +107,10 @@ samples of the kind); `explain` takes it. A syscall row names no function (`func
 
 - `report RUN` prints `summary.json`.
 - `diff BASE CURRENT` (see docs/tables.md "Verdicts") prints one JSON object: `comparable`
-  (the warnings), `verdict` (the primary metric and its verdict, interval and why it was chosen), `deltas` (every
-  metric's verdict, worst first), and `functions` (joined on the stable key, with per-run verdicts for sets).
-  `--metric NAME` names the primary metric; `--force` compares settings that differ.
+  (the warnings), `interleaved`, `verdict` (the gate's verdict, its interval and why), `deltas` (every metric's verdict,
+  worst first), and `functions` (joined on the stable key, with per-run verdicts for sets). Timing metrics across sets
+  are `NotInterleaved`. `--metric NAME` names another primary: it is post hoc (`PostHoc`, never a gate verdict);
+  `--force` compares settings that differ.
 - A refused diff exits 2 with `{error, base, current, fields, hint}`: the hard settings that differ (tier, unwind,
   hz, counter period, off-CPU, fault stacks, events, syscall stacks, probes). Different hosts, kernels, argv, target
   build-ids and bloodhound builds are warnings.
