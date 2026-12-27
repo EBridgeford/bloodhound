@@ -93,13 +93,14 @@ for f in $(ls "$W/blocks" | sort); do
     echo "skill: ok $f"
     ran=$((ran + 1))
 done
-# The reasons named in the skill's verdict table must be reasons the code can give: a rename fails here, not in a reader's head.
+# The fields named in the skill's facts tables (rows that start with a field in backticks) must be fields the code can give: a
+# rename fails here, not in a reader's head.
 names=0
-for reason in $(grep -o '^| `[A-Z][A-Za-z]*` |' "$ROOT/skill/bloodhound/SKILL.md" | tr -d '|` '); do
+for field in $(grep -o '^| `[a-z_][a-z_.]*` |' "$ROOT/skill/bloodhound/SKILL.md" | tr -d '|` '); do
     names=$((names + 1))
-    grep -rqF -- "$reason" "$ROOT/pkg/analyze" "$ROOT/pkg/cli" --include='*.blood' || fail "SKILL.md names the reason '$reason', which no code under pkg/analyze or pkg/cli has"
+    grep -rqF -- "$field" "$ROOT/pkg/analyze" "$ROOT/pkg/cli" --include='*.blood' || fail "SKILL.md names the field '$field', which no code under pkg/analyze or pkg/cli has"
 done
-[ "$names" -ge 10 ] || fail "the skill's verdict table names $names reasons; expected at least 10"
-echo "skill: ok $names reasons in the verdict table exist in the code"
+[ "$names" -ge 10 ] || fail "the skill's facts tables name $names fields; expected at least 10"
+echo "skill: ok $names fields named in the skill's facts tables exist in the code"
 [ "$ran" -gt 0 ] || fail "no blocks were found"
 echo "skill: $ran blocks ran, $skipped skipped"

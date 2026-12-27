@@ -23,7 +23,7 @@ kept or reverted on that evidence, never on a point estimate.
 ## 1. When to use it
 
 Use it when the question is about wall time or the kernel's share of it: why a program is slow, which functions or
-syscalls dominate, whether a change helped (with a verdict), or what a test suite spends its time on. Do not use it
+syscalls dominate, whether a change helped (with its measured facts), or what a test suite spends its time on. Do not use it
 to check correctness; run the project's tests for that.
 
 ## 2. Tiers and privileges
@@ -77,56 +77,61 @@ Known gaps, observed here:
 
 ## 4. The optimization loop
 
-Each iteration is one change, judged against a baseline of the same workload, by one registered session per workload.
-The rules in section 5 apply throughout; the steps are in order.
+This is advice to the agent that runs the loop. bloodhound reports the facts of each session (section 6): spreads,
+ratios, intervals, noise floors, comparability. It does not decide whether a change is kept. The steps below are a method
+that keeps luck out of the result; the decision is yours, made from the facts, and written in the log with them.
 
-### 4.0 Before the first measurement: the pre-registration
+Each iteration is one change, measured against a baseline of the same workload, with an interleaved session on each of two
+workloads: the main one you optimize for and a held-out one (the same code path with other inputs).
 
-Write this down in the log (a file in the repository's log, or the iteration table) before anything is measured. The
-numbers are fixed here; changing one later is a new plan, not a retry.
+### 4.0 Before the first measurement: write the plan
+
+Write this down in the log before anything is measured. The numbers are fixed here; changing one later is a new plan.
 
 ```text
 main workload:      <command and argv, e.g. ./app --input pins/main.csv>     input sha256: <...>
 held-out workload:  <the same code path, other input, e.g. ./app --input pins/heldout.csv>  input sha256: <...>
-gate:               target_wall_ns   (or counter.cycles; not counter.instructions, which is refused as a gate)
-runs per side:      N = 10 (at least 6; the session's ABBA rounds)     A/A rounds: N     warmup: 1
+read first:         target_wall_ns   (or counter.cycles where wall time is too noisy for the host)
+runs per side:      N = 10 (at least 6; ABBA rounds)     A/A rounds: N (--aa-rounds N, the noise floor)     warmup: 1
 iterations:         at most K = 5
-comparisons:        per iteration, two sessions (main, held-out), one decision: bloodhound verdict MAIN HELDOUT
-correctness check:  <the project's test command>, must pass before any session
-host:               <hostname, tier (perf or eBPF), bloodhound build-id from doctor>
+effect of interest: <the smallest time ratio you would act on, chosen before measuring>
+correctness check:  <the project's test command, run before any session>
+host:               <hostname, tier (perf or eBPF), bloodhound build from doctor>
 ```
 
 ### 4.1 Steps
 
-1. **Pin the workloads.** One main workload and one held-out workload: the same code path with different inputs. Put
-   each input in a file, record its hash (`sha256sum`), and pass it with `--input PATH` so the run records its hash
-   (`meta.inputs[].hash`). Pin the harness too (the commands, the correctness check): see the pins block below.
-2. **Fix the gate, N and the comparisons up front**, as in 4.0. `target_wall_ns` is the default gate. `counter.cycles` is
-   the other one: use it when wall time is too noisy for the host. The gate is fixed for the whole loop.
-3. **Baseline session.** The base against itself: `bloodhound bench --abba --runs N -- BASE ARGS --vs BASE ARGS`. It is
-   identical code, so the A/B rounds are skipped and only the A/A block runs: `noise_floor.mde_pct` is the band a delta
-   must clear on this host. Record it. A session that is `UnstableEnvironment` is void (section 6): fix the host first.
-4. **Profile and choose ONE finding** from the base run (`bloodhound run -- BASE ARGS`, then `report`, `top`,
-   `hot-path`, `explain`, `hist`). Take the finding with the largest share of the gate metric. Write down the
-   other findings too; they are not tried in this iteration.
-5. **Make ONE change**, and commit it on its own so a revert is clean. The candidate is a new build of the same
-   program with the same arguments and inputs.
-6. **Correctness gate.** The project's own tests must pass (`blood check && blood test`, `just test`, `cargo test`),
-   before any session. A change that fails them is reverted, whatever the numbers say. No build or test runs during a
-   session (step 7): they perturb the timing.
-7. **Measure, twice, both registered.** One session on the main workload and one on the held-out workload, each
-   `bloodhound bench --abba --runs N --binary BASE --binary CANDIDATE -- BASE MAIN_ARGS --vs CANDIDATE MAIN_ARGS` (and the
-   same with the held-out arguments). The bench lock holds one session at a time: a second one waits.
-8. **Decide.** `bloodhound verdict MAIN_SESSION HELDOUT_SESSION`. Keep the change only when its `keep` is `true`: the main
-    session is `faster` (its interval wholly below 1, past its band), and the held-out session is not slower (its interval's
-    upper end is under 1 plus its band: `same` and `inconclusive` there pass, `slower` does not). Anything else is a revert:
-    a `same` or `inconclusive` main, and every `slower`. A larger N is allowed only if the pre-registration planned it. Never
-   re-run a session hoping for a better result.
-9. **Record** the iteration, kept or reverted, then start the next iteration from the kept build (or the old base after a
-   revert) at step 3:
+1. **Pin the workloads.** One main workload and one held-out workload. Put each input in a file, record its hash
+   (`sha256sum`), and pass it with `--input PATH` so the run records its hash (`meta.inputs[].hash`). Pin the harness
+   and the correctness check too (the pins block below).
+2. **Baseline session with the floor.** The base against itself, with an A/A block:
+   `bloodhound bench --abba --runs N --aa-rounds N -- BASE ARGS --vs BASE ARGS`. Read `noise_floor.target_wall_ns`: `pct`
+   is how far a pair of the same code strays on this host, and `ratio_ci` is its interval. If the floor is wider than the
+   effect of interest, fix the host (section 6.6) before trusting any smaller change.
+3. **Profile and choose one finding** from the base run (`bloodhound run -- BASE ARGS`, then `report`, `top`,
+   `hot-path`, `explain`, `hist`). Write down the other findings too; they are not tried in this iteration.
+4. **Make one change**, and commit it on its own so a revert is clean. The candidate is a new build of the same program
+   with the same arguments and inputs.
+5. **Correctness.** The project's own tests must pass (`blood check && blood test`, `just test`, `cargo test`) before any
+   session. A change that fails them is reverted. No build or test runs during a session: they perturb the timing.
+6. **Measure, on both workloads.** One session per workload, each interleaved:
+   `bloodhound bench --abba --runs N --aa-rounds N --binary BASE --binary CANDIDATE -- BASE MAIN_ARGS --vs CANDIDATE MAIN_ARGS`
+   (and the same with the held-out arguments). The first two `--binary` paths are the sides' own builds: they are what
+   `same_code` compares. The bench lock holds one session at a time; a second one waits.
+7. **Read the facts.** `bloodhound compare MAIN_SESSION HELDOUT_SESSION`. For the metric you chose in 4.0, read in each
+   session: `time_ratio` and `ratio_ci` (section 6.2), `n_base` and `n_current`, `noise_floor` for that metric, and
+   `ratio_basis` (`paired-rounds` is what a session gives). Read the `comparability` of both sessions too: a difference in
+   a setting between the sides changes what the numbers mean.
+8. **Decide, and say why.** The decision is yours, from those facts and the effect of interest you wrote in 4.0. A change
+   that is faster on the main workload and not slower on the held-out one, with its intervals clear of the noise floor,
+   is a reasonable keep. An interval that contains 1, a held-out interval that reaches further against the change than the
+   main one favours it, or a noise floor wider than the effect, are reasons to revert. Never re-run a session hoping for a
+   better result.
+9. **Record** the iteration, kept or reverted, with its facts, then start the next iteration from the kept build (or the
+   old base after a revert) at step 2:
 
    ```text
-   | # | finding (code, subject, file:line) | change (commit) | gate | main: ratio, interval, verdict | held-out: ratio, interval, verdict | combined | kept? |
+   | # | finding (code, subject, file:line) | change (commit) | main: time_ratio, ratio_ci, n | held-out: time_ratio, ratio_ci, n | noise floor pct | tests | decision and why |
    ```
 
 Pins block: pin the inputs and the harness before the loop, and check them before every session. A failed check stops the
@@ -139,128 +144,126 @@ sha256sum -c pins/pins.sha256
 # expect: pins/input.txt: OK
 ```
 
-## 5. The anti-overfitting contract
+## 5. Traps to avoid (advice)
 
-These rules bind the agent that runs the loop. The loop exists to stop a change being kept on luck, so each rule closes
-one way of getting a lucky result:
+These are the ways a result gets luckier than it is. None of them is enforced by the tool.
 
-- **The agent does not edit or choose the workload inputs, the harness or the correctness check.** They are fixed by the
-  person or the setup before the loop starts, and pinned by hash (the pins block, and the `--input` hashes that each
-  run records). The agent may change the program under test and nothing else. If a pinned file must change, the loop
-  restarts with a new pre-registration.
-- **No best-of-N.** One registered session decides each iteration. Sessions run again for the same pair are recorded and
-  reported: bloodhound warns when a pair is measured again on the host (`N sessions of this pair`). Report the session
-  that was pre-registered, not the fastest one.
-- **No picking the best of many.** Of several findings, several runs or several sessions, none is singled out for being
-  significant. The finding is chosen by rule (step 4), and the rest are logged.
-- **The verdict must hold on the held-out workload.** A keep needs the main `faster` and the held-out session not slower
-  (`keep: true`). A change that wins only on the workload it was tuned on is an overfit: its held-out session is then
-  slower, or its interval reaches past the bound, and it is reverted.
-- **One session at a time on a host.** The bench lock enforces it. Do not run a build, a test or another workload on the
-  same host while a session runs; they are the noise the session measures.
-- **Instructions are never the gate.** `counter.instructions` counts work, not time: it is refused as a gate and is a
-  descriptive secondary in every session. A change that executes fewer instructions but runs slower is not faster.
-- **An `inconclusive` result is a revert**, not a "probably better". A bigger N is only what the pre-registration
-  planned.
-- **Every iteration is recorded**, kept or reverted. A log with only the kept changes is not evidence.
+- **Do not edit the workload inputs, the harness or the correctness check during the loop.** They are fixed before it
+  starts and pinned by hash. The agent may change the program under test and nothing else.
+- **One registered session per workload and iteration.** Sessions of the same pair measured again are recorded:
+  `prior_sessions_of_pair` counts them. Report the session you planned, not the fastest one.
+- **Do not pick the best of many.** Of several findings, runs or sessions, choose by the rule in 4.1 and log the rest.
+- **Read the held-out workload as closely as the main one.** A change that wins only on the workload it was tuned on is
+  an overfit: its held-out ratio and interval say so.
+- **Instructions are not time.** `counter.instructions` is reported beside the time. A change that executes fewer
+  instructions but runs slower is slower.
+- **An interval that contains 1 is not a difference.** It says this session, at this N, does not establish one. Do not
+  read a point estimate past its interval.
+- **A noise floor wider than the effect of interest means this host cannot show it.** Quiet the host or plan a larger N
+  before the session, not after.
+- **One session at a time on a host.** Do not run a build, a test or another workload while a session runs.
+- **Record every iteration**, kept or reverted, with its facts. A log of only the kept changes is not evidence.
 
-## 6. Reading a verdict
+## 6. Reading the numbers
 
-### 6.1 The verdict and its reasons
+### 6.1 A session's facts (summary.json)
 
-A session's `summary.json` has `verdict.primary_verdict`, one of `faster`, `slower`, `same` or `inconclusive`, with
-`ratio` (time B over A: below 1, B is faster), its 95 % interval `ci_lo`..`ci_hi`, `mde_pct` (the noise floor) and
-`band_pct` (the practical band: `max(3 x mde_pct, 0.5)` %, or the fixed `--band-pct`; `band_formula` says which). The verdict
-comes from the interval only. `faster` or `slower` needs the whole interval on one side of 1, past the band; `same` needs
-the whole interval inside the band. The reason of an
-`inconclusive` verdict and what to do with it:
+`bloodhound bench --abba` writes `session.json` (its settings and what it measured) and `summary.json` (the facts). The
+fields you read:
 
-| `reason` | what it means | what to do |
-|---|---|---|
-| `InsufficientSamples` | fewer than six runs on a side, or a noisy metric in a single run | plan N of at least 6. A revert if the plan did not have it |
-| `InvalidSamples` | a zero in a paired metric, so there is no ratio (common for `user_ns`, `majflt`, `sys_ns` in short runs) | the gate is not zero in a sound run; if it is, the workload is too short. That is a new pre-registration, not a retry |
-| `OverlappingCi` | the interval reaches across 1 (or across the band): the difference is not established | revert |
-| `BelowThreshold` | the effect, even if it is real, is inside the band (`band_pct`) | revert: it is too small to keep |
-| `BelowNoiseFloor` | the point estimate is closer to 1 than the A/A noise floor (`mde_pct`) | revert: this host cannot show a difference that small |
-| `ZeroWidthCi` | every paired ratio is the same, so the interval has no width and says nothing | revert; a deterministic run needs no statistics, so check the workload is what you think |
-| `Noisy` | the pairs are dispersed (MAD and IQR gates) | the host is not quiet: look at `loadavg` in `session.json` and at other load. The session is void; a new session is a new registration (section 5) |
-| `Bimodal` | the runs form two clusters (frequency scaling, migration between cores) | pin the whole bench with `taskset -c LIST` on both sides, and record it; the new session is a new registration |
-| `UnstableEnvironment` | the A/A block itself says faster or slower: the host drifts, and nothing in the session is judged | the session is void. Make the host quiet, then run a new session |
-| `Multiplexed` | the counter gate was multiplexed (the PMU had too few slots); its values are not exact | gate on `target_wall_ns`, or raise `--counter-ms`, in the pre-registration |
-| `NotInterleaved` | a timing metric across two sets (`diff` of two separate benches), not one session | measure the two commands in one `bench --abba` session (section 10 shows why) |
-| `PostHoc` | `diff --metric NAME` named a primary after the fact | never a decision: the metric's row is description only |
-| `MainNotFaster` | `bloodhound verdict`: the main session is not `faster`, so nothing is kept | revert |
-| `HeldOutInferior` | `bloodhound verdict`: the held-out session's interval reaches past its bound (1 + its band), or it has no judged interval | revert |
-| `HeldOutDisagrees` | `bloodhound verdict --rule both-faster`: the held-out session does not agree with the main session | revert |
-| `NoDirection` | the metric has no better side (not a gate) | none: it is descriptive |
+| field | what it holds |
+|---|---|
+| `complete` | false while a session runs or after one was interrupted: read facts only from complete sessions |
+| `same_code` | the two sides' binaries have the same build fingerprints (the same code) |
+| `same_argv` | the arguments after the program match, with each side's own binary written as `<binary>` |
+| `same_inputs` | the pinned input hashes match |
+| `identical` | all three: the same code run the same way on the same inputs |
+| `metrics` | one object per metric (see 6.2): `base` and `current` spreads, the ratio of medians, the time ratio and its interval |
+| `noise_floor` | per metric, from the A/A block: `pct`, `ratio_ci`, `ci_excludes_one`, `rounds`; empty without `--aa-rounds` |
+| `comparability` | every setting or fingerprint field whose values differ between the sides, with both values |
+| `prior_sessions_of_pair` | how many sessions on this host measured the same two binaries before this one |
+| `lock_wait_ms`, `loadavg` | the host when the session ran |
 
-`bloodhound verdict MAIN HELDOUT` takes two session directories, on one gate, under the rule `noninferior` (the default):
-`keep` is true only when the main is `faster` and the held-out interval's upper end is under its bound (1 + its band). The
-combined verdict is `faster` when kept, `slower` when either session is `slower`, otherwise `inconclusive` (`MainNotFaster`
-or `HeldOutInferior`). `--rule both-faster` is the earlier rule: `faster` only when both are. Sessions on different gates or
-with different band formulas are refused (exit 2). It exits 1 when a session cannot be read.
+Each metric's facts, in `metrics[name]`:
 
-Counts are judged differently from times. `syscalls.calls`, bytes, errors and faults are **exact** when every run on
-each side reports the same value (`method: exact`): equal is `same`, otherwise `better` or `worse`. When a side's
-counts differ between its runs, the count is judged by the paired judge like a time, and it can be inconclusive. Read
-`method` before you read the verdict.
+| field | what it holds |
+|---|---|
+| `base`, `current` | the spread of each side over its runs: `n`, `median`, `iqr`, `mad`, `min`, `max` |
+| `median_ratio` | the median of current over the median of base |
+| `time_ratio` | the bootstrap time ratio, current over base: below 1 is faster |
+| `ratio_ci` | its 95 % interval, `[lo, hi]` |
+| `ratio_basis` | `paired-rounds` (a session's A/B rounds), `unpaired` (two sets), `exact` (a count with no spread), `none` (no interval) |
+| `ci_note` | why there is no interval, or what std said about it |
+| `mux_min` | the lowest multiplexing ratio of the counter over its runs (1 is full; below about 0.95 the counter is scaled) |
+| `delta`, `delta_pct` | current minus base of the medians, and that over the base median, in percent |
+| `n_base`, `n_current` | the runs on each side |
 
-### 6.2 `no change (identical code)`
+### 6.2 Reading a time ratio
 
-When both sides are the same code, the session says `"identical": true` and `"note": "no change (identical code)"`. Identical
-means: the same binaries by build fingerprint (in the same roles), the same argv after the program, and the same inputs.
-The A/B rounds are skipped; the A/A block still runs, so the noise floor is measured and the verdict is `same` with no
-timing judgement. Use it for the baseline (step 3). A candidate that reports identical code is not a change: nothing to keep.
-A byte-identical rebuild is identical too; a rebuild with other bytes (the same work) is judged, not identical.
+- Read `ratio_ci` against 1 and against the noise floor, not against a fixed threshold. Both bounds below 1: current is
+  faster by about that interval. An interval that contains 1: this session does not establish a difference at this N.
+- The noise floor is how far same-code pairs stray on this host. An effect of about that size or less is within what the
+  host shows; an effect well past it, with an interval clear of 1, is one the host can see.
+- `ratio_basis` says what the interval rests on. `paired-rounds` pairs A_i with B_i in one interleaved session, so the
+  host's drift cancels inside each pair. `unpaired` compares two sets measured at different times: their drift is in it.
+  `exact` is a count with the same value on every run, so it has no spread. `none` gives no interval (`ci_note` says why).
+- Read the same metric in the held-out session too. The question is whether the change holds on the other input.
 
-```sh
-# Identical code: the same binary on both sides, pinned with --binary. No A/B rounds; the A/A block gives the floor.
-OUT=$(bloodhound bench --abba --runs 6 --label baseline --binary out/fixtures/rfx -- out/fixtures/rfx small-writes 200000 --vs out/fixtures/rfx small-writes 200000)
-echo "$OUT" | jq -c '{identical, note, verdict: .verdict.primary_verdict, mde_pct: .noise_floor.mde_pct}'
-# expect: "note":"no change (identical code)"
-```
+### 6.3 Comparing sessions
 
-### 6.3 Refusals
+`bloodhound compare SESSION [SESSION...]` puts the sessions side by side, with no combined column: each session's
+`comparability`, `same_code` and `prior_sessions_of_pair`, and for every metric one cell per session in the order given
+(`n_base`, `n_current`, `delta_pct`, `median_ratio`, `time_ratio`, `ratio_ci`, `ratio_basis`, `ci_note`, `mux_min`,
+`noise_floor_pct`, `noise_floor_ci_excludes_one`). Read the cells together.
 
-A refusal is not a verdict. Fix the cause and register the session again.
+### 6.4 Diffing two sets or runs
 
-- `--gate counter.instructions` (or any gate other than `target_wall_ns` and `counter.cycles`): exit 2, with the reason:
-  instructions count work, not time, and multiplexing biases them. It stays a descriptive secondary.
-The refusals, run here (the gate and a target that exits non-zero):
+`bloodhound diff BASE CURRENT` takes two runs or sets (a run is a set of one) and prints the same `metrics` shape, plus
+`interleaved` (true only when the two are the two sides of one session, which gives `paired-rounds`), `same_code`,
+`comparability`, `warnings` (environment, missing metadata, dropped records), `functions` (each paired function's runs,
+medians, ranges and `ranges_overlap`) and `stacks`. A difference in settings is a fact in `comparability`, not a refusal.
+
+### 6.5 Refusals that remain
+
+A refusal is not a result. Fix the cause and measure again.
+
+- A target that exits non-zero: exit 1, `exited N: refused`. A wrong result gets no facts. `--allow-fail` keeps the runs,
+  for looking only.
+- `--gate` and `--band-pct` are removed: exit 2. A session reports every metric; read the facts instead of naming one.
+- `--cpus` is refused: pin the whole bench with `taskset -c LIST`.
+- A session or set that cannot be read: exit 1, with the path named.
+
+The refusals, run here (a removed option, and a target that exits non-zero):
 
 ```sh
 rc=0; bloodhound bench --abba --runs 6 --gate counter.instructions -- out/fixtures/rfx small-writes 200000 --vs out/fixtures/rfx buffered-writes 200000 > /dev/null 2> refused.err || rc=$?
 echo "gate refusal: exit $rc"; head -1 refused.err
 # expect: gate refusal: exit 2
-# expect: is not a gate
+# expect: is removed
 rc=0; bloodhound bench --abba --runs 6 -- sh -c 'exit 3' --vs sh -c 'exit 3' > /dev/null 2> failing.err || rc=$?
 echo "failing target: exit $rc"; head -1 failing.err
 # expect: failing target: exit 1
 # expect: exited 3: refused
 ```
 
-The other refusals:
+### 6.6 Identical code, and the host
 
-- A session whose runs differ in `env_hash` (the host's CPU, governor, turbo, SMT, isolation, kernel) or in their input
-  hashes: exit 1, `not comparable, refused`. Both sides must run on the same host state.
-- A target that exits non-zero: exit 1, `exited N: refused`. A wrong result gets no speed verdict. `--allow-fail` keeps
-  the runs, for looking only.
-- `diff` of two sets whose hard settings differ (tier, unwind, hz, counter period, off-CPU, fault stacks, events, syscall
-  stacks, probes): exit 2, naming the fields (`pkg/cli/README.md`, `diff`).
-- `--cpus` is refused: pin the whole bench with `taskset -c LIST`.
+Identical code is measured like any other pair. With the same binary on both sides (`--binary` on it), the session says
+`"same_code": true` and `"identical": true`, its time ratio sits near 1, and its noise floor is the host's own spread.
+This is the baseline of step 2. A rebuild with other bytes is not the same code: it is measured as a change.
 
-### 6.4 Environment and pin warnings
+```sh
+# Identical code: the same binary on both sides. The A/A block gives the noise floor; the facts say same_code and identical.
+OUT=$(bloodhound bench --abba --runs 6 --aa-rounds 6 --label baseline --binary out/fixtures/rfx -- out/fixtures/rfx small-writes 200000 --vs out/fixtures/rfx small-writes 200000)
+echo "$OUT" | jq -c '{same_code, identical, floor: .noise_floor.target_wall_ns.pct}'
+# expect: "same_code":true
+# expect: "identical":true
+```
 
-Warnings are not refusals. `diff` lists them in `comparable.warnings`, and the session lists its own in `warnings`:
-
-- `env: the environment differs (env_hash A -> B): env.governor performance -> powersave`: the two sets ran on different
-  host states. A timing verdict across them is not a decision; measure them in one session.
-- `env: the environment is recorded on one side only: not compared`: one side was sealed before the environment was
-  recorded. Run it again.
-- A different target build-id, binary fingerprint or input hash warns. The target's build-id changes after every edit,
-  so that warning is expected in a loop; an input-hash warning is not: the held-out and main inputs must match their pins.
-- `N sessions of this pair ... report the one you pre-registered, not the best of them`: the pair was measured before on
-  this host. Report the pre-registered session.
+The host shows up in the facts, not in a verdict: `comparability` lists each environment field that differs between
+the sides (for example `env.governor`, performance on one side and powersave on the other), and `loadavg` in
+`session.json` shows the load when the session ran. A difference in the environment between the two sides is a reason to
+measure them again in one session, and a fact to write in the log.
 
 ## 7. Drill-down recipes
 
@@ -416,93 +419,69 @@ The fixture `rfx` has two scenarios with the same number of bytes. `small-writes
 `/dev/null`. `buffered-writes N` pushes N bytes through an 8 KiB `BufWriter`.
 
 This example compares the two scenarios of one binary, as a stand-in for base and candidate: the argv differs, so the
-session judges them (it is not identical code). A real iteration has two builds: `--vs CANDIDATE` with the same argv, and
-`--binary` on each build so that the set records its fingerprint.
+sides are not identical code and their timing is measured. A real iteration has two builds: `--vs CANDIDATE` with the same
+argv, and `--binary` on each build so that the session records their fingerprints.
 
-The pre-registration, written before the first session:
+The plan, written before the first session (the same shape as 4.0):
 
 ```text
 main:       rfx small-writes 200000     vs   rfx buffered-writes 200000
 held-out:   rfx small-writes 100000     vs   rfx buffered-writes 100000
-gate:       target_wall_ns (default)
+read first: target_wall_ns (wall time); syscalls.calls (exact counts, from the eBPF tier)
 runs:       8 ABBA rounds, 8 A/A rounds, warmup 1; eBPF tier (the VM)
-guard:      syscalls.calls, judged exactly (method exact), read from the main session's diff
-decision:   keep only if bloodhound verdict says keep: true (main faster, held-out not slower)
 ```
 
-The main and held-out sessions, and the combined verdict. This block runs in the VM so that the syscall counts are exact:
+The two sessions, and their facts side by side. This block runs in the VM so that the syscall counts are exact:
 
 ```sh vm
-M=$(bloodhound bench --abba --runs 8 --label main --binary out/fixtures/rfx -- out/fixtures/rfx small-writes 200000 --vs out/fixtures/rfx buffered-writes 200000 | jq -r .dir)
-H=$(bloodhound bench --abba --runs 8 --label heldout --binary out/fixtures/rfx -- out/fixtures/rfx small-writes 100000 --vs out/fixtures/rfx buffered-writes 100000 | jq -r .dir)
-jq -c '.verdict | {primary_verdict, ratio, ci_lo, ci_hi, mde_pct}' "$M/summary.json" "$H/summary.json"
-bloodhound verdict "$M" "$H" | jq -c '{keep, rule, primary_verdict: .verdict.primary_verdict, reason: .verdict.reason}'
-jq -c '.deltas[] | select(.name == "syscalls.calls") | {name, method, base, current, verdict}' "$M/diff.json"
-# expect: "primary_verdict":"faster"
-# expect: "method":"exact"
+M=$(bloodhound bench --abba --runs 8 --aa-rounds 8 --label main --binary out/fixtures/rfx -- out/fixtures/rfx small-writes 200000 --vs out/fixtures/rfx buffered-writes 200000 | jq -r .session)
+H=$(bloodhound bench --abba --runs 8 --aa-rounds 8 --label heldout --binary out/fixtures/rfx -- out/fixtures/rfx small-writes 100000 --vs out/fixtures/rfx buffered-writes 100000 | jq -r .session)
+bloodhound compare "$M" "$H" | jq -c '.metrics["target_wall_ns"][] | {session_id, time_ratio, ratio_ci, ratio_basis, n_base, n_current, noise_floor_pct}'
+bloodhound compare "$M" "$H" | jq -c '.metrics["syscalls.calls"][] | {session_id, median_ratio, ratio_basis, n_base, n_current}'
+# expect: "ratio_basis":"paired-rounds"
+# expect: "ratio_basis":"exact"
 ```
 
-The same two commands as separate benches. The timing verdict is not available across two sets:
+The same two commands as separate benches. A diff of two sets is not one interleaved session, so its intervals are unpaired:
 
 ```sh vm
 A=$(bloodhound bench --runs 8 --label small -- out/fixtures/rfx small-writes 200000 | jq -r .set)
 B=$(bloodhound bench --runs 8 --label buffered -- out/fixtures/rfx buffered-writes 200000 | jq -r .set)
 bloodhound diff "$A" "$B" > separate.json
-jq -c '.verdict | {metric, primary_verdict, reason}' separate.json
-jq -c '.deltas[] | select(.name == "syscalls.calls") | {name, method, base, current, verdict}' separate.json
-# expect: "reason":"NotInterleaved"
+jq -c '{interleaved, same_code, time: (.metrics["target_wall_ns"] | {time_ratio, ratio_basis, n_base, n_current})}' separate.json
+# expect: "interleaved":false
+# expect: "ratio_basis":"unpaired"
 ```
 
-Why the separate benches are inconclusive, even for a count that falls about 1,700 times:
+What the facts say, and what they do not:
 
-- `diff` takes its verdict from the gate, `target_wall_ns`. The two sets were measured at different times on the host, so
-  their timing is `NotInterleaved`, whatever the counts say. Only the two sides of one session (`a/` and `b/`) share the
-  host's drift, because their rounds alternate (round i pairs A_i with B_i). Two separate benches do not.
-- The count line is a guard, not the decision. Here it reads `better`, exact, because every run on each side reported the
-  same count (200090 for small-writes, 115 for buffered-writes). If a side's count varies between its runs, the count is
-  judged as a time is, and the count itself can be inconclusive. The decision still comes from the session, not from a
-  count in a diff of two sets.
-- A session's `diff.json` (the same as `bloodhound diff a/ b/`) is the one comparison that can say `faster` for timing.
+- The interval of the time ratio is the one a decision reads. Its basis is `paired-rounds` in a session, because each
+  round pairs A_i with B_i and the host's drift cancels inside the pair; across two separate sets it is `unpaired`, with
+  the drift in it. Measure both sides in one session when you want the pairing.
+- A count with the same value on every run is `exact` (`ratio_basis`), so its ratio is exact too. If a side's count
+  varies between its runs, the count gets an interval like a time does.
+- The session's `summary.json` and the diff of its `a/` and `b/` (`bloodhound diff a/ b/`) carry the same paired facts.
 
-The output of the main and held-out sessions, from the run of this skill's test (trimmed; values vary between runs):
+The facts of the main session and the held-out session, from the run of this skill's test (trimmed; values vary between
+runs; this is an illustration, not a claim about a change):
 
 ```text
-{"primary_verdict":"faster","ratio":0.08,"ci_lo":0.068,"ci_hi":0.099,"mde_pct":7.4}
-{"primary_verdict":"faster","ratio":0.157,"ci_lo":0.143,"ci_hi":0.187,"mde_pct":10.4}
-{"keep":true,"rule":"noninferior","primary_verdict":"faster","reason":""}
-{"name":"syscalls.calls","method":"exact","base":200090.0,"current":115.0,"verdict":"better"}
+{"session_id":"main-...","time_ratio":0.08,"ratio_ci":[0.068,0.099],"ratio_basis":"paired-rounds","n_base":8,"n_current":8,"noise_floor_pct":7.4}
+{"session_id":"heldout-...","time_ratio":0.157,"ratio_ci":[0.143,0.187],"ratio_basis":"paired-rounds","n_base":8,"n_current":8,"noise_floor_pct":10.4}
+{"session_id":"main-...","median_ratio":0.0006,"ratio_basis":"exact","n_base":8,"n_current":8}
 ```
 
-The first two lines are the main session (200000 bytes) and the held-out session (100000 bytes); the third is the combined
-verdict; the last is the count guard from the main session's `a/` and `b/`.
+Here the sessions are the stand-in, so the example ends at the facts: the scenario is not a claim about a code change.
+Decide from the facts of the sessions you measured for your own change.
 
-The output of the separate benches (the count line is the same as the guard above, but it is not the decision):
-
-```text
-{"metric":"target_wall_ns","primary_verdict":"inconclusive","reason":"NotInterleaved"}
-{"name":"syscalls.calls","method":"exact","base":200090.0,"current":115.0,"verdict":"better"}
-```
-
-The decision for a real change would be: keep only if `keep` is true (the main is `faster`, and the held-out session is not
-slower). Here the sessions
-are the stand-in, so the example ends at the protocol: the number of the scenario is not a claim about a code change.
-
-Host gate note: on the perf tier, the same comparison with `--gate counter.cycles` is judged on cycles instead of wall time:
-
-```sh
-bloodhound bench --abba --runs 6 --gate counter.cycles -- out/fixtures/rfx small-writes 200000 --vs out/fixtures/rfx buffered-writes 200000 | jq -r '.verdict | "\(.gate) \(.primary_verdict)"'
-# expect: counter.cycles faster
-```
-
-It is judged on cycles instead of wall time.
-Use it when wall time is too noisy for the host. `counter.cycles` must not be multiplexed (`Multiplexed`); the target must
-run long enough for the counters (about 0.1 s and up), or the verdict is `InvalidSamples`.
-
+Read `counter.cycles` the same way on the perf tier: it appears in `metrics` with its own `time_ratio`, and its
+`mux_min` says whether the counter ran for its whole time (1) or was scaled. Use it beside `target_wall_ns` when wall
+time is too noisy for the host, and say in the log which one you read first.
 ## 11. Privileges and limits
 
 - Host without eBPF: `syscall.*` findings, `top --kind syscall` and `hist --kind syscall` are absent (the run says why).
 - Counters need a target that runs long enough to be sampled (about 0.1 s and up); shorter runs give `InvalidSamples`.
 - Off-CPU stacks on the perf tier are approximate; the eBPF tier gives true ones.
 - The summary's findings list is capped at five; read `findings.json` for the rest.
-- The verdict is a 95 % interval from the paired rounds, not a p-value. Its interval is the judgement; a point estimate is not.
+- The interval is a 95 % bootstrap interval from the paired rounds, not a p-value. Read the interval; a point estimate alone says little.
 - Sessions on this host are one at a time (the bench lock, `/tmp/bloodhound-UID/bench.lock`). Each pair measured on the host is recorded in `pairs.txt` in the lock directory.

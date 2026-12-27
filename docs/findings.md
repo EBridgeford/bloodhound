@@ -151,13 +151,11 @@ the thread (`tid` and comm).
 
 ## Measurement
 
-### `measure.noise_floor`
-Written by `bench --abba` for every session (`summary.json`, `findings`). The session's A/A block (the same command on both
-sides, interleaved, `--aa-rounds`) gives the noise floor of the gate metric: `mde_pct` is the larger distance of the A/A
-time ratio's interval bounds from 1, in percent. An A/B delta smaller than it is `BelowNoiseFloor`: it is not a
-difference this host can show. `rounds` is the A/A block's rounds. When the A/A block itself says faster or slower the
-session is `UnstableEnvironment`: the host is not quiet enough, and nothing in that session is judged. Finding fields:
-`metric`, `mde_pct`, `rounds`. Read the floor before the verdict: a `faster` of 3% on a 26% floor is not a result.
+### `measure.noise_floor` (retired as a finding)
+A session no longer emits a finding for its noise floor. An A/A session (`bench --abba --aa-rounds N`) gives every metric's
+floor as a fact in `summary.json` under `noise_floor`: `pct` (how far a pair of the same code strays on this host, from the
+interval of the A/A time ratio), `ratio_ci`, `ci_excludes_one` and `rounds`. Read it beside any session's ratio: an effect
+smaller than the floor is not one this host can show. See docs/tables.md, "Sessions".
 
 ## Data quality
 
@@ -188,7 +186,7 @@ missing.
 
 A frame with no function name and no symbol is named `<module>+0x<offset>` (the module's base name and its offset in the
 file), or `[unknown]` when no module is known. Such a function has no cross-build key, so `diff` never pairs it: it is left
-out of the pairing and the verdicts, and its count is in the diff's `unsymbolized_base` and `unsymbolized_current`.
+out of the pairing and the function facts, and its count is in the diff's `unsymbolized_base` and `unsymbolized_current`.
 Symbolize it (debug info, or the symbol table of the module) to get a name that pairs.
 
 ## Collector notes that are not losses

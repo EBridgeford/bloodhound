@@ -1,6 +1,6 @@
 # bloodhound (pkg/cli)
 
-The `bloodhound` program: `run`, `bench`, `top`, `explain`, `hot-path`, `hist`, `report`, `diff` and `doctor`. Build with `just build` (writes
+The `bloodhound` program: `run`, `bench`, `top`, `explain`, `hot-path`, `hist`, `report`, `diff`, `compare` and `doctor`. Build with `just build` (writes
 `out/bin/bloodhound`, release with symbols); `just bloodhound run -- out/fixtures/rfx hot` builds and runs.
 Package `bloodhound`, entry `bloodhound.main`. Depends on `bh_sys`, `bh_model`, `bh_capture`, `bh_perf`,
 `bh_symbolize`, `bh_analyze` and `bh_elf` (the build-id of the target and of bloodhound). No SQLite: the run directory
@@ -11,14 +11,15 @@ is the output.
 ```
 bloodhound run [--out DIR] [--label NAME] [--baseline SUMMARY.json] [--hz N] [--counter-ms N]
                [--no-offcpu] [--fault-stacks] [--keep-raw] [--quiet] -- CMD ARGS...
-bloodhound bench [--runs N] [--warmup K] [--plain] [--abba] [--out DIR] [--label NAME] [run options]
+bloodhound bench [--runs N] [--warmup K] [--plain] [--abba] [--aa-rounds N] [--out DIR] [--label NAME] [run options]
                -- CMD ARGS... [--vs CMD2 ARGS...]
 bloodhound top RUN [--kind function|off_cpu|syscall] [--by self|total|count|time] [-n N] [--from-ms MS] [--to-ms MS]
 bloodhound explain RUN STACK_ID [--kind on_cpu|off_cpu]
 bloodhound hot-path RUN [--kind on_cpu|off_cpu] [--min-pct P] [-n N] [--from-ms MS] [--to-ms MS]
 bloodhound hist RUN NAME [--kind syscall|function|phase] [--from-ms MS] [--to-ms MS]
 bloodhound report RUN
-bloodhound diff BASE CURRENT [--metric NAME] [--force]
+bloodhound diff BASE CURRENT
+bloodhound compare SESSION [SESSION...]
 bloodhound doctor
 ```
 
@@ -42,41 +43,42 @@ CURRENT of `diff` are run directories or set directories (a run is a set of one)
 
 ## `bench` (sets.blood)
 
-- Measures CMD `--runs` times (default 10) after `--warmup` runs (default 1, kept under `warmup/`, not in the set).
-  Each run is observed as `run` does (the run options apply), or unobserved with `--plain` (rusage only: `wall_ns`
-  from before the spawn to the exit, `user_ns`, `sys_ns`, `maxrss_kb`, page faults, switches).
-- Writes `DIR/<set_id>/`: `set.json` (per-run metric vectors for every metric all runs have, the per-function shares,
-  the meta, the runs' exit statuses) and `runs/<run_id>/`. Prints `{set, set_id, kind, runs, warmup, command}`.
-- Every bench holds the host's bench lock (`/tmp/bloodhound-UID/bench.lock`, an exclusive lock): a second bench waits and
-  says so on stderr; `--no-wait` fails instead. The wait is recorded (`lock_wait_ms`).
-- A run that exits non-zero is refused (exit 1) unless `--allow-fail` is given.
-- `--abba --vs CMD2` is a **session** (docs/tables.md, "Sessions"): an identical-code probe (one A and one B), then an
-  A/A block (`--aa-rounds`, default `--runs`: the noise floor, `measure.noise_floor`), then the ABBA rounds. It writes
-  `DIR/<session_id>/` with `a/`, `b/`, `aa/a/`, `aa/b/`, `session.json` (the pre-registration: `--gate`, default
-  `target_wall_ns`; the facts), `diff.json`, and `summary.json` (the verdict block). stdout carries only the summary.
-- `--gate` takes `target_wall_ns` or `counter.cycles`. `counter.instructions` is refused with the reason: it counts work,
-  not time, and it is a secondary metric (descriptive) in every session.
-- An option name after `--` (`--input`, `--gate`, `--binary`, ...) is passed to the target as typed and named in a warning on
-  stderr; it is not refused, because the target may take it.
-- Identical code (same binaries by build fingerprint, same argv after the program, same inputs) is `no change (identical
-  code)`: the A/B rounds are skipped; the A/A block still runs unless `--skip-identical`.
-- The band is `max(3 x mde_pct, 0.5)` % from the A/A floor (`band_formula`, `band_pct` in the verdict); `--band-pct X`
-  fixes it (`band_formula: fixed`). `threshold_pct` is a deprecated alias of `band_pct`.
-- A session's runs must share one `env_hash` and their inputs; otherwise it is refused.
+`bench [--runs N] [--warmup K] [--plain] [--out DIR] [--label NAME] [run options] -- CMD ARGS...` measures CMD N times (default
+10, after K warmup runs, default 1), each observed as in `run`, or with `--plain` unobserved (wall, user, sys, rusage). It
+writes the set `DIR/<set_id>/` (`set.json` and `runs/<run_id>/`) and prints the set's JSON on stdout.
+
+- Every bench holds the host's bench lock (`/tmp/bloodhound-UID/bench.lock`, an exclusive lock): a second bench waits and says so
+  on stderr, or fails with `--no-wait`. The wait is recorded (`lock_wait_ms`).
+- `--abba --vs CMD2` is a **session** (docs/tables.md, "Sessions"): the two commands interleaved in ABBA rounds. It writes
+  `DIR/<session_id>/` with `a/`, `b/`, `session.json` (the settings and the identity facts) and `summary.json` (the facts of every
+  metric). With `--aa-rounds N` an A/A block of N rounds per side (`aa/a/`, `aa/b/`) also runs and gives each metric's noise
+  floor. The default is no A/A block (0). stdout carries `summary.json`.
+- Identical code is measured like any other pair. `same_code`, `same_argv`, `same_inputs` and `identical` are recorded.
+  `--skip-identical` is the opt-in that stops a session after its probe pair.
+- The first two `--binary PATH` options are the sides' own builds: each side's binary, and its argv[0], are written as
+  `<binary>` before the arguments are compared (`same_argv`), so a copy of the same code with the same arguments is identical.
+  Further `--binary` paths are pinned inputs of the run.
+- `--gate` and `--band-pct` are removed (exit 2): a session reports every metric's facts; read them, do not name one.
 - `--cpus` is refused: pinning needs an affinity binding bh_sys does not have. Pin the whole bench with `taskset -c LIST`
-  (the target inherits the affinity of the bench).
-- `--baseline` is refused here (diff two sets instead). `--plain` ignores the observation options.
-- A run that does not write its run directory fails the bench (exit 1).
-- Not built yet: the workload's own stdout still reaches bench's stdout (item 8); per-run log files need a stdout
-  redirect in the spawn (bh_sys).
+  (the target inherits the affinity of the bench). `--baseline` is refused here (diff two sets instead). `--plain` ignores the
+  observation options.
+- An option name after `--` (`--input`, `--binary`, ...) is passed to the target as typed and named in a warning on stderr.
+- A run that does not write its run directory fails the bench (exit 1). A target that exits non-zero is refused (exit 1)
+  unless `--allow-fail`.
 
-## `verdict`
+## `compare` and the removed `verdict`
 
-`bloodhound verdict MAIN HELDOUT [--rule noninferior|both-faster]`: the held-out combination of two sessions (their
-`summary.json`) on one gate. The default `noninferior` keeps (`keep: true`) only when the main is `faster` and the held-out
-session is not slower (its `ci_hi` under 1 + its band); `both-faster` is the earlier rule. The combined `verdict` is
-`faster` when kept, `slower` when either is, otherwise inconclusive (`MainNotFaster`, `HeldOutInferior`). Exit 2 for
-sessions on different gates or band formulas (refused); 1 when a session cannot be read.
+`compare SESSION [SESSION...]` puts the facts of bench sessions (their directories, each with a `summary.json`) side by side,
+as JSON, with no combined judgement:
+
+- `sessions`: one row per session: `session_id`, `session`, `complete`, `rounds`, `aa_rounds`, `same_code`, `same_argv`,
+  `same_inputs`, `identical`, `prior_sessions_of_pair`, `comparability`.
+- `metrics`: a map from metric name to one cell per session, in the order given: `session_id`, `n_base`, `n_current`,
+  `delta_pct`, `median_ratio`, `time_ratio`, `ratio_ci`, `ratio_basis`, `ci_note`, `mux_min`, `noise_floor_pct` and
+  `noise_floor_ci_excludes_one` (zero and false for a session with no A/A block).
+
+Exit 0; 1 when a session has no readable summary. `verdict SESSION...` is removed: it prints a deprecation note on stderr and
+runs `compare` on its arguments. The keep rule, the held-out combination and `--rule` are gone.
 
 ## `top`
 
@@ -111,20 +113,18 @@ samples of the kind); `explain` takes it. A syscall row names no function (`func
 
 ## `report`, `diff`, `doctor`
 
-- `report RUN` prints `summary.json`.
-- `diff BASE CURRENT` (see docs/tables.md "Verdicts") prints one JSON object: `comparable`
-  (the warnings), `interleaved`, `verdict` (the gate's verdict, its interval and why), `deltas` (every metric's verdict,
-  worst first), and `functions` (joined on the stable key, with per-run verdicts for sets). Timing metrics across sets
-  are `NotInterleaved`. `--metric NAME` names another primary: it is post hoc (`PostHoc`, never a gate verdict);
-  `--force` compares settings that differ.
-- A refused diff exits 2 with `{error, base, current, fields, hint}`: the hard settings that differ (tier, unwind,
-  hz, counter period, off-CPU, fault stacks, events, syscall stacks, probes). Different hosts, kernels, argv, target
-  build-ids and bloodhound builds are warnings.
-- `doctor` probes perf sampling on a held child and reports the kernel and `perf_event_paranoid`.
+- `report RUN`: the run's `summary.json`.
+- `diff BASE CURRENT`: the facts of two sets or runs (a run is a set of one), as one JSON object: `base_session`,
+  `current_session`, `base_runs`, `current_runs`, `same_code`, `interleaved` (true only when the two are the `a/` and `b/` of
+  one session), `comparability` (every setting and fingerprint field whose values differ, both values listed), `warnings`,
+  `metrics` (the facts of every metric both sides have, docs/tables.md "Facts"), `functions` and `stacks`. It takes no
+  options. Exit 0 whenever both sides can be read; 1 when one cannot (its path is named). A difference in settings is a
+  fact in `comparability`, not a refusal.
+- `doctor`: which observation tiers work here, and why, as JSON.
 
 ## Files
 
-- `commands.blood`: `top`, `report`, `diff` (the verdict JSON), `doctor`, `USAGE`.
+- `commands.blood`: `top`, `report`, `diff` (the facts JSON), `compare`, `doctor`, `USAGE`.
 - `run.blood`: `observe` (one observed run, returns its status, run directory and id) and `run_target` over it.
 - `provenance.blood`: the meta of a run (target and bloodhound build-ids, host facts).
 - `sets.blood`: `bench` (observed, plain and ABBA), set files (`SetFile`), set views of runs and sets (`load_view`),
@@ -140,15 +140,15 @@ report, doctor, the baseline diff of two single runs (no noisy metric better or 
 buffered-writes as single runs (sys_ns inconclusive, InsufficientSamples), signals 130 and 143, one execve, exit 127
 and exit passthrough, query latency under 1 s, and the overhead gate (under 5 %, re-measured once).
 
-`scripts/test.d/verdict.sh` checks the bench and diff behaviour: rfx hot against itself (no better, worse, up or down);
+`scripts/test.d/bench.sh` checks the bench and diff behaviour: rfx hot against itself (no better, worse, up or down);
 small-writes 5000 against buffered-writes 5000 over 40 runs each (counter.task_clock_ns better with its interval below
 1, sys_ns not worse, `--metric` naming the primary); a refused diff across `--hz` (exit 2, the field named) and
 `--force`; a warning for a different target build; `--abba` (two sets of four runs and their diff); `--plain`
 (rusage-only, refused against an observed set without `--force`); single runs (noisy metrics never better or worse).
 
 `blood test` covers the argument parsers (`args_tests.blood`), the UTC stamp and run ids, the summary round trip, and
-the verdict judge (`pkg/analyze/verdict_tests.blood`: clear improvement, overlap, bimodal, zero-variance counts, too few
-samples, comparability, function shares).
+the facts (`pkg/analyze/facts_tests.blood`, `protocol_tests.blood`, `diff_tests.blood`: spreads, exact counts, paired
+intervals, too few samples, the A/A floor, comparability, function share ranges).
 
 ## Limits
 
@@ -158,7 +158,7 @@ samples, comparability, function shares).
   target's time: a short target's wall is dominated by setup. `user_ns` and `sys_ns` are rusage, which the kernel
   reports in coarse steps for short runs; a zero in a paired metric is `InvalidSamples` (no ratio).
 - Counter reads in runs of tens of milliseconds are often zero (the counter period is 100 ms by default), so their
-  verdicts are `InvalidSamples`. Use `--counter-ms` or longer targets for instructions.
+  intervals have no values to rest on (`ci_note` says so). Use `--counter-ms` or longer targets for instructions.
 - The set's `last` is not updated by `bench` (`top last` names runs, not sets).
 - Signals are not in the events table (no record of the forwarded signals).
 - `hot-path` stops at the first step below the threshold: where one function splits 70/20/10 it stops above the split and
