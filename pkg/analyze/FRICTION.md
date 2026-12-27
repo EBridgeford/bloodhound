@@ -69,3 +69,11 @@ bh_analyze.judge_metric checks `VerdictConfig.min_samples` itself before calling
 7. A local array variable has no `.view_of()` either, not only a literal (item 6): `let base = [a, b]` then
    `diff_stacks(base.view_of(), ...)` is refused (`dot_call: no method .view_of on [bh_analyze.StackSample; 2]`).
    Pass the variable straight to the `[T]` parameter: `diff_stacks(base, cur, true, 10u64)`. Found in `diff_stacks_tests.blood`.
+
+
+7. `str` has no `.to_string()` in Blood 0.0.23: a test helper `fn lr(lf: str) -> LeafRow { LeafRow { leaf_function: lf.to_string() } }`
+   is refused with `dot_call: no method .to_string on str`. Use `lf.clone()`.
+
+8. A method that writes its struct argument (`pub fn LineTable.add(mut t: LineTable, ...)`) needs `mut` at the call site as well
+   as in the signature: `LineTable.add(lt, file, line, 0u64, c)` is refused with `convention_mismatch: takes argument 1 by mut,
+   but this argument is a view`. Write `LineTable.add(mut lt, ...)`. Found in `lines.blood`.

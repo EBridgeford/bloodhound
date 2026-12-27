@@ -142,6 +142,14 @@ What moved out: the metric map (metrics.json), `file_line`/`lang` and `avg_*` on
 (findings, with `findings_total` for the rest; the `data.collector_missing` notes are left out of the list, since
 `run.inactive` names those collectors, and `findings.json` keeps every finding). The compact encoding carries no indentation.
 
+## Lines (`lines.blood`)
+
+`function_lines(function, rows, kind_total, n) -> LinesOut`: one function's self samples by source line (`self`, and for the
+code inlined into it, `call_site` at the call line and `inlined_own` at the callee's own line) and by instruction address
+(`pcs`). Input: one `LeafRow` per leaf group (the leaf's function, file:line and address; the physical frame's function,
+file:line; the count). `LineTable` and `PcTable` are the accumulators. Facts only: every percentage's base is named in
+`bases`. The trie walk that makes the rows is in pkg/cli (`lines_cmd.blood`). Tests: `lines_tests.blood`.
+
 ## Limits
 
 - Percent figures are by sample count. Off-CPU ranking is by weight.
