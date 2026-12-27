@@ -54,6 +54,11 @@ pub fn UnitIndex.invalid(h: Hdr) -> UnitIndex {
 // Indexes one unit's root DIE (abbrevs, name, language, ranges). Fails when the root is unreadable.
 pub fn index_unit(s: DwarfSections, h: Hdr) -> UnitIndex fails { DwarfError } {
     let t = parse_abbrevs(s.abbrev, h.abbrev_off)?
+    index_unit_with(s, h, t)?
+}
+
+// index_unit with the unit's abbreviation table already parsed.
+pub fn index_unit_with(s: DwarfSections, h: Hdr, t: [Abbrev]) -> UnitIndex fails { DwarfError } {
     let root = read_root(s, h, t)?
     let base = if root.has_low { root.low } else { 0u64 }
     let ranges = read_ranges(s, root.bases, h.version, root.ranges.clone(), base) ?? Vec.new<PcRange>()
@@ -116,18 +121,51 @@ pub struct Dwarf {
     pub spans: Vec<PcRange>,
     pub span_max: Vec<u64>,
     pub indexed_all: bool,
+    // The abbreviation tables of the units, each parsed once (tabs[k] for the table at offset tab_offs[k]),
+    // whether it parsed (tab_ok[k]), and per unit (in `units` order) the index of its table in unit_tab.
+    pub tabs: Vec<Vec<Abbrev>>,
+    pub tab_ok: Vec<bool>,
+    pub unit_tab: Vec<u64>,
 }
 
 // Indexes every compilation unit of `s` (cheap: root DIEs only). Fails on a corrupt unit header
 // or a 64-bit DWARF unit; a unit whose root DIE is unreadable is indexed with no ranges.
 pub fn Dwarf.load(move s: DwarfSections) -> Dwarf fails { DwarfError } {
     let units = Vec.new<UnitIndex>()
+    // Units share abbreviation tables (a few hundred serve tens of thousands of units), so each table is parsed once.
+    let tab_map = Map.new<u64, u64>()
+    let tabs = Vec.new<Vec<Abbrev>>()
+    let tab_ok = Vec.new<bool>()
+    let unit_tab = Vec.new<u64>()
     let pos: u64 = 0u64
     while pos < s.info.len() {
         let h = read_header(s.info, pos)?
         pos = h.end
         if h.unit_type != 2u64 && h.unit_type != 6u64 {
-            units.push(index_unit(s, h) ?? UnitIndex.invalid(h))
+            let k: u64 = NONE
+            match tab_map.lookup(h.abbrev_off) {
+                .Some(j) => k = j,
+                .None => {
+                    k = tabs.len()
+                    let _ = tab_map.insert(h.abbrev_off, k)
+                    match try parse_abbrevs(s.abbrev, h.abbrev_off) {
+                        .Ok(t) => {
+                            tabs.push(t)
+                            tab_ok.push(true)
+                        },
+                        .Err(_) => {
+                            tabs.push(Vec.new<Abbrev>())
+                            tab_ok.push(false)
+                        },
+                    }
+                },
+            }
+            unit_tab.push(k)
+            if tab_ok[k] {
+                units.push(index_unit_with(s, h, tabs[k].view_of()) ?? UnitIndex.invalid(h))
+            } else {
+                units.push(UnitIndex.invalid(h))
+            }
         }
     }
     let spans = Vec.new<PcRange>()
@@ -154,7 +192,7 @@ pub fn Dwarf.load(move s: DwarfSections) -> Dwarf fails { DwarfError } {
         cache.push(UnitCode.empty())
         parsed.push(false)
     }
-    Dwarf { secs: s, units: units, cache: cache, parsed: parsed, spans: spans, span_max: span_max, indexed_all: false }
+    Dwarf { secs: s, units: units, cache: cache, parsed: parsed, spans: spans, span_max: span_max, indexed_all: false, tabs: tabs, tab_ok: tab_ok, unit_tab: unit_tab }
 }
 
 // The unit whose range holds .debug_info offset `off` (units are sorted), or NONE.
@@ -176,7 +214,8 @@ pub fn unit_containing(units: [UnitIndex], off: u64) -> u64 {
 pub fn Dwarf.ensure(mut d: Dwarf, u: u64) {
     if d.parsed[u] { return }
     d.parsed[u] = true
-    d.cache[u] = parse_unit(d.secs, d.units[u].hdr) ?? UnitCode.empty()
+    let k = d.unit_tab[u]
+    d.cache[u] = if d.tab_ok[k] { parse_unit_with(d.secs, d.units[u].hdr, d.tabs[k].view_of()) ?? UnitCode.empty() } else { UnitCode.empty() }
     let n = d.cache[u].fns.len()
     for i in 0u64..n {
         let origin = d.cache[u].fns[i].origin
