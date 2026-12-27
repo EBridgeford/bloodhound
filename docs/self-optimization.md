@@ -179,6 +179,39 @@ _Iterations are appended here, newest last._
   `top` loop, and this iteration fixed that loop and the two helpers.
 
 
+### Iteration 7: lane C, reverted (pkg/model/collect.blood: `intern_stack` pre-sizes its key Vec)
+- Finding: the capture side has almost no on-CPU cost of its own. `scripts/pinned-bloodhound run --out D -- BASE run --quiet --out E -- taskset -c 2 rfx hot 300`
+  (the observer profiling the base observer observing `rfx hot 300`, 999 Hz, 2591 samples): `top D --kind on_cpu -n 40` gives
+  `rfx::hot_spin` 69.3 %, `warm_spin` 19.8 %, `cold_spin` 10.0 %, all the target. The `bh_*` and std rows together are about
+  1 % of samples, and the largest of them is `std.rt.buf_reallocs_flags` at `pkg/model/collect.blood:186` with one sample (0.04 %).
+  Its off-CPU rows (`std.order_cmp` 2597 ms, `__memset` 2574 ms, `Bytes.slice_mut` 1679 ms) are the outer's wait, whose names
+  do not match the code that waits (tooling 50).
+- Where the observed run's time goes (timed directly, base binary): bare `taskset -c 2 rfx hot 300` 2557-2559 ms (3 runs);
+  `base run` 2617, 2626, 2617 ms, so about +60 ms (2.3 %). `summary.json` phases: attach 2.60 ms, setup 0.50 ms, target
+  2571 ms (13 ms slower than bare, the sampling interrupts at 999 Hz on the target). The rest, about 45 ms, is after the target
+  exits: `base seal` on a kept capture takes 31 ms alone (symbolize, DWARF of the target, tables: lane A's code, run inside
+  `run`). `headline.wall_ms` (2575 ms) stops before that seal.
+- Change: `Aggregates.intern_stack` allocates `key` as `Vec.with_capacity<u64>(ips.len() + 1u64)`, not `Vec.new`, so the
+  per-sample key is one allocation and not one per push (+1/-1 line). It is about 2600 samples a run, so the saving is sub-ms.
+  No change in output.
+- Checks: `blood check` ok; `BLOOD_NO_VERDICT_CACHE=1 blood test` 276 passed, 0 failed; `scripts/test.d/cli.sh`, `perf.sh`
+  (session overhead 1.14 %), `sys.sh` exit 0; `selfobs.sh` and `e2e.sh` (VM) "all checks passed", 0 failed; `workload-a` on cand
+  ok for main and heldout (rows and top-3 match `reference.json`).
+- Measurements: `measure-c out/selfopt/bin/base out/selfopt/bin/cand 10`, once (`out/selfopt/measure-c-1.json`, sessions under
+  `out/selfopt/measure-c/20261227T050048/`). Main: wall_ns 1.000 [0.999, 1.000] (OverlappingCi), target_wall_ns 1.000
+  [0.999, 1.000]; the A/A block of the same session reads wall_ns 1.002 [1.001, 1.002], so the sides differ by that offset
+  even when the code is identical, and the floor reported is 0.2 %. Held-out (`bfx hot 300`): wall_ns 1.000 [1.000, 1.001],
+  target_wall_ns 1.001 [1.000, 1.001]. `identical` and `same_code` are false, as expected for a changed binary; the
+  `comparability.differing` lists the argv, target_exe, build id and binaries.
+- Decision: revert (`git checkout -- pkg/model/collect.blood`). Judged on wall_ns and target_wall_ns, as lane C is. The
+  ratio is 1.000 on main and 1.000 on held-out, inside the offset (1.002) that the A/A block shows for identical code. The
+  mechanism is real but about 1 ms out of 2.6 s, below what this session can see, and the code change is not worth keeping
+  without a measured effect. Not re-measured. The change would be kept only if the attach/seal part of the overhead changed.
+- Next for lane C (not done here): the 13 ms of target slowdown and the ~45 ms post-target seal are the overhead, not the
+  collector's per-sample CPU. The seal part is lane A's symbolize code run inside `run`; a seal phase in `hist` would show it.
+- Tooling feedback: new items 49-52 (below).
+
+
 ## Tooling feedback
 
 One line per item. Numbers are kept from the earlier list, so references to them still work. Status is checked against the
@@ -234,3 +267,12 @@ H2. moot: a session's observer had to be the commit that wrote its verdict; ther
 46. open: `top` names a `__memcpy` self row at its caller's line (`drill_read.blood:348`, a read call), but the copy is a `.clone()` of a struct with Vec fields, visible only in `top --stacks` as `__blood_retain_t_Tree` -> `__blood_retain_t_Buf_f64`. A row for a copy should name the clone's source line.
 47. open: `top --set DIR` on a directory of run directories is refused with "no set or run called DIR", and the usage does not say what a set is (bench's set directory). Say so, or accept a directory of runs.
 48. open: `measure-a`'s noise_floor lists counters that are zero on both sides (alignment_faults, context_switches, cpu_migrations, major_faults, drops, lost, majflt) with ratio 0.0 and `ci_excludes_one: true` (basis exact). They read as a 0 % floor with a signal, which is false. Drop them or mark them as no signal.
+49. open: `top` on a run that observed a process tree (`run -- BIN run ... -- TARGET`) counts the inner observer and its target
+in one profile. The capture side's own frames (`bh_*`) are a few samples among the target's, and there is no filter by exe or pid.
+50. open: the off-CPU rows of an observer's own wait name unrelated code (`std.order_cmp` 2597 ms, `__memset_avx512_unaligned_erms`
+2574 ms, `std.bytes.Bytes.slice_mut` 1679 ms, in the outer run of iteration 7). The waiting code is poll/sleep. Suspected: the blocked
+frame's return address is symbolized in the wrong function. Not verified.
+51. open: `summary.json` `headline.wall_ms` (2575 ms) excludes the seal that `run` does after the target exits (about 31 ms alone; the
+process wall is 2617-2626 ms). A user reading `wall_ms` underestimates `run`'s cost.
+52. open: `hist` has the phases attach, setup and target only. There is no phase for the seal `run` does after the target, so the
+post-target cost cannot be read from the sketches.
