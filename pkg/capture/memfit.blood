@@ -1,0 +1,46 @@
+namespace bh_capture
+
+// Memory before seal. The seal holds the decoded aggregates in RSS and reads the spool back, so a seal that does not
+// fit in the machine's free memory thrashes (in a 2 GiB VM it sat in 9p reads for the whole vm-run timeout). The
+// check reads this process's VmRSS and the system's MemAvailable before the seal starts and refuses when the free
+// memory is below the estimate: RSS (the seal grows from it) plus SEAL_HEADROOM_KB. The estimate is a heuristic, not a
+// measurement of the seal's peak; the numbers it used go into the run's manifest, so a reader can judge them.
+pub const SEAL_HEADROOM_KB: u64 = 262144u64
+
+// What the seal fit check saw: the free memory (MemAvailable), this process's RSS, and the estimate of what the seal
+// needs (rss + headroom). fits is available_kb >= need_kb. A value that cannot be read is 0, which refuses the seal.
+pub struct MemFit {
+    available_kb: u64
+    rss_kb: u64
+    need_kb: u64
+    fits: bool
+}
+
+// The value of a "Key:   123 kB" line in a /proc file's text, in kB (0 when the key is absent).
+pub fn proc_kb(text: str, key: str) -> u64 {
+    for line in text.lines() {
+        if line.starts_with(key) {
+            let rest = line[key.len()..line.len()].clone()
+            return parse_u64(rest.trim())
+        }
+    }
+    0u64
+}
+
+// The fit of a seal now: MemAvailable against this process's RSS plus the headroom.
+pub fn seal_fit() -> MemFit needs { std.sys.Fs } {
+    let avail = proc_kb(std.sys.Fs.read_text("/proc/meminfo") ?? "", "MemAvailable:")
+    let rss = proc_kb(std.sys.Fs.read_text("/proc/self/status") ?? "", "VmRSS:")
+    let need = rss + SEAL_HEADROOM_KB
+    MemFit { available_kb: avail, rss_kb: rss, need_kb: need, fits: avail > 0u64 && avail >= need }
+}
+
+// The manifest.json of a run whose seal was refused: no tables, and the reason with the numbers that decided it.
+pub fn refusal_manifest(f: MemFit) -> str {
+    "{\"schema_version\": \"bloodhound.manifest.v1\", \"sealed\": false, \"seal_refused\": {\"reason\": \"memory\", \"mem_available_kb\": ${f.available_kb}, \"rss_kb\": ${f.rss_kb}, \"need_kb\": ${f.need_kb}, \"headroom_kb\": ${SEAL_HEADROOM_KB}, \"capture\": \"capture/ kept; bloodhound seal <run>/capture after freeing memory or in a larger VM\"}}\n"
+}
+
+// A seal refusal, named for the user: the numbers, and what to do.
+pub fn refusal_text(f: MemFit) -> str {
+    "seal refused: MemAvailable ${f.available_kb / 1024u64} MiB is below the ${f.need_kb / 1024u64} MiB the seal needs (RSS ${f.rss_kb / 1024u64} MiB + ${SEAL_HEADROOM_KB / 1024u64} MiB headroom); the raw capture is kept"
+}

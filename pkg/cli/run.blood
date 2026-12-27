@@ -332,8 +332,20 @@ pub fn observe(a: RunArgs) -> Observed needs { bh_sys.Sys, bh_bpf.Libc, std.task
     let mapped = Vec.new<str>()
     for m in agg.mappings { mapped.push(m.path.clone()) }
     let _ = bh_capture.record_binaries(capdir.clone(), mapped)
-    let sealed = bh_capture.seal(g.capture, rd.clone(), agg, sym, phases, g.bpf, g.unwind, meta)
-    if !sealed.ok { note(a.quiet, "sealing ${rd}: ${sealed.failed} table(s) failed") }
+    // Memory first: a seal that does not fit the free memory is refused (the capture kept, the reason in the manifest),
+    // rather than thrashing (bh_capture.seal_fit).
+    let fit = bh_capture.seal_fit()
+    let refused = !fit.fits
+    let (sealed_ok, sealed_nodes) = if refused {
+        note(a.quiet, bh_capture.refusal_text(fit.clone()))
+        let _ = std.sys.Fs.make_dir_all(rd.clone()) ?? ()
+        let _ = write_text("${rd}/manifest.json", bh_capture.refusal_manifest(fit.clone()))
+        (false, Map.new<u64, u64>())
+    } else {
+        let sealed = bh_capture.seal(g.capture, rd.clone(), agg, sym, phases, g.bpf, g.unwind, meta)
+        if !sealed.ok { note(a.quiet, "sealing ${rd}: ${sealed.failed} table(s) failed") }
+        (sealed.ok, sealed.nodes)
+    }
     let cwd = std.sys.Env.var("PWD") ?? ""
     let facts = bh_capture.RunFacts {
         run_id: id.clone(), label: label.clone(), argv: a.cmd.clone(), cwd: cwd, exe: exe.clone(), hz: a.hz,
@@ -343,10 +355,12 @@ pub fn observe(a: RunArgs) -> Observed needs { bh_sys.Sys, bh_bpf.Libc, std.task
         kernel: kernel.clone(), counters: g.counters, collectors: g.collectors, meta: meta,
     }
     let _ = bh_capture.write_facts(capdir.clone(), facts)
+    // A refused seal leaves the capture (run.json included) for a later `bloodhound seal`; the run does not count.
+    if refused { return Observed { status: 70u8, dir: "", id: "" } }
     // The raw logs are only needed to seal: remove them once the run is sealed, unless --keep-raw.
-    if sealed.ok && !a.keep_raw { let _ = bh_capture.remove_raw(g.capture, g.bpf.files) }
+    if sealed_ok && !a.keep_raw { let _ = bh_capture.remove_raw(g.capture, g.bpf.files) }
     let t_sym1 = bh_sys.mono_ns()
-    let files = write_run(rd.clone(), facts, agg, sym, probe_rows(g.probes.clone()), load_baseline(a.clone()), sealed.nodes)
+    let files = write_run(rd.clone(), facts, agg, sym, probe_rows(g.probes.clone()), load_baseline(a.clone()), sealed_nodes)
     if !files.ok {
         note(a.quiet, "cannot write ${rd}/summary.json")
         return Observed { status: 70u8, dir: "", id: "" }
