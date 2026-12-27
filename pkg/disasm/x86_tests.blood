@@ -1,0 +1,64 @@
+namespace bh_disasm
+
+// Known encodings, each checked by its mnemonic, operands, length and (for a branch or a rip-relative operand) the
+// target: the decoder's text is the oracle's, so these pin the forms the disasm gate compares against llvm-objdump.
+
+test "disasm: endbr64, mov and a short backward jne" {
+    let code = [0xF3u8, 0x0Fu8, 0x1Eu8, 0xFAu8, 0x48u8, 0x89u8, 0xF8u8, 0x75u8, 0xFBu8]
+    let a = decode_text(code, 0u64, 0x1000u64)
+    assert a.decoded && a.mnemonic == "endbr64" && a.len == 4u64
+    let b = decode_text(code, 4u64, 0x1000u64)
+    assert b.decoded && b.mnemonic == "mov" && b.operands == "rax, rdi" && b.len == 3u64
+    let c = decode_text(code, 7u64, 0x1000u64)
+    assert c.decoded && c.mnemonic == "jne" && c.flow == "jcc" && c.target_kind == "branch"
+    assert c.target == 0x1000u64 + 9u64 - 5u64
+}
+
+test "disasm: a rip-relative lea and a direct call name their targets" {
+    let code = [0x48u8, 0x8Du8, 0x05u8, 0x10u8, 0x00u8, 0x00u8, 0x00u8, 0xE8u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    let a = decode_text(code, 0u64, 0x2000u64)
+    assert a.decoded && a.mnemonic == "lea" && a.len == 7u64
+    assert a.target_kind == "rip" && a.target == 0x2000u64 + 7u64 + 0x10u64
+    let b = decode_text(code, 7u64, 0x2000u64)
+    assert b.decoded && b.mnemonic == "call" && b.flow == "call" && b.target == 0x2000u64 + 12u64
+}
+
+test "disasm: a memory operand with base, index, scale and a signed displacement" {
+    let code = [0x48u8, 0x8Bu8, 0x44u8, 0x91u8, 0xF8u8]
+    let a = decode_text(code, 0u64, 0u64)
+    assert a.decoded && a.mnemonic == "mov" && a.operands == "rax, qword ptr [rcx + rdx*4 - 0x8]"
+}
+
+test "disasm: a lock prefix and a rep string move are part of the mnemonic" {
+    let lk = [0xF0u8, 0x83u8, 0x4Cu8, 0x24u8, 0xC0u8, 0x00u8]
+    let a = decode_text(lk, 0u64, 0u64)
+    assert a.decoded && a.mnemonic == "lock or" && a.len == 6u64
+    let rp = [0xF3u8, 0xA4u8]
+    let b = decode_text(rp, 0u64, 0u64)
+    assert b.decoded && b.mnemonic == "rep movsb" && b.len == 2u64
+}
+
+test "disasm: VEX map 0F, a BMI2 form and vzeroupper; an EVEX form is not decoded but has its binfmt length" {
+    let v = [0xC5u8, 0xF9u8, 0xEFu8, 0xC0u8]
+    let a = decode_text(v, 0u64, 0u64)
+    assert a.decoded && a.mnemonic == "vpxor" && a.len == 4u64
+    let s = [0xC4u8, 0xE2u8, 0xF9u8, 0xF7u8, 0xC9u8]
+    let b = decode_text(s, 0u64, 0u64)
+    assert b.decoded && b.mnemonic == "shlx" && b.len == 5u64
+    let z = [0xC5u8, 0xF8u8, 0x77u8]
+    let c = decode_text(z, 0u64, 0u64)
+    assert c.decoded && c.mnemonic == "vzeroupper" && c.len == 3u64
+    let e = [0x62u8, 0xE1u8, 0xFEu8, 0x48u8, 0x6Fu8, 0x06u8]
+    let d = decode_text(e, 0u64, 0u64)
+    assert !d.decoded && d.mnemonic == "(unknown)" && d.len == 6u64
+}
+
+test "disasm: disassemble walks whole instructions and sums to the code length" {
+    let code = [0x55u8, 0x48u8, 0x89u8, 0xE5u8, 0x31u8, 0xC0u8, 0x5Du8, 0xC3u8]
+    let xs = disassemble(code, 0x4000u64)
+    assert xs.len() == 5u64
+    let total: u64 = 0u64
+    for x in xs.clone() { total = total + x.len }
+    assert total == 8u64
+    assert xs[0u64].mnemonic == "push" && xs[4u64].mnemonic == "ret"
+}

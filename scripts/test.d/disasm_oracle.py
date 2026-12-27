@@ -7,6 +7,8 @@ import json
 import re
 import sys
 
+# llvm prints a prefix as the first token; it is part of the mnemonic here (bloodhound prints "lock or").
+PREFIXES = {"lock", "rep", "repe", "repz", "repne", "repnz", "data16", "addr32", "notrack", "bnd", "xacquire", "xrelease"}
 pat = re.compile(r"^\s*([0-9a-f]+):\s+(.*)$")
 oracle = {}
 with open(sys.argv[1]) as f:
@@ -16,7 +18,24 @@ with open(sys.argv[1]) as f:
             continue
         text = m.group(2).strip()
         toks = text.split()
-        oracle[int(m.group(1), 16)] = (toks[0] if toks else "", text)
+        mn = toks[0] if toks else ""
+        if mn in PREFIXES and len(toks) > 1:
+            mn = mn + " " + toks[1]
+        oracle[int(m.group(1), 16)] = (mn, text)
+
+# llvm prints a prefix that is not followed by its instruction on the same line (lock, rep) as a line of its own, with the
+# instruction at the next address: join the two, as the one instruction bloodhound prints.
+keys = sorted(oracle)
+consumed = set()
+for idx, a in enumerate(keys):
+    mn, text = oracle[a]
+    if mn in PREFIXES and len(text.split()) == 1 and idx + 1 < len(keys):
+        nxt = keys[idx + 1]
+        nmn, ntext = oracle[nxt]
+        oracle[a] = (mn + " " + nmn, text + " ; " + ntext)
+        consumed.add(nxt)
+for a in consumed:
+    del oracle[a]
 
 with open(sys.argv[2]) as f:
     d = json.load(f)
