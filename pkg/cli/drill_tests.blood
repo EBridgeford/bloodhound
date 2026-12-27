@@ -58,8 +58,14 @@ test "hist takes RUN and NAME, an optional --kind, and a window" {
     assert a.kind == "syscall"
     assert a.win.active
     assert a.win.from_ms == 1u64
-    assert (try parse_hist(["last"])).is_err()
     assert (try parse_hist(["last", "write", "--kind", "page_fault"])).is_err()
+    assert (try parse_hist(["last", "a", "b"])).is_err()
+}
+
+test "hist with one operand lists the sketches (no name)" {
+    let a = parse_hist(["last"])?
+    assert a.run == "last"
+    assert a.name.is_empty()
 }
 
 test "top's call takes the window flags and top's own options" {

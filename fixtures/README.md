@@ -31,7 +31,7 @@ stdout stays silent. Exit status: 0 on success, 2 for a usage error, 1 for anoth
 | `faults` | `MB` [256] | touch MB of fresh zeroed memory, one byte per page | minor faults ~ MB * 256 (GNU time, when installed) |
 | `enoent` | `N` [100000] | N `openat` of missing paths | `openat` = N, all ENOENT |
 | `fork` | `N` [200] | N child processes running `true` (from PATH) | `clone` = N (process creation) |
-| `mixed` | none | about 1 s of the above: small-writes 20000, buffered 20 MB, hot 100 (rfx) / 100 (bfx), sleepy 5x10 ms, threads 2x5000, faults 16 MB, enoent 500, fork 5 | sum of the parts |
+| `mixed` (rfx; bfx has no SCALE yet) | `SCALE` [1] | about 1 s of the above at SCALE 1; every count is multiplied by SCALE (0 is refused): small-writes 20000, buffered 20 MB, hot 100 (rfx) / 100 (bfx), sleepy 5x10 ms, threads 2x5000, faults 16 MB, enoent 500, fork 5 | sum of the parts |
 | `clone-loop` | `N` [1000000] | bfx only: N copies of a 4 KiB `Bytes` (a `.clone()` passed to a read parameter), each read for its length; the cost is the clone glue's copy (`__memcpy`) at the clone's call site | none (no syscalls; not in `expected.json`) |
 | `noop` | none | returns at once; the baseline for every count | none |
 

@@ -139,9 +139,9 @@ pub fn parse_hist(args: [str]) -> HistArgs fails { UsageError } {
             i = i + 1u64
         }
     }
-    if ops.len() != 2u64 { fail UsageError { msg: "hist takes RUN and NAME (a span name: a syscall, a function or a phase)" } }
+    if ops.len() == 0u64 || ops.len() > 2u64 { fail UsageError { msg: "hist takes RUN (lists its sketches) or RUN and NAME (a span name, or kind.name: a syscall, a function or a phase)" } }
     a.run = ops[0u64].clone()
-    a.name = ops[1u64].clone()
+    if ops.len() == 2u64 { a.name = ops[1u64].clone() }
     a
 }
 

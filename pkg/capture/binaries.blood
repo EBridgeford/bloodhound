@@ -1,0 +1,127 @@
+namespace bh_capture
+
+// The binaries a run mapped, recorded in the capture as binaries.txt: one line per absolute mapped path,
+//   bin <build-id, or - when none> <xxh64 of the whole file, or -> <path>
+// (the path is the rest of the line). seal --binaries DIR finds a binary that is no longer at its path, by its build-id
+// (or, with none, its content hash) under DIR, and the content it finds is the recorded content: the same file.
+
+// One mapped binary: its path, its GNU build-id ("" when it has none) and the xxh64 text of its whole file ("" when the
+// file cannot be read).
+pub struct MappedBinary {
+    path: str
+    build_id: str
+    content: str
+}
+
+// Lowercase hex of bytes.
+priv fn hex_text(xs: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for x in xs {
+        let b = x.to_u64()
+        out.push_byte("0123456789abcdef".byte(b / 16u64))
+        out.push_byte("0123456789abcdef".byte(b % 16u64))
+    }
+    out.to_str() ?? ""
+}
+
+// The identity of the file at path: its build-id and its content hash. A file that cannot be read has neither.
+pub fn identify(path: str) -> MappedBinary needs { std.sys.Fs } {
+    let bytes = match try std.sys.Fs.read_regular_bounded(path.clone(), std.u64.MAX) {
+        .Ok(b) => b,
+        .Err(_) => return MappedBinary { path: path.clone(), build_id: "", content: "" },
+    }
+    let content = "xxh64:${bh_model.hex16(std.hash.xxh64(bytes.view_of(), 0u64))}"
+    let elf = match try bh_elf.Elf.parse(std.bytes.Bytes.into_vec(move bytes)) {
+        .Ok(e) => e,
+        .Err(_) => return MappedBinary { path: path.clone(), build_id: "", content: content },
+    }
+    let build_id = match elf.build_id() {
+        .Some(id) => hex_text(id.view_of()),
+        .None => "",
+    }
+    MappedBinary { path: path.clone(), build_id: build_id, content: content }
+}
+
+// The text of a list of binaries (one line each, the format above).
+pub fn binaries_text(list: [MappedBinary]) -> str {
+    let out = std.bytes.Bytes.new()
+    for m in list {
+        let id = if m.build_id.is_empty() { "-" } else { m.build_id.clone() }
+        let c = if m.content.is_empty() { "-" } else { m.content.clone() }
+        out.push_str("bin ${id} ${c} ${m.path}\n")
+    }
+    out.to_str() ?? ""
+}
+
+// The first space-separated field of s, and the rest after that space.
+priv fn cut(s: str) -> (str, str) {
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i).to_u64() == 32u64 {
+            return (s[0u64..i].clone(), s[i + 1u64..s.len()].clone())
+        }
+        i = i + 1u64
+    }
+    (s.clone(), "")
+}
+
+// The binaries of a binaries.txt text (lines that are not "bin ..." are skipped).
+pub fn parse_binaries(text: str) -> Vec<MappedBinary> {
+    let out = Vec.new<MappedBinary>()
+    for line in text.lines() {
+        if line.starts_with("bin ") {
+            let (id, r1) = cut(line[4u64..line.len()].clone())
+            let (c, path) = cut(r1)
+            out.push(MappedBinary {
+                path: path,
+                build_id: if id == "-" { "" } else { id },
+                content: if c == "-" { "" } else { c },
+            })
+        }
+    }
+    out
+}
+
+// The binaries recorded in dir/binaries.txt (none when the file is missing: a capture from before they were recorded).
+pub fn read_binaries(dir: str) -> Vec<MappedBinary> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${dir}/binaries.txt") ?? ""
+    parse_binaries(text)
+}
+
+// Records the identity of each absolute path (once each, in order) as dir/binaries.txt. A path that cannot be read is
+// left out. True when the file was written.
+pub fn record_binaries(dir: str, paths: Vec<str>) -> bool needs { std.sys.Fs } {
+    let seen = Vec.new<str>()
+    let list = Vec.new<MappedBinary>()
+    for p in paths {
+        if p.starts_with("/") && !seen.contains(p.clone()) {
+            seen.push(p.clone())
+            let m = identify(p.clone())
+            if !m.content.is_empty() { list.push(m) }
+        }
+    }
+    let v = std.bytes.Bytes.new()
+    v.push_str(binaries_text(list.view_of()))
+    write_file("${dir}/binaries.txt", v.view_of())
+}
+
+// The recorded binary is the same file as found: the same build-id (when one is recorded), or the same content hash.
+pub fn same_binary(rec: MappedBinary, found: MappedBinary) -> bool {
+    (!rec.build_id.is_empty() && rec.build_id == found.build_id) || (!rec.content.is_empty() && rec.content == found.content)
+}
+
+// The file under dir that is the recorded binary (same build-id or content), or .None when no regular file under dir is.
+pub fn find_binary(dir: str, rec: MappedBinary) -> Option<MappedBinary> needs { std.sys.Fs } {
+    match try std.fs_ops.walk_dir(dir.clone()) {
+        .Ok(entries) => {
+            for e in entries {
+                if !e.is_dir {
+                    let found = identify(e.path.clone())
+                    if same_binary(rec.clone(), found.clone()) { return .Some(found) }
+                }
+            }
+            .None
+        },
+        .Err(_) => .None,
+    }
+}

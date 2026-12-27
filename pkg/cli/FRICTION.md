@@ -122,3 +122,9 @@ handled (`try`, `??`, or a helper). Instead: `read_or_empty(path) != ""` (run.bl
 `for w in after_dashes_warnings(second.view_of()) { run.warnings.push(w) }` is refused (`convention_mismatch`, bloodhound.parse_bench):
 the loop variable is a view, and `Vec.push` takes its argument by `move`. Instead: bind the result first, then
 `for w in ws { run.warnings.push(w.clone()) }` (the `.clone()` makes the item owned). Found in pkg/cli/args.blood (verdict3).
+
+30. `match try f()` takes one failure type. A call whose function fails with two types is refused with `type_mismatch` ("`try` wraps exactly one failure into a `Result<T, E>` and this call names 2"). Repro: `fn a() -> u64 fails { std.sys.IoError, arrow.Error } { 0u64 }` and `match try a() { .Ok(x) => .Some(x), .Err(_) => .None }` in a function returning `Option<u64>`. What worked: `try { Option.Some(a()?) } catch { _ => Option.None }`, as `read_functions` does (faults.blood: `fault_counts`, `stack_hashes`). Blood 0.0.23.
+
+31. An array literal is not a `Vec` parameter. `heaviest([1u64, 2u64], counts, 3u64)` with `picks: Vec<u64>` is refused with `type_mismatch: expected std.Vec<u64>, found [u64; 2]`. Build the `Vec` with `Vec.new<u64>()` and `push` (faults_tests.blood). Blood 0.0.23.
+
+32. No directory listing in `std.sys.Fs`. `blood map 'std.sys.Fs.*' --sig` lists reads, writes and locks, and no directory reader; `std.os.list_dir` needs `std.os.Libc`, a service the query commands do not otherwise need (not tried); `std.fs_ops.walk_dir(root)` (fails `std.sys.IoError`, returns the entries with `path` and `is_dir`) is the one that works here. Used by hist's sketch listing and by `seal --binaries`. Blood 0.0.23.

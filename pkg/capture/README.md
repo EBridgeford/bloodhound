@@ -66,6 +66,9 @@ as the manifest's `meta` (docs/tables.md, "Run metadata"). `plain_meta()` is the
 directory (the same tables, manifest, summary, metrics, findings and sketches, except run_id and the seal time). The
 capture is only read. Two files make it self-contained:
 
+- `binaries.txt` (binaries.blood): one line per absolute path the run mapped, `bin <build-id or -> <xxh64 of the file or -> <path>`,
+  written before the seal (observe, and a re-seal of a capture that lacks it). `seal --binaries DIR` finds a missing one under
+  DIR by build-id, or by content hash when it has none; the content hash is the file's whole-file xxh64.
 - `run.json` (`RunFacts`, facts.blood): what the spool does not hold: the run's id, label, argv, cwd, exe, hz, wall
   time, exit status and wait4 rusage, kernel, the final counter reads, the collectors and the run's RunMeta. observe
   writes it before sealing.

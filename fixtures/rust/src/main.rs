@@ -26,7 +26,7 @@ scenarios:
   faults [MB=256]             touch MB of fresh zeroed memory, one write per page
   enoent [N=100000]           N openat calls on missing paths (ENOENT)
   fork [N=200]                N child processes (`true` from PATH)
-  mixed                       about 1 s of everything above
+  mixed [SCALE=1]             about 1 s of everything above (every count times SCALE)
   noop                        returns at once (baseline for strace deltas)";
 
 fn main() {
@@ -48,7 +48,13 @@ fn run(args: &[String]) -> Result<(), String> {
         "faults" => faults(num(rest, 0, 256)?),
         "enoent" => enoent(num(rest, 0, 100_000)?),
         "fork" => fork(num(rest, 0, 200)?),
-        "mixed" => mixed(),
+        "mixed" => {
+            let scale = num(rest, 0, 1)?;
+            if scale == 0 {
+                return Err("mixed: SCALE must be at least 1".to_string());
+            }
+            mixed(scale)
+        }
         "noop" => Ok(()),
         other => return Err(format!("unknown scenario {other:?}\n{USAGE}")),
     };
@@ -198,16 +204,17 @@ fn fork(n: u64) -> io::Result<()> {
     Ok(())
 }
 
+/// The mix at SCALE 1 (about 1 s); every count is multiplied by scale.
 #[inline(never)]
-fn mixed() -> io::Result<()> {
-    small_writes(20_000)?;
-    buffered_writes(20_000_000)?;
-    hot(MIXED_HOT)?;
-    sleepy(5, 10)?;
-    threads(2, 5_000)?;
-    faults(16)?;
-    enoent(500)?;
-    fork(5)
+fn mixed(scale: u64) -> io::Result<()> {
+    small_writes(20_000 * scale)?;
+    buffered_writes(20_000_000 * scale)?;
+    hot(MIXED_HOT * scale)?;
+    sleepy(5 * scale, 10)?;
+    threads(2, 5_000 * scale)?;
+    faults(16 * scale)?;
+    enoent(500 * scale)?;
+    fork(5 * scale)
 }
 
 /// Iterations of `hot` for the default run (about 1 s). Calibrated by scripts/fixtures-expected.

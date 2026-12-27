@@ -1,0 +1,26 @@
+namespace bh_capture
+
+test "binaries.txt round-trips paths with spaces, and - for a missing build-id or content" {
+    let list = Vec.new<MappedBinary>()
+    list.push(MappedBinary { path: "/opt/my dir/rfx", build_id: "abcd", content: "xxh64:0123456789abcdef" })
+    list.push(MappedBinary { path: "/lib/libc.so.6", build_id: "", content: "xxh64:fedcba9876543210" })
+    list.push(MappedBinary { path: "/usr/bin/x", build_id: "ff", content: "" })
+    let back = parse_binaries(binaries_text(list.view_of()))
+    assert back.len() == 3u64
+    assert back[0u64].path == "/opt/my dir/rfx"
+    assert back[0u64].build_id == "abcd"
+    assert back[0u64].content == "xxh64:0123456789abcdef"
+    assert back[1u64].build_id == ""
+    assert back[1u64].content == "xxh64:fedcba9876543210"
+    assert back[2u64].content == ""
+    assert parse_binaries("# not a line\nbin - - /x y\n").len() == 1u64
+}
+
+test "a recorded binary matches by build-id, or by content when it has none" {
+    let rec = MappedBinary { path: "/a", build_id: "abcd", content: "xxh64:1" }
+    assert same_binary(rec.clone(), MappedBinary { path: "/b", build_id: "abcd", content: "xxh64:2" })
+    assert !same_binary(rec.clone(), MappedBinary { path: "/b", build_id: "ffff", content: "xxh64:2" })
+    let no_id = MappedBinary { path: "/a", build_id: "", content: "xxh64:1" }
+    assert same_binary(no_id.clone(), MappedBinary { path: "/b", build_id: "", content: "xxh64:1" })
+    assert !same_binary(no_id, MappedBinary { path: "/b", build_id: "", content: "xxh64:2" })
+}

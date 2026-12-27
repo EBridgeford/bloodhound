@@ -803,7 +803,7 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
 }
 
 
-// Deletes the raw capture once it is sealed: the spool files, counters.bin, meta.txt, faults.txt and run.json, then the
+// Deletes the raw capture once it is sealed: the spool files, counters.bin, meta.txt, faults.txt, run.json and binaries.txt, then the
 // directory. Missing files are fine (not every run writes each one). True when the directory is gone.
 pub fn remove_raw(c: Capture, bpf_files: u64) -> bool needs { bh_sys.Sys } {
     for n in 0u64..c.spool_files {
@@ -812,7 +812,7 @@ pub fn remove_raw(c: Capture, bpf_files: u64) -> bool needs { bh_sys.Sys } {
     for n in 0u64..bpf_files {
         let _ = bh_sys.remove_file("${c.dir}/bpf-${n}.bin")
     }
-    for name in ["counters.bin", "meta.txt", "faults.txt", "run.json"] {
+    for name in ["counters.bin", "meta.txt", "faults.txt", "run.json", "binaries.txt"] {
         let _ = bh_sys.remove_file("${c.dir}/${name}")
     }
     bh_sys.remove_dir(c.dir.clone())

@@ -234,6 +234,6 @@ echo "trace: docs/tables.md pyarrow and polars snippets run"
 [ "$(jq -r '.hot_functions[0].function' "$RFX_HOT/summary.json")" = "rfx::hot_spin" ] || fail "rfx top function is not hot_spin"
 
 # The capture's own Blood tests (spool framing, counter and RSS parsing, the trie and the table builders).
-blood test -k capture 2>&1 | tail -1
+BLOOD_NO_VERDICT_CACHE=1 blood test -k capture 2>&1 | tail -1
 
 echo "trace: all checks passed"

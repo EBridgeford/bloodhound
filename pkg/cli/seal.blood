@@ -10,6 +10,8 @@ pub struct SealArgs {
     capture: str = ""
     out: str = "runs"
     label: str = ""
+    // --binaries DIR: where a binary the run mapped is looked up (by build-id, or content hash) when it is not at its path.
+    binaries: str = ""
 }
 
 // A seal's result: the new run directory, and the summary text (printed unless quiet).
@@ -34,6 +36,9 @@ pub fn parse_seal(args: [str]) -> SealArgs fails { UsageError } {
             i = i + 2u64
         } else if x == "--label" {
             a.label = value_after(args, i, x)?
+            i = i + 2u64
+        } else if x == "--binaries" {
+            a.binaries = value_after(args, i, x)?
             i = i + 2u64
         } else if x.starts_with("--") {
             fail UsageError { msg: "seal: unknown option $x" }
@@ -96,33 +101,79 @@ pub fn write_run(rd: str, move facts: bh_capture.RunFacts, agg: bh_model.Aggrega
     RunFiles { ok, text }
 }
 
+// The recorded identity of the binary at path (capture/binaries.txt), or .None when the capture recorded none.
+priv fn recorded_of(recorded: [bh_capture.MappedBinary], path: str) -> Option<bh_capture.MappedBinary> {
+    for r in recorded {
+        if r.path == path { return .Some(r.clone()) }
+    }
+    .None
+}
+
+// The path to symbolize a mapped binary (or the target) from: the recorded path when the file is there. Otherwise the file
+// under dir (--binaries) with the recorded build-id, or the recorded content hash when there is no build-id. Refused,
+// naming the path, when it is in no such place.
+priv fn relocated(path: str, recorded: [bh_capture.MappedBinary], dir: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { bh_capture.SealError } {
+    if bh_capture.file_exists(path.clone()) { return path.clone() }
+    if dir.is_empty() { fail bh_capture.SealError.MissingBinary(path.clone()) }
+    let rec = match recorded_of(recorded, path.clone()) {
+        .Some(r) => r,
+        .None => { fail bh_capture.SealError.Unsupported("${path} is gone, and the capture recorded no hash for it (it predates binaries.txt): seal it with the binary in place") },
+    }
+    match bh_capture.find_binary(dir.clone(), rec) {
+        .Some(found) => {
+            if basename(found.path.clone()) != basename(path.clone()) {
+                std.sys.Stdio.eprintln("bloodhound: seal: ${path} was found at ${found.path}: its module takes that file name (functions.key uses it)")
+            }
+            found.path.clone()
+        },
+        .None => { fail bh_capture.SealError.MissingBinary(path.clone()) },
+    }
+}
+
 // Re-seals the capture into a new run directory: the facts and the meta come from the capture, the tables from its spool,
 // and the report is built the way observe builds it.
-priv fn reseal(a: SealArgs) -> Resealed needs { bh_sys.Sys, std.sys.Fs, std.sys.Env } fails { bh_capture.SealError } {
+// The capture directory a CAPTURE argument names: itself, or its capture/ when it is a run directory whose capture was kept.
+// A run directory with no capture/ is refused, saying that seal takes the capture/ directory.
+priv fn capture_of(arg: str) -> str needs { std.sys.Fs } fails { bh_capture.SealError } {
+    if bh_capture.file_exists("${arg}/run.json") { return arg.clone() }
+    if bh_capture.file_exists("${arg}/capture/run.json") { return "${arg}/capture" }
+    if bh_capture.file_exists("${arg}/manifest.json") {
+        fail bh_capture.SealError.NoCapture("${arg} is a run directory, and its capture/ was removed (run --keep-raw keeps it): seal takes the capture/ directory, not the run directory")
+    }
+    arg.clone()
+}
+
+priv fn reseal(a0: SealArgs) -> Resealed needs { bh_sys.Sys, std.sys.Fs, std.sys.Env, std.sys.Stdio } fails { bh_capture.SealError } {
+    let capdir = capture_of(a0.capture.clone())?
+    let a = SealArgs { capture: capdir, out: a0.out.clone(), label: a0.label.clone(), binaries: a0.binaries.clone() }
     let opened = bh_capture.open_capture(a.capture.clone())?
     let bh_capture.OpenedCapture { facts, names, phases, spool_files, spool_bytes, write_errors, counter_record } = move opened
-    if !bh_capture.file_exists(facts.exe.clone()) {
-        fail bh_capture.SealError.MissingBinary(facts.exe.clone())
-    }
     // The eBPF tier's in-kernel totals, stack map and probes are not in the capture: a run that had it cannot be rebuilt.
     if facts.meta.ebpf {
         fail bh_capture.SealError.Unsupported("the eBPF tier ran; its in-kernel totals, stack map and probes are not kept in the capture (seal the run itself, or observe with --no-ebpf)")
     }
-    let (bid, _) = build_id_of(facts.exe.clone())
+    let rep = bh_capture.replay_capture(a.capture.clone(), spool_files, facts.meta.unwind == "cfi")
+    let bh_capture.Replayed { unwind, agg, stats: _, spool_files: _, chunks: _ } = move rep
+    // A capture from before binaries.txt gets the identities of the binaries still in place, and keeps them.
+    if !bh_capture.file_exists("${a.capture}/binaries.txt") {
+        let paths = Vec.new<str>()
+        paths.push(facts.exe.clone())
+        for m in agg.mappings.clone() { paths.push(m.path.clone()) }
+        let _ = bh_capture.record_binaries(a.capture.clone(), paths)
+    }
+    let recorded = bh_capture.read_binaries(a.capture.clone())
+    // Every binary the run mapped must still be there, or be found under --binaries: symbolization reads them.
+    let exe = relocated(facts.exe.clone(), recorded.view_of(), a.binaries.clone())?
+    let (bid, _) = build_id_of(exe.clone())
     if facts.meta.target_build_id.len() > 0u64 && bid != facts.meta.target_build_id {
         fail bh_capture.SealError.Changed("${facts.exe}: build-id ${bid} now, ${facts.meta.target_build_id} when it ran")
     }
-    let rep = bh_capture.replay_capture(a.capture.clone(), spool_files, facts.meta.unwind == "cfi")
-    let bh_capture.Replayed { unwind, agg, stats: _, spool_files: _, chunks: _ } = move rep
-    // Every binary the run mapped must still be there: symbolization reads them.
-    let i: u64 = 0u64
-    while i < agg.mappings.len() {
-        let p = agg.mappings[i].path.clone()
-        if p.starts_with("/") && !bh_capture.file_exists(p.clone()) {
-            fail bh_capture.SealError.MissingBinary(p)
-        }
-        i = i + 1u64
+    let mapped = Vec.new<bh_model.Mapping>()
+    for m in move agg.mappings {
+        let p = if m.path.starts_with("/") { relocated(m.path.clone(), recorded.view_of(), a.binaries.clone())? } else { m.path.clone() }
+        mapped.push(bh_model.Mapping { pid: m.pid, start: m.start, end: m.end, pgoff: m.pgoff, path: p })
     }
+    agg.mappings = mapped
     let sym = bh_symbolize.symbolize(agg)
     let label = if a.label.is_empty() { facts.label.clone() } else { a.label.clone() }
     let pid = bh_sys.Sys.getpid().to_i32()
@@ -144,7 +195,7 @@ priv fn reseal(a: SealArgs) -> Resealed needs { bh_sys.Sys, std.sys.Fs, std.sys.
     let files = write_run(rd.clone(), fresh, agg, sym, Vec.new<bh_model.ProbeStat>(), .None)
     if !files.ok { fail bh_capture.SealError.Unsupported("cannot write the summary of ${rd}") }
     // runs/last names the newest run, for `last` in the query commands.
-    let _ = put_text("${a.out}/last", id.clone())
+    let _ = put_text("${a.out}/last", "${id}\n")
     Resealed { dir: rd, text: files.text }
 }
 
