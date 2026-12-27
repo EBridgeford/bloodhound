@@ -71,7 +71,10 @@ if uv run --quiet --script scripts/test.d/selfobs/check.py host "$H"; then :; el
 if [[ ! -r /dev/kvm || ! -w /dev/kvm ]]; then
     echo "selfobs: /dev/kvm is not usable here; skipping the VM part (the eBPF checks need the KVM test VM)"
 else
-    scripts/vm-run --timeout 900 -- bash "$ROOT_DIR/scripts/test.d/selfobs/job.sh" "$P" "$ROOT_DIR/$S/vm" > "$S/vm.log" 2>&1 || true
+    # The VM shares only the repository, and the pinned observer lives in ~/.cache, so give the VM a copy under out/.
+    PV="$ROOT_DIR/$S/pinned-bloodhound"
+    install -m 0755 "$P" "$PV"
+    scripts/vm-run --timeout 900 -- bash "$ROOT_DIR/scripts/test.d/selfobs/job.sh" "$PV" "$ROOT_DIR/$S/vm" > "$S/vm.log" 2>&1 || true
     grep -E '^(strace|case) ' "$S/vm.log" || true
     if ! uv run --quiet --script scripts/test.d/selfobs/check.py vm "$S/vm"; then
         bad "VM checks (see the FAIL lines above)"
