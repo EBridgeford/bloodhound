@@ -21,6 +21,8 @@ For agents, the optimization loop (a plan, one change, one interleaved session p
 read on a held-out workload too, and the traps to avoid) and the drill-down recipes are in `skill/bloodhound/SKILL.md`.
 bloodhound reports facts; the decision is the agent's.
 
+The Blood compiler as a target (four frozen workloads, what bloodhound adds over `perf` and `blood profile`, the gaps): `docs/blood-compiler-analysis.md`.
+
 ## Commands
 
 ```text
