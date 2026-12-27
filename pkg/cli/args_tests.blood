@@ -168,3 +168,12 @@ test "bench: --band-pct is a fixed band above 0 (at most 100), and the default i
     let r = try parse_bench(["--band-pct", "0", "--", "true"])
     assert r.is_err()
 }
+
+test "top takes --off preempted, blocked or all (default all) and refuses other values" {
+    let t = parse_top(["last", "--kind", "off_cpu", "--off", "preempted"])?
+    assert t.off == "preempted"
+    let u = parse_top(["last", "--kind", "off_cpu"])?
+    assert u.off == "all"
+    let bad = try parse_top(["last", "--kind", "off_cpu", "--off", "bogus"])
+    assert bad.is_err()
+}

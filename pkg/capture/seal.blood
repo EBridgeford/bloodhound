@@ -158,6 +158,9 @@ priv fn write_threads(run_dir: str, agg: bh_model.Aggregates) -> TableStat needs
     let comms = Vec.new<u64>()
     let first = Vec.new<u64>()
     let last = Vec.new<u64>()
+    // Switch-outs per thread: voluntary (it blocked, or yielded) and involuntary (preempted while runnable).
+    let switches_vol = Vec.new<u64>()
+    let switches_invol = Vec.new<u64>()
     let dict = bh_model.Interner.new()
     let keys = agg.threads.keys()
     std.Vec.sort(mut keys)
@@ -169,6 +172,8 @@ priv fn write_threads(run_dir: str, agg: bh_model.Aggregates) -> TableStat needs
                 comms.push(dict.id(t.comm.clone()))
                 first.push(t.first_ns)
                 last.push(t.last_ns)
+                switches_vol.push(t.switches - t.preempted)
+                switches_invol.push(t.preempted)
             },
             .None => {},
         }
@@ -180,6 +185,8 @@ priv fn write_threads(run_dir: str, agg: bh_model.Aggregates) -> TableStat needs
     fs.push(field_dict("comm"))
     fs.push(field_u64("first_ns"))
     fs.push(field_u64("last_ns"))
+    fs.push(field_u64("switches_voluntary"))
+    fs.push(field_u64("switches_involuntary"))
     let schema = arrow.Schema.new(fs)
     let batches = Vec.new<arrow.RecordBatch>()
     let stats = Vec.new<BatchStat>()
@@ -191,6 +198,8 @@ priv fn write_threads(run_dir: str, agg: bh_model.Aggregates) -> TableStat needs
     cols.push(col_dict(comms.view_of(), from, to, dict.clone())?)
     cols.push(col_u64(first.view_of(), from, to))
     cols.push(col_u64(last.view_of(), from, to))
+    cols.push(col_u64(switches_vol.view_of(), from, to))
+    cols.push(col_u64(switches_invol.view_of(), from, to))
     if n > 0u64 {
         batches.push(arrow.RecordBatch.new(schema.clone(), cols)?)
         stats.push(ts_range(first.view_of(), from, to))
@@ -472,6 +481,8 @@ priv fn write_code(run_dir: str, frames: Vec<bh_model.Frame>, trie: bh_model.Sta
     fs.push(field_u64("total_on_cpu"))
     fs.push(field_u64("self_off_cpu_ns"))
     fs.push(field_u64("total_off_cpu_ns"))
+    fs.push(field_u64("self_preempted_ns"))
+    fs.push(field_u64("total_preempted_ns"))
     fs.push(field_dict("def_file"))
     fs.push(field_u64("def_line"))
     let schema = arrow.Schema.new(fs)
@@ -486,6 +497,8 @@ priv fn write_code(run_dir: str, frames: Vec<bh_model.Frame>, trie: bh_model.Sta
     cols.push(col_u64(fst.total_on.view_of(), 0u64, nf))
     cols.push(col_u64(fst.self_off_ns.view_of(), 0u64, nf))
     cols.push(col_u64(fst.total_off_ns.view_of(), 0u64, nf))
+    cols.push(col_u64(fst.self_pre_ns.view_of(), 0u64, nf))
+    cols.push(col_u64(fst.total_pre_ns.view_of(), 0u64, nf))
     let dfid = bh_model.Interner.new()
     let dfk = Vec.new<u64>()
     for i in 0u64..nf { dfk.push(dfid.id(def_files[i].clone())) }
@@ -575,6 +588,9 @@ pub struct FnStats {
     total_on: Vec<u64>
     self_off_ns: Vec<u64>
     total_off_ns: Vec<u64>
+    // The part of the off-CPU weight that was preempted (runnable), by the same leaf and total rules.
+    self_pre_ns: Vec<u64>
+    total_pre_ns: Vec<u64>
 }
 
 priv fn zeros(n: u64) -> Vec<u64> {
@@ -590,13 +606,15 @@ priv fn function_stats(nf: u64, frame_fn: Map<u64, u64>, trie: bh_model.StackTri
     let total_on = zeros(nf)
     let self_off = zeros(nf)
     let total_off = zeros(nf)
+    let self_pre = zeros(nf)
+    let total_pre = zeros(nf)
     let seen = zeros(nf)
     let n = recs.len()
     for i in 0u64..n {
         let mark = i + 1u64
-        let kind = bh_model.SampleKind.name(recs[i].kind)
-        let on = kind == "on_cpu"
-        if on || kind == "off_cpu" {
+        let on = recs[i].kind == bh_model.SampleKind.OnCpu
+        let pre = recs[i].kind == bh_model.SampleKind.OffCpuPreempted
+        if on || bh_model.SampleKind.is_off(recs[i].kind) {
             let w = if on { 1u64 } else { recs[i].weight }
             let cur = trie_of.get(recs[i].stack) ?? 0u64
             let leaf = true
@@ -606,9 +624,11 @@ priv fn function_stats(nf: u64, frame_fn: Map<u64, u64>, trie: bh_model.StackTri
                     if seen[f] != mark {
                         seen[f] = mark
                         if on { total_on[f] = total_on[f] + w } else { total_off[f] = total_off[f] + w }
+                        if pre { total_pre[f] = total_pre[f] + w }
                     }
                     if leaf {
                         if on { self_on[f] = self_on[f] + w } else { self_off[f] = self_off[f] + w }
+                        if pre { self_pre[f] = self_pre[f] + w }
                     }
                 }
                 leaf = false
@@ -616,7 +636,7 @@ priv fn function_stats(nf: u64, frame_fn: Map<u64, u64>, trie: bh_model.StackTri
             }
         }
     }
-    FnStats { self_on, total_on, self_off_ns: self_off, total_off_ns: total_off }
+    FnStats { self_on, total_on, self_off_ns: self_off, total_off_ns: total_off, self_pre_ns: self_pre, total_pre_ns: total_pre }
 }
 
 // The run's time origin (manifest origin_ns): the start of the target phase, else the first phase, else 0. The

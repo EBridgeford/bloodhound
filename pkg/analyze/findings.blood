@@ -163,7 +163,7 @@ fn add_offcpu_finding(r: bh_model.Report, mut out: Vec<bh_model.Finding>) {
     let wall = r.run.wall_ns
     let off = 0u64
     for s in r.samples {
-        if s.kind == "off_cpu" { off = off + s.weight }
+        if s.kind == "off_cpu" || s.kind == "off_cpu_preempted" { off = off + s.weight }
     }
     let limit = OFFCPU_SHARE * wall.to_f64()
     if off > 0u64 && off.to_f64() >= limit {

@@ -68,10 +68,7 @@ pub fn BpfCapture.read_spans(b: BpfCapture) -> Vec<bh_bpf.SyscallSpan> needs { s
 }
 
 priv fn is_off(k: bh_model.SampleKind) -> bool {
-    match k {
-        .OffCpu => true,
-        _ => false,
-    }
+    bh_model.SampleKind.is_off(k)
 }
 
 // The eBPF off-CPU totals replace the perf tier's approximation: the perf off-CPU records, cells and thread totals
