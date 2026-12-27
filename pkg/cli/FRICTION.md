@@ -144,3 +144,21 @@ the loop variable is a view, and `Vec.push` takes its argument by `move`. Instea
    needs `move w: Window` at the definition and at the call.
 5. `fork` must sit inside `scope { ... }` in a function that needs `std.tasks.Tasks` (`service_wiring`). The collector's loop
    moved into `collect_all` and `collect` opens the scope around it, forks the argv scanner and joins it.
+
+## export (Blood 0.0.23)
+
+1. A `$` in a string literal interpolates, so a JSON key like `"$schema"` is refused (`unbound_name`: "schema is not
+   bound"). Write `$$schema` for the literal `$`. Repro: `let s = "{\"$schema\":1}"`.
+2. `Map.get` raises `std.NotFound` (a `fails` row), so `match m.get(k) { .Some(v) => ..., .None => ... }` is refused
+   (`unhandled_failure`). Use `m.get(k) ?? default`, or a helper that returns `Option` (`Tree.frame_row` takes a node).
+3. `m.insert(k, v)` with a read parameter as `k` is refused (`convention_mismatch`: the callee keeps the argument): pass
+   `k.clone()`. Repro: `pub fn f(p: P, m: str) { p.idx.insert(m, 1) }`.
+4. `.view_of()` on an array (a literal or a `let xs = [1u64, 2u64]` local) is refused (`dot_call`): pass the array to a
+   `[u64]` parameter directly; it borrows.
+5. A `.clone()` of a read parameter is a full deep copy, and the checker does not warn. In a per-sample loop over 1.5M
+   samples, `Tree.frame_row(t.clone(), n)` and `Tree.node_function(t.clone(), n)` (a tree of 345k nodes) kept the W3
+   export running past two minutes (it was cancelled); borrowing `t` took the same export to 0.76 s. Read parameters
+   borrow without `.clone()`.
+6. Building a per-node key by string concatenation in a loop (`key = "${key}${id},"` for each frame of a deep stack) is
+   O(depth²) bytes per node; a key of (first frame id, count) is O(1) per frame. Not a checker issue: a cost to watch
+   in hot loops.

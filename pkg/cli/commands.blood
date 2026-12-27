@@ -45,6 +45,10 @@ pub const USAGE: str = r#"usage: bloodhound <command> [options]
       (median, IQR, MAD, min, max, n), the ratio of the medians, the bootstrap 95% interval of the time ratio and what it
       rests on (ratio_basis); the mux ratio of each counter; the comparability (every setting and fingerprint that
       differs, with both values); same_code; the function and stack facts. Exit 0; 1 when a side cannot be read.
+  export RUN --format pprof|speedscope|chrome [--kind on_cpu|off_cpu|all] [--pid N] -o FILE
+      Writes the run for viewers, read only (docs/export.md): pprof (profile.proto, gzipped: go tool pprof), speedscope
+      JSON (a sampled profile per thread and kind) or Chrome trace JSON (Perfetto). The summary goes to stdout.
+      e.g. bloodhound export last --format pprof -o out/last.pb.gz
   doctor
       Which observation tiers work here, and why, as JSON.
   binary FILE
