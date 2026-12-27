@@ -246,6 +246,12 @@ An image takes a probe record when that record's pid made the execve after the p
 and bloodhound's own reads of `/proc` (the target does no work). A scanner process, forked by the collector, walks the
 target's tree every millisecond (through each process's `task/<pid>/children` file, since std has no directory listing)
 and reads `/proc/PID/cmdline`; it writes a snapshot when a process's cmdline changes (an exec, or its first sight).
+- `argv` from the eBPF exec probe is taken at the execve itself, so a process that lives for microseconds has one. W3 (a cold
+  `blood build`, the same scratch path for each run; 1,276 images, 635 exec images; `strace -f -e trace=execve` counts 635
+  successful and 34 failed execs): the probe gives an argv to all 635 exec images (634 `bpf`, 1 `bpf_truncated` at 32 entries), and
+  its 669 records are the 635 plus the 34 unmatched failures. The 1 ms scan gives an argv to 630 of the 635 (`procfs`); the other 5
+  have none. Of the 634 exact argv values, 629 equal strace's argv exactly; the other 5 differ in the compiler's random temp
+  names (a response file and link output names with random hex). Fork images without an exec take the scan's snapshot, as before.
 - `exe` is exact when the first r-x file mapping after an exec is the program; the kernel maps the program before its
   interpreter, so it is in practice. A pid whose exec mapping was dropped reads `none`.
 - `argv` is exact text for an image whose cmdline was seen while the image lived. It is missed (`none`) when the process
