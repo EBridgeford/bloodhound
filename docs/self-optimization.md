@@ -329,6 +329,49 @@ iteration is recorded here, kept or reverted, and written before its sessions ar
 - Decision: kept only when the combined verdict is faster; otherwise reverted, and why
 - Tooling feedback: <where bloodhound's output was wrong, missing or hard to act on>
 ```
+## Calibration under v3 (registered, run once each after `e9f3fcd`)
+
+Base against base: `BASE` is the pinned observer `6ad96b4`, copied to two paths (byte-identical, so bench takes the A/B path, as
+in v2). Artefacts (gitignored, per worktree): `out/selfopt/measure-a/20261227T033330/` and `out/selfopt/measure-c/20261227T033422/`.
+
+| run | lane | gate ratio, 95% CI (main) | band, main (noise floor) | held-out ratio, 95% CI | band, held-out (bound) | main | held-out | combined | keep |
+|---|---|---|---|---|---|---|---|---|---|
+| A-1 | A (N=30) | 1.000 [0.998, 1.003] | 1.2% (0.4%) | 1.005 [1.002, 1.007] | 1.8% (0.6%; bound 1.018) | `same` | `same` | `inconclusive` (MainNotFaster) | false |
+| C-1 | C (N=10) | 1.001 [1.000, 1.001] | 0.5% (0.1%) | 1.000 [1.000, 1.000] | 0.5% (0.1%; bound 1.005) | `same` | `same` | `inconclusive` (MainNotFaster) | false |
+
+- **Result: passes.** No verdict is `faster` or `slower`, so nothing is blocked. The combined verdict of an A/A is
+  `inconclusive` (`MainNotFaster`), not `same`: the non-inferiority combination never returns `same`. An A/A is "not faster and
+  not slower", and it is kept false.
+- **Noise.** Lane A's floor is 0.4% on this run (0.2 to 0.3% in v2), so its band is 1.2%. Its held-out ratio sits at 1.005, as
+  in v2: a sub-1% offset between identical sides, under the band. It is recorded, not tuned.
+- **Lane C context (not judged):** the bare target 2556 ms; each side's overhead over it 2.09% (base) and 2.11% (candidate); the
+  traced target's own wall 2572 and 2570 ms.
+- **The v2 A/A results under v3's band** (re-evaluated by hand from the table in "Calibration and re-check (v2)", since the v2
+  sessions were lost; the table is rounded to 0.1%). Band = max(3 x mde, 0.5%):
+  - A1: main band 0.6%, CI [1.000, 1.004] inside [0.994, 1.006]: `same`. Held-out band 0.9%, [1.001, 1.008] inside [0.991, 1.009]: `same`.
+  - A2: main band 0.9%, [0.999, 1.003] inside [0.991, 1.009]: `same`. Held-out band 1.5%, [1.002, 1.007]: `same`.
+  - C1 and C2: main band 0.5%, [0.999, 1.001] inside [0.995, 1.005]: `same`. Held-out [0.999, 1.000] and [0.999, 1.001]: `same`.
+  - **All still `same` under v3.** The v2 calibration stands.
+
+## Iterations (v3)
+
+No iteration has run under v3 yet. The six are fixed: lanes A, A, C, A, C, A, one change each. Each is written here before its
+sessions are read:
+
+```
+### Iteration K: <lane A|C>, <kept|reverted>
+- Pre-registration: the change (commit), the gate, N, the main workload, the held-out workload, the correctness gate.
+- Finding: <what bloodhound showed: command, trimmed output, stack_id or function_id>
+- Change: <one change; files; commit>
+- Correctness gate: <workload-a main and heldout; blood test; just test; their results>
+- Main session: ratio, 95% CI [ci_lo, ci_hi], band (noise floor), verdict (reason), session path
+- Held-out session: ratio, 95% CI, bound (band), verdict (reason), session path
+- Combined (bloodhound verdict --rule noninferior): faster | slower | inconclusive (reason); keep
+- Secondary (descriptive): counter.instructions (main, held-out), task-clock, target wall, page faults, maxrss
+- Decision: kept only when keep is true; otherwise reverted, and why
+- Tooling feedback: <where bloodhound's output was wrong, missing or hard to act on>
+```
+
 ## Protocol v1 iterations (superseded)
 
 The v1 protocol is superseded by v2 above. Its setup sections (1 to 7) and its four iterations are kept as they were, with
@@ -726,6 +769,13 @@ request for bloodhound or a limit recorded here.
 37. **`verdict` exits 0 on an inconclusive result.** It exits 1 only when a session cannot be read. The harness reads `primary_verdict`, so this is fine; a reader who checks the exit code alone would call an inconclusive pair a success.
 38. **Identical-code detection needs identical argv, and the workload's argv names the binary.** `measure-a BIN BIN` copies the binary to two paths, and `workload-a` takes the path as its argument, so bench sees two different commands and judges them (the smoke test found `identical: false`). That is the right behaviour for an A/A calibration, but `identical: true` (`no change (identical code)`) is never reached from the harness. Request: an identical-code match on the binary fingerprints and the argv with the binary path replaced by its role.
 39. **Lane A's gate is the analysis wall of a shell script (`workload-a`).** The target is a bash script that runs bloodhound children, so bench's observed target is the shell. Its `target_wall_ns` includes the bash process starts (tooling item 14). The gate is still the wall the user waits for, but the bash starts are in it, and the noise floor includes them.
+
+- harness3: `seal` needs every binary a capture mapped at its recorded path ("Every binary the run mapped must still be
+  there", `pkg/capture/reseal.blood`), so a capture cannot be renamed into a content-named directory. The staging symlink
+  (`inputs/.stage`) is the workaround. A seal that resolves a missing binary from the capture, or records its content hash,
+  would remove it.
+- harness3: the observer that drives a session must be the commit that wrote it. `70363f7` predates `--rule` and the band fields,
+  so its `verdict` could not judge a verdict3 session; v3 drives with `6ad96b4`. The frozen captures are still valid under it.
 
 ## Requests in shared files (one running list)
 
