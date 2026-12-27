@@ -19,3 +19,10 @@ warn_check() {
 # sha_of FILE, tree_sha DIR: sha256 of a file, and of a directory's files (relative paths and bytes, in byte order).
 sha_of() { sha256sum "$1" | cut -d' ' -f1; }
 tree_sha() { (cd "$1" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1); }
+# session_dir DIR: the one finished session under DIR (DIR/<session_id>/ with summary.json), or nothing. session.json is
+# written before the first run (the pre-registration), so it alone does not mean the session finished.
+session_dir() {
+    local d
+    d=$(ls -d "$1"/*/ 2> /dev/null | head -n 1 || true)
+    if [[ -n $d && -f $d/summary.json ]]; then echo "${d%/}"; fi
+}

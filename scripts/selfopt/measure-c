@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
-# Lane C's measurement: the overhead that bloodhound's capture adds to the traced program (docs/self-optimization.md).
-# Run in the devshell.
-#   scripts/selfopt/measure-c BASE_BIN CAND_BIN [N]     N runs per side, default 10
-# The target is rfx hot 300 (out/selfopt/input/bin/rfx, the frozen rfx). `bench --plain --abba --runs N` runs
-# `BIN run --quiet -- rfx hot 300` for BASE and for CAND, interleaved (A B, B A, ...), and bench's diff judges the
-# wall_ns of the two sides. The metric is the wall of the whole observed run: from before the spawn to the target's
-# exit and bloodhound's seal. Both sides run the same rfx, so the bare target cancels in the difference; the verdict is
-# how much more (or less) the candidate's observed run costs than the base's. Context, not judged: the bare rfx wall,
-# each side's overhead over it, and the target's own wall (target_wall_ns, from each inner run's metrics.json).
-# Prints one JSON line: {metric, base_median, cand_median, ratio, ci_lo, ci_hi, verdict, reason?, refused?, context}.
-# Artefacts (the binary copies, sets, the inner runs, bench's output and the diff) are under out/selfopt/measure-c/<stamp>/.
-# A run that exits non-zero is refused (exit 1). Env: SELFOPT_CPU=N as measure-a (default 2 on three or more CPUs).
+# Lane C's measurement, protocol v2 (docs/self-optimization.md). Run in the devshell.
+#   scripts/selfopt/measure-c BASE_BIN CAND_BIN [N=10]
+# The overhead bloodhound's capture adds to the traced program. Two interleaved sessions (bench --abba --runs N: N ABBA
+# rounds and N A/A rounds each), gate target_wall_ns, where the observed command is `BIN run --quiet -- taskset -c CPU
+# TARGET ARGS`: its wall runs from the observer's release to its exit and seal, so it is the traced target's wall plus
+# bloodhound's own setup and seal (the overhead). The target is pinned, the observer is not (only taskset wraps the
+# target):
+#   main      rfx hot 300                 (out/selfopt/input/bin/rfx)
+#   heldout   bfx hot 300                 (another traced target: the Blood fixture, a different program; rfx threads
+#                                         4 2000 was measured too short to judge: 5 ms, 81.9% noise floor)
+# then `bloodhound verdict MAIN HELDOUT`: faster only when both sessions are faster on the gate. Context (not judged):
+# the bare main target's wall (`bench --plain`), each side's overhead over it, and each side's inner target wall (the
+# traced rfx's own target_wall_ns, from the inner runs' metrics.json). Instructions are a descriptive secondary.
+# Prints one JSON line (the same fields as measure-a, plus context). A run that exits non-zero is refused (exit 1).
+# Artefacts are under out/selfopt/measure-c/<stamp>/. Env: SELFOPT_CPU=N as measure-a.
 set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 cd "$ROOT"
@@ -26,62 +29,79 @@ CAND=$(realpath -e -- "$2" 2>/dev/null) || { echo "measure-c: no such binary: $2
 [[ -x $BASE && -x $CAND ]] || { echo "measure-c: both binaries must be executable" >&2; exit 2; }
 
 warn_check scripts/selfopt/measure-c
+scripts/selfopt/harness --check > /dev/null || { echo "measure-c: the harness does not match scripts/selfopt/HARNESS.sha256 (scripts/selfopt/harness --check)" >&2; exit 1; }
 scripts/selfopt/inputs --check > /dev/null || { echo "measure-c: the frozen inputs do not verify (scripts/selfopt/inputs)" >&2; exit 1; }
 P=$(scripts/pinned-bloodhound)
+MAN=$SELFOPT_IN/inputs.json
 RFX=$SELFOPT_IN/bin/rfx
+BFX=$SELFOPT_IN/bin/bfx
 stamp=$(date -u +%Y%m%dT%H%M%S)
 D="$ROOT/out/selfopt/measure-c/$stamp"
-mkdir -p "$D/bin" "$D/sets" "$D/runs/base" "$D/runs/cand" "$D/runs/bare"
+mkdir -p "$D/bin"
 install -m 0755 "$BASE" "$D/bin/base"
 install -m 0755 "$CAND" "$D/bin/cand"
 cpu=${SELFOPT_CPU:-$(( $(nproc) >= 3 ? 2 : -1 ))}
 pre=()
 if (( cpu >= 0 )); then pre=(taskset -c "$cpu"); fi
 
-rc=0
-"$P" bench --plain --abba --runs "$N" --warmup 1 --label measure-c --out "$D/sets" \
-    -- "${pre[@]}" "$D/bin/base" run --quiet --out "$D/runs/base" -- "$RFX" hot 300 \
-    --vs "${pre[@]}" "$D/bin/cand" run --quiet --out "$D/runs/cand" -- "$RFX" hot 300 > "$D/bench.out" 2> "$D/bench.err" || rc=$?
-"$P" bench --plain --runs "$N" --warmup 1 --label measure-c-bare --out "$D/sets" -- "${pre[@]}" "$RFX" hot 300 > "$D/bare.out" 2> "$D/bare.err" || rc=$?
-A=$(ls -d "$D"/sets/measure-c-*-a 2> /dev/null | head -n 1 || true)
-B=$(ls -d "$D"/sets/measure-c-*-b 2> /dev/null | head -n 1 || true)
-BARE=$(ls -d "$D"/sets/measure-c-bare-* 2> /dev/null | head -n 1 || true)
-if [[ -z $A || -z $B || -z $BARE ]]; then
-    jq -cn --arg rc "$rc" '{metric: "wall_ns", verdict: "refused", refused: true, reason: ("bench wrote no sets (exit " + $rc + ")")}'
+session() { # session SET TARGET_ARGS...: one bench --abba session; the observed command is BIN run -- TARGET
+    local set=$1; shift
+    "$P" bench --abba --runs "$N" --warmup 1 --gate target_wall_ns --label "measure-c-$set" --out "$D/$set" \
+        --binary "$D/bin/base" --binary "$D/bin/cand" --binary "$RFX" --binary "$BFX" --input "$MAN" \
+        -- "$D/bin/base" run --quiet --out "$D/inner/$set/base" -- "${pre[@]}" "$@" \
+        --vs "$D/bin/cand" run --quiet --out "$D/inner/$set/cand" -- "${pre[@]}" "$@" \
+        > "$D/$set.out" 2> "$D/$set.err"
+}
+rc_main=0; session main "$RFX" hot 300 || rc_main=$?
+rc_held=0; session heldout "$BFX" hot 300 || rc_held=$?
+S_MAIN=$(session_dir "$D/main")
+S_HELD=$(session_dir "$D/heldout")
+if (( rc_main != 0 || rc_held != 0 )) || [[ -z $S_MAIN || -z $S_HELD ]]; then
+    jq -cn --arg a "$rc_main" --arg b "$rc_held" --arg d "$D" --arg e "$(head -c 300 "$D/main.err" "$D/heldout.err" 2> /dev/null | tr '\n' ' ')" \
+        '{lane: "C", gate: "target_wall_ns", verdict: "refused", refused: true, reason: ("bench wrote no session (exit " + $a + " main, " + $b + " heldout): " + $e), dir: $d}'
     exit 1
 fi
-bad=""
-for S in "$A" "$B" "$BARE"; do
-    if ! jq -e '[.runs[].exit_code] | all(. == 0)' "$S/set.json" > /dev/null; then bad="$bad $(basename "$S")"; fi
-done
-if [[ -n $bad ]]; then
-    jq -cn --arg bad "$bad" '{metric: "wall_ns", verdict: "refused", refused: true, reason: ("a run exited non-zero:" + $bad)}'
-    exit 1
-fi
+"$P" verdict "$S_MAIN" "$S_HELD" > "$D/verdict.json" 2> "$D/verdict.err" || {
+    echo "measure-c: bloodhound verdict failed: $(head -c 300 "$D/verdict.err")" >&2; exit 1; }
 
-drc=0
-"$P" diff "$A" "$B" --metric wall_ns > "$D/diff.json" 2> "$D/diff.err" || drc=$?
-if (( drc != 0 )); then
-    err=$(jq -r '.error // empty' "$D/diff.json" 2> /dev/null || true)
-    jq -cn --arg e "${err:-diff exited $drc}" '{metric: "wall_ns", verdict: "refused", refused: true, reason: $e}'
-    exit 1
+# Context: the bare target (not observed, pinned like the target), and the inner runs' target walls (median, ms).
+BARE=$D/bare
+rc_bare=0
+"$P" bench --plain --runs "$N" --warmup 1 --label measure-c-bare --out "$BARE" -- "${pre[@]}" "$RFX" hot 300 \
+    > "$D/bare.out" 2> "$D/bare.err" || rc_bare=$?
+BARE_SET=$(ls -d "$BARE"/measure-c-bare-*/ 2> /dev/null | head -n 1 || true)
+bare_ms=null
+if [[ -n $BARE_SET ]] && (( rc_bare == 0 )); then
+    bare_ms=$(jq -r '[.metrics[] | select(.name == "wall_ns") | .values[]] | sort | (length as $n | if $n % 2 == 1 then .[$n / 2 | floor] else (.[$n / 2 - 1] + .[$n / 2]) / 2 end) / 1000000' "${BARE_SET%/}/set.json")
 fi
-# Context: the bare median, each side's overhead over it, and the target's own wall medians from the inner runs.
-bare_ms=$(jq -r '[.metrics[] | select(.name == "wall_ns") | .values[]] | sort | (length as $n | if $n % 2 == 1 then .[$n / 2 | floor] else (.[$n / 2 - 1] + .[$n / 2]) / 2 end) / 1000000' "$BARE/set.json")
-tw() { # tw DIR: the median of target_wall_ns over the inner runs (ms)
+tw() { # tw DIR: the median of the inner runs' target_wall_ns (ms)
     local f=() d
-    for d in "$1"/*/; do f+=("$d/metrics.json"); done
+    for d in "$1"/*/; do [[ -f $d/metrics.json ]] && f+=("$d/metrics.json"); done
+    if (( ${#f[@]} == 0 )); then echo null; return; fi
     jq -s '[.[].target_wall_ns] | sort | (length as $n | if $n % 2 == 1 then .[$n / 2 | floor] else (.[$n / 2 - 1] + .[$n / 2]) / 2 end) / 1000000' "${f[@]}"
 }
-base_tw=$(tw "$D/runs/base")
-cand_tw=$(tw "$D/runs/cand")
-jq -c --argjson bare "$bare_ms" --argjson btw "$base_tw" --argjson ctw "$cand_tw" '
-    .deltas[] | select(.name == "wall_ns") as $m
-    | {metric: "wall_ns", base_median: $m.base, cand_median: $m.current, ratio: $m.ratio, ci_lo: $m.ci_lo, ci_hi: $m.ci_hi,
-       verdict: $m.verdict}
-      + (if ($m.reason // "") != "" then {reason: $m.reason} else {} end)
-      + {context: {bare_rfx_wall_ms: $bare,
-                   base_overhead_pct: ((($m.base / 1000000) / $bare - 1) * 100),
-                   cand_overhead_pct: ((($m.current / 1000000) / $bare - 1) * 100),
-                   base_target_wall_ms: $btw, cand_target_wall_ms: $ctw}}
-    ' "$D/diff.json"
+base_tw=$(tw "$D/inner/main/base"); cand_tw=$(tw "$D/inner/main/cand")
+
+jq -c -n --argjson n "$N" --argjson bare "$bare_ms" --argjson btw "$base_tw" --argjson ctw "$cand_tw" \
+    --arg sm "$S_MAIN" --arg sh "$S_HELD" \
+    --slurpfile m "$S_MAIN/summary.json" --slurpfile h "$S_HELD/summary.json" \
+    --slurpfile dm "$S_MAIN/diff.json" --slurpfile v "$D/verdict.json" '
+    ($m[0]) as $ms | ($h[0]) as $hs | ($dm[0].verdict) as $dv | ($v[0].verdict) as $c
+    | (($ms.secondary // []) | map(select(.name == "counter.instructions")) | .[0]) as $mi
+    | (($hs.secondary // []) | map(select(.name == "counter.instructions")) | .[0]) as $hi
+    | {lane: "C", gate: $ms.verdict.gate, n: $n, identical: $ms.identical,
+       base_median: $dv.base, cand_median: $dv.current,
+       ratio: $ms.verdict.ratio, ci_lo: $ms.verdict.ci_lo, ci_hi: $ms.verdict.ci_hi,
+       noise_floor_pct: $ms.verdict.mde_pct, threshold_pct: $ms.verdict.threshold_pct,
+       verdict: {main: $ms.verdict.primary_verdict, heldout: $hs.verdict.primary_verdict, combined: $c.primary_verdict},
+       reason: ($c.reason // ""),
+       heldout: {ratio: $hs.verdict.ratio, ci_lo: $hs.verdict.ci_lo, ci_hi: $hs.verdict.ci_hi,
+                 noise_floor_pct: $hs.verdict.mde_pct, reason: ($hs.verdict.reason // "")},
+       secondary: {"counter.instructions": {main: $mi, heldout: $hi}},
+       context: {bare_rfx_wall_ms: $bare,
+                 base_overhead_pct: (if $bare == null then null else ((($dv.base / 1000000) / $bare - 1) * 100) end),
+                 cand_overhead_pct: (if $bare == null then null else ((($dv.current / 1000000) / $bare - 1) * 100) end),
+                 base_target_wall_ms: $btw, cand_target_wall_ms: $ctw},
+       sessions: {main: $sm, heldout: $sh},
+       keep: ($c.primary_verdict == "faster")}' > "$D/line.json"
+jq -c 'if .reason == "" then del(.reason) else . end' "$D/line.json"

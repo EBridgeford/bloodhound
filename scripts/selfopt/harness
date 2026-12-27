@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+# The harness pin (protocol v2, docs/self-optimization.md). HARNESS.sha256 lists the sha256 of every harness file:
+# scripts/selfopt/* (except HARNESS.sha256 itself), scripts/pinned-bloodhound and scripts/pinned-bloodhound.rev, and the
+# frozen inputs' manifest (out/selfopt/input/inputs.json, whose per-input sha256s it covers). Run in the devshell.
+#   scripts/selfopt/harness --check [SUMS]    exit 1 when a listed file differs, a file is added or removed, or the
+#                                             frozen manifest differs. Every measure script runs it first and refuses.
+#   scripts/selfopt/harness --write           write HARNESS.sha256 from the files as they are (after a reviewed change
+#                                             to the harness). An iteration branch never does this (the loop rejects it).
+set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
+cd "$ROOT"
+DEFAULT_SUMS=$ROOT/scripts/selfopt/HARNESS.sha256
+
+# The harness files, relative to ROOT, in byte order.
+files() {
+    { find scripts/selfopt -type f ! -name HARNESS.sha256; echo scripts/pinned-bloodhound; echo scripts/pinned-bloodhound.rev; } | LC_ALL=C sort
+}
+
+case "${1:-}" in
+    --write)
+        [[ -f "$SELFOPT_IN/inputs.json" ]] || { echo "harness: no frozen inputs ($SELFOPT_IN/inputs.json): run scripts/selfopt/inputs first" >&2; exit 1; }
+        { files | xargs sha256sum; printf '%s  frozen-inputs/inputs.json\n' "$(sha_of "$SELFOPT_IN/inputs.json")"; } > "$DEFAULT_SUMS"
+        echo "harness: wrote $(wc -l < "$DEFAULT_SUMS") entries to scripts/selfopt/HARNESS.sha256"
+        ;;
+    --check | "")
+        SUMS=${2:-$DEFAULT_SUMS}
+        [[ -f "$SUMS" ]] || { echo "harness: $SUMS is missing (scripts/selfopt/harness --write, after review)" >&2; exit 1; }
+        bad=0
+        while read -r sum path; do
+            if [[ $path == frozen-inputs/inputs.json ]]; then
+                actual=$(sha_of "$SELFOPT_IN/inputs.json" 2> /dev/null || echo missing)
+            else
+                actual=$(sha_of "$ROOT/$path" 2> /dev/null || echo missing)
+            fi
+            if [[ $actual != "$sum" ]]; then echo "harness: $path differs from HARNESS.sha256" >&2; bad=1; fi
+        done < "$SUMS"
+        if ! diff <(files) <(awk '$2 != "frozen-inputs/inputs.json" { print $2 }' "$SUMS" | LC_ALL=C sort) > /dev/null; then
+            echo "harness: the harness file list differs from HARNESS.sha256 (a file was added or removed)" >&2
+            bad=1
+        fi
+        if (( bad != 0 )); then exit 1; fi
+        echo "harness: $(wc -l < "$SUMS") entries match ($SUMS)"
+        ;;
+    *) echo "usage: scripts/selfopt/harness [--check [SUMS] | --write]" >&2; exit 2 ;;
+esac
