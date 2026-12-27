@@ -14,6 +14,19 @@ pub fn row_cmp(a: LineRow, b: LineRow) -> std.Ordering {
     a.seq.cmp(b.seq)
 }
 
+// True when the rows are already in row_cmp order. A stable sort leaves such rows as they are, so the caller can skip it.
+pub fn rows_sorted(rows: [LineRow]) -> bool {
+    let i: u64 = 1u64
+    while i < rows.len() {
+        match row_cmp(rows[i - 1u64], rows[i]) {
+            .Greater => { return false },
+            _ => {},
+        }
+        i = i + 1u64
+    }
+    true
+}
+
 // The full path of a file: its name, joined with its directory, which is joined with comp_dir when
 // relative. Absolute names are returned unchanged.
 pub fn join_path(dir: str, name: str, comp: str) -> str {
@@ -193,7 +206,7 @@ pub fn clamp_line(line: i64) -> u64 {
         let dname = if d < dirs.len() { dirs[d].clone() } else { "" }
         files.push(join_path(dname, fnames[i].clone(), comp_dir))
     }
-    rows.sort_by({ (a: LineRow, b: LineRow) -> std.Ordering => row_cmp(a, b) })
+    if !rows_sorted(rows.view_of()) { rows.sort_by({ (a: LineRow, b: LineRow) -> std.Ordering => row_cmp(a, b) }) }
     (files, rows)
 }
 

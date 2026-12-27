@@ -130,6 +130,16 @@ pub struct FnDie {
     }
 }
 
+// True when the pc ranges are already in start order. A stable sort leaves such ranges as they are, so the caller can skip it.
+fn pcs_sorted(pcs: [PcRange]) -> bool {
+    let i: u64 = 1u64
+    while i < pcs.len() {
+        if pcs[i - 1u64].lo > pcs[i].lo { return false }
+        i = i + 1u64
+    }
+    true
+}
+
 // Per-unit symbol data, built on first use: functions and inlined calls, their pc ranges sorted by
 // start, the line table sorted by address, and the file table (full paths).
 pub struct UnitCode {
@@ -183,7 +193,7 @@ pub fn UnitCode.empty() -> UnitCode {
         }
     }
     let (files, rows) = parse_lines(s, root.stmt_list, root.comp_dir) ?? (Vec.new<str>(), Vec.new<LineRow>())
-    pcs.sort_by({ (a: PcRange, b: PcRange) -> std.Ordering => a.lo.cmp(b.lo) })
+    if !pcs_sorted(pcs.view_of()) { pcs.sort_by({ (a: PcRange, b: PcRange) -> std.Ordering => a.lo.cmp(b.lo) }) }
     let pc_max = Vec.new<u64>()
     let run: u64 = 0u64
     for p in pcs {
