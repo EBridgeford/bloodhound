@@ -76,6 +76,14 @@ priv fn write_samples(run_dir: str, move recs: Vec<bh_model.SampleRec>, trie_of:
     let kind = Vec.with_capacity<u64>(n)
     let kinds = bh_model.Interner.new()
     let proc = Vec.with_capacity<u64>(n)
+    // The wait facts of off-CPU rows (docs/tables.md, samples): the state, the blocking syscall number and name, and the
+    // argument summary. "" and -1 where a row has none; the perf tier's off-CPU rows say "unknown".
+    let wstate = Vec.new<u64>()
+    let bnr = Vec.new<i64>()
+    let bsys = Vec.new<u64>()
+    let bargs = Vec.new<str>()
+    let wdict = bh_model.Interner.new()
+    let sysdict = bh_model.Interner.new()
     for r in recs {
         ts.push(r.ts)
         proc.push(pix.at(pid_of.get(r.tid) ?? 0u32, r.ts))
@@ -87,6 +95,12 @@ priv fn write_samples(run_dir: str, move recs: Vec<bh_model.SampleRec>, trie_of:
             _ => bh_model.SampleKind.name(r.kind),
         }
         kind.push(kinds.id(label))
+        let off = bh_model.SampleKind.is_off(r.kind)
+        wstate.push(wdict.id(bh_model.wait_name(r.state)))
+        let sname = if !off { "" } else if r.state == bh_model.WAIT_UNKNOWN { "unknown" } else { bh_model.blocking_name(r.sys_nr) }
+        bsys.push(sysdict.id(sname))
+        bnr.push(if off { r.sys_nr } else { -1i64 })
+        bargs.push(if off && r.state != bh_model.WAIT_UNKNOWN { bh_model.blocking_args(r.sys_nr, r.sys_a0, r.sys_a1) } else { "" })
     }
     let fs = Vec.new<arrow.Field>()
     fs.push(field_u64("ts_ns"))
@@ -95,6 +109,10 @@ priv fn write_samples(run_dir: str, move recs: Vec<bh_model.SampleRec>, trie_of:
     fs.push(field_u64("weight"))
     fs.push(field_dict("event"))
     fs.push(field_u64("proc_id"))
+    fs.push(field_dict("wait_state"))
+    fs.push(field_i64("blocking_nr"))
+    fs.push(field_dict("blocking_syscall"))
+    fs.push(field_utf8("blocking_args"))
     let schema = arrow.Schema.new(fs)
     let w = file_writer(schema.clone())?
     let stats = Vec.new<BatchStat>()
@@ -108,6 +126,10 @@ priv fn write_samples(run_dir: str, move recs: Vec<bh_model.SampleRec>, trie_of:
         cols.push(col_u64(weight.view_of(), from, to))
         cols.push(col_dict(kind.view_of(), from, to, kinds.clone())?)
         cols.push(col_u64(proc.view_of(), from, to))
+        cols.push(col_dict(wstate.view_of(), from, to, wdict.clone())?)
+        cols.push(col_i64(bnr.view_of(), from, to))
+        cols.push(col_dict(bsys.view_of(), from, to, sysdict.clone())?)
+        cols.push(col_wait_str(bargs.view_of(), from, to)?)
         arrow.FileWriter.write_batch(mut w, arrow.RecordBatch.new(schema.clone(), cols)?)?
         stats.push(ts_range(ts.view_of(), from, to))
     }

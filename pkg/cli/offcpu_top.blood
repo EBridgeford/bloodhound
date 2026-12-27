@@ -1,0 +1,212 @@
+namespace bloodhound
+
+// The wait facts of off-CPU samples in top (docs/tables.md, samples: wait_state, blocking_nr, blocking_syscall,
+// blocking_args). The state and the blocking syscall are the kernel's (the eBPF tier, from its switch-out record); the perf
+// tier's rows say "unknown", and a run sealed before these columns existed has none (its rows carry "" states). Bloodhound
+// reports the split and its counts and does not judge them. A row's waits are its leaf (self) samples, so they belong to
+// --by self rows; --by total rows carry none.
+
+// One wait of a function: its state, the blocking syscall ("" none, "unknown" in the perf tier), the argument summary
+// and the time of the samples with that key (ns, and ms of the same).
+@derive(std.Json)
+pub struct WaitMs {
+    state: str
+    syscall: str
+    args: str
+    ns: u64
+    ms: f64
+}
+
+// The strings of a plain utf8 column of n rows (a missing column is an arrow error).
+priv fn wait_str_col(b: arrow.RecordBatch, name: str, n: u64) -> Vec<str> fails { arrow.Error } {
+    let out = Vec.new<str>()
+    match b.column_by_name(name.clone()) {
+        .Some(c) => match c {
+            .Binary(vals) => {
+                for i in 0u64..n { out.push((vals.get_str(i)?) ?? "") }
+            },
+            _ => fail arrow.Error.UnsupportedType,
+        },
+        .None => fail arrow.Error.UnsupportedType,
+    }
+    out
+}
+
+// The label of a blocking syscall in the --by syscall output: "none" for a switch-out that was not in a syscall.
+pub fn wait_label(sys: str) -> str {
+    if sys == "" { "none" } else { sys.clone() }
+}
+
+// Per function id, the self off-CPU time (the samples whose leaf belongs to the function, as in the function rows) by wait
+// key. The keys are (state, syscall, args); each is one WaitMs. The lists are sorted by sort_waits when printed.
+pub fn off_wait_rows(dir: str, w: Window, t: Tree) -> Map<u64, Vec<WaitMs>> needs { std.sys.Fs } fails { std.sys.IoError, arrow.Error } {
+    let index = Map.new<str, u64>()
+    let flat = Vec.new<WaitMs>()
+    let flat_fid = Vec.new<u64>()
+    for b in table_batches(dir.clone(), "samples", w.clone())? {
+        let ts = u64_col(b.clone(), "ts_ns")?
+        let n = ts.len()
+        let wt = u64_col(b.clone(), "weight")?
+        let ev = dict_col(b.clone(), "event")?
+        let st = u64_col(b.clone(), "stack_id")?
+        let ws = dict_col(b.clone(), "wait_state")?
+        let sy = dict_col(b.clone(), "blocking_syscall")?
+        let ar = wait_str_col(b.clone(), "blocking_args", n)?
+        let pr = u64_col(b.clone(), "proc_id")?
+        for i in 0u64..n {
+            if w.active && (ts[i] < w.from || ts[i] >= w.to) { continue }
+            if w.filtered && !w.keep.contains(pr[i]) { continue }
+            if !ev[i].starts_with("off_cpu") { continue }
+            let fid = Tree.function_id(t, st[i])
+            let key = "${fid}|${ws[i]}|${sy[i]}|${ar[i]}"
+            let s0 = index.get(key.clone()) ?? std.u64.MAX
+            if s0 == std.u64.MAX {
+                index.insert(key, flat.len())
+                flat.push(WaitMs { state: ws[i].clone(), syscall: sy[i].clone(), args: ar[i].clone(), ns: wt[i], ms: 0.0 })
+                flat_fid.push(fid)
+            } else {
+                let c = flat[s0].clone()
+                flat[s0] = WaitMs { ns: c.ns + wt[i], ..c }
+            }
+        }
+    }
+    let out = Map.new<u64, Vec<WaitMs>>()
+    for s in 0u64..flat.len() {
+        let fid = flat_fid[s]
+        let list = out.get(fid) ?? Vec.new<WaitMs>()
+        let c = flat[s].clone()
+        list.push(WaitMs { ms: c.ns.to_f64() / 1000000.0, ..c })
+        out.insert(fid, list)
+    }
+    out
+}
+
+// The waits of each function for top, or none when the samples cannot be read (a run without the wait columns).
+pub fn off_wait_map(dir: str, w: Window, t: Tree) -> Map<u64, Vec<WaitMs>> needs { std.sys.Fs } {
+    let found: Option<Map<u64, Vec<WaitMs>>> = try { Option.Some(off_wait_rows(dir.clone(), w.clone(), t.clone())?) } catch { _ => Option.None }
+    match found {
+        .Some(m) => m,
+        .None => Map.new<u64, Vec<WaitMs>>(),
+    }
+}
+
+// The largest blocked wait of a row's waits (state other than preempted): its state and syscall, "" when there is none.
+// The waits are sorted largest first, so this is the first blocked one.
+pub fn dominant_blocked(waits: Vec<WaitMs>) -> (str, str) {
+    for x in waits {
+        if x.state != "preempted" { return (x.state.clone(), x.syscall.clone()) }
+    }
+    ("", "")
+}
+
+// The waits sorted largest first (the order top prints them in).
+pub fn sort_waits(move waits: Vec<WaitMs>) -> Vec<WaitMs> {
+    let v = waits
+    std.Vec.sort_by_key(mut v, |r| std.u64.MAX - r.ns)
+    v
+}
+
+// --by syscall and --by syscall_stack: the blocked time of each blocking syscall (per stack too, with the leaf function
+// and the stack id) from the off-CPU samples of the window. blocked is every state but preempted; preempted is runnable.
+@derive(std.Json)
+pub struct SyscallWaitRow {
+    rank: u64
+    syscall: str
+    function: str
+    stack_id: u64
+    blocked_ms: f64
+    preempted_ms: f64
+    samples: u64
+    // The share of blocked_ms_total (the window's blocked off-CPU time, every syscall and stack), in percent.
+    pct_blocked: f64
+}
+
+@derive(std.Json)
+pub struct SyscallWaitOut {
+    run: str
+    kind: str
+    by: str
+    filter: str
+    pct_base: str
+    blocked_ms_total: f64
+    rows: Vec<SyscallWaitRow>
+}
+
+struct SyscallAcc {
+    syscall: str
+    stack_id: u64
+    fid: u64
+    blocked_ns: u64
+    preempted_ns: u64
+    samples: u64
+}
+
+// The accumulators of --by syscall (node 0 for every stack) or --by syscall_stack (the sample's stack node), in first-seen order.
+priv fn wait_syscall_rows(dir: str, w: Window, by: str, t: Tree) -> Vec<SyscallAcc> needs { std.sys.Fs } fails { std.sys.IoError, arrow.Error } {
+    let index = Map.new<str, u64>()
+    let flat = Vec.new<SyscallAcc>()
+    let per_stack = by == "syscall_stack"
+    for b in table_batches(dir.clone(), "samples", w.clone())? {
+        let ts = u64_col(b.clone(), "ts_ns")?
+        let n = ts.len()
+        let wt = u64_col(b.clone(), "weight")?
+        let ev = dict_col(b.clone(), "event")?
+        let st = u64_col(b.clone(), "stack_id")?
+        let ws = dict_col(b.clone(), "wait_state")?
+        let sy = dict_col(b.clone(), "blocking_syscall")?
+        let pr = u64_col(b.clone(), "proc_id")?
+        for i in 0u64..n {
+            if w.active && (ts[i] < w.from || ts[i] >= w.to) { continue }
+            if w.filtered && !w.keep.contains(pr[i]) { continue }
+            if !ev[i].starts_with("off_cpu") { continue }
+            let node = if per_stack { st[i] } else { 0u64 }
+            let key = "${sy[i]}|${node}"
+            let s0 = index.get(key.clone()) ?? std.u64.MAX
+            let pre = ws[i] == "preempted"
+            if s0 == std.u64.MAX {
+                index.insert(key, flat.len())
+                let fid = if per_stack { Tree.function_id(t, node) } else { 0u64 }
+                flat.push(SyscallAcc { syscall: wait_label(sy[i]), stack_id: node, fid, blocked_ns: if pre { 0u64 } else { wt[i] }, preempted_ns: if pre { wt[i] } else { 0u64 }, samples: 1u64 })
+            } else {
+                let c = flat[s0].clone()
+                flat[s0] = SyscallAcc { blocked_ns: c.blocked_ns + (if pre { 0u64 } else { wt[i] }), preempted_ns: c.preempted_ns + (if pre { wt[i] } else { 0u64 }), samples: c.samples + 1u64, ..c }
+            }
+        }
+    }
+    flat
+}
+
+pub fn off_syscall_cmd(dir: str, w: Window, n: u64, by: str, filter: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let tree = match load_tree(dir.clone(), w.clone()) {
+        .Some(x) => x,
+        .None => {
+            std.sys.Stdio.eprintln("bloodhound: no readable stack tables in ${dir} (--by syscall reads the off-CPU stacks)")
+            return 1u8
+        },
+    }
+    let found: Option<Vec<SyscallAcc>> = try { Option.Some(wait_syscall_rows(dir.clone(), w.clone(), by.clone(), tree.clone())?) } catch { _ => Option.None }
+    let accs = match found {
+        .Some(v) => v,
+        .None => {
+            std.sys.Stdio.eprintln("bloodhound: no readable samples table in ${dir} (a run sealed before the wait columns has none)")
+            return 1u8
+        },
+    }
+    let total: u64 = 0u64
+    for a in accs.clone() { total = total + a.blocked_ns }
+    let mut_accs = accs.clone()
+    std.Vec.sort_by_key(mut mut_accs, |r| std.u64.MAX - r.blocked_ns)
+    let rows = Vec.new<SyscallWaitRow>()
+    let k: u64 = 0u64
+    for r in mut_accs {
+        if k < n {
+            k = k + 1u64
+            let pct = if total == 0u64 { 0.0 } else { 100.0 * r.blocked_ns.to_f64() / total.to_f64() }
+            let fname = if by == "syscall_stack" { Tree.function_name(tree.clone(), r.fid) } else { "" }
+            rows.push(SyscallWaitRow { rank: k, syscall: r.syscall.clone(), function: fname, stack_id: r.stack_id, blocked_ms: r.blocked_ns.to_f64() / 1000000.0, preempted_ms: r.preempted_ns.to_f64() / 1000000.0, samples: r.samples, pct_blocked: bh_analyze.round3(pct) })
+        }
+    }
+    let out = SyscallWaitOut { run: dir.clone(), kind: "off_cpu", by: by.clone(), filter: filter.clone(), pct_base: "blocked_ms_total: the window's blocked off-CPU time (every state but preempted, every syscall and stack)", blocked_ms_total: total.to_f64() / 1000000.0, rows }
+    emit(std.json.encode(out))
+    0u8
+}

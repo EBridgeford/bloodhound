@@ -1,0 +1,25 @@
+namespace bh_model
+
+test "wait args: futex op and uaddr, fd, signed wait4 pid, none" {
+    assert(blocking_args(202i64, 32512u64, 128u64) == "op=FUTEX_WAIT|PRIVATE uaddr=0x7f00")
+    assert(blocking_args(202i64, 4096u64, 9u64) == "op=FUTEX_WAIT_BITSET uaddr=0x1000")
+    assert(blocking_args(0i64, 3u64, 0u64) == "fd=3")
+    assert(blocking_args(17i64, 5u64, 0u64) == "fd=5")
+    assert(blocking_args(61i64, 4294967295u64, 0u64) == "pid=-1")
+    assert(blocking_args(61i64, 1234u64, 0u64) == "pid=1234")
+    assert(blocking_args(232i64, 4u64, 0u64) == "epfd=4")
+    assert(blocking_args(35i64, 0u64, 0u64) == "")
+}
+
+test "wait names: hex without leading zeros, the state words, the syscall name" {
+    assert(hex_u64(0u64) == "0")
+    assert(hex_u64(255u64) == "ff")
+    assert(hex_u64(65536u64) == "10000")
+    assert(wait_code("preempted") == WAIT_PREEMPTED)
+    assert(wait_code("uninterruptible") == WAIT_UNINTERRUPTIBLE)
+    assert(wait_code("other") == WAIT_OTHER)
+    assert(wait_name(WAIT_UNKNOWN) == "unknown")
+    assert(wait_name(WAIT_NONE) == "")
+    assert(blocking_name(-1i64) == "")
+    assert(blocking_name(202i64) == "futex")
+}

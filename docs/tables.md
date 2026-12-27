@@ -60,8 +60,12 @@ On-CPU samples (perf cpu-clock), one row per sample. Off-CPU and fault samples a
 
 Off-CPU rows split by why the thread left the CPU. `off_cpu_preempted` is runnable time (the kernel switched the thread out
 while it could run: perf's `MISC_SWITCH_OUT_PREEMPT`); `off_cpu` is blocked time (the thread waited: a sleep, a lock, I/O).
-The eBPF tier's `off_cpu_bpf` is not split yet (its sched_switch program does not read `prev_state`). A summary or `top` row
-splits the same way: `preempted_ms` and `blocked_ms`, with `value` their sum for `--off all`.
+The eBPF tier's `off_cpu_bpf` rows are split the same way, and each carries its wait (the columns `wait_state`, `blocking_nr`,
+`blocking_syscall` and `blocking_args` below): the kernel's state at the switch-out (`preempted`, `interruptible`,
+`uninterruptible` or `other`, from the task's `prev_state` and the preempt flag) and the syscall the thread was in (its number,
+its name, and a short argument summary: futex's op and uaddr, the fd of read, write, pread64, pwrite64, fsync and fdatasync, the
+pid of wait4, the epfd of epoll_wait). The perf tier cannot tell the state or the syscall: its off-CPU rows say `unknown`. A
+summary or `top` row splits the same way: `preempted_ms` and `blocked_ms`, with `value` their sum for `--off all`.
 
 The stack of an off-CPU row is, in the perf tier, the thread's last on-CPU stack before the switch-out: a `SWITCH` record
 carries no registers, and the context-switches sample that would carry the blocking stack is not delivered to an
@@ -78,6 +82,14 @@ spans with no stack at all are counted in the headline and not in the rows (`off
 | `weight` | uint64 | ns for on-CPU samples (the sample period), ns off CPU, 1 per fault |
 | `event` | dictionary<utf8> | `on_cpu`, `off_cpu` (`off_cpu_bpf` with the eBPF tier), `off_cpu_preempted` (perf tier: the thread was switched out while still runnable), `page_fault` (with `--fault-stacks`) |
 | `proc_id` | uint64 | the process image (`processes`) the thread was in at `ts_ns`: the last exec of its pid before the sample (a fork without an exec keeps its parent's image); 0 when none |
+| `wait_state` | dictionary<utf8> | off-CPU rows: the kernel state at the switch-out, `preempted`, `interruptible`, `uninterruptible` or `other` (eBPF tier), or `unknown` (perf tier); `""` for on-CPU and page-fault rows |
+| `blocking_nr` | int64 | off-CPU rows (eBPF tier): the syscall number the thread was in when it switched out; -1 when it was in none, and for the perf tier |
+| `blocking_syscall` | dictionary<utf8> | off-CPU rows: the syscall's name (`futex`, `read`, ...); `""` when the switch-out was not in a syscall, `unknown` for the perf tier; `""` for on-CPU and page-fault rows |
+| `blocking_args` | utf8 | off-CPU rows (eBPF tier, events on): the argument summary, where the syscall's meaning is known (`op=FUTEX_WAIT_BITSET|PRIVATE uaddr=0x62ec0020cdb8`, `fd=3`, `pid=1234`, `epfd=4`); `""` otherwise, and with events off (the probe records the arguments only into the events ring's in-flight record) |
+
+The wait columns are the samples' off-CPU facts: a row is one off-CPU key of the eBPF tier (its thread, stack, state, syscall and
+arguments), so one row can carry several syscalls only by being several rows. A run sealed before these columns existed has
+none of them (`top` then shows state `""`).
 
 ### counters
 
@@ -588,7 +600,7 @@ the JSON names; `u64::MAX` (18446744073709551615) stands for "none" where a row 
 
 ### top
 
-`top RUN [--kind function|on_cpu|off_cpu|syscall|fault] [--by self|total|count|time] [-n N] [--from-ms MS] [--to-ms MS]`
+`top RUN [--kind function|on_cpu|off_cpu|syscall|fault] [--by self|total|count|time|syscall|syscall_stack] [-n N] [--from-ms MS] [--to-ms MS]`
 prints `TopOut`: `run` (the directory), `kind`, `by`, and `rows`, largest first. Each row:
 
 | field | type | meaning |
@@ -600,9 +612,22 @@ prints `TopOut`: `run` (the directory), `kind`, `by`, and `rows`, largest first.
 | `user_location` | str | `file:line` of the innermost user frame of the row's heaviest stack ("" when unknown) |
 | `function_id` | u64 | the function's id in the run (`functions`); u64::MAX for a syscall row |
 | `stack_id` | u64 | the row's heaviest stack (the trie node `explain` takes); 0 when it has none |
+| `preempted_ms`, `blocked_ms` | f64 | off_cpu rows: the row's time split (preempted is runnable; blocked is the rest), in ms on the row's `--by` basis |
+| `state` | str | off_cpu rows with `--by self`: the state of the row's largest blocked wait (`interruptible`, `uninterruptible`, `other`, or `unknown` in the perf tier); `""` when none, and for other kinds or `--by total` |
+| `syscall` | str | off_cpu rows with `--by self`: the blocking syscall of the row's largest blocked wait (`""` when none); `unknown` in the perf tier |
+| `waits` | [WaitMs] | off_cpu rows with `--by self`: every wait of the row's self samples, largest first. `WaitMs`: `state`, `syscall` (`""` none), `args` (the argument summary, `""` when none), `ns` and `ms`. The rows partition the row's self off-CPU time by key (preempted rows included, with `state` `preempted`) |
 
 `--kind fault` needs the run's page-fault stacks (`run --fault-stacks`): without them it is refused with that hint. Its
 rows are the functions whose leaf samples are page faults; `value` is the count.
+
+`top RUN --kind off_cpu --by syscall` and `--by syscall_stack` print `SyscallWaitOut` instead: `run`, `kind` (`off_cpu`), `by`,
+`filter` (the `--pid`/`--exe` filter as given, "" for none), `pct_base` (the base of `pct_blocked`), `blocked_ms_total` (the window's
+blocked off-CPU time, every syscall and stack: every state but preempted), and `rows`, largest blocked first. Each row: `rank`,
+`syscall` ("none" for a switch-out that was not in a syscall; "unknown" in the perf tier), `function` (the leaf function of the
+stack, for `syscall_stack` only; "" for `syscall`), `stack_id` (the stack's trie node, for `syscall_stack`; 0 for `syscall`),
+`blocked_ms`, `preempted_ms`, `samples` (the rows summed), and `pct_blocked` (of `blocked_ms_total`). The blocking syscall is the
+kernel's (the eBPF tier): this is where "what was this thread waiting on" is answered per syscall and per stack. It needs
+`--kind off_cpu`; the other kinds refuse `--by syscall`.
 
 `top RUN --stacks FUNCTION [--kind function|off_cpu|fault] [-n N]` prints `StacksOut`: `run`, `function` (the name as
 given), `kind`, `total` (the function's count of the kind, over its leaf samples), and `stacks`, its heaviest stacks

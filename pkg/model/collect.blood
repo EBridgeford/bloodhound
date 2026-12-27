@@ -117,6 +117,12 @@ pub struct SampleRec {
     stack: u64
     kind: SampleKind
     weight: u64
+    // The wait of an off-CPU row (offcpu_wait.blood): its state code, the blocking syscall (-1 none) and its first two
+    // arguments. Perf off-CPU rows are WAIT_UNKNOWN; on-CPU and fault rows WAIT_NONE with sys_nr -1.
+    state: u8 = 0u8
+    sys_nr: i64 = -1i64
+    sys_a0: u64 = 0u64
+    sys_a1: u64 = 0u64
 }
 
 // One discrete event for the events table (docs/tables.md "events"): a switch-out, a fork or exit of a thread, or an
@@ -245,11 +251,17 @@ priv fn Aggregates.thread(mut a: Aggregates, pid: u32, tid: u32) {
 
 // One stack sample. `weight` is in the kind's unit (see SampleKind).
 pub fn Aggregates.add_sample(mut a: Aggregates, pid: u32, tid: u32, time_ns: u64, kind: SampleKind, weight: u64, ips: [u64]) {
+    let st = if kind.is_off() { WAIT_UNKNOWN } else { WAIT_NONE }
+    a.add_sample_wait(pid, tid, time_ns, kind, weight, ips, st, -1i64, 0u64, 0u64)
+}
+
+// add_sample with the eBPF tier's wait facts (state code, blocking syscall, its first two arguments) kept on the row.
+pub fn Aggregates.add_sample_wait(mut a: Aggregates, pid: u32, tid: u32, time_ns: u64, kind: SampleKind, weight: u64, ips: [u64], state: u8, sys_nr: i64, a0: u64, a1: u64) {
     a.seen(time_ns)
     a.thread(pid, tid)
     if ips.is_empty() { a.empty_stacks = a.empty_stacks + 1u64 }
     let stack = a.intern_stack(pid, ips)
-    a.recs.push(SampleRec { ts: time_ns, tid, stack, kind, weight })
+    a.recs.push(SampleRec { ts: time_ns, tid, stack, kind, weight, state, sys_nr, sys_a0: a0, sys_a1: a1 })
     let key = stack * SAMPLE_KINDS + kind.index()
     if !a.cells.contains(key) {
         a.cells.insert(key, StackCell { stack, kind })

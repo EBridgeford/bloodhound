@@ -1,0 +1,78 @@
+namespace bh_model
+
+// The wait facts of an off-CPU row (docs/tables.md, samples: wait_state, blocking_nr, blocking_syscall, blocking_args).
+// The state is the kernel's, named by the eBPF tier (pkg/bpf offcpu_state); the perf tier cannot tell, so its rows say
+// WAIT_UNKNOWN. Bloodhound reports the state and the syscall; it does not judge them.
+
+pub const WAIT_NONE: u8 = 0u8
+pub const WAIT_UNKNOWN: u8 = 1u8
+pub const WAIT_PREEMPTED: u8 = 2u8
+pub const WAIT_INTERRUPTIBLE: u8 = 3u8
+pub const WAIT_UNINTERRUPTIBLE: u8 = 4u8
+pub const WAIT_OTHER: u8 = 5u8
+
+// The state's name as the table writes it. "" for WAIT_NONE (on-CPU and fault rows).
+pub fn wait_name(code: u8) -> str {
+    if code == WAIT_UNKNOWN { return "unknown" }
+    if code == WAIT_PREEMPTED { return "preempted" }
+    if code == WAIT_INTERRUPTIBLE { return "interruptible" }
+    if code == WAIT_UNINTERRUPTIBLE { return "uninterruptible" }
+    if code == WAIT_OTHER { return "other" }
+    ""
+}
+
+// The code of a state name from the eBPF reader (offcpu_state's words). Any other name is WAIT_OTHER.
+pub fn wait_code(name: str) -> u8 {
+    if name == "preempted" { return WAIT_PREEMPTED }
+    if name == "interruptible" { return WAIT_INTERRUPTIBLE }
+    if name == "uninterruptible" { return WAIT_UNINTERRUPTIBLE }
+    WAIT_OTHER
+}
+
+// The blocking syscall's name: "" when there is none (nr < 0).
+pub fn blocking_name(nr: i64) -> str {
+    if nr < 0i64 { return "" }
+    syscall_name(nr.to_u64())
+}
+
+// Lowercase hex of v, without leading zeros ("0" for 0).
+pub fn hex_u64(v: u64) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    let x = v
+    let k: u64 = 0u64
+    while k < 16u64 {
+        let d = x % 16u64
+        out = "${digits[d..d + 1u64]}${out}"
+        x = x / 16u64
+        k = k + 1u64
+    }
+    while out.len() > 1u64 && out.starts_with("0") { out = out[1u64..out.len()].clone() }
+    out
+}
+
+// futex(2)'s op: the command name (low 7 bits) and |PRIVATE when the private flag (128) is set.
+pub fn futex_op(op: u64) -> str {
+    let base = op % 128u64
+    let name = if base == 0u64 { "FUTEX_WAIT" } else if base == 1u64 { "FUTEX_WAKE" } else if base == 2u64 { "FUTEX_FD" }
+        else if base == 3u64 { "FUTEX_REQUEUE" } else if base == 4u64 { "FUTEX_CMP_REQUEUE" } else if base == 5u64 { "FUTEX_WAKE_OP" }
+        else if base == 6u64 { "FUTEX_LOCK_PI" } else if base == 7u64 { "FUTEX_UNLOCK_PI" } else if base == 8u64 { "FUTEX_TRYLOCK_PI" }
+        else if base == 9u64 { "FUTEX_WAIT_BITSET" } else if base == 10u64 { "FUTEX_WAKE_BITSET" } else { "FUTEX_${base}" }
+    if (op / 128u64) % 2u64 == 1u64 { "${name}|PRIVATE" } else { name }
+}
+
+// A short summary of the blocking syscall's arguments, where the syscall's meaning is known: futex (op and uaddr), the
+// fd of read, write, pread64, pwrite64, fsync and fdatasync, the pid of wait4, the epfd of epoll_wait. "" otherwise.
+// a0 and a1 are the syscall's first two arguments (rdi, rsi).
+pub fn blocking_args(nr: i64, a0: u64, a1: u64) -> str {
+    let fd = a0 % 4294967296u64
+    if nr == 202i64 { return "op=${futex_op(a1)} uaddr=0x${hex_u64(a0)}" }
+    if nr == 0i64 || nr == 1i64 || nr == 17i64 || nr == 18i64 || nr == 74i64 || nr == 75i64 { return "fd=${fd}" }
+    if nr == 61i64 {
+        // wait4's pid is an int: -1 (any child) arrives as 0xffffffff.
+        if fd >= 2147483648u64 { return "pid=-${4294967296u64 - fd}" }
+        return "pid=${fd}"
+    }
+    if nr == 232i64 || nr == 281i64 { return "epfd=${fd}" }
+    ""
+}
