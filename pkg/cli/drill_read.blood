@@ -73,7 +73,7 @@ pub fn u64_col(b: arrow.RecordBatch, name: str) -> Vec<u64> fails { arrow.Error 
 }
 
 // A u64 column, or n zeros when the table has no such column (a run sealed before the column existed).
-priv fn opt_u64_col(b: arrow.RecordBatch, name: str, n: u64) -> Vec<u64> fails { arrow.Error } {
+pub fn opt_u64_col(b: arrow.RecordBatch, name: str, n: u64) -> Vec<u64> fails { arrow.Error } {
     match b.column_by_name(name.clone()) {
         .Some(_) => u64_col(b, name)?,
         .None => zeros_u64(n),

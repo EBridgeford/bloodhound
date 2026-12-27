@@ -13,17 +13,20 @@ pub const USAGE: str = r#"usage: bloodhound <command> [options]
       Refuses, naming the piece, when a binary the run mapped is gone or its build-id changed. e.g. bloodhound seal runs/<id>/capture
   top RUN [--kind function|on_cpu|off_cpu|syscall|fault|processes|locks|io] [--pid N] [--exe SUBSTR] [--stacks FUNCTION] [--by self|total|count|time|syscall|syscall_stack] [-n N] [--from-ms MS] [--to-ms MS]
       The hottest rows of a run, as compact JSON. RUN is a run directory, or last (the newest run under runs/). Each
-      row has function_id and stack_id (its heaviest stack: explain takes it). --from-ms/--to-ms rank only the samples
-      in that window (milliseconds from the run's start).
+      row has function_id and stack_id (its heaviest stack: explain takes it), evidence_id (on_cpu:N, off_cpu:N or syscall:N,
+      the id explain takes too) and run_pct and filter_pct (the row's share of the run and of the filter, of the same metric;
+      pct_base names the base of value). --from-ms/--to-ms rank only the samples in that window (milliseconds from the run's start).
       --kind fault ranks the page-faulting functions (the run needs run --fault-stacks; value is the fault count).
       --stacks FUNCTION lists the function's heaviest stacks instead (its kind: on-CPU, off-CPU or fault), as JSON with
       each stack's stack_id, hash and path_hash (docs/tables.md), count, share of the function and its names from the root.
       e.g. bloodhound top last --by total -n 5; bloodhound top last --kind fault; bloodhound top last --stacks hot_spin
-  explain RUN STACK_ID [--kind on_cpu|off_cpu] [--pid N] [--exe SUBSTR] [--from-ms MS] [--to-ms MS]
+  explain RUN ID [--kind on_cpu|off_cpu] [--pid N] [--exe SUBSTR] [--from-ms MS] [--to-ms MS]
       One stack as JSON: its frames root first (function, module, file:line, inlined_into, user_file:user_line), and
       the node's own and subtree counts with their shares of the kind's total. With --pid/--exe the counts are the
-      filter's and pct_base says so; self_pct_run and total_pct_run stay of the run. STACK_ID comes from top or hot-path.
-      e.g. bloodhound explain last 42
+      filter's and pct_base says so; self_pct_run and total_pct_run stay of the run. ID is a stack_id from top or hot-path,
+      or an evidence id (on_cpu:N, off_cpu:N, syscall:N: the stack with its hashes, its own samples' time range and
+      per-thread split, the commands that reproduce its numbers and the lines and disasm views of its leaf; finding:CODE:SUBJECT:
+      the finding of summary.json with its stack). Facts only. e.g. bloodhound explain last 42; bloodhound explain last on_cpu:42
   lines RUN FUNCTION [--kind on_cpu|off_cpu] [-n N] [--from-ms MS] [--to-ms MS] [--pid N] [--exe SUBSTR]
       A function's self samples by source line and by instruction address, as JSON (docs/tables.md, "Query output:
       lines"). self: its own leaves, at their own line (its self row, by line); call_site and inlined_own: leaves in
@@ -67,6 +70,11 @@ pub const USAGE: str = r#"usage: bloodhound <command> [options]
       e.g. bloodhound export last --format pprof -o out/last.pb.gz
   doctor
       Which observation tiers work here, and why, as JSON.
+  mcp
+      Serves the query commands over the Model Context Protocol: JSON-RPC 2.0, one message per line on stdin and stdout
+      (initialize, ping, tools/list, tools/call). Each tool is one query command above (its description is its USAGE line,
+      its arguments the command's operands and options), and its result is the command's JSON. run, bench, seal and export
+      are not tools. Configure it in an MCP client as `bloodhound mcp` (README.md, "MCP").
   binary FILE
       The file's facts as JSON, never graded: its identity (build-id, file and text hashes, build fingerprint, as a run
       manifest records it), the ELF basics, hardening (RELRO, BIND_NOW, stack flags, PIE, __stack_chk_fail, FORTIFY
@@ -186,6 +194,12 @@ pub struct TopRow {
     state: str = ""
     syscall: str = ""
     waits: Vec<WaitMs> = []
+    // The row's evidence id: "<kind>:<stack_id>" (on_cpu, off_cpu or syscall), the id `explain` takes (evidence.blood).
+    evidence_id: str = ""
+    // The row's share of the run, and of the filter (--pid/--exe; equal without one), for the same metric as value:
+    // self or total, of the kind's total in the base named by TopOut.pct_base (percentages of the kind's total).
+    run_pct: f64 = 0.0
+    filter_pct: f64 = 0.0
 }
 
 @derive(std.Json)
@@ -193,6 +207,8 @@ pub struct TopOut {
     run: str
     kind: str
     by: str
+    // The base of value and filter_pct: "filter" under --pid or --exe, else "run". run_pct is always of the run's total.
+    pct_base: str = "run"
     rows: Vec<TopRow>
 }
 
@@ -292,6 +308,16 @@ priv fn stack_named(rows: [SpanTot], name: str) -> u64 {
     0u64
 }
 
+// The value of one function's totals for a row, in the row's unit (ns of off-CPU time, or samples): self or total as
+// --by picks it, and for off-CPU the preempted, blocked or whole part as --off picks it.
+priv fn pick_value(f: FnTotals, off: bool, by_self: bool, off_pick: str) -> u64 {
+    if !off { return if by_self { f.self_on } else { f.total_on } }
+    let all_ns = if by_self { f.self_off } else { f.total_off }
+    let pre_ns = if by_self { f.self_pre } else { f.total_pre }
+    let blk_ns = if all_ns > pre_ns { all_ns - pre_ns } else { 0u64 }
+    if off_pick == "preempted" { pre_ns } else if off_pick == "blocked" { blk_ns } else { all_ns }
+}
+
 // The hottest rows of a run, as compact JSON. Function and off-CPU rows are ranked from the run's stack tree, over the
 // window when one is given (the same counts as the functions table for the whole run). Each row carries its
 // function_id and the stack_id of its heaviest stack, which explain takes. Syscall rows come from the summary, or
@@ -352,9 +378,29 @@ pub fn top_cmd(call: TopCall) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         let base = Tree.total_count(t, false)
         let base_f = if base == 0u64 { 1.0 } else { base.to_f64() }
         let waits = if off && a.by == "self" { off_wait_map(dir.clone(), w.clone(), t.clone()) } else { Map.new<u64, Vec<WaitMs>>() }
+        // The run's own totals (its window, without --pid/--exe) are the run_pct base; a filtered run loads its tree once.
+        let run_fns = Vec.new<FnTotals>()
+        let run_on_total: u64 = base
+        let run_off_total: u64 = Tree.total_count(t.clone(), true)
+        if w.filtered {
+            match load_tree(dir.clone(), resolve_window(call.win.clone(), run_origin(dir.clone()))) {
+                .Some(rt) => {
+                    run_on_total = Tree.total_count(rt.clone(), false)
+                    run_off_total = Tree.total_count(rt.clone(), true)
+                    run_fns = fn_totals(rt)
+                },
+                .None => {},
+            }
+        }
+        let filter_off_total = Tree.total_count(t.clone(), true)
         let totals = fn_totals(t)
         for fid in 0u64..totals.len() {
             let f = totals[fid].clone()
+            let by_self = a.by == "self"
+            let filter_base = if off { filter_off_total } else { base }
+            let run_base = if off { run_off_total } else { run_on_total }
+            let filter_pct = pct_of(pick_value(f.clone(), off, by_self, a.off.clone()), filter_base)
+            let run_pct = if w.filtered && fid < run_fns.len() { pct_of(pick_value(run_fns[fid].clone(), off, by_self, a.off.clone()), run_base) } else { filter_pct }
             // Off-CPU: the split is preempted (self_pre/total_pre) and blocked (the rest); --off picks which one ranks.
             let all_ns = if a.by == "self" { f.self_off } else { f.total_off }
             let pre_ns = if a.by == "self" { f.self_pre } else { f.total_pre }
@@ -376,20 +422,22 @@ pub fn top_cmd(call: TopCall) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 let bm = if off { blk_ns.to_f64() / 1000000.0 } else { 0.0 }
                 let wl = sort_waits(waits.get(fid) ?? Vec.new<WaitMs>())
                 let (ds, dsy) = dominant_blocked(wl.clone())
-                rows.push(TopRow { rank: 0u64, name: Tree.function_name(t, fid), value: v, metric: m.clone(), user_location: place(uf, ul), user_location_kind: Tree.user_kind(t, node), def_location: Tree.def_place(t, fid), function_id: fid, stack_id: node, preempted_ms: pm, blocked_ms: bm, state: ds, syscall: dsy, waits: wl })
+                rows.push(TopRow { rank: 0u64, name: Tree.function_name(t, fid), value: v, metric: m.clone(), user_location: place(uf, ul), user_location_kind: Tree.user_kind(t, node), def_location: Tree.def_place(t, fid), function_id: fid, stack_id: node, preempted_ms: pm, blocked_ms: bm, state: ds, syscall: dsy, waits: wl, evidence_id: "", run_pct: run_pct, filter_pct: filter_pct })
             }
         }
     }
     let sorted = sort_desc(rows)
     let out = Vec.new<TopRow>()
     let k: u64 = 0u64
+    let ev_kind = if a.kind == "off_cpu" { "off_cpu" } else if a.kind == "syscall" { "syscall" } else { "on_cpu" }
     for r in sorted {
         if k < a.n {
             k = k + 1u64
-            out.push(TopRow { rank: k, name: r.name.clone(), value: r.value, metric: r.metric.clone(), user_location: r.user_location.clone(), user_location_kind: r.user_location_kind.clone(), def_location: r.def_location.clone(), function_id: r.function_id, stack_id: r.stack_id, preempted_ms: r.preempted_ms, blocked_ms: r.blocked_ms, state: r.state.clone(), syscall: r.syscall.clone(), waits: r.waits.clone() })
+            out.push(TopRow { rank: k, name: r.name.clone(), value: r.value, metric: r.metric.clone(), user_location: r.user_location.clone(), user_location_kind: r.user_location_kind.clone(), def_location: r.def_location.clone(), function_id: r.function_id, stack_id: r.stack_id, preempted_ms: r.preempted_ms, blocked_ms: r.blocked_ms, state: r.state.clone(), syscall: r.syscall.clone(), waits: r.waits.clone(), evidence_id: "${ev_kind}:${r.stack_id}", run_pct: r.run_pct, filter_pct: r.filter_pct })
         }
     }
-    emit(std.json.encode(TopOut { run: dir.clone(), kind: a.kind.clone(), by: a.by.clone(), rows: out }))
+    let pct_base = if w.filtered { "filter" } else { "run" }
+    emit(std.json.encode(TopOut { run: dir.clone(), kind: a.kind.clone(), by: a.by.clone(), pct_base: pct_base, rows: out }))
     0u8
 }
 

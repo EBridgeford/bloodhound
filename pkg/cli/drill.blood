@@ -117,30 +117,27 @@ priv fn chain_to(t: Tree, node: u64) -> Vec<u64> {
     out
 }
 
+// Why explain refuses: the message for stderr (explain_build fails with it; explain_cmd prints it).
+pub struct ExplainErr {
+    msg: str
+}
+
 // explain RUN STACK_ID: the frames of one trie node, root first, with its own and subtree counts and the user-code place
 // of the leaf. Two bases: the run (the window, when one is given) and the filter (the window and --pid/--exe). self_pct
-// and total_pct are of pct_base; self_pct_run and total_pct_run are always of the run's total.
-pub fn explain_cmd(run: str, node: u64, kind: str, win: WindowArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+// and total_pct are of pct_base; self_pct_run and total_pct_run are always of the run's total. The value, for the
+// evidence commands (evidence.blood) as well as explain_cmd.
+pub fn explain_build(run: str, node: u64, kind: str, win: WindowArgs) -> ExplainOut needs { std.sys.Fs } fails { ExplainErr } {
     let dir = match resolve_run(run.clone()) {
         .Some(d) => d,
-        .None => {
-            std.sys.Stdio.eprintln("bloodhound: no run called last (run the program first with bloodhound run)")
-            return 1u8
-        },
+        .None => { fail ExplainErr { msg: "bloodhound: no run called last (run the program first with bloodhound run)" } },
     }
     let base_w = resolve_window(win.clone(), run_origin(dir.clone()))
     let rt = match load_tree(dir.clone(), base_w.clone()) {
         .Some(x) => x,
-        .None => {
-            std.sys.Stdio.eprintln("bloodhound: no readable stack tables in ${dir}")
-            return 1u8
-        },
+        .None => { fail ExplainErr { msg: "bloodhound: no readable stack tables in ${dir}" } },
     }
     let n = Tree.len(rt)
-    if node >= n {
-        std.sys.Stdio.eprintln("bloodhound: no stack ${node} in ${dir} (stack ids run 0 to ${n - 1u64})")
-        return 1u8
-    }
+    if node >= n { fail ExplainErr { msg: "bloodhound: no stack ${node} in ${dir} (stack ids run 0 to ${n - 1u64})" } }
     let off = is_off_kind(kind.clone())
     let filtered = win.pid != 0u64 || !win.exe.is_empty()
     let run_total = Tree.total_count(rt, off)
@@ -152,10 +149,7 @@ pub fn explain_cmd(run: str, node: u64, kind: str, win: WindowArgs) -> u8 needs 
     if filtered {
         let ft = match load_tree(dir.clone(), with_procs(base_w, dir.clone(), win.clone())) {
             .Some(x) => x,
-            .None => {
-                std.sys.Stdio.eprintln("bloodhound: no readable stack tables in ${dir}")
-                return 1u8
-            },
+            .None => { fail ExplainErr { msg: "bloodhound: no readable stack tables in ${dir}" } },
         }
         filter_total = Tree.total_count(ft, off)
         filter_self = Tree.self_count(ft, node, off)
@@ -166,7 +160,7 @@ pub fn explain_cmd(run: str, node: u64, kind: str, win: WindowArgs) -> u8 needs 
         frames.push(frame_out(rt, nd))
     }
     let (uf, ul) = Tree.user_at(rt, node)
-    let out = ExplainOut {
+    ExplainOut {
         user_location_kind: Tree.user_kind(rt, node),
         run: dir.clone(),
         stack_id: node,
@@ -186,8 +180,20 @@ pub fn explain_cmd(run: str, node: u64, kind: str, win: WindowArgs) -> u8 needs 
         user_line: ul,
         frames,
     }
-    emit(std.json.encode(out))
-    0u8
+}
+
+// explain RUN STACK_ID as a command: the ExplainOut on stdout, or the refusal on stderr (exit 1).
+pub fn explain_cmd(run: str, node: u64, kind: str, win: WindowArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    match try explain_build(run, node, kind, win) {
+        .Ok(out) => {
+            emit(std.json.encode(out))
+            0u8
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.msg)
+            1u8
+        },
+    }
 }
 
 // One step of a hot path, or one fan-out group: a function and the trie nodes it covers below the previous step.

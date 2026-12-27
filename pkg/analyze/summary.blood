@@ -93,6 +93,8 @@ pub struct HotRow {
     function_id: u64
     // The trie node of the function's hottest on-CPU stack (`bloodhound explain DIR STACK_ID`); 0 when none.
     stack_id: u64
+    // The row's evidence id: "on_cpu:<stack_id>", the id `bloodhound explain RUN ID` takes (docs/tables.md, "Evidence ids").
+    evidence_id: str = ""
     function: str
     self_pct: f64
     total_pct: f64
@@ -145,6 +147,8 @@ pub struct FindingRow {
     nr: u64
     // The trie node of the hottest stack the finding is about (`bloodhound explain`); 0 when it is about no stack.
     stack_id: u64
+    // The row's evidence id: "finding:<code>:<subject>", the id `bloodhound explain RUN ID` takes (docs/tables.md, "Evidence ids").
+    evidence_id: str = ""
     next: str
 }
 
@@ -336,6 +340,7 @@ fn function_id_of(r: bh_model.Report, name: str) -> u64 {
 fn hot_rows(r: bh_model.Report, nodes: Map<u64, u64>, picks: Map<str, HotPick>) -> Vec<HotRow> {
     let out: Vec<HotRow> = []
     for f in top_kind(r, "on_cpu", TOP_FUNCTIONS) {
+        let sid = node_for(hottest_stack(picks, "on_cpu", f.function.clone()), nodes)
         out.push(HotRow {
             function_id: f.function_id,
             function: f.function.clone(),
@@ -343,7 +348,8 @@ fn hot_rows(r: bh_model.Report, nodes: Map<u64, u64>, picks: Map<str, HotPick>) 
             total_pct: round3(f.total_pct),
             user_location: file_line(f.user_file.clone(), f.user_line),
             inlined_into: f.inlined_into.clone(),
-            stack_id: node_for(hottest_stack(picks, "on_cpu", f.function.clone()), nodes),
+            stack_id: sid,
+            evidence_id: "on_cpu:${sid}",
         })
     }
     out
@@ -432,6 +438,7 @@ fn finding_rows(r: bh_model.Report, dir: str, cap: u64, all: bool, nodes: Map<u6
                 function_id: finding_function_id(r, f.code.clone(), f.subject.clone()),
                 nr: finding_nr(r, f.code.clone(), f.subject.clone()),
                 stack_id: sid,
+                evidence_id: "finding:${f.code}:${f.subject}",
                 next: finding_next(f.code.clone(), f.subject.clone(), dir.clone(), sid),
             })
         }

@@ -26,6 +26,10 @@ pub struct LocksTop {
     unlinked: u64
     top_waker_tid: u64
     top_waker_links: u64
+    // Stack rows (scope stack): the leaf frame's function name and its user-code place (file:line, "" when none). The
+    // key is the stack's trie node (explain takes it), 0 without --syscall-stacks: then both are "".
+    frame: str = ""
+    user_location: str = ""
 }
 
 @derive(std.Json)
@@ -71,6 +75,19 @@ priv fn locks_rows(dir: str) -> Vec<LocksTop> needs { std.sys.Fs } fails { std.s
     rows
 }
 
+// A stack row with its leaf frame named from the run's stack tree (the key is the trie node). Rows without a tree stay as they are.
+priv fn with_frame(move r: LocksTop, t: Option<Tree>) -> LocksTop {
+    match t {
+        .Some(tr) => {
+            let node = r.key
+            let (uf, ul) = Tree.user_at(tr.clone(), node)
+            let fname = if node < Tree.len(tr.clone()) { Tree.node_function(tr, node) } else { "" }
+            LocksTop { frame: fname, user_location: place(uf, ul), ..r }
+        },
+        .None => r,
+    }
+}
+
 // top --kind locks RUN: the addresses and the waiter stacks by contended wait time, n of each.
 pub fn locks_top_cmd(dir: str, w: Window, n: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     if w.active || w.filtered {
@@ -89,12 +106,13 @@ pub fn locks_top_cmd(dir: str, w: Window, n: u64) -> u8 needs { std.sys.Fs, std.
     let addrs = Vec.new<LocksTop>()
     let stacks = Vec.new<LocksTop>()
     let total_ns: f64 = 0.0
+    let tree: Option<Tree> = if all.len() > 0u64 { load_tree(dir.clone(), whole_run()) } else { Option.None }
     for r in move all {
         if r.scope == "addr" {
             total_ns = total_ns + r.wait_ms
             addrs.push(r)
         } else {
-            stacks.push(r)
+            stacks.push(with_frame(move r, tree.clone()))
         }
     }
     std.Vec.sort_by_key(mut addrs, |r| (std.u64.MAX - (r.wait_ms * 1000000.0).to_u64(), r.key))
