@@ -13,7 +13,6 @@ pub const MIXED_HOT: u64 = 100u64
 pub enum Usage {
     Missing
     Unknown { name: str }
-    BadArg { msg: str }
 }
 
 // The numeric argument at i, or the default when absent.
@@ -50,11 +49,7 @@ pub fn run(args: [str]) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process
     } else if name == "fork" {
         fork(num_arg(args, 1u64, 200u64)?)?
     } else if name == "mixed" {
-        let scale = num_arg(args, 1u64, 1u64)?
-        if scale == 0u64 {
-            fail Usage.BadArg { msg: "mixed: SCALE must be at least 1" }
-        }
-        mixed(scale)?
+        mixed()?
     } else if name == "noop" {
         ()
     } else {
@@ -62,18 +57,18 @@ pub fn run(args: [str]) -> () needs { std.sys.Fs, std.sys.Clock, std.sys.Process
     }
 }
 
-// About 1 s of everything at SCALE 1, the same mix as rfx's mixed; every count is multiplied by scale.
-pub fn mixed(scale: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails {
+// About 1 s of everything, the same mix as rfx's mixed.
+pub fn mixed() needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.tasks.Tasks } fails {
     std.sys.IoError, std.sys.Nonzero
 } {
-    small_writes(20000u64 * scale)?
-    buffered_writes(20000000u64 * scale)?
-    let _ = hot(MIXED_HOT * scale)
-    sleepy(5u64 * scale, 10u64)
-    threads(2u64, 5000u64 * scale)
-    faults(16u64 * scale)
-    let _ = enoent(500u64 * scale)
-    fork(5u64 * scale)?
+    small_writes(20000u64)?
+    buffered_writes(20000000u64)?
+    let _ = hot(MIXED_HOT)
+    sleepy(5u64, 10u64)
+    threads(2u64, 5000u64)
+    faults(16u64)
+    let _ = enoent(500u64)
+    fork(5u64)?
 }
 
 // The program. Usage errors print to stderr and exit 2 (as rfx does); other failures are uncaught
@@ -89,7 +84,6 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Cloc
         } catch {
             Usage.Missing => { std.sys.Stdio.eprintln("bfx: usage: bfx.main <scenario> [args]"); 2u8 }
             Usage.Unknown { name } => { std.sys.Stdio.eprintln("bfx: unknown scenario \"$name\""); 2u8 }
-            Usage.BadArg { msg } => { std.sys.Stdio.eprintln("bfx: $msg"); 2u8 }
             _ => ?
         }
     }

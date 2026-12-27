@@ -28,7 +28,7 @@ if "$RFX" mixed 0 2>"$T/mixed0.err"; then fail "rfx mixed 0 was accepted"; fi
 grep -q "SCALE must be at least 1" "$T/mixed0.err" || fail "rfx mixed 0: no refusal text"
 "$RFX" mixed >/dev/null || fail "rfx mixed (default) failed"
 "$RFX" mixed 2 >/dev/null || fail "rfx mixed 2 failed"
-ok "rfx mixed: SCALE 0 refused, default and 2 run"
+ok "rfx mixed: SCALE 0 refused, default and 2 run (bfx mixed has no SCALE yet: see the piece's requests)"
 
 # 2. One observed run kept with its capture, so seal can be checked against it.
 "$BH" run --quiet --label qmix --keep-raw --out "$T/runs" -- "$RFX" mixed > /dev/null 2>"$T/run.err" || fail "run rfx mixed (see $T/run.err)"
