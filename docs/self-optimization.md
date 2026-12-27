@@ -278,6 +278,33 @@ same for every lane. Lane A's gate is `workload-a CAND` plus `measure-a BASE CAN
   - **Voluntary switches have no owner.** The `report` headline gives `ctx_switches_voluntary` (2524) for the whole process, and no command says which thread or call site causes them. Request: a per-site wake-up count (`top --kind wakeups`) or a `perf sched`-like view.
   - **The judge's threshold is not stated.** A 0.6% effect with a CI wholly below 1 is `BelowThreshold` at N=10 and `same` at N=30; the reason does not say what the threshold is. Request: print the threshold with the verdict.
 
+### Iteration 4: lane A, reverted (`pkg/dwarf/reader.blood`, `fixed` checks the bounds once, not per byte)
+
+- Finding: `bloodhound run --hz 999 --quiet --out out/selfopt/prof4 -- taskset -c 2 scripts/selfopt/workload-a out/selfopt/bin/base`, repeated ten times (`out/selfopt/prof4/set/`). One run has about 49 on-CPU samples at this size (a 2% row is one sample), so the ten runs were aggregated with `jq` over `top --kind on_cpu -n 400` (mean self % per function; tooling item 1). Trimmed, set-wide mean:
+  ```
+  bh_dwarf.read_fn                 7.38%  pkg/dwarf/unit.blood:99
+  bh_dwarf.fixed                   6.40%  pkg/dwarf/reader.blood:70
+  __memcpy_avx512_unaligned_erms   4.82%  pkg/dwarf/unit.blood:170
+  bh_dwarf.UnitCode.find_fn        4.64%  pkg/dwarf/unit.blood:232
+  bh_dwarf.cstr_end                2.53%  pkg/dwarf/reader.blood:117
+  bh_dwarf.byte_at                 2.50%  pkg/dwarf/reader.blood:0
+  ```
+  `explain out/selfopt/prof4/taskset-20261227T002150-9fbd 92` (stack 92 is the `fixed` row of that run, 9 of 98 samples; frames root first): `bloodhound.main` → `dispatch` → `seal_cmd` → `reseal` → `bh_symbolize.symbolize` → `symbolize_warm` → `resolve_module` → `Dwarf.lookup_many` → `locate_addr` → `locate_indexed` → `Dwarf.ensure` → `parse_unit` → `parse_lines` (line.blood:133) → `fixed` (reader.blood:70).
+- Hypothesis and change: `fixed` (the little-endian integer of n bytes that every DWARF offset and line-program operand goes through) calls `byte_at` for each byte, and each call bounds-checks and returns a `Result`; `need(c, n)?` has already bounded the read. Change: one check for the whole read (the same `Truncated` payload `byte_at` gives), then a `while` loop that indexes `d` directly. Output unchanged. Files: `pkg/dwarf/reader.blood` (+9/-2). Reverted; the patch is kept at `out/selfopt/rejected-iteration-4.patch` (ignored by git).
+- Correctness gate: `blood check` ok; `BLOOD_NO_VERDICT_CACHE=1 blood test` 243 of 243 passed. Candidate build: 3668 FUNC symbols, 18247 inlined subroutines, 8074 line-table rows (base 3669, 18320, 8075). `scripts/selfopt/workload-a out/selfopt/bin/cand` ok on all four inputs (exit 0). `BLOOD_NO_VERDICT_CACHE=1 bash scripts/test.d/{cli,trace,drill,reseal}.sh` all exit 0 (trace.sh 9 of 9 executed).
+- Metric: primary `counter.instructions`.
+  - N=30, ABBA, CPU 2: ratio 0.989, 95% CI [0.971, 1.034], `inconclusive` (OverlappingCi).
+  - N=60 (the one larger run, because the first ratio was below 1 with a CI that reached it from below): ratio 0.966, CI [0.932, 0.990], `inconclusive` (Noisy).
+  - Fallback `counter.task_clock_ns` (not the primary), N=30: base median 180.88 ms, cand 174.94 ms, ratio 0.967, CI [0.967, 0.970], `better`. N=60: base 181.44 ms, cand 175.62 ms, ratio 0.968, CI [0.967, 0.970], `better`. So measure-a's printed `verdict` is `better`, but it comes from the fallback.
+- Secondary: `target_wall_ns` 0.969 [0.968, 0.972] at N=30 and 0.971 [0.969, 0.972] at N=60, `better`; `maxrss_kb` 1.000 `same`; `minflt` 0.999 `same`; `counter.page_faults` 0.998 `better` (zero-width CI, tooling item 20).
+- Decision: **reverted.** Section 8 keeps a change only when the primary verdict is `better`. The primary is inconclusive at both N, so the change is reverted, even though task-clock and target wall both show a gain of about 3%. That rule was written before this iteration and the fallback was not chosen after seeing the result. A 3% gain is about the size of the instruction bias (tooling item 6), so instructions cannot show it at this N. Whether task-clock should count as the judge for a change like this is a question for the orchestrator; it is not decided here.
+- Tooling feedback:
+  - Item 29: `measure-a`'s single line gives `verdict: better` with `primary: counter.instructions` and `fallback: true`. The primary's own verdict is only in `secondary`. A reader of the headline cannot tell that the judged metric was the fallback without reading two fields. Request: a `primary_verdict` field next to `verdict`.
+  - Item 30: the primary's reason changed between N=30 (`OverlappingCi`) and N=60 (`Noisy`), with the ratio moving from 0.989 to 0.966, for the same binaries (item 6 again).
+  - Item 31: `top` gives the `bh_dwarf.byte_at` row at `reader.blood:0`. The callee was inlined into `fixed`, and the row has no line. It was only found through the explain chain. Request: the line of the inlined callee, or the caller's line when the callee has none.
+  - Item 32: `top` rows are `{rank, name, value, metric, user_location, function_id, stack_id}`. `self_pct` and `location` (as a first guess) do not exist. The fields are not documented (the same as iteration 2's note on `explain`).
+  - Item 1 (set-wide view) is still open. The ten-run aggregation was a manual `jq` over `top` output.
+
 ```
 ### Iteration K: <lane A|C>, <kept|reverted>
 - Finding: <what bloodhound showed: command + trimmed output + stack_id/function_id>
@@ -349,6 +376,10 @@ request for bloodhound or a limit recorded here.
 26. **Off-CPU leaves name the call that returned.** `replay_live`'s sleep (base line 226) is reported at line 221, the decode call. Request: the sleep's own line, or the blocking call (as item 4).
 27. **Voluntary switches have no owner.** `report` gives `ctx_switches_voluntary` 2524 for the process; no command gives the thread or site that causes them. Request: per-site wake-ups.
 28. **The judge's threshold is not printed.** `BelowThreshold` at N=10 for a 0.6% effect; the threshold is not in the output or the doc.
+29. **measure-a's headline verdict can be the fallback's.** Iteration 4: the single line says `verdict: better` (task-clock) with `primary: counter.instructions`, which is `inconclusive`. The primary's own verdict is only inside `secondary`. Request: a `primary_verdict` field.
+30. **The instruction verdict's reason changes between sizes.** Iteration 4: the same two binaries gave `OverlappingCi` at N=30 and `Noisy` at N=60, with the ratio at 0.989 and 0.966 (item 6).
+31. **Inlined callees get line 0.** `top` gives `bh_dwarf.byte_at` (inlined into `fixed`) `reader.blood:0`. Request: the callee's line, or the caller's when it has none.
+32. **`top` row fields are undocumented.** They are `rank`, `name`, `value`, `metric`, `user_location`, `function_id` and `stack_id`. Request: the JSON fields in docs/ or the command's help.
 
 ## 10. Requests in shared files (not edited here)
 
