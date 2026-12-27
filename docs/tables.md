@@ -179,7 +179,32 @@ released the most of the address's waits and `top_waker_links` its count (0 on s
 
 Timestamps are not in this table: `top --kind locks` is whole-run and refuses `--from-ms`, `--to-ms`, `--pid` and `--exe`.
 
-### threads
+### blockio
+
+One row per completed block request of an eBPF run (the `ebpf.block_io` collector: raw tracepoints `block_rq_issue` and
+`block_rq_complete`, see pkg/bpf/README.md). Requests from every task on every device are rows; `issuer` says which were the
+target's. A run with no block request has an empty table (or none, if the tier was off). In completion order.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `start_ns` | uint64 | the issue time, CLOCK_MONOTONIC ns (as in samples) |
+| `dur_ns` | uint64 | from the issue to the completion that finished the request (partial completions are one request) |
+| `tid` | uint32 | the thread that issued the request (the current task at block_rq_issue) |
+| `pid` | uint32 | its process (tgid) |
+| `dev` | dictionary<utf8> | `major:minor` of the request's partition (`struct request.part`); `0:0` when the request had none |
+| `op` | dictionary<utf8> | `read`, `write`, `flush`, `discard`, `write_zeroes` or `other` (the low byte of `cmd_flags`) |
+| `cmd_flags` | uint32 | the raw op and flag word |
+| `sector` | uint64 | the first sector (512-byte units) |
+| `bytes` | uint64 | the bytes asked (`__data_len` at issue) |
+| `error` | int64 | the blk_status_t of the request (0 is ok; a nonzero status from any of its completions is kept) |
+| `cpu` | uint32 | the CPU of the completion that finished the request |
+| `issuer` | dictionary<utf8> | `target` when the issuing tgid was a target at issue, else `other` (writeback by a kernel thread, say; `tid` and `pid` then name that task, not the target) |
+
+Limits: a request issued before the run has no issue entry, so its completion makes no row. The insert and queue time are not
+captured (only issue to completion). The durations feed the `io.latency` sketch (`bloodhound hist RUN io.latency`). The
+manifest's `bpf.block_io` block counts the requests and the reserve drops (a drop loses the row, not the latency sketch's
+source: they are the same records, so a drop is missing from both).
+
 
 | column | type | meaning |
 |---|---|---|
@@ -213,7 +238,9 @@ its own: its samples and events carry the image of its pid.
 | `exit_code` | int64 | the wait4 status of the traced root (its last image); -1 when unknown |
 | `exit_source` | dictionary<utf8> | `wait4` (the root's exit status) or `none` |
 | `argv` | utf8 | the arguments as one JSON array of strings (`["clang","-c","x.c"]`); "[]" when unknown |
-| `argv_source` | dictionary<utf8> | `procfs` (a cmdline snapshot inside the image's window) or `none` |
+| `argv_source` | dictionary<utf8> | `bpf` (the argv the eBPF exec probe copied at the execve: exact, short processes included), `bpf_truncated` (the probe's copy is cut: more than 8 arguments, or a string of 63 bytes or more, kept to its first 63 bytes), `bpf_partial` (a user-memory read failed, so some strings may be missing), `procfs` (a cmdline snapshot inside the image's window), or `none` |
+
+An image takes a probe record when that record's pid made the execve after the pid's previous image started and at or before the image's start (the last such record wins). The eBPF tier's exec records exist only for targets and their children, and only when the events ring is on; a failed execve has a record but no image (the manifest's `processes.bpf.unmatched` counts those).
 
 **Sources and what they miss.** All passive: the perf records (FORK, EXIT, COMM with the exec flag, MMAP2 of r-x files)
 and bloodhound's own reads of `/proc` (the target does no work). A scanner process, forked by the collector, walks the
@@ -374,6 +401,9 @@ prints count, min, p50, p90, p99, p999, max and total (ns) from the sketch (a wi
 spans of that window; the total stays exact). `sketch` is Blood's own format, so pyarrow and polars do not read it.
 The total is checked against the spans table by `scripts/test.d/trace.sh`; the quantiles are checked against exact
 quantiles of the spans by `scripts/test.d/drill.sh` (host) and `scripts/test.d/e2e/check.py` (eBPF, 5000 writes).
+
+The block requests of an eBPF run add the sketch `io.latency` (kind `io`, name `latency`): the durations of the
+`blockio` rows (see there). `bloodhound hist RUN io.latency` reads it.
 
 ## Run metadata (manifest.json `meta`)
 
@@ -592,6 +622,13 @@ rows, largest contended wait time first: `addrs` (scope `addr`) and `stacks` (sc
 `key`, the `locks` counts (`waits`, `contended`, `eagain`, `timedout`, `interrupted`, `wakes`, `woken`, `linked`,
 `unlinked`, `top_waker_tid`, `top_waker_links`), `wait_ms`, and `p50_us` and `p99_us`. The rows are whole-run, so
 `--from-ms`, `--to-ms`, `--pid` and `--exe` are refused. The links themselves are in `links`: join on the span ids.
+
+### top --kind io
+
+`bloodhound top RUN --kind io [-n N]`: the block requests by (device, op), ranked by total latency. Each row: `requests`,
+`bytes`, `target_requests` and `other_requests` (by issuer), `errors` (status not 0), `total_ms` (the sum of the durations),
+`p50_us`, `p99_us` and `max_us` (nearest-rank over the group's durations). Whole-run only (no window, no --pid or --exe). With
+no blockio table the note says why.
 
 ### explain
 
