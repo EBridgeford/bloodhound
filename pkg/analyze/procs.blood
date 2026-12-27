@@ -1,0 +1,26 @@
+namespace bh_analyze
+
+// The per-process block of summary.json (docs/tables.md, "Summary"): the run's process images with the most on-CPU
+// time, each with its pid, exe, short argv, on-CPU, blocked and preempted time, faults, threads and its share of the
+// run's on-CPU time. The images are built by bloodhound (procs_top.blood) from the sealed processes and samples.
+@derive(Show, Eq, std.Json)
+pub struct ProcRow {
+    rank: u64
+    proc_id: u64
+    pid: u64
+    exe: str
+    // The first arguments, joined by spaces, cut at 60 bytes with " ..." when more follow.
+    argv: str
+    on_cpu_ms: f64
+    blocked_ms: f64
+    preempted_ms: f64
+    faults: u64
+    threads: u64
+    // Percent (0 to 100) of the run's on-CPU time in the window: the base is the run, not the rows listed.
+    pct_run_on_cpu: f64
+}
+
+// The summary with its per-process block set: rows (ranked and cut by the caller) and the run's image count.
+pub fn Summary.with_processes(move s: Summary, move rows: Vec<ProcRow>, images: u64) -> Summary {
+    Summary { processes: rows, process_images: images, ..s }
+}

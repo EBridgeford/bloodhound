@@ -91,7 +91,10 @@ pub fn write_run(rd: str, move facts: bh_capture.RunFacts, agg: bh_model.Aggrega
         stack_losses,
     }
     bh_analyze.derive(mut report)
-    let summary = bh_analyze.summarize(report, rd.clone(), baseline)
+    let summary0 = bh_analyze.summarize(report, rd.clone(), baseline)
+    // The per-process block, read back from the tables this run's seal wrote (procs_top.blood).
+    let procs = summary_processes(rd.clone(), PROC_SUMMARY_N)
+    let summary = bh_analyze.Summary.with_processes(summary0, procs.0, procs.1)
     let text = bh_analyze.Summary.encode(summary.clone())
     let metrics = bh_analyze.Summary.encode_metrics(summary.clone())
     let findings = bh_analyze.Summary.encode_findings(summary)

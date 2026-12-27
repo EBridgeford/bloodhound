@@ -31,15 +31,26 @@ pub struct ExplainOut {
     stack_id: u64
     kind: str
     unit: str
+    // The base of self_pct, total_pct, self_count and total_count: "filter" when --pid or --exe is given, else "run".
+    pct_base: str
+    // The filter as given ("" when none). run_total and filter_total are the kind's totals in the window, without
+    // and with the filter (equal without one).
+    filter: str
+    run_total: u64
+    filter_total: u64
     self_count: u64
     total_count: u64
     self_pct: f64
     total_pct: f64
+    // Always of run_total: the node's shares of the run, whatever the filter.
+    self_pct_run: f64
+    total_pct_run: f64
     user_file: str
     user_line: u64
     user_location_kind: str
     frames: Vec<FrameOut>
 }
+
 
 // The unit of a kind's counts: samples for on_cpu, ns of blocked time for off_cpu.
 pub fn kind_unit(off: bool) -> str {
@@ -106,9 +117,10 @@ priv fn chain_to(t: Tree, node: u64) -> Vec<u64> {
     out
 }
 
-// explain RUN STACK_ID: the frames of one trie node, root first, with its own and subtree counts (and shares of the
-// kind's total) and the user-code place of the leaf.
-pub fn explain_cmd(run: str, node: u64, kind: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+// explain RUN STACK_ID: the frames of one trie node, root first, with its own and subtree counts and the user-code place
+// of the leaf. Two bases: the run (the window, when one is given) and the filter (the window and --pid/--exe). self_pct
+// and total_pct are of pct_base; self_pct_run and total_pct_run are always of the run's total.
+pub fn explain_cmd(run: str, node: u64, kind: str, win: WindowArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let dir = match resolve_run(run.clone()) {
         .Some(d) => d,
         .None => {
@@ -116,35 +128,60 @@ pub fn explain_cmd(run: str, node: u64, kind: str) -> u8 needs { std.sys.Fs, std
             return 1u8
         },
     }
-    let t = match load_tree(dir.clone(), whole_run()) {
+    let base_w = resolve_window(win.clone(), run_origin(dir.clone()))
+    let rt = match load_tree(dir.clone(), base_w.clone()) {
         .Some(x) => x,
         .None => {
             std.sys.Stdio.eprintln("bloodhound: no readable stack tables in ${dir}")
             return 1u8
         },
     }
-    let n = Tree.len(t)
+    let n = Tree.len(rt)
     if node >= n {
         std.sys.Stdio.eprintln("bloodhound: no stack ${node} in ${dir} (stack ids run 0 to ${n - 1u64})")
         return 1u8
     }
     let off = is_off_kind(kind.clone())
-    let total = Tree.total_count(t, off)
-    let frames = Vec.new<FrameOut>()
-    for nd in chain_to(t, node) {
-        frames.push(frame_out(t, nd))
+    let filtered = win.pid != 0u64 || !win.exe.is_empty()
+    let run_total = Tree.total_count(rt, off)
+    let run_self = Tree.self_count(rt, node, off)
+    let run_sub = Tree.sub_count(rt, node, off)
+    let filter_total = run_total
+    let filter_self = run_self
+    let filter_sub = run_sub
+    if filtered {
+        let ft = match load_tree(dir.clone(), with_procs(base_w, dir.clone(), win.clone())) {
+            .Some(x) => x,
+            .None => {
+                std.sys.Stdio.eprintln("bloodhound: no readable stack tables in ${dir}")
+                return 1u8
+            },
+        }
+        filter_total = Tree.total_count(ft, off)
+        filter_self = Tree.self_count(ft, node, off)
+        filter_sub = Tree.sub_count(ft, node, off)
     }
-    let (uf, ul) = Tree.user_at(t, node)
+    let frames = Vec.new<FrameOut>()
+    for nd in chain_to(rt, node) {
+        frames.push(frame_out(rt, nd))
+    }
+    let (uf, ul) = Tree.user_at(rt, node)
     let out = ExplainOut {
-        user_location_kind: Tree.user_kind(t, node),
+        user_location_kind: Tree.user_kind(rt, node),
         run: dir.clone(),
         stack_id: node,
         kind: kind.clone(),
         unit: kind_unit(off).clone(),
-        self_count: Tree.self_count(t, node, off),
-        total_count: Tree.sub_count(t, node, off),
-        self_pct: pct_of(Tree.self_count(t, node, off), total),
-        total_pct: pct_of(Tree.sub_count(t, node, off), total),
+        pct_base: if filtered { "filter" } else { "run" },
+        filter: filter_spec(win.clone()),
+        run_total,
+        filter_total,
+        self_count: filter_self,
+        total_count: filter_sub,
+        self_pct: pct_of(filter_self, filter_total),
+        total_pct: pct_of(filter_sub, filter_total),
+        self_pct_run: pct_of(run_self, run_total),
+        total_pct_run: pct_of(run_sub, run_total),
         user_file: uf,
         user_line: ul,
         frames,

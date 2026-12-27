@@ -62,7 +62,7 @@ priv fn dispatch(argv: Vec<str>) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.task
     }
     if cmd == "explain" {
         match try parse_explain(rest) {
-            .Ok(a) => return explain_cmd(a.run.clone(), a.node, a.kind.clone()),
+            .Ok(a) => return explain_cmd(a.run.clone(), a.node, a.kind.clone(), a.win.clone()),
             .Err(e) => {
                 std.sys.Stdio.eprintln("bloodhound: ${e.msg}")
                 std.sys.Stdio.eprintln(USAGE)
@@ -101,11 +101,20 @@ priv fn dispatch(argv: Vec<str>) -> u8 needs { bh_sys.Sys, bh_bpf.Libc, std.task
         }
     }
     if cmd == "report" {
-        if rest.len() != 1u64 {
-            std.sys.Stdio.eprintln("bloodhound: report takes one RUN (a run directory, or last)")
-            return 2u8
+        match try take_window(rest) {
+            .Ok(taken) => {
+                if taken.1.len() != 1u64 || taken.0.active {
+                    std.sys.Stdio.eprintln("bloodhound: report takes one RUN (a run directory, or last) and --pid or --exe (--from-ms and --to-ms are not for report)")
+                    return 2u8
+                }
+                return report_cmd(taken.1[0u64].clone(), taken.0.clone())
+            },
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bloodhound: ${e.msg}")
+                std.sys.Stdio.eprintln(USAGE)
+                return 2u8
+            },
         }
-        return report_cmd(rest[0u64])
     }
     if cmd == "diff" {
         match try parse_diff(rest) {

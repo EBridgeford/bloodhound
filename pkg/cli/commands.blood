@@ -19,9 +19,10 @@ pub const USAGE: str = r#"usage: bloodhound <command> [options]
       --stacks FUNCTION lists the function's heaviest stacks instead (its kind: on-CPU, off-CPU or fault), as JSON with
       each stack's stack_id, hash and path_hash (docs/tables.md), count, share of the function and its names from the root.
       e.g. bloodhound top last --by total -n 5; bloodhound top last --kind fault; bloodhound top last --stacks hot_spin
-  explain RUN STACK_ID [--kind on_cpu|off_cpu]
+  explain RUN STACK_ID [--kind on_cpu|off_cpu] [--pid N] [--exe SUBSTR] [--from-ms MS] [--to-ms MS]
       One stack as JSON: its frames root first (function, module, file:line, inlined_into, user_file:user_line), and
-      the node's own and subtree counts with their shares of the kind's total. STACK_ID comes from top or hot-path.
+      the node's own and subtree counts with their shares of the kind's total. With --pid/--exe the counts are the
+      filter's and pct_base says so; self_pct_run and total_pct_run stay of the run. STACK_ID comes from top or hot-path.
       e.g. bloodhound explain last 42
   hot-path RUN [--kind on_cpu|off_cpu] [--min-pct P] [-n N] [--from-ms MS] [--to-ms MS]
       Where the time goes, as JSON: from the root, follow the heaviest child while it keeps at least P % (default 80)
@@ -32,8 +33,9 @@ pub const USAGE: str = r#"usage: bloodhound <command> [options]
       max and total, in ns. A window rebuilds it from the spans in it. NAME may be kind.name (phase.target) instead of
       --kind. Without NAME, lists the run's sketches (kind, name, file) as JSON.
       e.g. bloodhound hist last write --kind syscall; bloodhound hist last phase.target; bloodhound hist last
-  report RUN
-      The run's summary.json.
+  report RUN [--pid N] [--exe SUBSTR]
+      The run's summary.json. With --pid/--exe, {"filter": ..., "summary": ...}: the processes the filter matches and
+      their on-CPU share of the run (base: the run).
   bench [--runs N] [--warmup K] [--plain] [--abba] [--out DIR] [--label NAME] [run options] -- CMD ARGS...
       [--vs CMD2 ARGS...]   (with --abba only)
       Measure CMD N times (default 10, after K warmup runs, default 1), each observed as in run, or with --plain
@@ -110,8 +112,9 @@ pub fn load_summary(dir: str) -> Option<bh_analyze.Summary> needs { std.sys.Fs }
     }
 }
 
-// The summary of a run, printed as stored.
-pub fn report_cmd(run: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+// The summary of a run, printed as stored. With --pid or --exe it is wrapped in an object that carries the filter's
+// facts (the processes it matches and their share of the run's on-CPU time, base: the run): {"filter": {...}, "summary": ...}.
+pub fn report_cmd(run: str, win: WindowArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let dir = match resolve_run(run.clone()) {
         .Some(d) => d,
         .None => {
@@ -119,16 +122,29 @@ pub fn report_cmd(run: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             return 1u8
         },
     }
-    match read_opt("${dir}/summary.json") {
-        .Some(t) => {
-            emit(t)
-            0u8
-        },
+    let text = match read_opt("${dir}/summary.json") {
+        .Some(t) => t,
         .None => {
             std.sys.Stdio.eprintln("bloodhound: no summary in ${dir}")
-            1u8
+            return 1u8
         },
     }
+    if win.pid == 0u64 && win.exe.is_empty() {
+        emit(text)
+        return 0u8
+    }
+    let origin = run_origin(dir.clone())
+    let w = with_procs(resolve_window(win.clone(), origin), dir.clone(), win.clone())
+    let found: Option<ProcSet> = try { Option.Some(proc_top_rows(dir.clone(), w, origin)?) } catch { _ => Option.None }
+    let set = match found {
+        .Some(s) => s,
+        .None => {
+            std.sys.Stdio.eprintln("bloodhound: no readable processes table in ${dir}; the filter matches nothing")
+            return 1u8
+        },
+    }
+    emit("{\"filter\": ${std.json.encode(filter_facts(set, win))}, \"summary\": ${text.trim()}}")
+    0u8
 }
 
 // One ranked row of `top`. value is in the unit named by metric (a percentage, a call count or milliseconds).
@@ -272,7 +288,7 @@ pub fn top_cmd(call: TopCall) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         },
     }
     let w = with_procs(resolve_window(call.win.clone(), run_origin(dir.clone())), dir.clone(), call.win.clone())
-    if a.kind == "processes" { return processes_top_cmd(dir.clone(), w.clone(), a.n) }
+    if a.kind == "processes" { return processes_top_cmd(dir.clone(), w.clone(), a.n, filter_spec(call.win.clone())) }
     if w.filtered && (a.kind == "syscall" || a.kind == "fault") {
         std.sys.Stdio.eprintln("bloodhound: --pid and --exe filter the samples; syscall and fault rows carry no process attribution yet")
         return 2u8
