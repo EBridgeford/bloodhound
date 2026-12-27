@@ -43,6 +43,9 @@ pub fn frame_sites(r: bh_model.Report) -> FrameSites {
     let outer: Vec<u64> = Vec.filled<u64>(n, no_pos)
     let user: Vec<u64> = Vec.filled<u64>(n, no_pos)
     // A chain is a run of frames that starts at a depth-0 frame and continues with its inlined callers.
+    // Each frame's user-code test, once (the stack walk below would otherwise repeat the string search per stack position).
+    let uf: Vec<bool> = Vec.new<bool>()
+    for q in 0u64..n { uf.push(is_user_file(r.frames[q].file)) }
     let start: u64 = 0u64
     let p: u64 = 1u64
     while p <= n {
@@ -53,7 +56,7 @@ pub fn frame_sites(r: bh_model.Report) -> FrameSites {
                 let k = q
                 let found = no_pos
                 while k < p && found == no_pos {
-                    if is_user_file(r.frames[k].file) { found = k }
+                    if uf[k] { found = k }
                     k = k + 1u64
                 }
                 user[q] = found
@@ -63,15 +66,15 @@ pub fn frame_sites(r: bh_model.Report) -> FrameSites {
         p = p + 1u64
     }
     // The nearest user-code caller: walk each stack from its outermost frame inward.
-    let pos_of = Map.new<u64, u64>()
-    for q in 0u64..n { pos_of.insert(r.frames[q].id, q) }
+    // Frame ids are dense from 0 (symbolize numbers them), so a frame's position is an index; an id no frame has gives none.
+    let max_id: u64 = 0u64
+    for q in 0u64..n { if r.frames[q].id > max_id { max_id = r.frames[q].id } }
+    let pos_of: Vec<u64> = Vec.filled<u64>(if n == 0u64 { 0u64 } else { max_id + 1u64 }, no_pos)
+    for q in 0u64..n { pos_of[r.frames[q].id] = q }
     for st in r.stacks {
         let seq: Vec<u64> = []
         for fid in st.frames {
-            match pos_of.lookup(fid) {
-                .Some(fp) => seq.push(fp),
-                .None => {},
-            }
+            if fid < pos_of.len() && pos_of[fid] != no_pos { seq.push(pos_of[fid]) }
         }
         let cur = no_pos
         let i = seq.len()
@@ -79,7 +82,7 @@ pub fn frame_sites(r: bh_model.Report) -> FrameSites {
             i = i - 1u64
             let q = seq[i]
             if user[q] == no_pos && cur != no_pos { user[q] = cur }
-            if is_user_file(r.frames[q].file) { cur = q }
+            if uf[q] { cur = q }
         }
     }
     FrameSites { outer, user }

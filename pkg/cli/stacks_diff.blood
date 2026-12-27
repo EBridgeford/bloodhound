@@ -33,13 +33,13 @@ priv fn side_or_fail(dir: str, t: Tree) -> Vec<bh_analyze.StackSample> needs { s
         for x in move col_u64(b.clone(), "path_hash")? { path.push(x) }
         for x in move col_u64(b.clone(), "depth")? { depth.push(x) }
     }
-    let n = Tree.len(t.clone())
+    let n = Tree.len(t)
     if hash.len() != n || path.len() != n || depth.len() != n { fail arrow.Error.UnsupportedType }
     let out = Vec.new<bh_analyze.StackSample>()
     for node in 0u64..n {
         out.push(bh_analyze.StackSample {
             stack_id: node, hash: hash[node], path_hash: path[node], depth: depth[node],
-            samples: Tree.self_count(t.clone(), node, false), leaf: Tree.node_function(t.clone(), node),
+            samples: Tree.self_count(t, node, false), leaf: Tree.node_function(t, node),
         })
     }
     out

@@ -23,11 +23,52 @@ pub const NO_MAPPING: u64 = 18446744073709551615u64
 // process's mappings count, so an exec's new image (a later mapping of the same pid) replaces its old one, and a
 // sibling or parent that maps the same address is never used. pid 0 (unattributed, see Aggregates.intern_stack)
 // falls back to every process's mappings, latest first.
-priv fn mapping_of(maps: [bh_model.Mapping], pid: u32, addr: u64) -> u64 {
-    let i = maps.len()
-    while i > 0u64 {
-        i = i - 1u64
-        if maps[i].contains(addr) && (pid == 0u32 || maps[i].pid == pid) { return i }
+// The mappings of each pid, in mapping order: order holds the mapping indices sorted by (pid, index), and lo and hi
+// give each pid's run in order (lo is its first position, hi one past its last). Built once per symbolization.
+priv struct MapIndex {
+    order: Vec<u64>
+    lo: Map<u64, u64>
+    hi: Map<u64, u64>
+}
+
+priv fn MapIndex.build(maps: [bh_model.Mapping]) -> MapIndex {
+    let pairs = Vec.new<(u64, u64)>()
+    for i in 0u64..maps.len() { pairs.push((maps[i].pid.to_u64(), i)) }
+    std.Vec.sort_by_key(mut pairs, |p| (p.0, p.1))
+    let order = Vec.new<u64>()
+    let lo = Map.new<u64, u64>()
+    let hi = Map.new<u64, u64>()
+    for j in 0u64..pairs.len() {
+        let pid = pairs[j].0
+        order.push(pairs[j].1)
+        if !lo.contains(pid) { lo.insert(pid, j) }
+        hi.insert(pid, j + 1u64)
+    }
+    MapIndex { order, lo, hi }
+}
+
+// The index of the mapping of process pid that holds addr: its latest one that contains it. Only that process's
+// mappings count, so an exec's new image (a later mapping of the same pid) replaces its old one, and a sibling or
+// parent that maps the same address is never used. pid 0 (unattributed, see Aggregates.intern_stack) falls back to
+// every process's mappings, latest first. The index gives the same answer as a scan of all mappings, in the time of
+// one process's mappings.
+priv fn mapping_at(ix: MapIndex, maps: [bh_model.Mapping], pid: u32, addr: u64) -> u64 {
+    if pid == 0u32 {
+        let i = maps.len()
+        while i > 0u64 {
+            i = i - 1u64
+            if maps[i].contains(addr) { return i }
+        }
+        return NO_MAPPING
+    }
+    let key = pid.to_u64()
+    if !ix.lo.contains(key) { return NO_MAPPING }
+    let from = ix.lo.get(key) ?? 0u64
+    let j = ix.hi.get(key) ?? 0u64
+    while j > from {
+        j = j - 1u64
+        let i = ix.order[j]
+        if maps[i].contains(addr) { return i }
     }
     NO_MAPPING
 }
@@ -44,8 +85,8 @@ priv fn PcTable.new() -> PcTable {
 }
 
 // The slot of pc as seen by process pid (its mapping of pc, NO_MAPPING when it has none).
-priv fn PcTable.slot_for(mut t: PcTable, pid: u32, pc: u64, maps: [bh_model.Mapping]) -> u64 {
-    let mi = mapping_of(maps, pid, pc)
+priv fn PcTable.slot_for(mut t: PcTable, ix: MapIndex, pid: u32, pc: u64, maps: [bh_model.Mapping]) -> u64 {
+    let mi = mapping_at(ix, maps, pid, pc)
     let key: Vec<u64> = Vec.new<u64>()
     key.push(mi)
     key.push(pc)
@@ -118,12 +159,7 @@ priv fn frames_of(module: str, offset: u64, locs: Vec<bh_dwarf.Location>, sym: s
 
 // Resolves every pc of one module file (the slots whose mapping is `path`) into `templates`.
 // `pre` is the module already loaded for this path (by warm), when there is one.
-priv fn resolve_module(path: str, maps: [bh_model.Mapping], table: PcTable, mut templates: Vec<Vec<bh_model.Frame>>, move pre: Option<Module>) needs { std.sys.Fs } {
-    let members: Vec<u64> = Vec.new<u64>()
-    for s in 0u64..table.pcs.len() {
-        let mi = table.mapping[s]
-        if mi != NO_MAPPING && maps[mi].path == path { members.push(s) }
-    }
+priv fn resolve_module(path: str, maps: [bh_model.Mapping], table: PcTable, mut templates: Vec<Vec<bh_model.Frame>>, move pre: Option<Module>, move members: Vec<u64>) needs { std.sys.Fs } {
     if members.len() == 0u64 { return }
     let loaded: Option<Module> = match pre {
         .Some(m) => .Some(m),
@@ -193,6 +229,7 @@ pub fn symbolize(agg: bh_model.Aggregates) -> Symbolized needs { std.sys.Fs } {
 // loads here as usual.
 pub fn symbolize_warm(agg: bh_model.Aggregates, move ws: Vec<Warm>) -> Symbolized needs { std.sys.Fs } {
     let maps = agg.mappings.view_of()
+    let ix = MapIndex.build(maps)
     let table = PcTable.new()
     let warm_map = Map.new<str, Module>()
     Vec.drain_with(move ws) { move w => {
@@ -215,26 +252,54 @@ pub fn symbolize_warm(agg: bh_model.Aggregates, move ws: Vec<Warm>) -> Symbolize
         for i in 0u64..ips.len() {
             let ip = ips[i]
             let pc = if i == 0u64 || ip == 0u64 { ip } else { ip - 1u64 }
-            row.push(PcTable.slot_for(mut table, pid, pc, maps))
+            row.push(PcTable.slot_for(mut table, ix, pid, pc, maps))
         }
         slots_of.push(row)
     }
 
-    // Resolve each module file once.
+    // Resolve each module file once. A slot's template depends only on its image and its file offset (resolve_module looks
+    // the offset up), so the slots of one image at one offset (the same code mapped by several processes) share the first
+    // one's template: rep_of gives each slot the slot whose template it uses. Only those first slots are resolved, and
+    // each module's are grouped in one pass (ascending, as a scan per module gives).
     let templates: Vec<Vec<bh_model.Frame>> = Vec.new<Vec<bh_model.Frame>>()
     for s in 0u64..table.pcs.len() { templates.push(Vec.new<bh_model.Frame>()) }
-    let seen: Vec<str> = Vec.new<str>()
+    let group_of = Map.new<str, u64>()
+    let group_path: Vec<str> = Vec.new<str>()
+    let group_slots: Vec<Vec<u64>> = Vec.new<Vec<u64>>()
+    let same = Map.new<str, u64>()
+    let rep_of: Vec<u64> = Vec.new<u64>()
     for s in 0u64..table.pcs.len() {
         let mi = table.mapping[s]
         if mi == NO_MAPPING {
             templates[s].push(bare_frame("", 0u64))
+            rep_of.push(s)
             continue
         }
         let path = maps[mi].path.clone()
-        if seen.contains(path) { continue }
-        seen.push(path.clone())
-        let pre: Option<Module> = warm_map.remove(path.clone())
-        resolve_module(path, maps, table, mut templates, move pre)
+        let off = bh_model.Mapping.file_offset(maps[mi], table.pcs[s])
+        let key = "${off}@${path}"
+        match try same.get(key.clone()) {
+            .Ok(r) => rep_of.push(r),
+            .Err(_) => {
+                let _ = same.insert(key.clone(), s)
+                rep_of.push(s)
+                match try group_of.get(path.clone()) {
+                    .Ok(g) => group_slots[g].push(s),
+                    .Err(_) => {
+                        let _ = group_of.insert(path.clone(), group_path.len())
+                        group_path.push(path.clone())
+                        let first: Vec<u64> = Vec.new<u64>()
+                        first.push(s)
+                        group_slots.push(first)
+                    },
+                }
+            },
+        }
+    }
+    for g in 0u64..group_path.len() {
+        let pre: Option<Module> = warm_map.remove(group_path[g].clone())
+        let members = group_slots[g].clone()
+        resolve_module(group_path[g].clone(), maps, table, mut templates, move pre, move members)
     }
 
     // The image path of each slot, interned: a frame's identity includes its image, so one address in two images
@@ -258,7 +323,7 @@ pub fn symbolize_warm(agg: bh_model.Aggregates, move ws: Vec<Warm>) -> Symbolize
             let ip = ips[i]
             let s = slots_of[sid][i]
             let pc = table.pcs[s]
-            let tpl = templates[s]
+            let tpl = templates[rep_of[s]]
             for d in 0u64..tpl.len() {
                 let key: Vec<u64> = Vec.new<u64>()
                 key.push(ip)
