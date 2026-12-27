@@ -112,6 +112,8 @@ priv fn write_counters(run_dir: str, move reads: Vec<bh_model.CounterRead>, name
     let ts = Vec.with_capacity<u64>(n)
     let cid = Vec.with_capacity<u64>(n)
     let val = Vec.with_capacity<u64>(n)
+    let en = Vec.with_capacity<u64>(n)
+    let run = Vec.with_capacity<u64>(n)
     let cname = Vec.with_capacity<u64>(n)
     let dict = bh_model.Interner.new()
     for name in names { let _ = dict.id(name) }
@@ -119,6 +121,8 @@ priv fn write_counters(run_dir: str, move reads: Vec<bh_model.CounterRead>, name
         ts.push(r.ts_ns)
         cid.push(r.counter_id)
         val.push(r.value)
+        en.push(r.enabled_ns)
+        run.push(r.running_ns)
         cname.push(r.counter_id)
     }
     let fs = Vec.new<arrow.Field>()
@@ -126,6 +130,8 @@ priv fn write_counters(run_dir: str, move reads: Vec<bh_model.CounterRead>, name
     fs.push(field_u64("counter_id"))
     fs.push(field_dict("name"))
     fs.push(field_u64("value"))
+    fs.push(field_u64("time_enabled_ns"))
+    fs.push(field_u64("time_running_ns"))
     let schema = arrow.Schema.new(fs)
     let batches = Vec.new<arrow.RecordBatch>()
     let stats = Vec.new<BatchStat>()
@@ -137,6 +143,8 @@ priv fn write_counters(run_dir: str, move reads: Vec<bh_model.CounterRead>, name
         cols.push(col_u64(cid.view_of(), from, to))
         cols.push(col_dict(cname.view_of(), from, to, dict.clone())?)
         cols.push(col_u64(val.view_of(), from, to))
+        cols.push(col_u64(en.view_of(), from, to))
+        cols.push(col_u64(run.view_of(), from, to))
         batches.push(arrow.RecordBatch.new(schema.clone(), cols)?)
         stats.push(ts_range(ts.view_of(), from, to))
     }
@@ -660,9 +668,15 @@ pub fn seal(capture: Capture, run_dir: str, agg: bh_model.Aggregates, sym: bh_sy
     let xs = raw.view_of()
     let reads = Vec.new<bh_model.CounterRead>()
     let at: u64 = 0u64
-    while at + 24u64 <= xs.len() {
-        reads.push(bh_model.CounterRead.decode(xs, at))
-        at = at + 24u64
+    // A 40-byte record carries the times; a 24-byte one (a capture from before the counters kept them) has none, so both are 0.
+    let rec = capture.counter_record
+    while (rec == bh_model.COUNTER_RECORD_BYTES || rec == 24u64) && at + rec <= xs.len() {
+        if rec == bh_model.COUNTER_RECORD_BYTES {
+            reads.push(bh_model.CounterRead.decode(xs, at))
+        } else {
+            reads.push(bh_model.CounterRead { ts_ns: bh_model.get_u64_le(xs, at), counter_id: bh_model.get_u64_le(xs, at + 8u64), value: bh_model.get_u64_le(xs, at + 16u64), enabled_ns: 0u64, running_ns: 0u64 })
+        }
+        at = at + rec
     }
     match try write_counters(run_dir.clone(), move reads, capture.counter_names.clone()) {
         .Ok(t) => { rows = rows + t.rows; tables.push(t) },

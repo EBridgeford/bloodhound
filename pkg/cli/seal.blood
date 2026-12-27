@@ -99,7 +99,7 @@ pub fn write_run(rd: str, move facts: bh_capture.RunFacts, agg: bh_model.Aggrega
 // and the report is built the way observe builds it.
 priv fn reseal(a: SealArgs) -> Resealed needs { bh_sys.Sys, std.sys.Fs, std.sys.Env } fails { bh_capture.SealError } {
     let opened = bh_capture.open_capture(a.capture.clone())?
-    let bh_capture.OpenedCapture { facts, names, phases, spool_files, spool_bytes, write_errors } = move opened
+    let bh_capture.OpenedCapture { facts, names, phases, spool_files, spool_bytes, write_errors, counter_record } = move opened
     if !bh_capture.file_exists(facts.exe.clone()) {
         fail bh_capture.SealError.MissingBinary(facts.exe.clone())
     }
@@ -128,7 +128,7 @@ priv fn reseal(a: SealArgs) -> Resealed needs { bh_sys.Sys, std.sys.Fs, std.sys.
     let id = run_id(label.clone(), bh_sys.Sys.clock_ns(CLOCK_REALTIME).to_u64(), pid)
     let rd = "${a.out}/${id}"
     let _ = std.sys.Fs.make_dir_all("${rd}/sketches") ?? ()
-    let cap = bh_capture.Capture.reopen(a.capture.clone(), names, spool_files, spool_bytes, write_errors)
+    let cap = bh_capture.Capture.reopen(a.capture.clone(), names, spool_files, spool_bytes, write_errors, counter_record)
     let meta = bh_capture.RunMeta { resealed_from: facts.run_id.clone(), ..facts.meta }
     let sealed = bh_capture.seal(cap, rd.clone(), agg, sym, phases, bh_capture.BpfCapture.new("", false, false, false), unwind, meta)
     if !sealed.ok { fail bh_capture.SealError.Unsupported("sealing ${rd} failed for ${sealed.failed} table(s)") }

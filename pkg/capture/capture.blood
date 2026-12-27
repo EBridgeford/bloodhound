@@ -6,9 +6,10 @@ namespace bh_capture
 //
 // Layout of <dir>:
 //   perf-<n>.bin  spool files, ~1 MiB each: frames of u32 ring index, u32 length, then whole perf records
-//   counters.bin  CounterRead records, 24 bytes each (ts_ns, counter id, value); id indexes meta counters
+//   counters.bin  CounterRead records, 40 bytes each (ts_ns, counter id, value, enabled_ns, running_ns); id indexes meta counters
 //   meta.txt      one record per line: "pid N", "fault N", "counter NAME", "phase BEGIN END NAME",
-//                 "spool FILES BYTES WRITE_ERRORS", "counters N"
+//                 "spool FILES BYTES WRITE_ERRORS", "counters N", "counter_record BYTES" (absent: 24, the record before
+//                 the counters kept their times)
 
 // Spool writes happen when this many bytes are waiting, and at every counter tick, so the live replayer has
 // work during the run. One large write, not one per ring record.
@@ -31,6 +32,8 @@ pub struct Capture {
     buf: std.bytes.Bytes
     counters: std.bytes.Bytes
     counter_names: Vec<str>
+    // The bytes of one counters.bin record: bh_model.COUNTER_RECORD_BYTES for a capture of this version (see write_meta).
+    counter_record: u64
     fault_ids: Vec<u64>
     spool_files: u64
     spool_bytes: u64
@@ -44,6 +47,7 @@ pub fn Capture.new(move dir: str, pid: i32) -> Capture {
         buf: std.bytes.Bytes.with_capacity(SPOOL_BYTES + 262144u64),
         counters: std.bytes.Bytes.new(),
         counter_names: [],
+        counter_record: bh_model.COUNTER_RECORD_BYTES,
         fault_ids: [],
         spool_files: 0u64,
         spool_bytes: 0u64,
@@ -93,11 +97,13 @@ priv fn counter_id(mut c: Capture, name: str) -> u64 {
 }
 
 // Appends one CounterRead record.
-priv fn log_counter(mut c: Capture, ts: u64, name: str, value: u64) {
+priv fn log_counter(mut c: Capture, ts: u64, name: str, value: u64, enabled: u64, running: u64) {
     let id = counter_id(mut c, name)
     c.counters.push_u64_le(ts)
     c.counters.push_u64_le(id)
     c.counters.push_u64_le(value)
+    c.counters.push_u64_le(enabled)
+    c.counters.push_u64_le(running)
 }
 
 // The resident set of the target in KiB, from /proc/PID/statm (bloodhound reads it; the target does no work).
@@ -122,10 +128,10 @@ pub fn read_rss_kb(pid: i32) -> u64 needs { std.sys.Fs, bh_sys.Sys } {
 priv fn tick(mut c: Capture, ts: u64, sessions: Vec<bh_perf.Session>) needs { bh_sys.Sys, std.sys.Fs } {
     for s in sessions {
         for k in bh_perf.Session.read_counters(s) {
-            log_counter(mut c, ts, k.name.clone(), k.value)
+            log_counter(mut c, ts, k.name.clone(), k.value, k.enabled_ns, k.running_ns)
         }
     }
-    log_counter(mut c, ts, RSS_NAME, read_rss_kb(c.pid))
+    log_counter(mut c, ts, RSS_NAME, read_rss_kb(c.pid), 0u64, 0u64)
 }
 
 // Writes the counter log (counters.bin), if any reads were taken.
@@ -140,6 +146,7 @@ pub fn Capture.write_meta(c: Capture, phases: [Phase]) needs { std.sys.Fs } {
     t.push_str("pid ${c.pid}\n")
     for f in c.fault_ids { t.push_str("fault ${f}\n") }
     for name in c.counter_names { t.push_str("counter ${name}\n") }
+    t.push_str("counter_record ${c.counter_record}\n")
     for p in phases { t.push_str("phase ${p.begin_ns} ${p.end_ns} ${p.name}\n") }
     t.push_str("spool ${c.spool_files} ${c.spool_bytes} ${c.write_errors}\n")
     let _ = write_file("${c.dir}/meta.txt", t.view_of())

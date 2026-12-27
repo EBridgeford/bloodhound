@@ -50,7 +50,7 @@ Every event is `disabled` + `enable_on_exec` + `inherit`, with `use_clockid` on 
   is the in minus the out time, attributed to **the thread's last on-cpu stack** (see below).
 - Page faults: `fault_stacks` (default off) adds a PERF_COUNT_SW_PAGE_FAULTS_MIN event (period 1, callchain)
   per CPU, redirected into the ring. Weight 1 per fault.
-- Counters: one counting event per name, pid target, cpu -1, inherit, TOTAL_TIME_ENABLED|RUNNING.
+- Counters: one counting event per name, pid target, cpu -1, inherit, TOTAL_TIME_ENABLED|RUNNING, except the PMU pair (cycles, instructions), which is one group: cycles leads, and the leader's read (READ_GROUP) returns both with one enabled and one running time, so the pair's mux ratio is equal.
   `read_counters` scales by enabled/running. Names: `task_clock_ns`, `context_switches`, `cpu_migrations`,
   `page_faults`, `minor_faults`, `major_faults`, `alignment_faults`, `cycles`, `instructions`,
   `cache_references`, `cache_misses`, `branch_instructions`, `branch_misses`,

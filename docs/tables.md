@@ -73,7 +73,11 @@ target's RSS from `/proc/PID/statm` (read by bloodhound, not the target), named 
 | `ts_ns` | uint64 | read time |
 | `counter_id` | uint64 | id of the counter name in this run |
 | `name` | dictionary<utf8> | counter name (`rss_kb`, perf counters by their names) |
-| `value` | uint64 | value; perf counters scaled by enabled/running time |
+| `value` | uint64 | value; perf counters scaled by enabled/running time (`raw` in the run's metrics is the kernel's count) |
+| `time_enabled_ns` | uint64 | the counter's cumulative enabled time at this read (0 for `rss_kb`) |
+| `time_running_ns` | uint64 | its cumulative time on a PMU slot at this read (0 for `rss_kb`); `time_running_ns / time_enabled_ns` is the mux ratio of the window (a difference of two reads gives the window's own ratio) |
+
+The hardware pair `cycles` and `instructions` is one counter group, so both have the same times and the same ratio. The software counters are not grouped and do not use a PMU slot.
 
 ### spans
 

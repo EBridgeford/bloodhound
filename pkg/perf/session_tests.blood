@@ -104,3 +104,33 @@ test "page-fault stacks come from the fault event when fault_stacks is on" {
         assert with_stack > 0u64
     }
 }
+
+test "scale_count is exact when the counter held a slot for all its enabled time, else v * enabled / running" {
+    assert scale_count(100u64, 1000u64, 1000u64) == 100u64
+    assert scale_count(100u64, 1000u64, 250u64) == 400u64
+    assert scale_count(3u64, 3u64, 1u64) == 9u64
+    assert scale_count(100u64, 1000u64, 0u64) == 0u64
+}
+
+test "a group read unpacks nr, the group's times and one value per member, and refuses a wrong count" {
+    let b = std.bytes.Bytes.zeroed(40u64)
+    b.put_u64_le(0u64, 2u64)
+    b.put_u64_le(8u64, 1000u64)
+    b.put_u64_le(16u64, 500u64)
+    b.put_u64_le(24u64, 7u64)
+    b.put_u64_le(32u64, 9u64)
+    match group_values(b.view_of(), 2u64) {
+        .Some(got) => {
+            let (en, run, vals) = got
+            assert en == 1000u64
+            assert run == 500u64
+            assert vals[0] == 7u64
+            assert vals[1] == 9u64
+        },
+        .None => { assert false; return },
+    }
+    match group_values(b.view_of(), 3u64) {
+        .Some(_) => { assert false; return },
+        .None => {},
+    }
+}

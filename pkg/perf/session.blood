@@ -59,6 +59,8 @@ pub struct CounterSpec {
     kind: u32
     config: u64
     cache: bool = false
+    // Opened as one group with the other pair member: the PMU schedules the pair together, so their ratio is coherent.
+    pair: bool = false
 }
 
 // The counting events, in the order they are reported. Each may be refused; collectors() says which.
@@ -71,8 +73,8 @@ pub fn counter_specs() -> Vec<CounterSpec> {
     v.push(CounterSpec { name: "minor_faults", kind: TYPE_SOFTWARE, config: SW_PAGE_FAULTS_MIN })
     v.push(CounterSpec { name: "major_faults", kind: TYPE_SOFTWARE, config: SW_PAGE_FAULTS_MAJ })
     v.push(CounterSpec { name: "alignment_faults", kind: TYPE_SOFTWARE, config: SW_ALIGNMENT_FAULTS })
-    v.push(CounterSpec { name: "cycles", kind: TYPE_HARDWARE, config: HW_CPU_CYCLES })
-    v.push(CounterSpec { name: "instructions", kind: TYPE_HARDWARE, config: HW_INSTRUCTIONS })
+    v.push(CounterSpec { name: "cycles", kind: TYPE_HARDWARE, config: HW_CPU_CYCLES, pair: true })
+    v.push(CounterSpec { name: "instructions", kind: TYPE_HARDWARE, config: HW_INSTRUCTIONS, pair: true })
     v.push(CounterSpec { name: "cache_references", kind: TYPE_HARDWARE, config: HW_CACHE_REFERENCES })
     v.push(CounterSpec { name: "cache_misses", kind: TYPE_HARDWARE, config: HW_CACHE_MISSES })
     v.push(CounterSpec { name: "branch_instructions", kind: TYPE_HARDWARE, config: HW_BRANCH_INSTRUCTIONS })
@@ -150,6 +152,24 @@ pub fn counter_attr(kind: u32, config: u64) -> Attr {
     }
 }
 
+// A member of a counter group. The leader (group_fd -1) is opened first and the others pass its fd. The leader's read()
+// returns the whole group: nr, the group's enabled and running times, then one value per member in open order (group_values).
+pub fn grouped_counter_attr(kind: u32, config: u64, pinned: bool) -> Attr {
+    Attr {
+        kind,
+        config,
+        read_format: READ_TOTAL_TIME_ENABLED + READ_TOTAL_TIME_RUNNING + READ_GROUP,
+        // A pinned leader is always on the PMU when it fits: the kernel schedules it before the rotating events, so it is
+        // never multiplexed out (the other counters share what is left, and their mux ratios say so).
+        pinned,
+        disabled: true,
+        inherit: true,
+        enable_on_exec: true,
+        exclude_kernel: true,
+        exclude_hv: true,
+    }
+}
+
 // The errno as "NAME (n)", for collector details.
 pub fn errno_name(e: i64) -> str {
     if e == 1i64 { "EPERM (1)" }
@@ -163,10 +183,17 @@ pub fn errno_name(e: i64) -> str {
     else { "errno ${e}" }
 }
 
+// Counters opened as one group: fds[0] is the leader, and names[i] is the event of fds[i] (the order of its read).
+pub struct CounterGroup {
+    names: Vec<str>
+    fds: Vec<i32>
+}
+
 // Everything open_all accumulates; a Builder is dropped with Builder.abort when opening fails.
 pub struct Builder {
     rings: Vec<Ring>
     counters: Vec<CounterFd>
+    groups: Vec<CounterGroup>
     fault_ids: Vec<u64>
     collectors: Vec<bh_model.Collector>
     fault_errno: i64
@@ -176,6 +203,7 @@ pub fn Builder.new() -> Builder {
     Builder {
         rings: Vec.new<Ring>(),
         counters: Vec.new<CounterFd>(),
+        groups: Vec.new<CounterGroup>(),
         fault_ids: Vec.new<u64>(),
         collectors: Vec.new<bh_model.Collector>(),
         fault_errno: 0i64,
@@ -183,7 +211,7 @@ pub fn Builder.new() -> Builder {
 }
 
 // Unmaps the rings and closes every fd (used on failure and by Session.close).
-priv fn release(rings: [Ring], counters: [CounterFd]) needs { bh_sys.Sys } {
+priv fn release(rings: [Ring], counters: [CounterFd], groups: [CounterGroup]) needs { bh_sys.Sys } {
     for r in rings {
         let _ = bh_sys.Sys.munmap(r.base, r.map_len)
         if r.fault_fd >= 0i32 { let _ = bh_sys.Sys.close(r.fault_fd) }
@@ -192,10 +220,15 @@ priv fn release(rings: [Ring], counters: [CounterFd]) needs { bh_sys.Sys } {
     for c in counters {
         let _ = bh_sys.Sys.close(c.fd)
     }
+    for g in groups {
+        for fd in g.fds.clone() {
+            let _ = bh_sys.Sys.close(fd)
+        }
+    }
 }
 
 pub fn Builder.abort(b: Builder) needs { bh_sys.Sys } {
-    release(b.rings, b.counters)
+    release(b.rings, b.counters, b.groups)
 }
 
 // The id of a redirected event, read as { value, id } (READ_ID). 0 when the read fails.
@@ -289,17 +322,36 @@ priv fn open_all(mut b: Builder, pid: i32, options: Options) -> () needs { bh_sy
         b.collectors.push(bh_model.Collector { name: "perf.page_faults", active: false, detail: "refused: ${errno_name(b.fault_errno)}" })
     }
     if options.counters {
+        // The PMU pair (cycles, instructions) is one counter group: the kernel schedules the two together, so their
+        // ratio is coherent. A refused member leaves the group without it; the first member that opens leads it.
+        let group = CounterGroup { names: Vec.new<str>(), fds: Vec.new<i32>() }
+        let leader: i32 = -1i32
         for spec in counter_specs() {
-            let bytes = Attr.encode(counter_attr(spec.kind, spec.config))
-            let r = bh_sys.Sys.perf_event_open(bytes, pid, -1i32, -1i32, PERF_FLAG_FD_CLOEXEC)
             let cname = "perf.counter.${spec.name}"
-            if r < 0i64 {
-                b.collectors.push(bh_model.Collector { name: cname, active: false, detail: "refused: ${errno_name(0i64 - r)}" })
+            if spec.pair {
+                let bytes = Attr.encode(grouped_counter_attr(spec.kind, spec.config, leader < 0i32))
+                let r = bh_sys.Sys.perf_event_open(bytes, pid, -1i32, leader, PERF_FLAG_FD_CLOEXEC)
+                if r < 0i64 {
+                    b.collectors.push(bh_model.Collector { name: cname, active: false, detail: "refused: ${errno_name(0i64 - r)}" })
+                } else {
+                    let fd = r.to_i32()
+                    if leader < 0i32 { leader = fd }
+                    group.names.push(spec.name.clone())
+                    group.fds.push(fd)
+                    b.collectors.push(bh_model.Collector { name: cname, active: true, detail: "counting in the cycles+instructions group (one PMU slot pair, read together)" })
+                }
             } else {
-                b.counters.push(CounterFd { name: spec.name.clone(), fd: r.to_i32() })
-                b.collectors.push(bh_model.Collector { name: cname, active: true, detail: "counting" })
+                let bytes = Attr.encode(counter_attr(spec.kind, spec.config))
+                let r = bh_sys.Sys.perf_event_open(bytes, pid, -1i32, -1i32, PERF_FLAG_FD_CLOEXEC)
+                if r < 0i64 {
+                    b.collectors.push(bh_model.Collector { name: cname, active: false, detail: "refused: ${errno_name(0i64 - r)}" })
+                } else {
+                    b.counters.push(CounterFd { name: spec.name.clone(), fd: r.to_i32() })
+                    b.collectors.push(bh_model.Collector { name: cname, active: true, detail: "counting" })
+                }
             }
         }
+        if group.fds.len() > 0u64 { b.groups.push(group) }
     }
 }
 
@@ -309,6 +361,7 @@ pub linear struct Session {
     pid: i32
     rings: Vec<Ring>
     counters: Vec<CounterFd>
+    groups: Vec<CounterGroup>
     collectors: Vec<bh_model.Collector>
     layout: SampleLayout
     state: DecodeState
@@ -339,11 +392,12 @@ pub fn Session.open(pid: i32, options: Options) -> Session needs { bh_sys.Sys } 
 }
 
 priv fn finish(move b: Builder, pid: i32) -> Session {
-    let Builder { rings, counters, fault_ids, collectors, .. } = move b
+    let Builder { rings, counters, groups, fault_ids, collectors, .. } = move b
     Session {
         pid,
         rings,
         counters,
+        groups,
         collectors,
         layout: SampleLayout { fault_ids },
         state: DecodeState.new(),
@@ -353,8 +407,8 @@ priv fn finish(move b: Builder, pid: i32) -> Session {
 
 // Unmaps every ring and closes every fd. Counts are read first with read_counters.
 pub fn Session.close(move s: Session) needs { bh_sys.Sys } {
-    let Session { rings, counters, .. } = move s
-    release(rings, counters)
+    let Session { rings, counters, groups, .. } = move s
+    release(rings, counters, groups)
 }
 
 // The sampling fds (one per CPU ring): for bh_sys.Sys.poll. At most POLL_MAX_FDS of them.
@@ -467,12 +521,56 @@ pub fn Session.read_counters(s: Session) -> Vec<bh_model.Counter> needs { bh_sys
             // A hardware counter that reads 0 while it ran did not count (the PMU is missing or does not expose the event): absent
             // too. Software counters can be 0 legitimately (no migrations).
             if run > 0u64 && (v > 0u64 || is_software_counter(c.name.clone())) {
-                let value: u64 = if run >= en { v } else { (v.to_f64() * (en.to_f64() / run.to_f64())).to_u64() }
-                out.push(bh_model.Counter { name: c.name.clone(), value, enabled_ns: en, running_ns: run })
+                out.push(counted(c.name.clone(), v, en, run))
             }
         }
     }
+    for g in s.groups.clone() {
+        let k = g.fds.len()
+        let want: u64 = 24u64 + 8u64 * k
+        let buf = std.bytes.Bytes.zeroed(want)
+        let _ = bh_sys.Sys.read(g.fds[0], mut buf.slice_mut(0u64, want))
+        match group_values(buf.view_of(), k) {
+            .Some(got) => {
+                let (en, run, vals) = got
+                let i: u64 = 0u64
+                while i < k {
+                    let v = vals[i]
+                    if run > 0u64 && v > 0u64 {
+                        out.push(counted(g.names[i].clone(), v, en, run))
+                    }
+                    i = i + 1u64
+                }
+            },
+            .None => {},
+        }
+    }
     out
+}
+
+// A counter from its raw count and its times: the count scaled by enabled/running.
+priv fn counted(name: str, raw: u64, en: u64, run: u64) -> bh_model.Counter {
+    bh_model.Counter { name: name.clone(), value: scale_count(raw, en, run), raw, enabled_ns: en, running_ns: run }
+}
+
+// The count scaled to the whole enabled time: v * enabled / running. Exact when the counter held a PMU slot for all of its
+// enabled time (run >= en); 0 when it never ran (the caller drops such a counter).
+pub fn scale_count(v: u64, en: u64, run: u64) -> u64 {
+    if run == 0u64 { 0u64 } else if run >= en { v } else { (v.to_f64() * (en.to_f64() / run.to_f64())).to_u64() }
+}
+
+// The values of a group read (read_format GROUP with the times): nr, enabled, running, then one value per member. Returns
+// (enabled, running, values), or none when the buffer does not hold `members` values (a failed read is zeroed, so nr is 0).
+pub fn group_values(xs: [u8], members: u64) -> Option<(u64, u64, Vec<u64>)> {
+    if xs.len() < 24u64 + 8u64 * members { return .None }
+    if le64(xs, 0u64) != members { return .None }
+    let vals = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < members {
+        vals.push(le64(xs, 24u64 + 8u64 * i))
+        i = i + 1u64
+    }
+    .Some((le64(xs, 8u64), le64(xs, 16u64), vals))
 }
 
 // The result of collect_until: the session still open (read counters, then close it), the aggregates,

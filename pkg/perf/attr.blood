@@ -52,6 +52,7 @@ pub const REGS_USER_MASK: u64 = 0xf001c2u64
 pub const READ_TOTAL_TIME_ENABLED: u64 = 1u64
 pub const READ_TOTAL_TIME_RUNNING: u64 = 2u64
 pub const READ_ID: u64 = 4u64
+pub const READ_GROUP: u64 = 8u64
 
 // The sample layout every ring event uses. IDENTIFIER comes first in a sample and last in the trailer of
 // other records, so the decoder can tell which event a sample came from.
