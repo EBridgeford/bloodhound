@@ -196,6 +196,19 @@ pub fn gather(pid: i32, options: bh_perf.Options, state: std.sync.Atomic<u64>, s
             if absent.len() > 0u64 {
                 collectors.push(bh_model.Collector { name: "perf.counters", active: true, detail: "not counted, so absent from the report (never 0): ${std.text.join(absent, ", ")}. Hardware counters are multiplexed on the PMU: a target of a few ms may get no turn for some events; a run without them has no value for them." })
             }
+            // The hardware counters the PMU multiplexed: their counts are scaled estimates. The ratios are the counter.NAME.mux metrics.
+            let muxed: Vec<str> = []
+            for k in done.counters.clone() {
+                if bh_analyze.counter_is_multiplexed(k.clone()) {
+                    match bh_analyze.counter_mux(k.clone()) {
+                        .Some(m) => muxed.push("${k.name} ran ${bh_analyze.round1(m * 100.0)}%"),
+                        .None => {},
+                    }
+                }
+            }
+            if muxed.len() > 0u64 {
+                collectors.push(bh_model.Collector { name: "perf.multiplexed", active: true, detail: "below ${bh_analyze.COUNTER_MUX_MIN} of their enabled time, so scaled estimates: ${std.text.join(muxed, ", ")}" })
+            }
             for c in move eb.collectors { collectors.push(c) }
             let fin = finish_ebpf(rep.agg, done.bpf, done.bcap)
             for c in move fin.collectors { collectors.push(c) }

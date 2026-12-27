@@ -4,7 +4,7 @@ namespace bh_model
 // indexes, no decoding, so appending is a memcpy into a large buffered write.
 
 pub const CAPTURE_VERSION: u64 = 1u64
-pub const COUNTER_RECORD_BYTES: u64 = 24u64
+pub const COUNTER_RECORD_BYTES: u64 = 40u64
 
 // One counter read: a hardware counter value, or an RSS poll (bloodhound reads /proc/PID/statm,
 // never the target).
@@ -12,12 +12,17 @@ pub struct CounterRead {
     ts_ns: u64
     counter_id: u64
     value: u64
+    // The counter's cumulative enabled and running times at the read (both 0 for an RSS poll).
+    enabled_ns: u64
+    running_ns: u64
 }
 
 pub fn CounterRead.encode(c: CounterRead, move out: Vec<u8>) -> Vec<u8> {
     out.push_u64_le(c.ts_ns)
     out.push_u64_le(c.counter_id)
     out.push_u64_le(c.value)
+    out.push_u64_le(c.enabled_ns)
+    out.push_u64_le(c.running_ns)
     out
 }
 
@@ -37,6 +42,8 @@ pub fn CounterRead.decode(xs: [u8], at: u64) -> CounterRead {
         ts_ns: get_u64_le(xs, at),
         counter_id: get_u64_le(xs, at + 8u64),
         value: get_u64_le(xs, at + 16u64),
+        enabled_ns: get_u64_le(xs, at + 24u64),
+        running_ns: get_u64_le(xs, at + 32u64),
     }
 }
 

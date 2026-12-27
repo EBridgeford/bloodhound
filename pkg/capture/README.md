@@ -7,7 +7,7 @@ The capture and seal side of a run (docs/design.md "Physical layout"). Two phase
   record bytes). A spool file (`perf-<n>.bin`) is written at 256 KiB or at each counter tick, through a plain
   open/write/close (not `Fs.write`, which fsyncs). Counter reads (`Capture.tick`) run every counter_ms: the
   session counters, and `rss_kb` from `/proc/PID/statm`, which bloodhound reads. The counter log stays in memory
-  and is written at the end (`counters.bin`, 24-byte `CounterRead` records).
+  and is written at the end (`counters.bin`, 40-byte `CounterRead` records: time, id, value, time_enabled, time_running; meta.txt says `counter_record 40`). A capture from before the times were kept has 24-byte records and no `counter_record` line, and seal reads them with both times 0.
 - **Replay / seal** (after the target exits): `replay_live` runs on a second worker and decodes each spool file with
   `bh_perf.decode` as it is published, so only the last file is left at exit. `seal` then turns the decoded
   `Aggregates` and the symbolization into the star-schema tables under `runs/<run_id>/tables/*.arrow` (IPC file,

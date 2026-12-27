@@ -46,3 +46,36 @@ test "fn metrics cover the top 20 on-CPU functions" {
     }
     assert n == 20u64
 }
+
+priv fn timed(name: str, raw: u64, en: u64, run: u64) -> bh_model.Counter {
+    bh_model.Counter { name: name.clone(), value: raw, raw, enabled_ns: en, running_ns: run }
+}
+
+priv fn mux_of(c: bh_model.Counter) -> f64 {
+    match counter_mux(c) {
+        .Some(m) => m,
+        .None => -1.0,
+    }
+}
+
+test "a counter's mux ratio is running over enabled, and none without timing" {
+    assert mux_of(timed("instructions", 5u64, 1000u64, 800u64)) == 0.8
+    assert mux_of(timed("cycles", 5u64, 1000u64, 1000u64)) == 1.0
+    assert mux_of(ctr("instructions", 5u64)) == -1.0
+}
+
+test "the run flag is set by a hardware counter below COUNTER_MUX_MIN, never by a software counter or one without timing" {
+    assert COUNTER_MUX_MIN == 0.95
+    assert counters_multiplexed([timed("instructions", 5u64, 1000u64, 800u64), timed("cycles", 5u64, 1000u64, 1000u64)])
+    assert !counters_multiplexed([timed("instructions", 5u64, 1000u64, 960u64)])
+    assert !counters_multiplexed([timed("task_clock_ns", 5u64, 1000u64, 100u64)])
+    assert !counters_multiplexed([ctr("instructions", 5u64)])
+    assert !counters_multiplexed([])
+}
+
+test "the run's lowest hardware mux ratio ignores software counters, and is 1 when none has a ratio" {
+    let lo = counter_mux_min([timed("instructions", 5u64, 1000u64, 800u64), timed("cycles", 5u64, 1000u64, 990u64), timed("task_clock_ns", 5u64, 1000u64, 100u64)])
+    assert lo == 0.8
+    assert counter_mux_min([timed("task_clock_ns", 5u64, 1000u64, 100u64)]) == 1.0
+    assert counter_mux_min([ctr("instructions", 5u64)]) == 1.0
+}

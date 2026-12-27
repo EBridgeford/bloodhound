@@ -72,7 +72,10 @@ informational and always diff as `same`. A metric's direction is a function of i
 | `syscall.<name>.calls`, `.errors` | count | lower | `<name>` is `nr<N>` when unnamed |
 | `syscall.<name>.total_ns` | ns | lower | |
 | `syscall.<name>.bytes` | bytes | neither | positive returns of the read/write family |
-| `counter.<name>` | count | lower | perf counters as scaled by the collector |
+| `counter.<name>` | count | lower | perf counters as scaled by the collector (value x enabled / running) |
+| `counter.<name>.raw` | count | lower | the kernel's count before scaling (absent when the capture did not keep it: runs sealed from captures made before counters kept their times) |
+| `counter.<name>.mux` | ratio | neither | running / enabled: the share of the enabled time the counter held a PMU slot. Below `COUNTER_MUX_MIN` (0.95) for a hardware counter, its count is a scaled estimate; absent without timing |
+| `counters_multiplexed` | bool (0 or 1) | neither | some hardware counter's mux ratio is below 0.95; the same flag is `headline.counters_multiplexed` in summary.json, with `headline.counter_mux_min` the lowest ratio |
 | `ipc` | ratio | higher | instructions / cycles, when both counters exist |
 | `cache_miss_rate` | ratio | lower | cache-misses / cache-references |
 | `branch_miss_rate` | ratio | lower | branch-misses / branch-instructions |

@@ -49,6 +49,10 @@ pub struct Headline {
     samples_on_cpu: u64
     off_cpu_ms: f64
     ipc: Option<f64>
+    // Some hardware counter ran for less than COUNTER_MUX_MIN of its enabled time (the PMU multiplexed it): its count is a
+    // scaled estimate. counter_mux_min is the lowest hardware mux ratio (1 when none was measured).
+    counters_multiplexed: bool
+    counter_mux_min: f64
     // Records the run did not keep: perf lost, eBPF ring drops and unreadable stacks. data.dropped says what it means
     // for each table.
     drops: u64
@@ -190,6 +194,8 @@ fn run_summary(r: bh_model.Report) -> RunSummary {
 }
 
 fn headline_of(r: bh_model.Report) -> Headline {
+    let muxed = counters_multiplexed(r.counters.clone())
+    let mux_min = counter_mux_min(r.counters.clone())
     let calls = 0u64
     let errors = 0u64
     let sys_ns = 0u64
@@ -226,6 +232,8 @@ fn headline_of(r: bh_model.Report) -> Headline {
         samples_on_cpu: on_n,
         off_cpu_ms: round3(ms(off_w)),
         ipc,
+        counters_multiplexed: muxed,
+        counter_mux_min: round3(mux_min),
         drops: r.lost + r.bpf_drops + r.stack_losses,
         throttled: r.throttled,
     }

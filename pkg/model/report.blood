@@ -63,11 +63,13 @@ pub struct Usage {
     blockio: u64
 }
 
-// A perf counter. `value` is scaled by enabled/running when the kernel multiplexed it.
+// A perf counter. `value` is scaled by enabled/running when the kernel multiplexed it; `raw` is the kernel's count.
 @derive(Show, Eq, std.Json)
 pub struct Counter {
     name: str
     value: u64
+    // The kernel's count. 0 in a run sealed from a capture that did not keep it (the default, for older runs).
+    raw: u64 = 0u64
     enabled_ns: u64
     running_ns: u64
 }

@@ -3,7 +3,7 @@ namespace bh_analyze
 // Metric names are stable; see README.md for the full table. A metric's direction is a function of
 // its name, so a summary (name and value only) can be diffed without the report it came from.
 pub fn better_of(name: str) -> bh_model.Better {
-    if name.starts_with("fn.") || name.starts_with("samples.") || name.starts_with("collector.") || name == "threads" || name == "cpu_util" || name.ends_with(".bytes") {
+    if name.starts_with("fn.") || name.starts_with("samples.") || name.starts_with("collector.") || name == "threads" || name == "cpu_util" || name.ends_with(".bytes") || name.ends_with(".mux") || name == "counters_multiplexed" {
         .Neither
     } else if name == "ipc" {
         .Higher
@@ -66,9 +66,18 @@ fn syscall_metrics(r: bh_model.Report, mut out: Vec<bh_model.Metric>) {
 }
 
 fn counter_metrics(r: bh_model.Report, mut out: Vec<bh_model.Metric>) {
+    let muxed = counters_multiplexed(r.counters.clone())
     for c in r.counters {
         out.push(metric("counter.${c.name}", c.value.to_f64(), "count"))
+        if c.raw > 0u64 || c.value == 0u64 {
+            out.push(metric("counter.${c.name}.raw", c.raw.to_f64(), "count"))
+        }
+        match counter_mux(c.clone()) {
+            .Some(m) => out.push(metric("counter.${c.name}.mux", m, "ratio")),
+            .None => {},
+        }
     }
+    out.push(metric("counters_multiplexed", if muxed { 1.0 } else { 0.0 }, "bool"))
     match pair_rate(r, "instructions", "cycles") {
         .Some(v) => out.push(metric("ipc", v, "ratio")),
         .None => {}
@@ -81,6 +90,53 @@ fn counter_metrics(r: bh_model.Report, mut out: Vec<bh_model.Metric>) {
         .Some(v) => out.push(metric("branch_miss_rate", v, "ratio")),
         .None => {}
     }
+}
+
+// A hardware counter whose running time is below this share of its enabled time held a PMU slot for only part of the run:
+// its count is a scaled estimate. The verdict refuses to judge such a counter.
+pub const COUNTER_MUX_MIN: f64 = 0.95
+
+// The perf software counters (bh_perf.is_software_counter lists the same names). They never need a PMU slot, so they are
+// not multiplexed and the run's multiplexing flag leaves them out.
+pub fn is_software_counter(name: str) -> bool {
+    name == "task_clock_ns" || name == "context_switches" || name == "cpu_migrations" || name == "page_faults"
+        || name == "minor_faults" || name == "major_faults" || name == "alignment_faults"
+}
+
+// running / enabled: the share of its enabled time the counter held a PMU slot. None when it has no enabled time.
+pub fn counter_mux(c: bh_model.Counter) -> Option<f64> {
+    if c.enabled_ns == 0u64 { .None } else { .Some(c.running_ns.to_f64() / c.enabled_ns.to_f64()) }
+}
+
+// A hardware counter below COUNTER_MUX_MIN. A software counter, or one without timing, is never flagged.
+pub fn counter_is_multiplexed(c: bh_model.Counter) -> bool {
+    if is_software_counter(c.name.clone()) { return false }
+    match counter_mux(c) {
+        .Some(m) => m < COUNTER_MUX_MIN,
+        .None => false,
+    }
+}
+
+// The run-level flag: some hardware counter was multiplexed (summary.json's headline.counters_multiplexed).
+pub fn counters_multiplexed(cs: Vec<bh_model.Counter>) -> bool {
+    for c in cs {
+        if counter_is_multiplexed(c) { return true }
+    }
+    false
+}
+
+// The lowest mux ratio of the hardware counters, 1 when none has one (headline.counter_mux_min).
+pub fn counter_mux_min(cs: Vec<bh_model.Counter>) -> f64 {
+    let lo: f64 = 1.0
+    for c in cs {
+        if !is_software_counter(c.name.clone()) {
+            match counter_mux(c) {
+                .Some(m) => { if m < lo { lo = m } },
+                .None => {},
+            }
+        }
+    }
+    lo
 }
 
 fn sample_metrics(r: bh_model.Report, mut out: Vec<bh_model.Metric>) {
