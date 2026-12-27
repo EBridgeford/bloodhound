@@ -45,7 +45,13 @@ pub const USAGE: str = r#"usage: bloodhound <command> [options]
       This text. Exit status: the target's for run; 0 ok; 2 usage; 1 failure.
 
 A run directory: manifest.json, summary.json, tables/*.arrow, sketches/ (docs/tables.md). Privilege tiers and what
-each gives: skill/bloodhound/SKILL.md."#
+each gives: skill/bloodhound/SKILL.md.
+  verdict MAIN HELDOUT [--rule noninferior|both-faster]
+      Combine two bench sessions (their directories) on one gate: keep (true) only when the main session is faster past
+      its band and the held-out session is not slower (its interval's upper end under 1 + its band). --rule both-faster is
+      the earlier rule (both faster). Refused (exit 2) for different gates or band formulas.
+      e.g. bloodhound verdict runs/main-id runs/heldout-id
+"#
 
 // A run argument as a run directory: "last" is the one named in runs/last, anything else is taken as a path.
 pub fn resolve_run(arg: str) -> Option<str> needs { std.sys.Fs } {
@@ -568,14 +574,20 @@ pub fn doctor_cmd() -> u8 needs { std.sys.Env, bh_sys.Sys, bh_bpf.Libc, std.sys.
     0u8
 }
 
-// The held-out combination of two sessions: the main session's summary.json and the held-out session's, combined by
-// bh_analyze.combine_heldout (faster only when both are faster, slower when either is). Exit 0, or 1 when a session cannot be read.
+// The held-out combination of two sessions: the main session's summary.json and the held-out session's, judged by
+// bh_analyze.combine_heldout under the rule (noninferior by default: keep iff the main is faster and the held-out is not
+// slower; both-faster: the earlier rule). Sessions on different gates or band formulas are refused (exit 2). Exit 0, or 1
+// when a session cannot be read.
 @derive(std.Json)
 pub struct HeldOutOut {
     main: str
     held: str
     main_session: str
     held_session: str
+    rule: str
+    keep: bool
+    held_ci_hi: f64
+    held_bound: f64
     verdict: bh_analyze.GateVerdict
 }
 
@@ -591,7 +603,7 @@ priv fn load_session(dir: str) -> Option<SessionSummary> needs { std.sys.Fs } {
     }
 }
 
-pub fn verdict_cmd(main_dir: str, held_dir: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+pub fn verdict_cmd(main_dir: str, held_dir: str, rule: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let m = match load_session(main_dir.clone()) {
         .Some(s) => s,
         .None => {
@@ -606,8 +618,17 @@ pub fn verdict_cmd(main_dir: str, held_dir: str) -> u8 needs { std.sys.Fs, std.s
             return 1u8
         },
     }
-    let combined = bh_analyze.combine_heldout(m.verdict.clone(), h.verdict.clone())
-    emit(std.json.encode(HeldOutOut { main: main_dir.clone(), held: held_dir.clone(), main_session: m.session_id.clone(), held_session: h.session_id.clone(), verdict: combined }))
+    if m.verdict.band_formula == "" || h.verdict.band_formula == "" {
+        std.sys.Stdio.eprintln("bloodhound: verdict: a session has no band (it was written before bloodhound.session.v2): run it again")
+        return 2u8
+    }
+    let why = bh_analyze.heldout_refusal(m.verdict.clone(), h.verdict.clone())
+    if why != "" {
+        std.sys.Stdio.eprintln("bloodhound: verdict: ${why}")
+        return 2u8
+    }
+    let j = bh_analyze.combine_heldout(m.verdict.clone(), h.verdict.clone(), rule.clone())
+    emit(std.json.encode(HeldOutOut { main: main_dir.clone(), held: held_dir.clone(), main_session: m.session_id.clone(), held_session: h.session_id.clone(), rule: j.rule.clone(), keep: j.keep, held_ci_hi: j.held_ci_hi, held_bound: j.held_bound, verdict: j.verdict.clone() }))
     0u8
 }
 

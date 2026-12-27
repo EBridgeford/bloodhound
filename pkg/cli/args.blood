@@ -28,6 +28,8 @@ pub struct RunArgs {
     // --input PATH (repeatable): workload inputs; a directory is hashed over its sorted file list.
     inputs: Vec<str> = []
     cmd: Vec<str> = []
+    // Warnings about the command line that do not refuse it (a bloodhound option name after --: see after_dashes_warnings).
+    warnings: Vec<str> = []
 }
 
 // The options of `bloodhound top`: the run, what to rank (function or on_cpu, off_cpu, syscall), the measure to
@@ -134,8 +136,29 @@ pub fn parse_run(args: [str]) -> RunArgs fails { UsageError } {
         i = i + 1u64
     }
     if a.cmd.len() == 0u64 { fail UsageError { msg: "run needs a command after --" } }
+    a.warnings = after_dashes_warnings(a.cmd.view_of())
     if a.label.is_empty() { a.label = basename(a.cmd[0u64]) }
     a
+}
+
+// Whether x is a bloodhound option name (the ones the parsers read before --).
+priv fn is_bh_option(x: str) -> bool {
+    for n in ["--out", "--baseline", "--label", "--hz", "--counter-ms", "--no-offcpu", "--fault-stacks", "--keep-raw", "--quiet", "--unwind", "--stack-bytes", "--no-ebpf", "--aggregate-only", "--syscall-stacks", "--binary", "--input", "--probe", "--runs", "--warmup", "--plain", "--abba", "--gate", "--aa-rounds", "--allow-fail", "--skip-identical", "--no-wait", "--cpus", "--band-pct", "--metric", "--force", "--set", "--kind", "--by", "--rule", "--min-pct", "--from-ms", "--to-ms"] {
+        if n == x { return true }
+    }
+    false
+}
+
+// One warning per bloodhound option name found after -- (in the target's argv). Not a refusal: the target may want it.
+// bloodhound does not read it; it goes to the target as typed.
+pub fn after_dashes_warnings(cmd: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for x in cmd {
+        if is_bh_option(x) {
+            out.push("bloodhound: ${x} after -- is passed to the target, not read by bloodhound (bloodhound options go before --)")
+        }
+    }
+    out
 }
 
 // Parses the arguments of `top`: one RUN, then the options.
@@ -231,6 +254,44 @@ pub fn parse_diff(args: [str]) -> DiffArgs fails { UsageError } {
     a
 }
 
+// The options of `bloodhound verdict`: the main session, the held-out session and the rule: noninferior (the default) or
+// both-faster (the earlier rule). Each is a session directory (or its summary.json's directory).
+pub struct VerdictArgs {
+    main: str
+    held: str
+    rule: str
+}
+
+// Parses the arguments of `verdict`: MAIN HELDOUT, then --rule NAME.
+pub fn parse_verdict(args: [str]) -> VerdictArgs fails { UsageError } {
+    let a = VerdictArgs { main: "", held: "", rule: "noninferior" }
+    let n: u64 = 0u64
+    let i: u64 = 0u64
+    while i < args.len() {
+        let x = args[i]
+        if x == "--rule" {
+            let v = value_after(args, i, x)?
+            if v != "noninferior" && v != "both-faster" { fail UsageError { msg: "--rule takes noninferior or both-faster, got $v" } }
+            a.rule = v
+            i = i + 2u64
+        } else if x.starts_with("-") {
+            fail UsageError { msg: "unknown option for verdict: $x" }
+        } else {
+            if n == 0u64 {
+                a.main = x.clone()
+            } else if n == 1u64 {
+                a.held = x.clone()
+            } else {
+                fail UsageError { msg: "verdict takes MAIN_SESSION HELDOUT_SESSION (two session directories)" }
+            }
+            n = n + 1u64
+            i = i + 1u64
+        }
+    }
+    if n != 2u64 { fail UsageError { msg: "verdict takes MAIN_SESSION HELDOUT_SESSION (two session directories)" } }
+    a
+}
+
 // The value flags of run that bench passes through (their values are copied with them).
 priv fn is_run_value_flag(x: str) -> bool {
     x == "--out" || x == "--label" || x == "--hz" || x == "--counter-ms" || x == "--unwind" || x == "--stack-bytes" || x == "--probe" || x == "--binary" || x == "--input"
@@ -248,6 +309,7 @@ pub fn parse_bench(args: [str]) -> BenchArgs fails { UsageError } {
     let allow_fail = false
     let skip_identical = false
     let no_wait = false
+    let band_pct: f64 = 0.0
     let flags: Vec<str> = Vec.new<str>()
     let i: u64 = 0u64
     let found = false
@@ -296,6 +358,12 @@ pub fn parse_bench(args: [str]) -> BenchArgs fails { UsageError } {
         } else if x == "--no-wait" {
             no_wait = true
             i = i + 1u64
+        } else if x == "--band-pct" {
+            let v = value_after(args, i, x)?
+            let b = std.num.parse_f64(v) ?? -1.0
+            if !(b > 0.0 && b <= 100.0) { fail UsageError { msg: "--band-pct needs a band in percent above 0 and at most 100, got $v" } }
+            band_pct = b
+            i = i + 2u64
         } else if x == "--cpus" {
             fail UsageError { msg: "--cpus is not built yet: pinning needs an affinity binding that bh_sys does not have; pin the whole bench with taskset instead (taskset -c LIST bloodhound bench ...)" }
         } else if x == "--baseline" {
@@ -348,5 +416,7 @@ pub fn parse_bench(args: [str]) -> BenchArgs fails { UsageError } {
         full.push(c.clone())
     }
     let run = parse_run(full.view_of())?
-    BenchArgs { runs: runs, warmup: warmup, plain: plain, abba: abba, run: run, cmd_b: second, gate: gate, aa_rounds: aa_rounds, allow_fail: allow_fail, skip_identical: skip_identical, no_wait: no_wait }
+    let extra = after_dashes_warnings(second.view_of())
+    for w in extra { run.warnings.push(w.clone()) }
+    BenchArgs { runs: runs, warmup: warmup, plain: plain, abba: abba, run: run, cmd_b: second, gate: gate, aa_rounds: aa_rounds, allow_fail: allow_fail, skip_identical: skip_identical, no_wait: no_wait, band_pct: band_pct }
 }

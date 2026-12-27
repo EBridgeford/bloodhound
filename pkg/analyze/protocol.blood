@@ -13,6 +13,17 @@ pub const GATE_CYCLES: str = "counter.cycles"
 // A counter whose run was multiplexed for less than this share of its enabled time cannot decide anything.
 pub const MUX_MIN: f64 = 0.95
 
+// The practical band of a session (verdict3): a delta is judged only past its band. The band is derived from the session's
+// own A/A floor, band_pct = max(BAND_MULT x mde_pct, BAND_MIN_PCT), or fixed by --band-pct (band_formula "fixed"). The
+// minimum keeps a very quiet host from deciding a 0.1 % effect; the multiplier keeps a noisy host from calling noise.
+pub const BAND_MULT: f64 = 3.0
+pub const BAND_MIN_PCT: f64 = 0.5
+pub const BAND_FORMULA: str = "max(3 x mde_pct, 0.5)"
+pub const BAND_FIXED: str = "fixed"
+// The A/A block's own drift that makes the host UnstableEnvironment (2 %, as before the band). It is not the band: the
+// band is derived from that block, so the block cannot be judged by it.
+pub const UNSTABLE_PCT: f64 = 2.0
+
 // Why a metric cannot be the gate, or "" when it can. instructions counts work, not time: it can fall while a run gets
 // slower, and multiplexing biases it (item 6). It is reported beside the gate, never as the gate.
 pub fn gate_refusal(gate: str) -> str {
@@ -41,6 +52,19 @@ pub struct RoundVerdict {
     rounds: u64
 }
 
+// The band of a session in percent: the fixed one when fixed_pct > 0, else max(BAND_MULT x mde_pct, BAND_MIN_PCT). Rounded
+// to three places, as every value in a verdict is.
+pub fn band_pct_of(mde_pct: f64, fixed_pct: f64) -> f64 {
+    if fixed_pct > 0.0 { return round3(fixed_pct) }
+    round3(std.f64.max(BAND_MULT * mde_pct, BAND_MIN_PCT))
+}
+
+// The formula a verdict records for its band: the derived one, or "fixed" when --band-pct gave it.
+pub fn band_formula_of(fixed_pct: f64) -> str {
+    if fixed_pct > 0.0 { return BAND_FIXED }
+    BAND_FORMULA
+}
+
 // The noise floor of a session, from its A/A block: the larger distance of the A/A time-ratio interval's bounds from 1,
 // in percent (mde_pct). A delta below it is BelowNoiseFloor. unstable: the A/A block itself says faster or slower, so
 // the host is not quiet enough to judge anything in this session.
@@ -55,8 +79,8 @@ pub struct NoiseFloor {
 }
 
 // The verdict of one session on its gate metric: primary_verdict (faster, slower, same or inconclusive), its reason, the
-// time ratio and interval, the noise floor and the decision threshold (the practical effect, in percent), the rounds, the
-// basis, and post_hoc (a verdict named after the fact, never a gate verdict).
+// time ratio and interval, the noise floor (mde_pct), the practical band (band_pct, and how it was made: band_formula),
+// the rounds, the basis, and post_hoc (a verdict named after the fact, never a gate verdict).
 @derive(Show, Eq, std.Json)
 pub struct GateVerdict {
     gate: str
@@ -66,7 +90,10 @@ pub struct GateVerdict {
     ci_lo: f64
     ci_hi: f64
     mde_pct: f64
-    threshold_pct: f64
+    band_pct: f64 = 0.0
+    band_formula: str = ""
+    // Deprecated alias of band_pct (the same value), kept for one schema version: read band_pct.
+    threshold_pct: f64 = 0.0
     rounds: u64
     basis: str
     post_hoc: bool
@@ -83,43 +110,51 @@ fn reason_of(r: std.perf.stats.InconclusiveReason) -> str {
     }
 }
 
-// Judges B (cur) against A (base) from their paired rounds. mde is the noise floor as a fraction (0.02 is 2%). faster or
-// slower only when the time-ratio interval lies wholly on one side of 1 past the practical effect band (EFFECT), is not
-// zero-width (a zero-width interval from paired timing is not decisive: ZeroWidthCi), and the point estimate is further
-// from 1 than the noise floor (BelowNoiseFloor otherwise). same when the interval lies inside the effect band. Anything
+// Judges B (cur) against A (base) from their paired rounds. band is the practical band (a fraction: 0.02 is 2 %). The judge
+// is std's analyze_ns with no effect threshold of its own (min effect 0), so the band here is the only threshold: faster
+// or slower only when the time-ratio interval lies wholly beyond 1 past the band (t_hi < 1 - band, or t_lo > 1 + band),
+// is not zero-width (ZeroWidthCi), and the point estimate is further from 1 than the noise floor mde (BelowNoiseFloor).
+// same when the interval lies inside the band. An interval wholly beyond 1 but inside the band is BelowThreshold. Anything
 // else is inconclusive with std's reason.
-pub fn judge_rounds(cur: [u64], base: [u64], mde: f64) -> RoundVerdict {
+pub fn judge_rounds(cur: [u64], base: [u64], mde: f64, band: f64) -> RoundVerdict {
     let n: u64 = if cur.len() < base.len() { cur.len() } else { base.len() }
-    let v = std.perf.stats.analyze_ns(cur, base, std.perf.stats.VerdictConfig.default())
+    let cfg = std.perf.stats.VerdictConfig.with_min_effect(std.perf.stats.VerdictConfig.default(), 0u32)
+    let v = std.perf.stats.analyze_ns(cur, base, cfg)
     let speed = std.perf.stats.PerfVerdict.ratio(v)
     let (slo, shi) = std.perf.stats.PerfVerdict.ci(v)
     let t_ratio = if speed > 0.0 { 1.0 / speed } else { 1.0 }
     let t_lo = if shi > 0.0 { 1.0 / shi } else { 0.0 }
     let t_hi = if slo > 0.0 { 1.0 / slo } else { 0.0 }
     let out = RoundVerdict { verdict: "inconclusive", reason: "", ratio: round3(t_ratio), ci_lo: round3(t_lo), ci_hi: round3(t_hi), rounds: n }
-    let decided = match v {
+    let direction = match v {
         std.perf.stats.PerfVerdict.Faster { .. } => "faster",
         std.perf.stats.PerfVerdict.Slower { .. } => "slower",
         _ => "",
     }
-    if decided != "" {
+    let why = ""
+    if direction != "" {
         if std.f64.abs(t_hi - t_lo) < 0.000000001 {
             out.reason = "ZeroWidthCi"
             return out
         }
-        if std.f64.abs(t_ratio - 1.0) < mde {
-            out.reason = "BelowNoiseFloor"
+        let past = if direction == "faster" { t_hi < 1.0 - band } else { t_lo > 1.0 + band }
+        if past {
+            if std.f64.abs(t_ratio - 1.0) < mde {
+                out.reason = "BelowNoiseFloor"
+                return out
+            }
+            out.verdict = direction
             return out
         }
-        out.verdict = decided
-        return out
-    }
-    let why = match std.perf.stats.PerfVerdict.reason(v) {
-        .Some(r) => reason_of(r),
-        .None => "InvalidSamples",
+        why = "BelowThreshold"
+    } else {
+        why = match std.perf.stats.PerfVerdict.reason(v) {
+            .Some(r) => reason_of(r),
+            .None => "InvalidSamples",
+        }
     }
     let undecided = why == "InsufficientSamples" || why == "InvalidSamples"
-    if !undecided && t_lo >= 1.0 / (1.0 + EFFECT) && t_hi <= 1.0 + EFFECT {
+    if !undecided && t_lo >= 1.0 - band && t_hi <= 1.0 + band {
         out.verdict = "same"
         return out
     }
@@ -130,7 +165,7 @@ pub fn judge_rounds(cur: [u64], base: [u64], mde: f64) -> RoundVerdict {
 // The noise floor from an A/A block (A against A, interleaved): cur and base are both A's rounds. The block is judged
 // with no floor of its own; faster or slower there makes the session UnstableEnvironment.
 pub fn noise_floor(metric: str, aa_cur: [u64], aa_base: [u64]) -> NoiseFloor {
-    let rv = judge_rounds(aa_cur, aa_base, 0.0)
+    let rv = judge_rounds(aa_cur, aa_base, 0.0, UNSTABLE_PCT / 100.0)
     if rv.reason == "InsufficientSamples" || rv.reason == "InvalidSamples" {
         return NoiseFloor { metric: metric.clone(), mde_pct: 0.0, rounds: rv.rounds, verdict: "inconclusive", reason: rv.reason.clone(), unstable: false }
     }
@@ -141,11 +176,13 @@ pub fn noise_floor(metric: str, aa_cur: [u64], aa_base: [u64]) -> NoiseFloor {
 
 // The gate verdict of a session from its paired rounds on the gate metric. Facts that rule out a verdict come first: a
 // post-hoc naming (never a gate verdict), an unstable A/A block, too few rounds for a floor, a multiplexed gate counter.
-// Then the paired judgement, with the noise floor as the minimum effect.
-pub fn gate_verdict(gate: str, cur: [u64], base: [u64], floor: NoiseFloor, multiplexed: bool, post_hoc: bool) -> GateVerdict {
+// Then the paired judgement, past the band (band_pct_of: three noise floors, at least 0.5 %, or the fixed one).
+pub fn gate_verdict(gate: str, cur: [u64], base: [u64], floor: NoiseFloor, fixed_band_pct: f64, multiplexed: bool, post_hoc: bool) -> GateVerdict {
+    let band = band_pct_of(floor.mde_pct, fixed_band_pct)
     let out = GateVerdict {
         gate: gate.clone(), primary_verdict: "inconclusive", reason: "", ratio: 1.0, ci_lo: 1.0, ci_hi: 1.0,
-        mde_pct: floor.mde_pct, threshold_pct: round3(EFFECT * 100.0), rounds: floor.rounds, basis: "paired rounds", post_hoc,
+        mde_pct: floor.mde_pct, band_pct: band, band_formula: band_formula_of(fixed_band_pct), threshold_pct: band,
+        rounds: floor.rounds, basis: "paired rounds", post_hoc,
     }
     if post_hoc {
         out.reason = "PostHoc"
@@ -163,7 +200,7 @@ pub fn gate_verdict(gate: str, cur: [u64], base: [u64], floor: NoiseFloor, multi
         out.reason = "Multiplexed"
         return out
     }
-    let rv = judge_rounds(cur, base, floor.mde_pct / 100.0)
+    let rv = judge_rounds(cur, base, floor.mde_pct / 100.0, band / 100.0)
     out.primary_verdict = rv.verdict.clone()
     out.reason = rv.reason.clone()
     out.ratio = rv.ratio
@@ -179,17 +216,80 @@ pub fn multiplexed_counter(multiplexed: bool, mux_min: f64) -> bool {
     multiplexed || mux_min < MUX_MIN
 }
 
-// The held-out combination of a main session and a held-out session on the same gate. faster only when both are faster,
-// slower when either is slower, same when both are same; otherwise the main's own inconclusive reason, or
-// HeldOutDisagrees when the main decided and the held-out does not agree. Different gates never combine.
-pub fn combine_heldout(main: GateVerdict, held: GateVerdict) -> GateVerdict {
+// The judgement of a main session against its held-out session (verdict3). verdict is the combined GateVerdict; keep is
+// true only for a kept change; held_ci_hi and held_bound are the held-out interval's upper end and the bound it must lie
+// under (1 + the held-out session's band); rule names the rule that was applied.
+@derive(Show, Eq, std.Json)
+pub struct HeldOutJudgement {
+    verdict: GateVerdict
+    keep: bool
+    rule: str
+    held_ci_hi: f64
+    held_bound: f64
+}
+
+// Why two sessions cannot be combined, or "" when they can: different gate metrics, or different band formulas (a fixed
+// band and a derived one are not the same kind of threshold). Refused, never judged.
+pub fn heldout_refusal(main: GateVerdict, held: GateVerdict) -> str {
+    if main.gate != held.gate {
+        return "the sessions measure different gates (${main.gate} against ${held.gate}): not comparable, refused"
+    }
+    if main.band_formula != held.band_formula {
+        return "the sessions have different band formulas (${main.band_formula} against ${held.band_formula}): not comparable, refused"
+    }
+    ""
+}
+
+// A held-out gate verdict that was not judged from its paired rounds (its interval is a placeholder, 1.0): it cannot show
+// that the change is not slower.
+fn unjudged(reason: str) -> bool {
+    reason == "UnstableEnvironment" || reason == "InsufficientSamples" || reason == "InvalidSamples"
+        || reason == "Multiplexed" || reason == "PostHoc"
+}
+
+// The held-out combination of a main session and a held-out session on one gate. The default rule, noninferior: keep iff
+// the main session is faster (past its band) and the held-out session is NOT SLOWER, meaning its time-ratio interval's
+// upper bound lies under 1 + the held-out band. same and inconclusive held-out sessions pass when the bound holds; an
+// unjudged one does not. The combined verdict is faster when kept, slower when either session is slower, otherwise
+// inconclusive: MainNotFaster when the main is not faster, HeldOutInferior when the held-out bound fails. The rule
+// both-faster is the earlier one: faster only when both are faster (see combine_both_faster). Sessions on different
+// gates or band formulas are refused by heldout_refusal, and a mismatch that reaches here is HeldOutDisagrees.
+pub fn combine_heldout(main: GateVerdict, held: GateVerdict, rule: str) -> HeldOutJudgement {
+    let bound = 1.0 + held.band_pct / 100.0
+    if heldout_refusal(main.clone(), held.clone()) != "" {
+        let refused = main.clone()
+        refused.primary_verdict = "inconclusive"
+        refused.reason = "HeldOutDisagrees"
+        refused.basis = "held-out: main and held-out sessions"
+        return HeldOutJudgement { verdict: refused, keep: false, rule: rule.clone(), held_ci_hi: held.ci_hi, held_bound: bound }
+    }
+    if rule == "both-faster" {
+        let both = combine_both_faster(main.clone(), held.clone())
+        return HeldOutJudgement { verdict: both.clone(), keep: both.primary_verdict == "faster", rule: rule.clone(), held_ci_hi: held.ci_hi, held_bound: bound }
+    }
+    let held_ok = !unjudged(held.reason.clone()) && held.ci_hi < bound
+    let keep = main.primary_verdict == "faster" && held_ok
     let out = main.clone()
     out.basis = "held-out: main and held-out sessions"
-    if main.gate != held.gate {
-        out.primary_verdict = "inconclusive"
-        out.reason = "HeldOutDisagrees"
-        return out
+    out.primary_verdict = "inconclusive"
+    out.reason = ""
+    if keep {
+        out.primary_verdict = "faster"
+    } else if main.primary_verdict == "slower" || held.primary_verdict == "slower" {
+        out.primary_verdict = "slower"
+    } else if main.primary_verdict != "faster" {
+        out.reason = "MainNotFaster"
+    } else {
+        out.reason = "HeldOutInferior"
     }
+    HeldOutJudgement { verdict: out, keep: keep, rule: rule.clone(), held_ci_hi: held.ci_hi, held_bound: bound }
+}
+
+// The earlier rule (--rule both-faster): faster only when both sessions are faster, slower when either is, same when both
+// are same; otherwise the main's own inconclusive reason, or HeldOutDisagrees when the main decided and the held-out does not.
+fn combine_both_faster(main: GateVerdict, held: GateVerdict) -> GateVerdict {
+    let out = main.clone()
+    out.basis = "held-out: main and held-out sessions"
     if main.primary_verdict == "slower" || held.primary_verdict == "slower" {
         out.primary_verdict = "slower"
         out.reason = ""
