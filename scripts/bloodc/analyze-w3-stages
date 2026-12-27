@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# W3 stage alignment: the compiler's --self-profile-trace spans placed on the observer's timeline, with the on-CPU top
+# function(s) of each span's window. The trace is relative to the compiler's own origin (RunProfile.origin_ns) and does not
+# carry it. The run's capture/meta.txt has the phases (setup, attach, target) on CLOCK_MONOTONIC, and bloodhound's
+# --from-ms counts from the setup phase's start. The origin is taken as the target phase's start: the compiler is
+# exec'd in the target phase, so the error is at most the attach phase's width (printed). Approximate, and labelled so.
+#   scripts/bloodc/analyze-w3-stages RUNDIR TRACE.json [-n K]
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)"
+BH=${BH:-$(cd "$ROOT" && scripts/pinned-bloodhound 2>/dev/null)}
+RUN=$(cd "$1" && pwd -P); TRACE=$2; K=3
+if [[ ${3:-} == -n ]]; then K=$4; fi
+setup=$(awk '$1=="phase" && $4=="setup" {print $2}' "$RUN/capture/meta.txt")
+attach=$(awk '$1=="phase" && $4=="attach" {print $2}' "$RUN/capture/meta.txt")
+target=$(awk '$1=="phase" && $4=="target" {print $2}' "$RUN/capture/meta.txt")
+echo "run $(basename "$RUN"): setup->target offset $(( (target - setup) / 1000 )) us; attach width $(( (target - attach) / 1000 )) us (origin uncertainty bound)"
+offms=$(awk -v a="$setup" -v b="$target" 'BEGIN { printf "%.6f", (b - a) / 1000000 }')
+jq -r '.traceEvents[] | select(.ph == "X") | [.name, .cat, .ts, .dur] | @tsv' "$TRACE" | while IFS=$'\t' read -r name cat ts dur; do
+    # --from-ms/--to-ms take whole milliseconds (gap G1): the window is rounded outward to whole ms.
+    from=$(awk -v o="$offms" -v t="$ts" 'BEGIN { x = o + t / 1000; printf "%d", int(x) }')
+    to=$(awk -v o="$offms" -v t="$ts" -v d="$dur" 'BEGIN { x = o + (t + d) / 1000; printf "%d", int(x) + (x > int(x)) }')
+    top=$("$BH" top "$RUN" --kind on_cpu --by self --from-ms "$from" --to-ms "$to" -n "$K" 2>/dev/null | jq -c '[.rows[] | {name, value}]' 2>/dev/null || echo '[]')
+    jq -nc --arg name "$name" --arg cat "$cat" --argjson from "$from" --argjson to "$to" --argjson top "$top" \
+        '{stage: $name, cat: $cat, from_ms: $from, to_ms: $to, top: $top}'
+done
