@@ -179,10 +179,10 @@ workers were building on the same host.
 
 ### Frozen inputs
 
-Content-sha `7382b88ed551783fb52eb3db534fda9e5a76c9548da31df9b6094f44d93607fb` (`inputs.pin`), in
+Content-sha `47175141fba263faff11bc760968e2346e81b470501392295b4c130c7834cb43` (`inputs.pin`), in
 `~/.cache/bloodhound/bloodc/inputs/<sha>/`, read-only, 272 source files and 473 package files, MANIFEST 786 lines.
 
-- `compiler/blood`: the trial build, copied (149,108,360 bytes). `compiler/build.json`: the trial record, copied unchanged.
+- `compiler/blood`: the trial build, copied (149,110,368 bytes, sha256 `fa6abb6a…`). `compiler/build.json`: the trial record, copied unchanged.
 - `compiler/std-store/`: **built by the frozen compiler** into the set (`blood --db <scratch> build --std-store`, from the
   clone at v0.0.23, `BLOOD_CC` = the devshell clang). 188 MB.
 - `bloodhound/`: `git archive 1c209b79395dfaccbb7cf77a81a943d2071fb0d5` (no `.git`).
@@ -194,14 +194,19 @@ Content-sha `7382b88ed551783fb52eb3db534fda9e5a76c9548da31df9b6094f44d93607fb` (
   one-line change to a leaf body is what a developer makes most often, and a check after it is the warm loop.
 - `workloads.json`: the verbs, targets and reasons. W4 is `pkg/analyze`, the package with most tests of those timed (57).
 
-**Provenance problem (open, not resolved here).** `out/blood` was rewritten at 01:00:17 (`09 24 f8 f8...`,
-149,108,360 bytes) after `out/build.json` was written (00:50:39, output `47e28a25...`). Nothing in the trial's log or record
-explains the rewrite; no build was running. The trial's `out/std-store` is no longer accepted by the rewritten binary:
-`error: std-store ... cannot be read by this compiler (the K2 sysroot manifest does not match this compiler at byte 0)`.
-So the set (1) freezes the bytes that are there, (2) rebuilds the store with them, and (3) records the mismatch in
-`compiler/provenance.json` (`record_matches_copy: false`). The trial owner should rebuild with `scripts/bloodc/build --force`,
-or say why the file changed; the set then has to be made again (`scripts/bloodc/inputs` refuses a second set, so the pin
-moves with a new content-sha).
+**Provenance, resolved by a re-freeze.** The first set (`7382b88e…`, kept read-only under
+`~/.cache/bloodhound/bloodc/inputs-superseded/`) froze an `out/blood` (`9424f8f8…`, 149,108,360 bytes) that someone had
+rewritten at 01:00:17, after the trial record (00:50:39, `47e28a25…`). No record explains the rewrite. The trial's
+`out/std-store` would not load with it (`the K2 sysroot manifest does not match this compiler at byte 0`). The lead then
+rebuilt with `scripts/bloodc/build --force`, giving `fa6abb6a…` (149,110,368 bytes, build-id `f410d141…`). The set was
+re-made from that build, with `record_matches_copy: true` in `compiler/provenance.json`. The build script now leaves
+`out/blood` read-only.
+
+Self-builds of one source with one command are **not byte-reproducible**: three builds gave three sha256s. The loaded
+code is identical, though. Between the superseded copy and the current one, `.text`, `.rodata`, `.data.rel.ro`, `.data`
+and `.eh_frame` are byte-identical, and the build-id note and the non-loaded sections differ. The std-store accepts only
+the exact binary that sealed it, so every rebuild needs its own store. The bare numbers below were measured on the
+superseded copy, which has the same loaded code.
 
 ### Cache state of each workload
 

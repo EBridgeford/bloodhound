@@ -111,7 +111,9 @@ if [ "$force" = 1 ] || [ ! -f "$BIN" ] || [ "$recorded_key" != "$key" ] || [ "$(
             nix shell nixpkgs#time -c time -v -o "$LOGS/compiler-build.time" \
             blood --db "$DB" build "$TARGET" --release --opt 3 --lto off --pgo off --symbols -o "$tmp_bin"
     ) > "$LOGS/compiler-build.log" 2>&1 || { tail -n 40 "$LOGS/compiler-build.log" >&2; die "compiler build failed"; }
+    [ -e "$BIN" ] && chmod u+w "$BIN"
     mv -f "$tmp_bin" "$BIN"
+    chmod a-w "$BIN"   # read-only: only this script replaces it, and then it rewrites the record too
     ver=$("$BIN" --version 2>&1 | head -n 1)
     out_sha=$(sha_of "$BIN")
     text_line=$(readelf -SW "$BIN" | awk '$2 == ".text" { print }' | head -n 1)
