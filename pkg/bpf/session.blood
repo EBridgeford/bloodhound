@@ -289,8 +289,8 @@ pub fn BpfSession.open(target_pid: i32, options: BpfOptions) -> BpfSession needs
         Maps.ensure(mut maps, "bh_stacks2", MAP_STACK_TRACE, 4u32, STACK_VALUE.to_u32(), 4096u32, 0u32)?
     }
     if want_sched {
-        Maps.ensure(mut maps, "bh_offcpu_start", MAP_HASH, 8u32, 16u32, 16384u32, 0u32)?
-        Maps.ensure(mut maps, "bh_offcpu", MAP_HASH, 24u32, 8u32, 16384u32, 0u32)?
+        Maps.ensure(mut maps, "bh_offcpu_start", MAP_HASH, 8u32, OFFCPU_START_BYTES.to_u32(), 16384u32, 0u32)?
+        Maps.ensure(mut maps, "bh_offcpu", MAP_HASH, OFFCPU_KEY_BYTES.to_u32(), 8u32, 16384u32, 0u32)?
     }
     if want_probes {
         Maps.ensure(mut maps, "bh_uentry", MAP_HASH, 8u32, 8u32, 16384u32, 0u32)?
@@ -313,7 +313,7 @@ pub fn BpfSession.open(target_pid: i32, options: BpfOptions) -> BpfSession needs
     let tg = if want_sys || want_sched {
         task_offsets(read_file(BTF_PATH, 67108864u64)?)?
     } else {
-        TaskOffsets { pid: 0u64, tgid: 0u64, real_parent: 0u64 }
+        TaskOffsets { pid: 0u64, tgid: 0u64, real_parent: 0u64, state: 0u64 }
     }
     let loaded = Vec.new<Loaded>()
     if want_sys {
@@ -487,7 +487,7 @@ priv fn read_syscalls(m: Maps, ncpu: u64) -> Vec<bh_model.SyscallAgg> needs { bh
 }
 
 // Every key of a map, in the kernel's iteration order (get-next-key from the first key).
-priv fn map_keys(fd: u64, ksize: u64) -> Vec<std.bytes.Bytes> needs { bh_sys.Sys, Libc } fails { BpfError } {
+pub fn map_keys(fd: u64, ksize: u64) -> Vec<std.bytes.Bytes> needs { bh_sys.Sys, Libc } fails { BpfError } {
     let out = Vec.new<std.bytes.Bytes>()
     let more = true
     while more && out.len() < 1048576u64 {
@@ -526,10 +526,11 @@ priv fn stack_ips(m: Maps, id: i64) -> Vec<u64> needs { bh_sys.Sys, Libc } fails
     out
 }
 
-// Off-CPU totals by (tgid, tid, stack) become stack samples of kind OffCpu, weight = ns.
+// Off-CPU totals by (tgid, tid, stack, state, blocking syscall) become stack samples: weight = ns. A switch-out
+// that was a preemption (the thread still runnable) is an OffCpuPreempted sample, a blocked one an OffCpu sample.
 priv fn read_offcpu(m: Maps, mut agg: bh_model.Aggregates) needs { bh_sys.Sys, Libc } fails { BpfError } {
     let fd = Maps.fd(m.clone(), "bh_offcpu")?
-    let keys = map_keys(fd, 24u64)?
+    let keys = map_keys(fd, OFFCPU_KEY_BYTES)?
     let k: u64 = 0u64
     while k < keys.len() {
         let key = keys[k].clone()
@@ -537,11 +538,13 @@ priv fn read_offcpu(m: Maps, mut agg: bh_model.Aggregates) needs { bh_sys.Sys, L
         let tgid = std.bytes.load_u64_le(kv, 0u64)
         let tid = std.bytes.load_u64_le(kv, 8u64)
         let stack = std.bytes.load_i64_le(kv, 16u64)
+        let raw = std.bytes.load_u64_le(kv, 24u64)
         let value = std.bytes.Bytes.zeroed(8u64)
         if map_lookup(fd, mut key, mut value)? {
             let total = std.bytes.load_u64_le(value.view_of(), 0u64)
             let ips = stack_ips(m.clone(), stack)?
-            agg.add_sample(tgid.to_u32(), tid.to_u32(), 0u64, bh_model.SampleKind.OffCpu, total, ips.view_of())
+            let kind = if offcpu_preempted(raw) { bh_model.SampleKind.OffCpuPreempted } else { bh_model.SampleKind.OffCpu }
+            agg.add_sample(tgid.to_u32(), tid.to_u32(), 0u64, kind, total, ips.view_of())
         }
         k = k + 1u64
     }
@@ -619,6 +622,32 @@ pub fn BpfSession.stack_ids(s: BpfSession) -> Vec<i64> needs { bh_sys.Sys, Libc 
     out
 }
 
+// The per-key off-CPU detail: state, blocking syscall, time and stack for each key the probe wrote. Read after the
+// target has exited or while it runs (the map is only read). Empty without off-CPU capture.
+pub fn BpfSession.offcpu_detail(s: BpfSession) -> Vec<OffCpuDetail> needs { bh_sys.Sys, Libc } fails { BpfError } {
+    let out = Vec.new<OffCpuDetail>()
+    if !s.off_cpu { return out }
+    let fd = Maps.fd(s.maps.clone(), "bh_offcpu")?
+    let keys = map_keys(fd, OFFCPU_KEY_BYTES)?
+    let k: u64 = 0u64
+    while k < keys.len() {
+        let key = keys[k].clone()
+        let kv = key.view_of()
+        let tgid = std.bytes.load_u64_le(kv, 0u64)
+        let tid = std.bytes.load_u64_le(kv, 8u64)
+        let stack = std.bytes.load_i64_le(kv, 16u64)
+        let raw = std.bytes.load_u64_le(kv, 24u64)
+        let nr = std.bytes.load_i64_le(kv, 32u64)
+        let value = std.bytes.Bytes.zeroed(8u64)
+        if map_lookup(fd, mut key, mut value)? {
+            let ips = BpfSession.user_stack(s.clone(), stack)?
+            out.push(OffCpuDetail { tgid: tgid.to_u32(), tid: tid.to_u32(), state: offcpu_state(raw), blocking_nr: nr, ns: std.bytes.load_u64_le(value.view_of(), 0u64), stack: ips })
+        }
+        k = k + 1u64
+    }
+    out
+}
+
 // The user stack of a recorded stack id, leaf first (see stack_ids).
 pub fn BpfSession.user_stack(s: BpfSession, id: i64) -> Vec<u64> needs { bh_sys.Sys, Libc } fails { BpfError } {
     stack_ips(s.maps.clone(), id)?
@@ -631,7 +660,7 @@ pub fn BpfSession.offcpu_lost(s: BpfSession) -> Vec<i64> needs { bh_sys.Sys, Lib
     let out = Vec.new<i64>()
     let fd = Maps.fd_or_zero(s.maps.clone(), "bh_offcpu")
     if fd == 0u64 { return out }
-    let keys = map_keys(fd, 24u64)?
+    let keys = map_keys(fd, OFFCPU_KEY_BYTES)?
     for k in keys {
         let st = std.bytes.load_i64_le(k.view_of(), 16u64)
         out.push(st)

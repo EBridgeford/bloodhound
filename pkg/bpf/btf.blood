@@ -9,6 +9,8 @@ pub struct TaskOffsets {
     pid: u64
     tgid: u64
     real_parent: u64
+    // task_struct.__state (5.14 and later; `state` before): the u32 the off-CPU probe reads as prev_state.
+    state: u64
 }
 
 // Bytes after the 12-byte type header, by kind (vlen = info & 0xffff).
@@ -31,7 +33,7 @@ priv fn cstr_text(d: [u8], at: u64) -> str {
     std.bytes.Bytes.into_str_lossy(move out)
 }
 
-// Reads task_struct's pid and tgid byte offsets from a raw BTF blob.
+// Reads task_struct's pid, tgid, real_parent and state byte offsets from a raw BTF blob.
 pub fn task_offsets(move btf: std.bytes.Bytes) -> TaskOffsets fails { BpfError } {
     let d = btf.view_of()
     if d.len() < 24u64 || std.bytes.load_u16_le(d, 0u64) != 0xeb9fu16 {
@@ -61,6 +63,8 @@ pub fn task_offsets(move btf: std.bytes.Bytes) -> TaskOffsets fails { BpfError }
                 let have_pid = false
                 let have_tgid = false
                 let have_parent = false
+                let state_off: u64 = 0u64
+                let have_state = false
                 let m: u64 = 0u64
                 while m < vlen {
                     let mo = at + 12u64 + m * 12u64
@@ -78,12 +82,20 @@ pub fn task_offsets(move btf: std.bytes.Bytes) -> TaskOffsets fails { BpfError }
                         parent_off = bits / 8u64
                         have_parent = true
                     }
+                    if mname == "__state" {
+                        state_off = bits / 8u64
+                        have_state = true
+                    }
+                    if mname == "state" && !have_state {
+                        state_off = bits / 8u64
+                        have_state = true
+                    }
                     m = m + 1u64
                 }
-                if have_pid && have_tgid && have_parent {
-                    return TaskOffsets { pid: pid_off, tgid: tgid_off, real_parent: parent_off }
+                if have_pid && have_tgid && have_parent && have_state {
+                    return TaskOffsets { pid: pid_off, tgid: tgid_off, real_parent: parent_off, state: state_off }
                 }
-                fail BpfError.Btf { what: "task_struct has no pid, tgid or real_parent member" }
+                fail BpfError.Btf { what: "task_struct has no pid, tgid, real_parent or __state member" }
             }
         }
         pos = pos + 12u64 + kind_tail(kind, vlen)

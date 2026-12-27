@@ -1,0 +1,36 @@
+namespace bh_bpf
+
+// The off-CPU records the probe writes and the reader decodes (README.md, "Off-CPU").
+// A start record (bh_offcpu_start, by tid): switch-out time, the user stack, the raw state, the blocking syscall.
+// A key (bh_offcpu, by tgid, tid, stack, raw state, blocking syscall) whose value is the blocked time in ns.
+pub const OFFCPU_KEY_BYTES: u64 = 40u64
+pub const OFFCPU_START_BYTES: u64 = 32u64
+pub const TWO_POW_32: u64 = 4294967296u64
+
+// The raw state packs the kernel's preempt flag above bit 32 and prev_state (the task's __state) below it.
+pub fn offcpu_preempted(raw: u64) -> bool {
+    if raw / TWO_POW_32 != 0u64 { return true }
+    raw % TWO_POW_32 == 0u64
+}
+
+// The state of a switch-out, in the perf tier's words where they meet: "preempted" (still runnable: the preempt flag,
+// or prev_state 0), "uninterruptible" (D: waiting for I/O or a killable wait), "interruptible" (S: sleeping, a futex,
+// a read on an empty pipe), "other" (stopped, traced, dead or parked). Bloodhound reports the state; it does not judge it.
+pub fn offcpu_state(raw: u64) -> str {
+    if offcpu_preempted(raw) { return "preempted" }
+    let st = raw % TWO_POW_32
+    if (st & 2u64) != 0u64 { return "uninterruptible" }
+    if (st & 1u64) != 0u64 { return "interruptible" }
+    "other"
+}
+
+// One key of the off-CPU map: the blocked time (ns) of one thread, one user stack and one state, with the syscall
+// the thread was in (blocking_nr, -1 when it was not in one). stack is the user stack, leaf first.
+pub struct OffCpuDetail {
+    tgid: u32
+    tid: u32
+    state: str
+    blocking_nr: i64
+    ns: u64
+    stack: Vec<u64>
+}

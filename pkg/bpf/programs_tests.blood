@@ -8,7 +8,7 @@ pub fn test_fds() -> Fds {
 }
 
 pub fn test_offs() -> TaskOffsets {
-    TaskOffsets { pid: 2328u64, tgid: 2336u64, real_parent: 2368u64 }
+    TaskOffsets { pid: 2328u64, tgid: 2336u64, real_parent: 2368u64, state: 2352u64 }
 }
 
 test "every probe program assembles in each shape" {
