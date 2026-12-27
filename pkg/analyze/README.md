@@ -34,8 +34,8 @@ the values have spread, and are exact when they are counts with none. Nothing he
 verdict word. The fields are in docs/tables.md ("Facts").
 
 `Summary` has `schema: "bloodhound.summary.v1"`, `run`, `headline`, `top_syscalls`, `hot_functions`,
-`by_physical`, `off_cpu`, `findings`, `findings_total`, `diff` (null without a baseline), `dir`, `next`, and
-`metrics`. summary.json holds all of them but `metrics` (written as `{}`); the metric map is in `metrics.json`
+`by_physical`, `off_cpu`, `processes` and `process_images` (procs.blood: the top process images by on-CPU), `findings`,
+`findings_total`, `diff` (null without a baseline), `dir`, `next`, and `metrics`. summary.json holds all of them but `metrics` (written as `{}`); the metric map is in `metrics.json`
 beside it, and `Summary.load` reads both. The row ids (`function_id`, `nr`, `next`) are documented in
 `docs/findings.md` (Drill-down).
 
@@ -141,6 +141,14 @@ What moved out: the metric map (metrics.json), `file_line`/`lang` and `avg_*` on
 `metric` on findings, and every row past the top 5 (functions and syscalls), 3 (physical and off-CPU) or 5
 (findings, with `findings_total` for the rest; the `data.collector_missing` notes are left out of the list, since
 `run.inactive` names those collectors, and `findings.json` keeps every finding). The compact encoding carries no indentation.
+
+## Lines (`lines.blood`)
+
+`function_lines(function, rows, kind_total, n) -> LinesOut`: one function's self samples by source line (`self`, and for the
+code inlined into it, `call_site` at the call line and `inlined_own` at the callee's own line) and by instruction address
+(`pcs`). Input: one `LeafRow` per leaf group (the leaf's function, file:line and address; the physical frame's function,
+file:line; the count). `LineTable` and `PcTable` are the accumulators. Facts only: every percentage's base is named in
+`bases`. The trie walk that makes the rows is in pkg/cli (`lines_cmd.blood`). Tests: `lines_tests.blood`.
 
 ## Limits
 

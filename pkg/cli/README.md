@@ -14,10 +14,10 @@ bloodhound run [--out DIR] [--label NAME] [--baseline SUMMARY.json] [--hz N] [--
 bloodhound bench [--runs N] [--warmup K] [--plain] [--abba] [--aa-rounds N] [--out DIR] [--label NAME] [run options]
                -- CMD ARGS... [--vs CMD2 ARGS...]
 bloodhound top RUN [--kind function|off_cpu|syscall|fault] [--stacks FUNCTION] [--by self|total|count|time] [-n N] [--from-ms MS] [--to-ms MS]
-bloodhound explain RUN STACK_ID [--kind on_cpu|off_cpu]
+bloodhound explain RUN STACK_ID [--kind on_cpu|off_cpu] [--pid N] [--exe SUBSTR]
 bloodhound hot-path RUN [--kind on_cpu|off_cpu] [--min-pct P] [-n N] [--from-ms MS] [--to-ms MS]
 bloodhound hist RUN [NAME] [--kind syscall|function|phase] [--from-ms MS] [--to-ms MS]
-bloodhound report RUN
+bloodhound report RUN [--pid N] [--exe SUBSTR]
 bloodhound diff BASE CURRENT
 bloodhound compare SESSION [SESSION...]
 bloodhound doctor
@@ -112,6 +112,15 @@ samples of the kind); `explain` takes it. A syscall row names no function (`func
 - `hist RUN NAME`: count, min, p50, p90, p99, p999, max and total, in ns, from the run's KLL sketch of NAME
   (`docs/tables.md` "sketches"). Without `--kind` the kinds are tried in the order syscall, function, phase. NAME may be
   `kind.name` (`phase.target`); `hist RUN` with no NAME lists the run's sketches. Field names: docs/tables.md "Query output".
+
+## `lines` (`lines.blood`, `lines_cmd.blood`)
+
+`bloodhound lines RUN FUNCTION [--kind on_cpu|off_cpu] [-n N] [--from-ms MS] [--to-ms MS] [--pid N] [--exe SUBSTR]`: one
+function's self samples by source line (self, call_site, inlined_own) and by instruction address (pcs), as JSON. The
+counting is `bh_analyze.function_lines` (pure, tested in `pkg/analyze/lines_tests.blood`); this file is the trie walk
+that makes the leaf rows (`lines_cmd.blood`, `leaf_rows`) and reads the source text. Read only. Field meanings and
+bases: docs/tables.md, "lines". Its gate is `scripts/test.d/lines.sh` (bfx's spin, with a perf + llvm-symbolizer oracle
+and read-only W4 checks; `lines_oracle.py` is the oracle).
 
 ## `report`, `diff`, `doctor`
 

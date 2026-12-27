@@ -567,18 +567,22 @@ over the set's runs (a run that did not see a function counts it as 0).
 ### top --kind processes
 
 `top RUN --kind processes [-n N] [--from-ms MS] [--to-ms MS] [--pid N] [--exe SUBSTR]` prints `ProcTopOut`: `run`, `kind`
-(`processes`), `by` (`on_cpu`), `total_on_cpu_ms` (the on-CPU total of the window and filter), and `rows`, one per process
+(`processes`), `by` (`on_cpu`), `filter` (the filter as given, "" for none), `run_on_cpu_ms` (the run's on-CPU total in the window), `total_on_cpu_ms` (the filter's), and `rows`, one per process
 image, largest on-CPU first. Each row: `rank`, `proc_id`, `pid`, `ppid`, `parent_proc_id`, `exec_seq`, `exe`, `exe_source`,
 `comm`, `argv` (the JSON array), `argv_source`, `start_ms` and `end_ms` (from the run's origin; `end_ms` 0 when unknown),
 `on_cpu_ms` (and `on_cpu_ns`), `off_blocked_ms` and `off_preempted_ms` (the samples' off-CPU time, split as in `top`),
-`faults` (the page-fault samples of the image, with `--fault-stacks`), and `threads` (the threads of its pid, counted on the
-pid's first image; the later images of the pid show 0). The sum of `on_cpu_ns` over all rows is the run's on-CPU total.
+`faults` (the page-fault samples of the image, with `--fault-stacks`), and `threads` (the threads of its pid: every image of a
+pid shows the pid's count, from the `threads` table). `pct_run_on_cpu` is the row's share (0 to 100) of the run's on-CPU time
+in the window, and `pct_filter_on_cpu` its share of the filter's (the rows listed); the header's `run_on_cpu_ms` is the
+run's total and `total_on_cpu_ms` the filter's. Without a filter the two shares are equal. The sum of `on_cpu_ns` over all rows
+is the filter's on-CPU total.
 Syscall counts and times per process are not attributed yet (the spans carry no `proc_id`): `top --kind syscall` with
 `--pid` or `--exe` is refused with that reason.
 
 `--pid N` keeps the samples of the image(s) whose pid is N; `--exe SUBSTR` keeps those whose exe contains SUBSTR. Both
 apply to `top` (function, on_cpu, off_cpu, processes) and `hot-path`, whose percentages are then of the selected samples.
-`hist` has no per-process sketches, so it refuses them. `explain` and `report` do not take them yet.
+`hist` has no per-process sketches, so it refuses them. `explain` takes them too (its counts are the filter's, with `pct_base`), and `report` adds a `filter` object (see below).
+A fork image that has not exec'd yet (`exec_seq` 0) carries its parent's exe, so `--exe` counts it; its on-CPU is in the image it execs into.
 
 ### top --kind locks
 
@@ -591,9 +595,12 @@ rows, largest contended wait time first: `addrs` (scope `addr`) and `stacks` (sc
 
 ### explain
 
-`explain RUN STACK_ID [--kind on_cpu|off_cpu]` prints `ExplainOut`: `run`, `stack_id`, `kind`, `unit` (the kind's unit:
-samples or ns), `self_count` and `total_count` (the node's own and subtree counts), `self_pct` and `total_pct` (of the kind's
-total), `user_file` and `user_line` (the innermost user frame), and `frames`, the stack's frames root first. Each frame
+`explain RUN STACK_ID [--kind on_cpu|off_cpu] [--pid N] [--exe SUBSTR] [--from-ms MS] [--to-ms MS]` prints `ExplainOut`: `run`,
+`stack_id`, `kind`, `unit` (the kind's unit: samples or ns), `pct_base` ("filter" when --pid or --exe is given, else "run"),
+`filter` (as given, "" for none), `run_total` and `filter_total` (the kind's totals in the window, without and with the filter),
+`self_count` and `total_count` (the node's own and subtree counts, of the pct_base), `self_pct` and `total_pct` (of pct_base),
+`self_pct_run` and `total_pct_run` (always of `run_total`), `user_file` and `user_line` (the innermost user frame), and `frames`,
+the stack's frames root first. Each frame
 (`FrameOut`): `depth`, `stack_id`, `function`, `module`, `file`, `line`, `inline_depth` (0 = innermost), `inlined_into`
 (the caller's function when this frame is inlined, "" otherwise), `user_file` and `user_line`.
 
@@ -617,7 +624,9 @@ release) and `target`.
 
 ### report
 
-`report RUN` prints the run's `summary.json` (`bloodhound.summary.v1`, the same text `seal` and `run` print); `metrics.json`
+`report RUN [--pid N] [--exe SUBSTR]` prints the run's `summary.json`; with a filter it prints `{"filter": {spec, processes, on_cpu_ms,
+run_on_cpu_ms, pct_base ("run"), pct_run_on_cpu}, "summary": ...}`, the filter's processes and their on-CPU share of the run. The
+summary's `processes` block (below) is the run's, not the filter's. The unfiltered output is the summary itself (`bloodhound.summary.v1`, the same text `seal` and `run` print); `metrics.json`
 and `findings.json` are written next to it. Top-level fields: `schema`; `run` (`id`, `label`, `argv`, `cwd`, `exe`, `wall_ns`,
 `target_wall_ns`, `exit_code`, `signalled`, `sample_hz`, `collectors`, `bloodhound_version`, `kernel`); `headline` (one
 object: `wall_ms`, `target_wall_ms`, `user_ms`, `sys_ms`, `cpu_util`, `maxrss_kb`, `syscalls`, `syscall_errors`,
@@ -630,7 +639,15 @@ ranked findings: `code`, `severity`, `subject`, `title`, `value`, `threshold`, `
 directory); `next` (the suggested next commands, as text); and `metrics` (the flat metrics that `diff` and `bench` read).
 The summary has no phase list: the phases are in `hist` and in the `spans` table.
 
+The `processes` block (`ProcRow`, at most 3; `process_images` counts the run's images) is the per-process view that fits the
+4.5 KB budget: the process images with the most on-CPU time, in rank order, each with `rank`, `proc_id`, `pid`, `exe`, `argv` (its
+first arguments, joined by spaces, within 60 bytes; "(+N not shown)" counts the ones left out), `on_cpu_ms`, `blocked_ms`,
+`preempted_ms`, `faults`, `threads`, and `pct_run_on_cpu` (percent of the run's on-CPU time in the window; the base is the run).
+Images with no on-CPU time are left out. It is read back from the tables of the same seal, so `seal` and `run` agree. The
+budget trims `processes` last among the listed rows (after findings, `by_physical` and `off_cpu`), always keeping one.
+
 ### seal
+
 
 `seal CAPTURE` (a `capture/` directory, or a run directory whose capture was kept) writes a new run and prints its summary
 (as `report` does). `--binaries DIR` finds a mapped binary that has moved, by the build-id or the content hash recorded
@@ -807,6 +824,40 @@ Each entry of `frames`:
 | `user_file`, `user_line` | str, uint64 | the nearest frame in the program's own sources, at this frame or outward (`""`, 0 when none) |
 | `user_location_kind` | str | `definition` (the frame is in the program's sources) or `call_site` (the location is an outer frame's); `""` when none |
 | `def_location` | str | this frame's function declaration as `file:line`; `""` when DWARF has none |
+
+### lines (`bloodhound lines RUN FUNCTION`)
+
+One function's self samples by source line and by instruction address, from the stack trie (read only, nothing is
+stored). `--kind on_cpu|off_cpu`, `-n N` (lines kept, default 20, 0 for all) and the window and process options
+of `top`. The unit is the kind's (samples, or ns of blocked time for off_cpu). `bh_analyze.function_lines` counts; the
+walk over the trie is in `pkg/cli/lines_cmd.blood`. Field by field:
+
+- A **leaf** is a sample's innermost frame. Its **physical** frame is the out-of-line function the address sits in: the
+  outermost frame of the leaf's inline chain (walking outward while the parent is the next inline level).
+- `self_count`: samples whose leaf is the function (its `top` self row, the same count). `lines[].self_count` sums to it.
+- `inlined_count`: samples whose leaf is in code inlined into the function (physical frame is the function, leaf is another
+  function). `physical_count`: the samples in the function's own body (its leaves and the inlined ones). `kind_total`: all
+  samples of the kind, the base of `self_of_kind_pct` and `physical_of_kind_pct`.
+- `lines[]`, one per file:line, sorted by the larger of `self_count + call_site_count` and `inlined_own_count`, then file and
+  line. Three counts per line, each with its own percentage base:
+  - `self_count` (base `self_count`): the function's own leaves at this line.
+  - `call_site_count` (base `inlined_count`): the inlined leaves whose call into the function is this line. The call line is
+    in the function's file, so it is that file's line.
+  - `inlined_own_count` (base `inlined_count`): the same inlined leaves at their own file:line (the callee's source). Both
+    `call_site` and `inlined_own` sum to `inlined_count`.
+  - `source`: the line's text when the file is readable, "" otherwise. `lines_total` counts the lines before the `-n` cut.
+- `pcs[]`: the instruction addresses of the function's leaves (a leaf whose own function is the function, or whose physical
+  frame is), by address. `addr` is the run's runtime address (ASLR: compare within one run only), `count`, `pct` (base
+  `pc_count`, the sum of the `pcs` counts, `pc_count` at the top), `file`/`line` (the innermost line at the address),
+  `leaf_function` (the innermost level: the function, or an inlined callee) and `phys_function` (the out-of-line body the
+  address sits in). An inlined function's addresses are in its caller's body (`phys_function`). This is the per-address
+  aggregate for disassembly (the `disasm` query reuses it). The frames table has no module offset, so an address maps to
+  the file through the run's mapping, not yet through this query.
+- `bases` names each percentage's base as text.
+
+Example: `bloodhound lines last bfx.spin -n 2` on bfx's `hot` gives line 74 (the LCG step) and line 73 (the loop); `bfx.hot_spin`
+has no self line but its `call_site` line 81 and `inlined_own` line 74, since `spin` is inlined into it. perf and llvm-symbolizer
+agree on the shares within the run-to-run spread (`scripts/test.d/lines.sh`).
 
 ### binary
 

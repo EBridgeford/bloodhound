@@ -69,3 +69,19 @@ bh_analyze.judge_metric checks `VerdictConfig.min_samples` itself before calling
 7. A local array variable has no `.view_of()` either, not only a literal (item 6): `let base = [a, b]` then
    `diff_stacks(base.view_of(), ...)` is refused (`dot_call: no method .view_of on [bh_analyze.StackSample; 2]`).
    Pass the variable straight to the `[T]` parameter: `diff_stacks(base, cur, true, 10u64)`. Found in `diff_stacks_tests.blood`.
+
+
+7. `str` has no `.to_string()` in Blood 0.0.23: a test helper `fn lr(lf: str) -> LeafRow { LeafRow { leaf_function: lf.to_string() } }`
+   is refused with `dot_call: no method .to_string on str`. Use `lf.clone()`.
+
+8. A method that writes its struct argument (`pub fn LineTable.add(mut t: LineTable, ...)`) needs `mut` at the call site as well
+   as in the signature: `LineTable.add(lt, file, line, 0u64, c)` is refused with `convention_mismatch: takes argument 1 by mut,
+   but this argument is a view`. Write `LineTable.add(mut lt, ...)`. Found in `lines.blood`.
+
+## Moved read parameters in a spread literal (procs2)
+
+Blood 0.0.23. `pub fn Summary.with_processes(s: Summary, rows: Vec<ProcRow>, images: u64) -> Summary { Summary { processes: rows, process_images: images, ..s } }`
+is refused with `moved_read_param: cannot move out of read parameter rows`: a read parameter that goes into a struct
+literal counts as a move. The fix is `move rows` on the parameter. Not a bug, but the message points at the call site, not the
+literal, so it reads as a caller error. Also: `std.str` offers no byte slicing that I could find (`blood map 'std.str.*' --sig` lists
+none), so short argv is built by whole arguments instead of cut at a byte count.
