@@ -702,11 +702,13 @@ priv fn session_locked(a: BenchArgs, wait_ms: f64) -> str needs { bh_sys.Sys, bh
     let exe_b = if a.plain { target_exe(rb.cmd.clone())? } else { "" }
     make_set_dirs("${dir}/a", a.warmup)?
     make_set_dirs("${dir}/b", a.warmup)?
-    let same_argv = argv_tail(ra.cmd.clone()) == argv_tail(rb.cmd.clone())
+    let own_a = own_binary(ra.binaries.view_of(), 0u64)
+    let own_b = own_binary(rb.binaries.view_of(), 1u64)
+    let same_argv = argv_tail(role_argv(ra.cmd.clone(), own_a.clone()).view_of()) == argv_tail(role_argv(rb.cmd.clone(), own_b.clone()).view_of())
     let same_inputs = join(ra.inputs.view_of()) == join(rb.inputs.view_of())
     let first = SessionFile {
         schema: SESSION_SCHEMA, session_id: session_id.clone(), complete: false, interleaved: true, rounds: a.runs, aa_rounds: n,
-        command_a: role_argv(ra.cmd.clone(), "a"), command_b: role_argv(rb.cmd.clone(), "b"), inputs: ra.inputs.clone(),
+        command_a: role_argv(ra.cmd.clone(), own_a.clone()), command_b: role_argv(rb.cmd.clone(), own_b.clone()), inputs: ra.inputs.clone(),
         session_seq: seq, lock_path: "${lock_dir()}/bench.lock", lock_wait_ms: wait_ms, loadavg: loadavg(), allow_fail: a.allow_fail,
         skip_identical: a.skip_identical, a_session: "${dir}/a", b_session: "${dir}/b", aa_a_session: "${dir}/aa/a",
         aa_b_session: "${dir}/aa/b", same_code: false, same_argv: same_argv, same_inputs: same_inputs, identical: false,
@@ -793,7 +795,7 @@ priv fn session_locked(a: BenchArgs, wait_ms: f64) -> str needs { bh_sys.Sys, bh
     }
     let done = SessionFile {
         schema: SESSION_SCHEMA, session_id: session_id.clone(), complete: true, interleaved: true, rounds: shots_a.len(), aa_rounds: aa_dirs.len() / 2u64,
-        command_a: role_argv(ra.cmd.clone(), "a"), command_b: role_argv(rb.cmd.clone(), "b"), inputs: ra.inputs.clone(),
+        command_a: role_argv(ra.cmd.clone(), own_a.clone()), command_b: role_argv(rb.cmd.clone(), own_b.clone()), inputs: ra.inputs.clone(),
         session_seq: seq, lock_path: "${lock_dir()}/bench.lock", lock_wait_ms: wait_ms, loadavg: loadavg(), allow_fail: a.allow_fail,
         skip_identical: a.skip_identical, a_session: "${dir}/a", b_session: "${dir}/b", aa_a_session: "${dir}/aa/a",
         aa_b_session: "${dir}/aa/b", same_code: same_code, same_argv: same_argv, same_inputs: same_inputs, identical: identical,
@@ -811,13 +813,25 @@ priv fn write_session(dir: str, f: SessionFile) needs { std.sys.Fs } fails { Ben
     if !write_text_file("${dir}/session.json", std.json.encode(f)) { fail BenchError { msg: "cannot write ${dir}/session.json" } }
 }
 
-// The argv of a command with its binary replaced by its role (a or b). The binary's path is not part of the argv, so two sides
-// compare by their arguments (same_argv) and their binaries by fingerprint (same_code).
-priv fn role_argv(cmd: [str], role: str) -> Vec<str> {
+// The argv of one side with its own binary replaced by the role token "<binary>": argv[0] (the program) and every argument
+// equal to the side's own --binary path (own; "" when there is none). Two sides that run the same code with the same
+// arguments then have equal argv (same_argv), whatever their paths; their binaries compare by fingerprint (same_code).
+priv fn role_argv(cmd: [str], own: str) -> Vec<str> {
     let out: Vec<str> = Vec.new<str>()
-    out.push("<binary:${role}>")
-    for i in 1u64..cmd.len() { out.push(cmd[i].clone()) }
+    for i in 0u64..cmd.len() {
+        if i == 0u64 || (own != "" && cmd[i] == own) {
+            out.push("<binary>")
+        } else {
+            out.push(cmd[i].clone())
+        }
+    }
     out
+}
+
+// The side's own binary: the k-th --binary (side A is the first, side B the second); further --binary paths are pinned
+// inputs of the run, not a side's code. "" when there is no such --binary.
+priv fn own_binary(binaries: [str], k: u64) -> str {
+    if binaries.len() > k { binaries[k].clone() } else { "" }
 }
 
 // A set directory as a SetView (fails when its set.json cannot be read).
