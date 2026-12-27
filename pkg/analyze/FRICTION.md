@@ -65,3 +65,7 @@ update, so the error is easy to miss in a short function. Found in summary.blood
 With one sample per side and a zero value (sys_ns of a 3 ms target), `analyze_ns([0], [5], VerdictConfig.default())` returns
 `Inconclusive { reason: InvalidSamples }`, although `min_samples` is 6. The actionable reason for an agent is "too few runs".
 bh_analyze.judge_metric checks `VerdictConfig.min_samples` itself before calling analyze_ns.
+
+7. A local array variable has no `.view_of()` either, not only a literal (item 6): `let base = [a, b]` then
+   `diff_stacks(base.view_of(), ...)` is refused (`dot_call: no method .view_of on [bh_analyze.StackSample; 2]`).
+   Pass the variable straight to the `[T]` parameter: `diff_stacks(base, cur, true, 10u64)`. Found in `diff_stacks_tests.blood`.

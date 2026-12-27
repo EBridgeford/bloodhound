@@ -164,10 +164,18 @@ every other node is one frame called from its parent.
 | `parent_id` | uint64 | the caller's node; 0 for the outermost frame |
 | `frame_id` | uint64 | the frame this node adds (`frames.frame_id`); 0 for the root |
 | `depth` | uint64 | number of frames from the root; `depth(child) = depth(parent) + 1` |
+| `hash` | uint64 | same-build stack identity, cross-run: each frame contributes its module base name, its stable function name (`functions.key` without the module) and its module-relative offset (a file offset, so ASLR does not move it). Equal stacks in two runs of one binary hash equal, with or without ASLR. Never a run-local id or an address. The root is 0. |
+| `path_hash` | uint64 | cross-build stack identity: the same hash over the function keys only (`functions.key`), so it survives code moving inside a module. Several nodes can share one `path_hash` (one function path reached through call sites at different offsets): aggregate them, and count them as the multiplicity. |
+
+The hashes are a Merkle-style hash down the trie: `hash(node) = mix(hash(parent), frame identity)`, with `hash(root) = 0`, so one forward pass computes them. The frame identity is FNV-1a 64 of the parts; `mix` is a splitmix64 finalizer. `bh_model.hash_str` and `bh_model.mix` are the arithmetic.
+
+**Which one to use.** `hash` joins stacks of the same build: two runs whose `target_build_id` (manifest meta) is equal. `path_hash` joins stacks across builds: a rebuild with an unrelated change moves offsets, so `hash` changes, but the function path does not. `diff` picks the method by the build-id and names it in `stacks.method` (`bloodhound diff` `stacks` section).
 
 Invariants (checked by `scripts/test.d/trace.sh`): ids are dense from 0; every parent id is smaller than the node's
-id, so one forward pass sees parents first; depth follows the parent. A stack's frames are its path to the root:
+id, so one forward pass sees parents first; depth follows the parent; `hash` and `path_hash` follow the parent's. A stack's frames are its path to the root:
 "samples under function F" is "the frame of F is on that path", computed in one forward pass over `stacks`.
+
+Runs sealed before `hash` and `path_hash` existed have the first four columns only; `bloodhound diff` says so ("seal it again") rather than pairing stacks it cannot.
 
 ### Derived by readers
 

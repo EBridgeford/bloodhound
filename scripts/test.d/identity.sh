@@ -79,7 +79,9 @@ bfx_variant() {  # name, sed expression for the edit, the grep that proves it
 }
 bfx_variant bfx-b 's#/nonexistent/bfx/\$i#/nonexistent/bfx-probe/$i#' 'bfx-probe'
 bfx_variant bfx-c 's/0xC2B2AE3D27D4EB4Fu64/0xC2B2AE3D27D4EB50u64/' 'EB50u64'
-BFX_A="$I/bfx-a/bfx"; BFX_B="$I/bfx-b/bfx"; BFX_C="$I/bfx-c/bfx"
+# d edits buffered_writes' own body (its push_byte), so only that function's machine code moves.
+bfx_variant bfx-d 's/buf.push_byte(0u8)/buf.push_byte(1u8)/' 'push_byte(1u8)'
+BFX_A="$I/bfx-a/bfx"; BFX_B="$I/bfx-b/bfx"; BFX_C="$I/bfx-c/bfx"; BFX_D="$I/bfx-d/bfx"
 
 # The content hashes (the `$<32 hex>` in each Blood symbol) of the functions the scenarios run, across the edits.
 BFX_RE='^blood[$]bfx_bfx[.](hot_spin|warm_spin|cold_spin|hot_path_parent|main|enoent_[0-9a-f]+)[$]'
@@ -100,6 +102,16 @@ else
     bad "bfx-c is byte-identical to bfx-a: the body edit did not take"
 fi
 
+# The Blood name suffixes (the `_<hex>` in bfx.buffered_writes_05f19218…, std.os.settle_0f0b…) are part of the key, so they must not
+# move with an edit to the body of the function they name: every Blood symbol name is the same in both builds.
+nm "$BFX_A" | awk '{print $3}' | grep '^blood' | sort > "$I/bfx-names-a.txt"
+nm "$BFX_D" | awk '{print $3}' | grep '^blood' | sort > "$I/bfx-names-d.txt"
+if cmp -s "$I/bfx-names-a.txt" "$I/bfx-names-d.txt"; then
+    ok "bfx: every Blood symbol name, with its _hash suffix, is unchanged across an edit to buffered_writes' body ($(wc -l < "$I/bfx-names-a.txt") names)"
+else
+    bad "bfx: Blood symbol names moved with buffered_writes' body:"; diff "$I/bfx-names-a.txt" "$I/bfx-names-d.txt" >&2 || true
+fi
+
 # 4. Runs under bloodhound, the hot scenario of each build.
 run_under() {  # name, then the program and its arguments
     local name=$1; shift
@@ -116,6 +128,7 @@ run_under rfx-v0b "$RFX_V0B" hot
 run_under bfx-a "$BFX_A" hot
 run_under bfx-b "$BFX_B" hot
 run_under bfx-c "$BFX_C" hot
+run_under bfx-d "$BFX_D" hot
 
 # 5. diff pairs on key. Each pair: no key collision, no note, and each expected key appears once, paired with a verdict.
 pair() {  # label, base run dir, current run dir, then the expected keys
@@ -144,6 +157,7 @@ pair rfx-v0-unrelated-edit "$(run_dir rfx-v0)" "$(run_dir rfx-v0b)" "${RFX_KEYS[
 pair rfx-legacy-vs-v0 "$(run_dir rfx-a)" "$(run_dir rfx-v0)" "${RFX_KEYS[@]}"
 pair bfx-unrelated-edit "$(run_dir bfx-a)" "$(run_dir bfx-b)" "${BFX_KEYS[@]}"
 pair bfx-body-edit "$(run_dir bfx-a)" "$(run_dir bfx-c)" "${BFX_KEYS[@]}"
+pair bfx-buffered-body-edit "$(run_dir bfx-a)" "$(run_dir bfx-d)" "${BFX_KEYS[@]}"
 
 if [[ $fails -eq 0 ]]; then
     echo "identity: all checks passed (artefacts in out/identity/)"
