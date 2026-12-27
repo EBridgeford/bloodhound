@@ -238,7 +238,7 @@ its own: its samples and events carry the image of its pid.
 | `exit_code` | int64 | the wait4 status of the traced root (its last image); -1 when unknown |
 | `exit_source` | dictionary<utf8> | `wait4` (the root's exit status) or `none` |
 | `argv` | utf8 | the arguments as one JSON array of strings (`["clang","-c","x.c"]`); "[]" when unknown |
-| `argv_source` | dictionary<utf8> | `bpf` (the argv the eBPF exec probe copied at the execve: exact, short processes included), `bpf_truncated` (the probe's copy is cut: more than 8 arguments, or a string of 63 bytes or more, kept to its first 63 bytes), `bpf_partial` (a user-memory read failed, so some strings may be missing), `procfs` (a cmdline snapshot inside the image's window), or `none` |
+| `argv_source` | dictionary<utf8> | `bpf` (the argv the eBPF exec probe copied at the execve: exact, short processes included), `bpf_truncated` (the probe's copy is cut: more than 32 arguments, or a string of 255 bytes or more, kept to its first 255 bytes), `bpf_partial` (a user-memory read failed, so some strings may be missing), `procfs` (a cmdline snapshot inside the image's window), or `none` |
 
 An image takes a probe record when that record's pid made the execve after the pid's previous image started and at or before the image's start (the last such record wins). The eBPF tier's exec records exist only for targets and their children, and only when the events ring is on; a failed execve has a record but no image (the manifest's `processes.bpf.unmatched` counts those).
 

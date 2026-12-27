@@ -6,11 +6,14 @@ namespace bh_bpf
 // for a microsecond (the procfs scan misses those). A reserve that fails counts in bh_drops[1] (exec_drops),
 // never in the span drops. Each string slot is EXEC_ARG_BYTES; a string of EXEC_ARG_BYTES - 1 bytes or more is
 // flagged truncated (the helper returns the full buffer for it, so a string of exactly that length is flagged too).
+// The record is EXEC_BYTES (8224) bytes: the ring takes it whole, and a drain holds many of them.
 
-pub const EXEC_ARGS: u64 = 8u64
-pub const EXEC_ARG_BYTES: u64 = 64u64
+// Sized from W3's execs (strace -f -e trace=execve, 635 successful): the longest argument is 172 bytes at most, and the
+// argc is 16 at p99 with one of 225. So 32 slots of 256 bytes take every argument but that one's tail.
+pub const EXEC_ARGS: u64 = 32u64
+pub const EXEC_ARG_BYTES: u64 = 256u64
 pub const EXEC_HDR_BYTES: u64 = 32u64
-pub const EXEC_BYTES: u64 = 544u64
+pub const EXEC_BYTES: u64 = 8224u64
 pub const SYS_EXECVE: i64 = 59i64
 pub const SYS_EXECVEAT: i64 = 322i64
 pub const EXEC_FLAG_TRUNCATED: i64 = 1i64

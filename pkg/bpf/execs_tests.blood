@@ -33,14 +33,23 @@ test "an exec record decodes its header and argv" {
     assert(out[0].argv[1] == "a")
 }
 
-test "a flagged exec record is truncated, and its argv stops at the slots" {
-    let b = exec_record("x", "", 9u32, 2u32)
+test "an argc past the slots is truncated, and argv stops at the slots" {
+    let b = exec_record("x", "", 40u32, 0u32)
     let out = decode_execs(b.view_of(), b.len())
     assert(out.len() == 1u64)
     assert(out[0].truncated)
+    assert(!out[0].unreadable)
+    assert(out[0].argc == 40u64)
+    assert(out[0].argv.len() == 32u64)
+}
+
+test "a read that failed is unreadable, and a short argc is not truncated" {
+    let b = exec_record("x", "", 1u32, 2u32)
+    let out = decode_execs(b.view_of(), b.len())
+    assert(out.len() == 1u64)
     assert(out[0].unreadable)
-    assert(out[0].argc == 9u64)
-    assert(out[0].argv.len() == 8u64)
+    assert(!out[0].truncated)
+    assert(out[0].argv.len() == 1u64)
 }
 
 test "span records are skipped by the exec decoder" {

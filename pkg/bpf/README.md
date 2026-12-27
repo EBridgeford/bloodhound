@@ -55,8 +55,8 @@ flags as immediates. The verifier checks the result at load.
   reported as `off_cpu_preempted`, a blocked one as `off_cpu`.
 - **Exec argv** (events on; execs.blood): a second raw sys_enter program, for a target's `execve` (59) and `execveat`
   (322). At the call (before the kernel replaces the image) it copies the argv: the pointer from pt_regs (rsi, or rdx for
-  execveat), then the first 8 strings, each read with `probe_read_user_str` into a 64-byte slot. A string of 63 bytes or
-  more, or more than 8 entries, sets the truncated flag. A read that fails sets the unreadable flag. The record goes to the
+  execveat), then the first 32 strings, each read with `probe_read_user_str` into a 256-byte slot. A string of 255 bytes or
+  more, or more than 32 entries, sets the truncated flag. A read that fails sets the unreadable flag. The record goes to the
   events ring; a failed reserve counts in `bh_drops[1]`.
 - **Block I/O** (events on; blockio.blood): raw tracepoints `block_rq_issue` and `block_rq_complete`. Issue stores the
   request's start, device (part->bd_dev), op flags, sector, bytes and the issuing thread in `bh_blk_inflight`, keyed by the
@@ -94,7 +94,7 @@ The map table below lists the maps the events and block programs use as well:
 The programs use only the maps their session created (a map that was not created has fd 0 and is not
 referenced). A session creates `bh_events` and `bh_drops` only in events mode.
 
-## The exec record (ringbuf, 544 bytes)
+## The exec record (ringbuf, 8224 bytes)
 
 | Offset | Type | Field |
 |---|---|---|
@@ -103,9 +103,9 @@ referenced). A session creates `bh_events` and `bh_drops` only in events mode.
 | 8 | u32 | nr (59 execve, 322 execveat) |
 | 12 | u32 | cpu |
 | 16 | u64 | start_ns (CLOCK_MONOTONIC, at sys_enter) |
-| 24 | u32 | argc: the entries read (at most 8) |
-| 28 | u32 | flags: bit 0 truncated (more than 8 entries, or a string at the 63-byte limit), bit 1 unreadable |
-| 32 | 8 x 64 bytes | argv strings, NUL-terminated in their slot (zeroed first) |
+| 24 | u32 | argc: the entries read (at most 32) |
+| 28 | u32 | flags: bit 0 truncated (more than 32 entries, or a string at the 255-byte limit), bit 1 unreadable |
+| 32 | 32 x 256 bytes | argv strings, NUL-terminated in their slot (zeroed first) |
 
 Decoded by `decode_execs` (ExecArgs). The span decoder skips it (its length is not 80).
 
@@ -199,7 +199,7 @@ them refuses the block collector only (`ebpf.block_io`): the syscall, exec and o
 - Block requests are device-wide: a request another task issued is recorded with `issuer_target` 0, and its `tid` names that
   task (a kernel thread for writeback). The probes do not filter them by target.
 - A request issued before the run has no issue entry, so its completion makes no record. Insert and queue time are not captured.
-- The exec probe reads at most 8 arguments of 63 bytes; execveat's argv is its third argument (rdx), as the x86_64 ABI gives it.
+- The exec probe reads at most 32 arguments of 255 bytes each (the sizes W3's execs fit; see execs.blood); execveat's argv is its third argument (rdx), as the x86_64 ABI gives it.
 
 - The programs are for x86_64: the syscall arguments come from pt_regs offsets for that ABI.
 - Uprobes fire in the target process only (perf events are filtered to its pid); the syscall and

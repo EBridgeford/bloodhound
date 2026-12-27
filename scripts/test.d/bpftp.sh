@@ -30,9 +30,9 @@ mkdir -p out/bpftp out/bin
 blood build bloodhound.main --release --symbols -o out/bin/bloodhound
 
 TRUE_PATH="$(which true)"
-LONG=$(printf 'x%.0s' $(seq 1 70))
+LONG=$(printf 'x%.0s' $(seq 1 300))
 # The exec target: $BPFTP_TRUE is expanded by the target's shell, so it is escaped here.
-EXEC_CMD="for i in \$(seq 1 40); do \$BPFTP_TRUE a b \"\$i\"; done; \$BPFTP_TRUE 1 2 3 4 5 6 7 8 9; \$BPFTP_TRUE $LONG; /nonexistent/bpftp-x q"
+EXEC_CMD="for i in \$(seq 1 40); do \$BPFTP_TRUE a b \"\$i\"; done; \$BPFTP_TRUE 1 2 3 4 5 6 7 8 9; \$BPFTP_TRUE $LONG; \$BPFTP_TRUE \$(seq 1 35); /nonexistent/bpftp-x q"
 
 cat > out/bpftp/job.sh <<'JOB'
 #!/bin/sh

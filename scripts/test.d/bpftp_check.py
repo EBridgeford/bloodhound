@@ -3,7 +3,7 @@
 # block against strace -f -e trace=execve of the same command. Usage: bpftp_check.py RUN_DIR STRACE_TXT PROCS_JSON
 #
 # strace is the oracle. A successful execve (= 0) is one process image: its argv is exact when the probe recorded it,
-# and the probe flags a record cut to its slots (more than 8 entries, or a string of 63 bytes or more: the first 63
+# and the probe flags a record cut to its slots (more than 32 entries, or a string of 255 bytes or more: the first 255
 # bytes are kept). A failed execve (= -1) has no image, so it is one exec record without a match.
 import json
 import re
@@ -33,9 +33,9 @@ for line in open(strace_path, encoding="utf-8", errors="replace"):
     elif "= -1" in line:
         failed_execs += 1
 
-probe_cut = lambda argv: len(argv) > 8 or any(len(s.encode()) >= 63 for s in argv)
+probe_cut = lambda argv: len(argv) > 32 or any(len(s.encode()) >= 255 for s in argv)
 expect_bpf = sorted(json.dumps(a) for a in ok_execs if not probe_cut(a))
-expect_cut = sorted(json.dumps([s.encode()[:63].decode("utf-8", "ignore") for s in a[:8]]) for a in ok_execs if probe_cut(a))
+expect_cut = sorted(json.dumps([s.encode()[:255].decode("utf-8", "ignore") for s in a[:32]]) for a in ok_execs if probe_cut(a))
 
 rows = json.load(open(procs_path, encoding="utf-8"))["rows"]
 bpf_rows = [r for r in rows if r["argv_source"] == "bpf"]
@@ -50,7 +50,7 @@ print("table: %d bpf rows, %d bpf_truncated, %d bpf_partial, %d procfs rows, %d 
     sum(1 for r in rows if r["argv_source"] == "procfs"), sum(1 for r in rows if r["argv_source"] == "none")))
 check(len(bpf_rows) + len(cut_rows) == len(ok_execs), "every successful execve is one image with a bpf argv (%d == %d)" % (len(bpf_rows) + len(cut_rows), len(ok_execs)))
 check(got_bpf == expect_bpf, "bpf argv of each complete exec equals strace's argv (%d rows)" % len(got_bpf))
-check(got_cut == expect_cut, "truncated argv is the first 8 entries, strings cut to 63 bytes (%d rows)" % len(got_cut))
+check(got_cut == expect_cut, "truncated argv is the first 32 entries, strings cut to 255 bytes (%d rows)" % len(got_cut))
 check(len(partial_rows) == 0, "no unreadable argv")
 
 manifest = json.load(open(run_dir + "/manifest.json", encoding="utf-8"))
