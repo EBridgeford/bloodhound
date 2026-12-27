@@ -31,8 +31,11 @@ rfx_copy() {
     cp -r fixtures/rust/Cargo.toml fixtures/rust/Cargo.lock fixtures/rust/src fixtures/rust/.cargo "$S/$1/"
 }
 rfx_edit() {
+    # The same two edits as identity.sh: an error path's string (it changes the binary; the dead function alone does not, as
+    # rustc drops it) and an unused function (it changes the source only).
+    sed -i 's#/nonexistent/bh-fixtures/#/nonexistent/bh-fixtures-probe/#' "$S/$1/src/main.rs"
     printf '\n// Stackhash probe: unused by every scenario.\n#[inline(never)]\nfn stackhash_unused() -> &'"'"'static str { "stackhash-probe" }\n' >> "$S/$1/src/main.rs"
-    grep -q 'stackhash_unused' "$S/$1/src/main.rs" || { echo "stackhash: the rfx edit did not apply" >&2; exit 1; }
+    grep -q 'bh-fixtures-probe' "$S/$1/src/main.rs" && grep -q 'stackhash_unused' "$S/$1/src/main.rs" || { echo "stackhash: the rfx edit did not apply" >&2; exit 1; }
 }
 rfx_build() {
     (cd "$S/$1" && RUSTFLAGS="$2" forge build --release > "$S/$1.build.log" 2>&1) || { cat "$S/$1.build.log" >&2; exit 1; }
