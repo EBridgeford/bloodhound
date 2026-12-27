@@ -1,0 +1,231 @@
+namespace bh_analyze
+
+// The verdict protocol of an interleaved session (`bench --abba`; docs/self-optimization.md §5-6, docs/findings.md
+// measure.noise_floor). A session is N rounds in ABBA order and an A/A block of the same length. Each round is one
+// pair (A_i, B_i) whose drift cancels inside it, and a verdict is judged on those paired rounds with
+// std.perf.stats.analyze_ns: the percentile bootstrap CI of the MEDIAN OF THE PER-ROUND RATIOS. Not a ratio of medians:
+// the median of per-round ratios keeps one slow round as one outlier, where a ratio of medians lets a slow round move
+// the numerator and the denominator separately. The reported ratio is the time ratio B/A (below 1: B is faster); the
+// interval is the reciprocal of std's speed interval.
+
+pub const GATE_WALL: str = "target_wall_ns"
+pub const GATE_CYCLES: str = "counter.cycles"
+// A counter whose run was multiplexed for less than this share of its enabled time cannot decide anything.
+pub const MUX_MIN: f64 = 0.95
+
+// Why a metric cannot be the gate, or "" when it can. instructions counts work, not time: it can fall while a run gets
+// slower, and multiplexing biases it (item 6). It is reported beside the gate, never as the gate.
+pub fn gate_refusal(gate: str) -> str {
+    if gate == "counter.instructions" {
+        return "counter.instructions is not a gate: it counts retired work, not time, so it can fall while a run gets slower, and multiplexing biases it. It is reported as a secondary metric; gate on target_wall_ns or counter.cycles"
+    }
+    if gate == GATE_WALL || gate == GATE_CYCLES { return "" }
+    "${gate} is not a gate: gate on target_wall_ns (default) or counter.cycles"
+}
+
+// Whether a timing metric is judged from a paired interleaved session only (diff of sets not taken in one session).
+pub fn is_timing(name: str) -> bool {
+    name == "target_wall_ns" || name == "wall_ns" || name == "user_ns" || name == "sys_ns" || name == "counter.task_clock_ns"
+        || name == "counter.cycles"
+}
+
+// A round-paired judgement: the verdict, why it is inconclusive ("" otherwise), the time ratio B/A (median of the
+// per-round ratios) and its 95% interval, and the number of rounds.
+@derive(Show, Eq, std.Json)
+pub struct RoundVerdict {
+    verdict: str
+    reason: str
+    ratio: f64
+    ci_lo: f64
+    ci_hi: f64
+    rounds: u64
+}
+
+// The noise floor of a session, from its A/A block: the larger distance of the A/A time-ratio interval's bounds from 1,
+// in percent (mde_pct). A delta below it is BelowNoiseFloor. unstable: the A/A block itself says faster or slower, so
+// the host is not quiet enough to judge anything in this session.
+@derive(Show, Eq, std.Json)
+pub struct NoiseFloor {
+    metric: str
+    mde_pct: f64
+    rounds: u64
+    verdict: str
+    reason: str
+    unstable: bool
+}
+
+// The verdict of one session on its gate metric: primary_verdict (faster, slower, same or inconclusive), its reason, the
+// time ratio and interval, the noise floor and the decision threshold (the practical effect, in percent), the rounds, the
+// basis, and post_hoc (a verdict named after the fact, never a gate verdict).
+@derive(Show, Eq, std.Json)
+pub struct GateVerdict {
+    gate: str
+    primary_verdict: str
+    reason: str
+    ratio: f64
+    ci_lo: f64
+    ci_hi: f64
+    mde_pct: f64
+    threshold_pct: f64
+    rounds: u64
+    basis: str
+    post_hoc: bool
+}
+
+fn reason_of(r: std.perf.stats.InconclusiveReason) -> str {
+    match r {
+        .InsufficientSamples => "InsufficientSamples",
+        .InvalidSamples => "InvalidSamples",
+        .OverlappingCi => "OverlappingCi",
+        .BelowThreshold => "BelowThreshold",
+        .Noisy => "Noisy",
+        .Bimodal => "Bimodal",
+    }
+}
+
+// Judges B (cur) against A (base) from their paired rounds. mde is the noise floor as a fraction (0.02 is 2%). faster or
+// slower only when the time-ratio interval lies wholly on one side of 1 past the practical effect band (EFFECT), is not
+// zero-width (a zero-width interval from paired timing is not decisive: ZeroWidthCi), and the point estimate is further
+// from 1 than the noise floor (BelowNoiseFloor otherwise). same when the interval lies inside the effect band. Anything
+// else is inconclusive with std's reason.
+pub fn judge_rounds(cur: [u64], base: [u64], mde: f64) -> RoundVerdict {
+    let n: u64 = if cur.len() < base.len() { cur.len() } else { base.len() }
+    let v = std.perf.stats.analyze_ns(cur, base, std.perf.stats.VerdictConfig.default())
+    let speed = std.perf.stats.PerfVerdict.ratio(v)
+    let (slo, shi) = std.perf.stats.PerfVerdict.ci(v)
+    let t_ratio = if speed > 0.0 { 1.0 / speed } else { 1.0 }
+    let t_lo = if shi > 0.0 { 1.0 / shi } else { 0.0 }
+    let t_hi = if slo > 0.0 { 1.0 / slo } else { 0.0 }
+    let out = RoundVerdict { verdict: "inconclusive", reason: "", ratio: round3(t_ratio), ci_lo: round3(t_lo), ci_hi: round3(t_hi), rounds: n }
+    let decided = match v {
+        std.perf.stats.PerfVerdict.Faster { .. } => "faster",
+        std.perf.stats.PerfVerdict.Slower { .. } => "slower",
+        _ => "",
+    }
+    if decided != "" {
+        if t_lo == t_hi {
+            out.reason = "ZeroWidthCi"
+            return out
+        }
+        if std.f64.abs(t_ratio - 1.0) < mde {
+            out.reason = "BelowNoiseFloor"
+            return out
+        }
+        out.verdict = decided
+        return out
+    }
+    let why = match std.perf.stats.PerfVerdict.reason(v) {
+        .Some(r) => reason_of(r),
+        .None => "InvalidSamples",
+    }
+    let undecided = why == "InsufficientSamples" || why == "InvalidSamples"
+    if !undecided && t_lo >= 1.0 / (1.0 + EFFECT) && t_hi <= 1.0 + EFFECT {
+        out.verdict = "same"
+        return out
+    }
+    out.reason = why
+    out
+}
+
+// The noise floor from an A/A block (A against A, interleaved): cur and base are both A's rounds. The block is judged
+// with no floor of its own; faster or slower there makes the session UnstableEnvironment.
+pub fn noise_floor(metric: str, aa_cur: [u64], aa_base: [u64]) -> NoiseFloor {
+    let rv = judge_rounds(aa_cur, aa_base, 0.0)
+    if rv.reason == "InsufficientSamples" || rv.reason == "InvalidSamples" {
+        return NoiseFloor { metric: metric.clone(), mde_pct: 0.0, rounds: rv.rounds, verdict: "inconclusive", reason: rv.reason.clone(), unstable: false }
+    }
+    let unstable = rv.verdict == "faster" || rv.verdict == "slower"
+    let mde = std.f64.max(std.f64.abs(rv.ci_lo - 1.0), std.f64.abs(rv.ci_hi - 1.0)) * 100.0
+    NoiseFloor { metric: metric.clone(), mde_pct: round3(mde), rounds: rv.rounds, verdict: rv.verdict.clone(), reason: rv.reason.clone(), unstable }
+}
+
+// The gate verdict of a session from its paired rounds on the gate metric. Facts that rule out a verdict come first: a
+// post-hoc naming (never a gate verdict), an unstable A/A block, too few rounds for a floor, a multiplexed gate counter.
+// Then the paired judgement, with the noise floor as the minimum effect.
+pub fn gate_verdict(gate: str, cur: [u64], base: [u64], floor: NoiseFloor, multiplexed: bool, post_hoc: bool) -> GateVerdict {
+    let out = GateVerdict {
+        gate: gate.clone(), primary_verdict: "inconclusive", reason: "", ratio: 1.0, ci_lo: 1.0, ci_hi: 1.0,
+        mde_pct: floor.mde_pct, threshold_pct: round3(EFFECT * 100.0), rounds: floor.rounds, basis: "paired rounds", post_hoc,
+    }
+    if post_hoc {
+        out.reason = "PostHoc"
+        return out
+    }
+    if floor.unstable {
+        out.reason = "UnstableEnvironment"
+        return out
+    }
+    if floor.reason == "InsufficientSamples" || floor.reason == "InvalidSamples" {
+        out.reason = floor.reason.clone()
+        return out
+    }
+    if multiplexed {
+        out.reason = "Multiplexed"
+        return out
+    }
+    let rv = judge_rounds(cur, base, floor.mde_pct / 100.0)
+    out.primary_verdict = rv.verdict.clone()
+    out.reason = rv.reason.clone()
+    out.ratio = rv.ratio
+    out.ci_lo = rv.ci_lo
+    out.ci_hi = rv.ci_hi
+    out.rounds = rv.rounds
+    out
+}
+
+// Whether a counter's verdict is Multiplexed: its run was multiplexed (counters_multiplexed), or its mux ratio
+// (time_running / time_enabled) is below MUX_MIN in any run. mux_min is the smallest mux ratio over the runs.
+pub fn multiplexed_counter(multiplexed: bool, mux_min: f64) -> bool {
+    multiplexed || mux_min < MUX_MIN
+}
+
+// The held-out combination of a main session and a held-out session on the same gate. faster only when both are faster,
+// slower when either is slower, same when both are same; otherwise the main's own inconclusive reason, or
+// HeldOutDisagrees when the main decided and the held-out does not agree. Different gates never combine.
+pub fn combine_heldout(main: GateVerdict, held: GateVerdict) -> GateVerdict {
+    let out = main.clone()
+    out.basis = "held-out: main and held-out sessions"
+    if main.gate != held.gate {
+        out.primary_verdict = "inconclusive"
+        out.reason = "HeldOutDisagrees"
+        return out
+    }
+    if main.primary_verdict == "slower" || held.primary_verdict == "slower" {
+        out.primary_verdict = "slower"
+        out.reason = ""
+        return out
+    }
+    if main.primary_verdict == "faster" && held.primary_verdict == "faster" {
+        out.primary_verdict = "faster"
+        out.reason = ""
+        return out
+    }
+    if main.primary_verdict == "same" && held.primary_verdict == "same" {
+        out.primary_verdict = "same"
+        out.reason = ""
+        return out
+    }
+    out.primary_verdict = "inconclusive"
+    if main.primary_verdict == "inconclusive" {
+        out.reason = main.reason.clone()
+    } else {
+        out.reason = "HeldOutDisagrees"
+    }
+    out
+}
+
+// Whether the identical-code short circuit applies: the binaries match (bh_capture.same_code), the argv matches and the
+// inputs match. The same binary with other arguments runs another workload, so it is judged, not skipped.
+pub fn identical_applies(same_code: bool, same_argv: bool, same_inputs: bool) -> bool {
+    same_code && same_argv && same_inputs
+}
+
+// A timing metric of a diff whose sets were not taken in one interleaved session gets no timing verdict:
+// inconclusive NotInterleaved, its ratio and interval kept as description. Exact counts are unchanged.
+pub fn not_interleaved(move v: MetricVerdict) -> MetricVerdict {
+    if !is_timing(v.name.clone()) { return v }
+    let out = v.clone()
+    out.verdict = "inconclusive"
+    out.reason = "NotInterleaved"
+    out
+}
