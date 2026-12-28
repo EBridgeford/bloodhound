@@ -14,6 +14,8 @@ pub const SAMPLE_SHARE: u64 = 9u64
 pub const TOTAL_SHARE: u64 = 45u64
 /// cost a run may have before any share is asked of it, so that a short run is recorded whole
 pub const ALLOWANCE_NS: u64 = 20000000u64
+/// the recorder's own CPU time that every run has once, however short: reading unwind tables, the first stacks
+pub const START_NS: u64 = 30000000u64
 /// sampling never goes below 1 in 2^MAX_LEVEL of the time: 125 a second from 1,000
 pub const MAX_LEVEL: u64 = 3u64
 /// CPU time over which the cost of samples at the current rate is judged
@@ -39,7 +41,7 @@ pub fn Limit.new() -> Limit {
 }
 
 pub fn estimate(seen: Seen, own_ns: u64) -> u64 {
-    own_ns + seen.samples * PRICE_SAMPLE + seen.switches * PRICE_SWITCH + seen.enters * PRICE_ENTER + seen.exits * PRICE_EXIT
+    own_ns.saturating_sub(START_NS) + seen.samples * PRICE_SAMPLE + seen.switches * PRICE_SWITCH + seen.enters * PRICE_ENTER + seen.exits * PRICE_EXIT
 }
 
 pub fn allowed(cpu_ns: u64, share: u64) -> u64 { cpu_ns / 1000u64 * share + ALLOWANCE_NS }
