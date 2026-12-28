@@ -1,0 +1,320 @@
+namespace bh_remote
+
+// How deep a function's stack is at one of its instructions, from the instructions themselves. Used for the one
+// value the kernel does not give (rbp) and for functions that have no unwind description.
+
+// One instruction, as far as stack depth and control flow go.
+@derive(Copy, Eq)
+pub enum Flow { Next, Call, Jump, Branch, Stop, IndirectJump }
+
+@derive(Copy)
+pub struct Op {
+    len: u64       // 0: cannot be decoded
+    flow: Flow
+    target: u64    // of a direct call, jump or branch
+    opc: u64       // the opcode byte; 0x0f00 | second for two-byte ones
+    at: u64        // index of the opcode byte
+    rex: u64
+}
+
+fn is_prefix(b: u8) -> bool {
+    b == 0x66u8 || b == 0x67u8 || b == 0xf0u8 || b == 0xf2u8 || b == 0xf3u8 || b == 0x2eu8 || b == 0x36u8 || b == 0x3eu8 || b == 0x26u8 || b == 0x64u8 || b == 0x65u8
+}
+
+// The instruction at code[i], code[0] being at address base.
+@overflow(wrap)
+pub fn op_at(code: [u8], i: u64, base: u64) -> Op {
+    let ins = binfmt.decode_instruction(code, i)
+    let o = Op { len: ins.len, flow: .Next, target: 0u64, opc: 0u64, at: i, rex: 0u64 }
+    if o.len == 0u64 || i + o.len > code.len() {
+        o.len = 0u64
+        return o
+    }
+    let p = i
+    while p < i + o.len {
+        let b = code[p]
+        if is_prefix(b) {
+            p += 1u64
+        } else if b >= 0x40u8 && b <= 0x4fu8 {
+            o.rex = b.to_u64()
+            p += 1u64
+        } else {
+            break
+        }
+    }
+    if p >= i + o.len { return o }
+    o.at = p
+    o.opc = code[p].to_u64()
+    let next = base + i + o.len
+    let near = next + sign_extend(le(code, i + o.len - 4u64, 4u64), 4u64)
+    let short = next + sign_extend(code[i + o.len - 1u64].to_u64(), 1u64)
+    if o.opc == 0x0fu64 && p + 1u64 < i + o.len {
+        o.opc = 0x0f00u64 | code[p + 1u64].to_u64()
+        if o.opc >= 0x0f80u64 && o.opc <= 0x0f8fu64 {
+            o.flow = .Branch
+            o.target = near
+        }
+        if o.opc == 0x0f0bu64 { o.flow = .Stop }
+    } else if o.opc == 0xe8u64 {
+        o.flow = .Call
+        o.target = near
+    } else if o.opc == 0xe9u64 {
+        o.flow = .Jump
+        o.target = near
+    } else if o.opc == 0xebu64 {
+        o.flow = .Jump
+        o.target = short
+    } else if (o.opc >= 0x70u64 && o.opc <= 0x7fu64) || (o.opc >= 0xe0u64 && o.opc <= 0xe3u64) {
+        o.flow = .Branch
+        o.target = short
+    } else if o.opc == 0xc3u64 || o.opc == 0xc2u64 || o.opc == 0xccu64 || o.opc == 0xf4u64 {
+        o.flow = .Stop
+    } else if o.opc == 0xffu64 && p + 1u64 < i + o.len {
+        let reg = (code[p + 1u64].to_u64() >> 3u64) & 7u64
+        if reg == 2u64 { o.flow = .Call }
+        if reg == 4u64 { o.flow = .IndirectJump }
+    }
+    o
+}
+
+@derive(Copy, Eq)
+pub enum NoDepth { None, NoPrologue, VariableSize, NotReached, Undecodable, TooLarge }
+
+// rsp = align_down(rbp - above, align) - below; with align 0, rsp = rbp - above - below.
+@derive(Copy)
+pub struct Depth {
+    above: u64
+    align: u64
+    below: u64
+    bad: NoDepth
+}
+
+pub fn Depth.why(d: Depth) -> str {
+    match d.bad {
+        .None => "",
+        .NoPrologue => "rbp: no frame pointer prologue",
+        .VariableSize => "rbp: the stack's size is not fixed by the code",
+        .NotReached => "rbp: the pc is not reached from the function's start",
+        .Undecodable => "rbp: an instruction cannot be decoded",
+        .TooLarge => "rbp: the function is too large",
+    }
+}
+
+// Whether rsp fits a frame whose rbp is x.
+@overflow(wrap)
+pub fn Depth.fits(d: Depth, x: u64, rsp: u64) -> bool {
+    if d.align == 0u64 { return rsp == x - d.above - d.below }
+    rsp == ((x - d.above) & (0u64 - d.align)) - d.below
+}
+
+// The state of the walk at one instruction.
+@derive(Copy)
+struct St {
+    at: u64
+    pushed: bool    // rbp pushed
+    set: bool       // rbp set from rsp
+    aligned: bool   // rsp aligned after that
+    above: u64
+    align: u64
+    below: u64
+    probe: u64      // bytes of a stack probe loop not yet counted; IN_PROBE inside the loop
+    eax: u64        // the last constant moved to eax (for __probestack)
+    bad: bool
+}
+
+const IN_PROBE: u64 = 0xffffffffffffffffu64
+
+@overflow(wrap)
+fn grow(mut s: St, n: u64) {
+    if s.aligned { s.below += n } else { s.above += n }
+}
+
+// Applies one instruction that is not a branch to the stack depth.
+@overflow(wrap)
+fn effect(code: [u8], o: Op, mut s: St) {
+    let p = o.at
+    let w = (o.rex & 8u64) != 0u64
+    let rexb = (o.rex & 1u64) != 0u64
+    let rexr = (o.rex & 4u64) != 0u64
+    let m = if p + 1u64 < code.len() { code[p + 1u64].to_u64() } else { 0u64 }
+    if o.opc == 0x55u64 && !rexb && !s.set {
+        s.pushed = true
+        return
+    }
+    if w && !rexb && !rexr && s.pushed && !s.set && ((o.opc == 0x89u64 && m == 0xe5u64) || (o.opc == 0x8bu64 && m == 0xecu64)) {
+        s.set = true
+        s.aligned = false
+        s.above = 0u64
+        s.below = 0u64
+        s.align = 0u64
+        s.bad = false
+        return
+    }
+    if !s.set { return }
+    // mov $imm, %eax
+    if o.opc == 0xb8u64 && !rexb { s.eax = le(code, p + 1u64, 4u64) }
+    // lea -N(%rsp), %r11   |   mov %rsp, %r11; sub $N, %r11
+    if o.rex == 0x4cu64 && o.opc == 0x8du64 && m == 0x9cu64 && p + 6u64 < code.len() && code[p + 2u64] == 0x24u8 { s.probe = 0u64 - sign_extend(le(code, p + 3u64, 4u64), 4u64) }
+    if o.rex == 0x49u64 && o.opc == 0x81u64 && m == 0xebu64 { s.probe = le(code, p + 2u64, 4u64) }
+    // push
+    if (o.opc >= 0x50u64 && o.opc <= 0x57u64) || o.opc == 0x6au64 || o.opc == 0x68u64 || o.opc == 0x9cu64 || (o.opc == 0xffu64 && ((m >> 3u64) & 7u64) == 6u64) {
+        grow(mut s, 8u64)
+        return
+    }
+    // pop
+    if (o.opc >= 0x58u64 && o.opc <= 0x5fu64) || o.opc == 0x8fu64 || o.opc == 0x9du64 {
+        grow(mut s, 0u64 - 8u64)
+        return
+    }
+    // add, sub, and with a constant on rsp
+    if (o.opc == 0x81u64 || o.opc == 0x83u64) && w && !rexb && (m == 0xecu64 || m == 0xc4u64 || m == 0xe4u64) {
+        let n = if o.opc == 0x83u64 { sign_extend(le(code, p + 2u64, 1u64), 1u64) } else { sign_extend(le(code, p + 2u64, 4u64), 4u64) }
+        if m == 0xecu64 {
+            // the whole amount of a probe loop is counted when its body is first seen
+            if s.probe != 0u64 && n == 4096u64 {
+                if s.probe != IN_PROBE {
+                    grow(mut s, s.probe)
+                    s.probe = IN_PROBE
+                }
+            } else {
+                grow(mut s, n)
+            }
+        } else if m == 0xc4u64 {
+            grow(mut s, 0u64 - n)
+        } else {
+            let a = 0u64 - n
+            if s.aligned || a == 0u64 || (a & (a - 1u64)) != 0u64 {
+                s.bad = true
+            } else if a > 16u64 || (s.above & 15u64) != 0u64 {
+                s.aligned = true
+                s.align = a
+            }
+        }
+        return
+    }
+    // lea disp(%rsp), %rsp
+    if o.opc == 0x8du64 && w && !rexr && !rexb && (m == 0x64u64 || m == 0xa4u64) && le(code, p + 2u64, 1u64) == 0x24u64 {
+        let n = if m == 0x64u64 { sign_extend(le(code, p + 3u64, 1u64), 1u64) } else { sign_extend(le(code, p + 3u64, 4u64), 4u64) }
+        grow(mut s, 0u64 - n)
+        return
+    }
+    // sub %rax, %rsp after __probestack / __chkstk
+    if w && ((o.opc == 0x29u64 && m == 0xc4u64) || (o.opc == 0x2bu64 && m == 0xe0u64)) && !rexr && !rexb && s.eax >= 4096u64 {
+        grow(mut s, s.eax)
+        s.eax = 0u64
+        return
+    }
+    // epilogue: mov %rbp, %rsp  |  lea -N(%rbp), %rsp  |  leave
+    if (w && !rexr && !rexb && o.opc == 0x89u64 && m == 0xecu64) || (w && !rexr && !rexb && o.opc == 0x8du64 && (m == 0x65u64 || m == 0xa5u64)) || o.opc == 0xc9u64 {
+        return
+    }
+    // any other write of rsp
+    let md = m >> 6u64
+    let reg = (m >> 3u64) & 7u64
+    let rm = m & 7u64
+    let to_rm = (o.opc == 0x01u64 || o.opc == 0x29u64 || o.opc == 0x21u64 || o.opc == 0x89u64) && md == 3u64 && rm == 4u64 && !rexb
+    let to_reg = (o.opc == 0x03u64 || o.opc == 0x2bu64 || o.opc == 0x23u64 || o.opc == 0x8bu64 || o.opc == 0x8du64) && reg == 4u64 && !rexr
+    if w && (to_rm || to_reg) { s.bad = true }
+}
+
+fn no_depth(why: NoDepth) -> Depth {
+    Depth { above: 0u64, align: 0u64, below: 0u64, bad: why }
+}
+
+// The depth of the function code (at address base, entry first) when control is at index want: the return
+// address of a call, or the pc itself. Follows the control flow from the entry; code reached only through jump
+// tables continues from the depth at the indirect jump.
+pub fn depth_of(code: [u8], base: u64, want: u64) -> Depth {
+    let n = code.len()
+    let seen: Vec<u8> = Vec.filled(n, 0u8)
+    let work: Vec<St> = Vec.new()
+    let tables: Vec<St> = Vec.new()
+    work.push(St { at: 0u64, pushed: false, set: false, aligned: false, above: 0u64, align: 0u64, below: 0u64, probe: 0u64, eax: 0u64, bad: false })
+    loop {
+        while work.try_pop() is .Some(start) {
+            let s = start
+            while s.at < n {
+                if s.at == want {
+                    if !s.set { return no_depth(.NoPrologue) }
+                    if s.bad { return no_depth(.VariableSize) }
+                    return Depth { above: s.above, align: s.align, below: s.below, bad: .None }
+                }
+                if seen[s.at] != 0u8 { break }
+                seen[s.at] = 1u8
+                let o = op_at(code, s.at, base)
+                if o.len == 0u64 { return no_depth(.Undecodable) }
+                let next = s.at + o.len
+                if o.flow == .Jump || o.flow == .Branch {
+                    // the back edge of a probe loop is not a branch of the function
+                    if o.flow == .Branch && s.probe == IN_PROBE {
+                        s.probe = 0u64
+                        s.at = next
+                        continue
+                    }
+                    if o.target >= base && o.target - base < n {
+                        let t = s
+                        t.at = o.target - base
+                        work.push(t)
+                    }
+                    if o.flow == .Jump { break }
+                } else if o.flow == .Stop {
+                    break
+                } else if o.flow == .IndirectJump {
+                    let t = s
+                    t.at = next
+                    tables.push(t)
+                    break
+                } else if o.flow == .Next {
+                    effect(code, o, mut s)
+                }
+                s.at = next
+            }
+        }
+        // code after an indirect jump that nothing else reached (jump table cases)
+        while work.len() == 0u64 {
+            if tables.try_pop() is .Some(t) {
+                let at = t.at
+                while at < n && seen[at] != 0u8 {
+                    let o = op_at(code, at, base)
+                    if o.len == 0u64 { break }
+                    at += o.len
+                }
+                if at < n && seen[at] == 0u8 {
+                    let next = t
+                    next.at = at
+                    tables.push(t)
+                    work.push(next)
+                }
+            } else {
+                return no_depth(.NotReached)
+            }
+        }
+    }
+}
+
+// A function that leaves early before it makes its frame (shrink-wrapped): after int3 padding, a few
+// instructions that neither leave nor move rsp, then the prologue. Only a candidate, to be proved by the call.
+pub fn late_prologue_at(code: [u8], at: u64) -> bool {
+    if at == 0u64 || at >= code.len() || code[at - 1u64] != 0xccu8 { return false }
+    let i = at
+    for n in 0u64..4u64 {
+        let o = op_at(code, i, 0u64)
+        if o.len == 0u64 || (o.flow != .Next && o.flow != .Branch) || (o.opc >= 0x50u64 && o.opc <= 0x5fu64) { break }
+        i += o.len
+        if prologue_at(code, i) { return true }
+    }
+    false
+}
+
+// A function start: [endbr64] push rbp, with mov rbp,rsp within 48 bytes (compilers may schedule other
+// instructions between them).
+pub fn prologue_at(code: [u8], at: u64) -> bool {
+    let i = if le(code, at, 4u64) == 0xfa1e0ff3u64 { at + 4u64 } else { at }
+    if i >= code.len() || code[i] != 0x55u8 { return false }
+    let k = i + 1u64
+    while k < i + 48u64 && k + 3u64 <= code.len() {
+        if code[k] == 0x48u8 && code[k + 1u64] == 0x89u8 && code[k + 2u64] == 0xe5u8 { return true }
+        k += 1u64
+    }
+    false
+}

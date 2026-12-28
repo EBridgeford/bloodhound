@@ -38,6 +38,10 @@ sized before unsized, then by name. A size-0 entry extends to the next entry's a
 `lookup` returns the last entry starting at or before the address, if that entry is open-ended or the
 address lies inside its size; otherwise `.None`.
 
+For a file the caller has mapped, `image.blood` reads the headers without owning the bytes (`Layout.parse`,
+`Layout.build_id`, `Layout.offset_to_vaddr`, `decompress`), and `func_index` lists the functions of .symtab (of
+.dynsym when there are none) by address with names left in the file, choosing among aliases as llvm-symbolizer does.
+
 ## What comes from binfmt, and what is still ours
 
 | piece | owner | why |

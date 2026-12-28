@@ -261,7 +261,7 @@ pub fn Dwarf.index_rangeless(mut d: Dwarf) {
     let added = false
     for u in 0u64..d.units.len() {
         if d.units[u].ranges.len() > 0u64 { continue }
-        let seqs = if d.units[u].stmt_list == NONE { Vec.new<PcRange>() } else { sequence_ranges(d.secs, d.units[u].stmt_list) ?? Vec.new<PcRange>() }
+        let seqs = if d.units[u].stmt_list == NONE { Vec.new<PcRange>() } else { sequence_ranges(d.secs.line, d.units[u].stmt_list) ?? Vec.new<PcRange>() }
         if seqs.len() > 0u64 {
             for p in seqs {
                 d.spans.push(PcRange { lo: p.lo, hi: p.hi, idx: u })

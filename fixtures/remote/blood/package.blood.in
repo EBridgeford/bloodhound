@@ -1,0 +1,5 @@
+Package {
+    name: "remote_target"
+    version: "0.1.0"
+    entry: "remote_target.main"
+}

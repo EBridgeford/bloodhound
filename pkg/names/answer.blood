@@ -1,0 +1,359 @@
+namespace bh_names
+
+// The work behind resolve, on a mapped image: plan each address from the base file, answer it from the chunks,
+// reduce the units no chunk holds, and put the frames together.
+
+// What the base file says about one address.
+struct Spot {
+    addr: u64,
+    loaded: bool,
+    symbol: u64,
+    units: Vec<u64>,
+}
+
+// The frames found so far for one address, and by which unit: `quality` as frames_in answers, `rank` the
+// unit's place among the address's units.
+struct Found {
+    quality: u64,
+    rank: u64,
+    blood: bool,
+    frames: Vec<Ref>,
+}
+
+// One frame with its strings interned.
+@derive(Copy)
+struct Ref { name: u64, linkage: u64, file: u64, line: u64, decl_file: u64, decl_line: u64 }
+
+struct Strings { all: Vec<str>, seen: Map<str, u64> }
+
+fn Strings.new() -> Strings {
+    let s = Strings { all: Vec.new<str>(), seen: Map.new<str, u64>() }
+    let _ = Strings.add(mut s, "")
+    s
+}
+
+fn Strings.add(mut s: Strings, move x: str) -> u64 {
+    if s.seen.lookup(x.clone()) is .Some(i) { return i }
+    let i = s.all.len()
+    s.all.push(x.clone())
+    let _ = s.seen.insert(x, i)
+    i
+}
+
+// The units asked for, each with the addresses (indexes) that want it.
+struct Wanted {
+    of: Map<u64, u64>,
+    units: Vec<u64>,
+    askers: Vec<Vec<u64>>,
+    done: Vec<bool>,
+}
+
+fn wanted_by(spots: [Spot]) -> Wanted {
+    let w = Wanted { of: Map.new<u64, u64>(), units: Vec.new<u64>(), askers: Vec.new<Vec<u64>>(), done: Vec.new<bool>() }
+    for i in 0u64..spots.len() {
+        for u in spots[i].units {
+            let k = match w.of.lookup(u) {
+                .Some(k) => k,
+                .None => {
+                    let k = w.units.len()
+                    let _ = w.of.insert(u, k)
+                    w.units.push(u)
+                    w.askers.push(Vec.new<u64>())
+                    w.done.push(false)
+                    k
+                },
+            }
+            w.askers[k].push(i)
+        }
+    }
+    w
+}
+
+// Answers unit `w.units[k]` for every address that asks it, from its block in the chunk `c`.
+fn answer_unit(c: [u8], block: Block, k: u64, w: Wanted, spots: [Spot], bias: u64, mut strings: Strings, mut found: Vec<Found>) {
+    // Each string of the block is interned once.
+    let memo = Map.new<u64, u64>()
+    let blood = block_is_blood(c, block)
+    let unit = w.units[k]
+    let raw = Vec.new<Raw>()
+    for i in w.askers[k] {
+        let a = spots[i].addr
+        if a < bias || a - bias >= 4294967295u64 { continue }
+        raw.clear()
+        let quality = frames_in(c, block, a - bias, mut raw)
+        if quality == 0u64 { continue }
+        let rank: u64 = 0u64
+        while rank < spots[i].units.len() && spots[i].units[rank] != unit { rank = rank + 1u64 }
+        if quality < found[i].quality || (quality == found[i].quality && rank >= found[i].rank) { continue }
+        let frames = Vec.with_capacity<Ref>(raw.len())
+        for r in raw {
+            frames.push(Ref {
+                name: intern(c, block, r.name, mut strings, mut memo),
+                linkage: intern(c, block, r.linkage, mut strings, mut memo),
+                file: intern(c, block, r.file, mut strings, mut memo),
+                line: r.line,
+                decl_file: intern(c, block, r.decl_file, mut strings, mut memo),
+                decl_line: r.decl_line,
+            })
+        }
+        found[i] = Found { quality, rank, blood, frames }
+    }
+}
+
+fn intern(c: [u8], b: Block, r: u64, mut strings: Strings, mut memo: Map<u64, u64>) -> u64 {
+    if r == 0u64 { return 0u64 }
+    if memo.lookup(r) is .Some(i) { return i }
+    let i = Strings.add(mut strings, block_text(c, b, r))
+    let _ = memo.insert(r, i)
+    i
+}
+
+// Answers what the chunk `c` holds of the wanted units. False when the chunk or a block of it is damaged.
+fn take_chunk(c: [u8], src: Source, mut w: Wanted, spots: [Spot], mut strings: Strings, mut found: Vec<Found>) -> bool {
+    let head = match check_chunk(c, src) {
+        .Some(h) => h,
+        .None => return false,
+    }
+    let sound = true
+    for e in 0u64..head.nunits {
+        let k = match w.of.lookup(entry_unit(c, e)) {
+            .Some(k) => k,
+            .None => continue,
+        }
+        if w.done[k] { continue }
+        match check_block(c, head, e) {
+            .Some(b) => {
+                answer_unit(c, b, k, w, spots, src.bias, mut strings, mut found)
+                w.done[k] = true
+            },
+            .None => sound = false,
+        }
+    }
+    sound
+}
+
+fn answer(n: Names, key: str, d: [u8], data: [u8], img: Image, offsets: [u64]) -> Resolved needs { std.sys.Fs, std.tasks.Tasks } {
+    let entry = std.path.join(n.dir, key)
+    let src = Source { size: d.len(), stamp: img.stamp, bias: img.bias }
+    let spots = Vec.with_capacity<Spot>(offsets.len())
+    for off in offsets {
+        let spot = match img.layout.offset_to_vaddr(off) {
+            .Some(a) => Spot { addr: a, loaded: true, symbol: 0u64, units: Vec.new<u64>() },
+            .None => Spot { addr: 0u64, loaded: false, symbol: 0u64, units: Vec.new<u64>() },
+        }
+        spots.push(spot)
+    }
+    let listed = Listed { offs: Vec.new<u64>(), tab_offs: Vec.new<u64>() }
+    let wrote = plan(entry, d, data, img, src, mut spots, mut listed)
+    let w = wanted_by(spots.view_of())
+    let strings = Strings.new()
+    let found = Vec.with_capacity<Found>(spots.len())
+    for i in 0u64..spots.len() { found.push(Found { quality: 0u64, rank: std.u64.MAX, blood: false, frames: Vec.new<Ref>() }) }
+
+    let chunks = chunk_names(entry)
+    for c in 0u64..chunks.len() {
+        if !w.done.contains(false) { break }
+        let map = match try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(chunks[c].clone())) {
+            .Ok(m) => m,
+            .Err(_) => continue,
+        }
+        let sound = take_chunk(map.view_of(), src, mut w, spots.view_of(), mut strings, mut found)
+        unmap(move map)
+        if !sound { drop_file(chunks[c].clone()) }
+    }
+    let cached: u64 = 0u64
+    let missing = Vec.new<u64>()
+    for k in 0u64..w.units.len() {
+        if w.done[k] { cached = cached + 1u64 } else { missing.push(w.units[k]) }
+    }
+    if !missing.is_empty() {
+        let Listed { offs, tab_offs } = move listed
+        let units = bh_dwarf.Units.load(data, img.spans, move offs, move tab_offs)
+        let bytes = reduce(data, img.spans, units, src, missing.view_of())
+        let _ = take_chunk(bytes.view_of(), src, mut w, spots.view_of(), mut strings, mut found)
+        if put_chunk(entry, bytes.view_of()) { wrote = true }
+    }
+    touch(entry)
+    if wrote { evict(n.dir, n.cap, key) }
+    let answers = assemble(d, spots.view_of(), found.view_of(), mut strings)
+    Resolved { answers, units_cached: cached, units_parsed: missing.len() }
+}
+
+// Reduces the units numbered `ids` in parallel into the bytes of one chunk.
+fn reduce(data: [u8], sp: bh_dwarf.Spans, units: bh_dwarf.Units, src: Source, ids: [u64]) -> std.bytes.Bytes needs { std.tasks.Tasks } {
+    let done = std.tasks.par_map_dynamic(ids, 4u64, { u => encode_block(bh_dwarf.reduce_unit(data, sp, units, u), data, sp, src.bias) })
+    encode_chunk(src, ids, done.view_of())
+}
+
+// The unit address ranges of the image, sorted by start.
+fn unit_index(data: [u8], sp: bh_dwarf.Spans, units: bh_dwarf.Units) -> Vec<bh_dwarf.PcRange> needs { std.tasks.Tasks } {
+    let out = Vec.new<bh_dwarf.PcRange>()
+    let ids = Vec.with_capacity<u64>(units.offs.len())
+    for u in 0u64..units.offs.len() { ids.push(u) }
+    let per = std.tasks.par_map_dynamic(ids.view_of(), 256u64, { u => bh_dwarf.unit_ranges(data, sp, units, u) })
+    for u in 0u64..per.len() {
+        for r in per[u] { out.push(bh_dwarf.PcRange { lo: r.lo, hi: r.hi, idx: u }) }
+    }
+    let aranges = bh_dwarf.read_aranges(bh_dwarf.part(data, sp.aranges)) ?? Vec.new<bh_dwarf.PcRange>()
+    for r in aranges {
+        let lo: u64 = 0u64
+        let hi: u64 = units.offs.len()
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            if units.offs[mid] < r.idx { lo = mid + 1u64 } else { hi = mid }
+        }
+        if lo < units.offs.len() && units.offs[lo] == r.idx && r.lo != 0u64 {
+            out.push(bh_dwarf.PcRange { lo: r.lo, hi: r.hi, idx: lo })
+        }
+    }
+    out.sort_by({ (a: bh_dwarf.PcRange, b: bh_dwarf.PcRange) -> std.Ordering => a.lo.cmp(b.lo).then(a.idx.cmp(b.idx)) })
+    out
+}
+
+fn look(base: [u8], head: BaseHead, mut spots: Vec<Spot>) {
+    for i in 0u64..spots.len() {
+        if !spots[i].loaded { continue }
+        let a = spots[i].addr
+        spots[i].symbol = symbol_at(base, head, a)
+        let units = Vec.new<u64>()
+        units_at(base, head, a, mut units)
+        spots[i].units = units
+    }
+}
+
+// The unit offsets the base file holds.
+struct Listed { offs: Vec<u64>, tab_offs: Vec<u64> }
+
+fn look_all(base: [u8], head: BaseHead, mut spots: Vec<Spot>, mut listed: Listed) {
+    look(base, head, mut spots)
+    listed.offs = offsets_in(base, head, 0u64, head.nunits)
+    listed.tab_offs = offsets_in(base, head, head.nunits, head.ntabs)
+}
+
+// Fills each spot from the entry's base file, building it first when it is missing or damaged. True when it
+// was built.
+fn plan(entry: str, d: [u8], data: [u8], img: Image, src: Source, mut spots: Vec<Spot>, mut listed: Listed) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let path = std.path.join(entry, "base")
+    let have = match try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) {
+        .Ok(map) => {
+            let ok = match check_base(map.view_of(), src) {
+                .Some(h) => {
+                    look_all(map.view_of(), h, mut spots, mut listed)
+                    true
+                },
+                .None => false,
+            }
+            unmap(move map)
+            ok
+        },
+        .Err(_) => false,
+    }
+    if have { return false }
+    let syms = bh_elf.func_index(d, img.layout) ?? Vec.new<bh_elf.FuncAt>()
+    let units = if img.has_dwarf() {
+        match try bh_dwarf.Units.read(data, img.spans) {
+            .Ok(u) => u,
+            .Err(_) => bh_dwarf.Units.load(data, img.spans, Vec.new<u64>(), Vec.new<u64>()),
+        }
+    } else {
+        bh_dwarf.Units.load(data, img.spans, Vec.new<u64>(), Vec.new<u64>())
+    }
+    let ranges = unit_index(data, img.spans, units)
+    let bytes = encode_base(src, syms.view_of(), ranges.view_of(), units.offs.view_of(), units.tab_offs.view_of())
+    match check_base(bytes.view_of(), src) {
+        .Some(h) => look_all(bytes.view_of(), h, mut spots, mut listed),
+        .None => {},
+    }
+    let _ = put(entry, "base", bytes.view_of())
+    true
+}
+
+// The readable form of a symbol or DWARF name, without the compiler's hash.
+pub fn display(raw: str, blood: bool) -> str {
+    let d = bh_demangle.demangle(raw)
+    if !blood && !raw.starts_with("blood$") { return d.name.clone() }
+    let out = ""
+    let parts = d.name.split(".")
+    for i in 0u64..parts.len() {
+        if i > 0u64 { out.push(".") }
+        out.push(unkeyed(parts[i].clone()))
+    }
+    out
+}
+
+// A path component without the `_<hex>` keys Blood adds to generic instances and closures.
+fn unkeyed(part: str) -> str {
+    let b: [u8] = part.clone()
+    let end = b.len()
+    while true {
+        let i = end
+        while i > 0u64 && std.text.is_ascii_hexdigit(b[i - 1u64]) { i = i - 1u64 }
+        if end - i < 12u64 || i < 2u64 || b[i - 1u64] != 95u8 { break }
+        end = i - 1u64
+    }
+    std.text.from_utf8_lossy(b[0u64..end])
+}
+
+// The names met while putting answers together, each made readable once: keyed by string number and language.
+struct Shown { done: Map<u64, str> }
+
+fn Shown.of(mut s: Shown, raw: u64, blood: bool, strings: Strings) -> str {
+    let key = raw * 2u64 + (if blood { 1u64 } else { 0u64 })
+    if s.done.lookup(key) is .Some(x) { return x }
+    let x = display(strings.all[raw], blood)
+    let _ = s.done.insert(key, x.clone())
+    x
+}
+
+fn frame(mut shown: Shown, raw: u64, blood: bool, f: Ref, strings: Strings) -> Frame {
+    Frame {
+        function: Shown.of(mut shown, raw, blood, strings),
+        symbol: strings.all[raw].clone(),
+        file: strings.all[f.file].clone(),
+        line: f.line,
+        decl_file: strings.all[f.decl_file].clone(),
+        decl_line: f.decl_line,
+    }
+}
+
+fn assemble(d: [u8], spots: [Spot], found: [Found], mut strings: Strings) -> Vec<Answer> {
+    let out = Vec.with_capacity<Answer>(spots.len())
+    let shown = Shown { done: Map.new<u64, str>() }
+    let symbols = Map.new<u64, u64>()
+    let none = Ref { name: 0u64, linkage: 0u64, file: 0u64, line: 0u64, decl_file: 0u64, decl_line: 0u64 }
+    for i in 0u64..spots.len() {
+        if !spots[i].loaded {
+            out.push(Answer { frames: Vec.new<Frame>(), missing: .NotLoaded })
+            continue
+        }
+        let at = spots[i].symbol
+        let symbol = if at == 0u64 {
+            0u64
+        } else if symbols.lookup(at) is .Some(s) {
+            s
+        } else {
+            let s = Strings.add(mut strings, bh_elf.cstr_at(d, at) ?? "")
+            let _ = symbols.insert(at, s)
+            s
+        }
+        let n = found[i].frames.len()
+        let frames = Vec.with_capacity<Frame>(std.num.max(n, 1u64))
+        let blood = found[i].blood
+        for k in 0u64..n {
+            let f = found[i].frames[k]
+            let raw = if k + 1u64 == n && symbol != 0u64 { symbol } else if f.linkage != 0u64 { f.linkage } else { f.name }
+            if raw != 0u64 { frames.push(frame(mut shown, raw, blood, f, strings)) }
+        }
+        if n == 0u64 && symbol != 0u64 { frames.push(frame(mut shown, symbol, blood, none, strings)) }
+        let lines = n > 0u64 && found[i].frames[0u64].file != 0u64
+        let missing: Missing = if frames.is_empty() {
+            .NoSymbols
+        } else if !lines {
+            .NoLines
+        } else {
+            .Nothing
+        }
+        out.push(Answer { frames, missing })
+    }
+    out
+}

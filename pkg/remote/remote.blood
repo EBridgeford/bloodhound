@@ -1,0 +1,275 @@
+namespace bh_remote
+
+// Reads the user call stack of a thread that is blocked in the kernel, from outside and without stopping it:
+// /proc/PID/task/TID/syscall gives the system call, sp and pc; /proc/PID/mem gives the stack; the mapped
+// files' unwind tables give the rules. The thread's run count, read before and after, proves that it did not
+// run in between. x86-64.
+
+// `nr` when the thread is not in a system call, or nothing is known.
+pub const NO_CALL: u64 = 0xffffffffffffffffu64
+
+const MAX_PROCESSES: u64 = 64u64
+const MAX_THREADS: u64 = 512u64
+// A chain that stays broken must not make every read parse the maps again.
+const RELOAD_EVERY: u64 = 16u64
+
+@derive(Copy, Eq, Show)
+pub enum State {
+    Exact      // every frame proved
+    Inexact    // the frames that could be read; `reason` says what is not proved
+    Running    // no chain: the thread was on a CPU, or ran while it was read
+    Refused    // no chain: it cannot be read
+}
+
+pub struct Got {
+    pub state: State
+    pub nr: u64
+    pub reason: str
+}
+
+pub struct Stats {
+    pub reads: u64
+    pub exact: u64
+    pub inexact: u64
+    pub running: u64
+    pub refused: u64
+    pub reloads: u64        // maps read again because they no longer matched
+    pub tables: u64         // unwind tables built
+    pub dropped: u64        // tables dropped for room
+    pub table_bytes: u64    // held now
+}
+
+@derive(Copy)
+struct Thread {
+    call: i32    // /proc/PID/task/TID/syscall
+    stat: i32    // .../schedstat
+}
+
+pub struct Reader {
+    targets: Map<u32, Target>
+    threads: Map<u64, Thread>
+    tables: Tables
+    text: Vec<u8>
+    counts: Stats
+}
+
+pub fn Reader.new() -> Reader {
+    Reader {
+        targets: Map.new(), threads: Map.new(), tables: Tables.new(), text: Vec.filled(512u64, 0u8),
+        counts: Stats { reads: 0u64, exact: 0u64, inexact: 0u64, running: 0u64, refused: 0u64, reloads: 0u64, tables: 0u64, dropped: 0u64, table_bytes: 0u64 }
+    }
+}
+
+pub fn Reader.stats(r: Reader) -> Stats {
+    let s = r.counts
+    s.tables = r.tables.built
+    s.dropped = r.tables.dropped
+    s.table_bytes = Tables.bytes(r.tables)
+    s
+}
+
+// Drops what is known about a process: after exec or exit.
+pub fn Reader.forget(mut r: Reader, pid: u32) needs { std.os.Libc } {
+    if r.targets.remove(pid) is .Some(t) {
+        let gone = t
+        Target.close(mut gone)
+    }
+    let keys: Vec<u64> = Vec.new()
+    for k in r.threads.keys_view() {
+        if (k >> 32u64) == pid.to_u64() { keys.push(k) }
+    }
+    for k in keys { drop_thread(mut r, k) }
+}
+
+fn drop_thread(mut r: Reader, key: u64) needs { std.os.Libc } {
+    if r.threads.remove(key) is .Some(t) {
+        close_fd(t.call)
+        close_fd(t.stat)
+    }
+}
+
+fn drop_all_threads(mut r: Reader) needs { std.os.Libc } {
+    let keys: Vec<u64> = Vec.new()
+    for k in r.threads.keys_view() { keys.push(k) }
+    for k in keys { drop_thread(mut r, k) }
+}
+
+fn thread_of(mut r: Reader, pid: u32, tid: u32) -> Option<Thread> needs { std.os.Libc } {
+    let key = (pid.to_u64() << 32u64) | tid.to_u64()
+    if r.threads.lookup(key) is .Some(t) { return .Some(t) }
+    if r.threads.len() >= MAX_THREADS { drop_all_threads(mut r) }
+    let t = Thread { call: open_ro("/proc/$pid/task/$tid/syscall"), stat: open_ro("/proc/$pid/task/$tid/schedstat") }
+    if t.call < 0i32 || t.stat < 0i32 {
+        close_fd(t.call)
+        close_fd(t.stat)
+        return .None
+    }
+    r.threads.insert(key, t)
+    .Some(t)
+}
+
+fn reread(mut r: Reader, fd: i32) -> u64 needs { std.os.Libc } {
+    read_at(fd, mut r.text.slice_mut(0u64, 512u64), 0u64)
+}
+
+// How often the thread has been put on a CPU: the third field of schedstat. None if it cannot be read.
+fn run_count(mut r: Reader, fd: i32) -> Option<u64> needs { std.os.Libc } {
+    let n = reread(mut r, fd)
+    if n == 0u64 { return .None }
+    let d = r.text.view_of()[0u64..n]
+    let a = number(d, 0u64, 10u64)
+    let b = number(d, a.1 + 1u64, 10u64)
+    let c = number(d, b.1 + 1u64, 10u64)
+    if c.0 == 0u64 { return .None }
+    .Some(c.0)
+}
+
+// What /proc/PID/task/TID/syscall says of a thread that is off the CPU.
+@derive(Copy)
+struct Stopped {
+    nr: u64
+    sp: u64
+    pc: u64
+}
+
+// "NR a0 a1 a2 a3 a4 a5 SP PC", or "-1 SP PC".
+pub fn parse_syscall(d: [u8]) -> Option<(u64, u64, u64)> {
+    if d.len() == 0u64 { return .None }
+    let nr = NO_CALL
+    let i = 0u64
+    let outside = d[0u64] == '-'
+    if outside { i = 1u64 }
+    let a = number(d, i, 10u64)
+    if !outside { nr = a.0 }
+    i = a.1
+    let sp = 0u64
+    let pc = 0u64
+    let fields = 0u64
+    while i < d.len() {
+        while i < d.len() && (d[i] == ' ' || d[i] == '\n') { i += 1u64 }
+        if i + 1u64 < d.len() && d[i] == '0' && d[i + 1u64] == 'x' { i += 2u64 }
+        let f = number(d, i, 16u64)
+        if f.1 == i { break }
+        sp = pc
+        pc = f.0
+        fields += 1u64
+        i = f.1
+    }
+    if fields < 2u64 { return .None }
+    .Some((nr, sp, pc))
+}
+
+fn finish(mut r: Reader, state: State, nr: u64, reason: str) -> Got {
+    match state {
+        .Exact => r.counts.exact += 1u64,
+        .Inexact => r.counts.inexact += 1u64,
+        .Running => r.counts.running += 1u64,
+        .Refused => r.counts.refused += 1u64,
+    }
+    Got { state, nr, reason: reason.clone() }
+}
+
+// The stack of thread tid of process pid into ips, innermost first: the exact pc, then return addresses.
+pub fn Reader.read(mut r: Reader, pid: u32, tid: u32, mut ips: Vec<u64>) -> Got needs { std.os.Libc } {
+    ips.clear()
+    r.counts.reads += 1u64
+    let key = (pid.to_u64() << 32u64) | tid.to_u64()
+    let thread = Thread { call: -1i32, stat: -1i32 }
+    let runs = 0u64
+    let n = 0u64
+    // the descriptors of a thread that ended fail: open them once more, in case the tid was used again
+    for attempt in 0u64..2u64 {
+        if thread_of(mut r, pid, tid) is .Some(t) { thread = t } else { return finish(mut r, .Refused, NO_CALL, "no such thread, or not permitted") }
+        if run_count(mut r, thread.stat) is .Some(c) {
+            runs = c
+            n = reread(mut r, thread.call)
+            if n > 0u64 { break }
+        }
+        drop_thread(mut r, key)
+    }
+    if n == 0u64 { return finish(mut r, .Refused, NO_CALL, "the thread is gone, or not permitted") }
+    if r.text[0u64] == 'r' { return finish(mut r, .Running, NO_CALL, "running") }
+    let at = Stopped { nr: NO_CALL, sp: 0u64, pc: 0u64 }
+    if parse_syscall(r.text.view_of()[0u64..n]) is .Some(f) {
+        at = Stopped { nr: f.0, sp: f.1, pc: f.2 }
+    } else {
+        return finish(mut r, .Refused, NO_CALL, "unexpected /proc syscall line")
+    }
+    if at.pc == 0u64 || at.sp == 0u64 { return finish(mut r, .Refused, at.nr, "the thread is exiting") }
+
+    let t = match r.targets.remove(pid) {
+        .Some(known) => known,
+        .None => {
+            if r.targets.len() >= MAX_PROCESSES { forget_oldest(mut r) }
+            Target.new(pid)
+        },
+    }
+    let got = read_stack(mut r, mut t, at, mut ips)
+    r.targets.insert(pid, move t)
+    Tables.trim(mut r.tables)
+
+    // the chain holds only if the thread did not get a CPU while it was read
+    if run_count(mut r, thread.stat) is .Some(c) {
+        if c != runs {
+            ips.clear()
+            return finish(mut r, .Running, at.nr, "ran while it was read")
+        }
+    } else {
+        ips.clear()
+        return finish(mut r, .Refused, at.nr, "the thread ended while it was read")
+    }
+    finish(mut r, got.state, at.nr, got.reason)
+}
+
+fn forget_oldest(mut r: Reader) needs { std.os.Libc } {
+    let oldest = 0u32
+    let age = NO_CALL
+    r.targets.for_each { pid, t =>
+        if t.used < age {
+            age = t.used
+            oldest = pid
+        }
+    }
+    Reader.forget(mut r, oldest)
+}
+
+fn attempt(mut t: Target, mut tables: Tables, at: Stopped, mut ips: Vec<u64>) -> Got needs { std.os.Libc } {
+    ips.clear()
+    t.unmapped = false
+    t.stale = false
+    t.pending = false
+    if Target.end_of(t, at.sp) == 0u64 {
+        t.unmapped = true
+        return Got { state: .Refused, nr: at.nr, reason: "the stack pointer is in no mapping" }
+    }
+    if !Target.fill(mut t, at.sp) {
+        t.stale = true
+        return Got { state: .Refused, nr: at.nr, reason: "cannot read the target's memory" }
+    }
+    let top = Frame { pc: at.pc, sp: at.sp, bp: 0u64, bp_known: false, is_ret: false }
+    match try walk(mut t, mut tables, top, mut ips) {
+        .Ok(_) => Got { state: .Exact, nr: at.nr, reason: "" },
+        .Err(e) => Got { state: .Inexact, nr: at.nr, reason: e.reason },
+    }
+}
+
+fn read_stack(mut r: Reader, mut t: Target, at: Stopped, mut ips: Vec<u64>) -> Got needs { std.os.Libc } {
+    t.read = r.counts.reads
+    t.used = r.counts.reads
+    t.spent = 0u64
+    let fresh = t.maps.len() == 0u64 || Target.end_of(t, at.pc) == 0u64 || Target.end_of(t, at.sp) == 0u64
+    if fresh { Target.load(mut t) }
+    let got = attempt(mut t, mut r.tables, at, mut ips)
+    // a mapping made or replaced since the maps were read (dlopen, exec): read them again, once
+    if !fresh && got.state != .Exact && (t.unmapped || t.stale) && (t.failed == 0u64 || t.read - t.failed >= RELOAD_EVERY) {
+        r.counts.reloads += 1u64
+        Target.load(mut t)
+        got = attempt(mut t, mut r.tables, at, mut ips)
+        t.failed = if got.state != .Exact && (t.unmapped || t.stale) { t.read } else { 0u64 }
+    }
+    if t.stale && got.state != .Exact {
+        ips.truncate(1u64)
+        return Got { state: .Inexact, nr: at.nr, reason: "the memory does not hold the mapped file's code" }
+    }
+    got
+}

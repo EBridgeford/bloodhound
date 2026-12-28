@@ -43,3 +43,25 @@ There is no `view_of` on `str`. Use `std.bytes.of_str(s)` to get the bytes.
 ## No comma-separated statements
 
 A comma between statements is a syntax error. Put each statement on its own line.
+
+## A slice taken from a `view` field and used in a loop is refused as `invalid_bir` (blood 0.0.25)
+
+`blood check` answers `[lower] unsupported construct: invalid_bir (rule 33)` for this; passing `d` as a plain
+`[u8]` parameter instead is accepted. Worked around by passing slices as parameters and keeping positions, not
+views, in structs (`Spans` in compact.blood).
+
+```blood
+@derive(Copy)
+pub struct Secs { pub a: view [u8] }
+fn first(d: [u8], i: u64) -> u64 { d[i].to_u64() }
+fn sum(s: Secs) -> u64 {
+    let v: view [u8] = s.a
+    let i: u64 = 0u64
+    let n: u64 = 0u64
+    while i < v.len() {
+        n = n + first(v, i)
+        i = i + 1u64
+    }
+    n
+}
+```

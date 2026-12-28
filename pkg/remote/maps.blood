@@ -1,0 +1,53 @@
+namespace bh_remote
+
+// One line of /proc/PID/maps, and what the reader has learnt about its file.
+pub struct Region {
+    start: u64
+    end: u64
+    off: u64
+    ino: u64
+    exec: bool
+    path: str
+    slot: u64    // its table's slot, valid while the table's serial is `file`
+    file: u64    // 0 not opened yet, NO_FILE unusable
+    fixed: bool  // cannot be unmapped while the program lasts
+}
+
+pub const NO_FILE: u64 = 0xffffffffffffffffu64
+
+pub fn parse_maps(d: [u8]) -> Vec<Region> {
+    let out: Vec<Region> = Vec.new()
+    let i = 0u64
+    while i < d.len() {
+        let e = d.find_byte(i, d.len(), '\n')
+        let line = d[i..e]
+        i = e + 1u64
+        // start-end perms offset dev inode path
+        let a = number(line, 0u64, 16u64)
+        let b = number(line, a.1 + 1u64, 16u64)
+        let perm = b.1 + 1u64
+        if perm + 5u64 >= line.len() { continue }
+        let o = number(line, perm + 5u64, 16u64)
+        let dev = line.find_byte(o.1 + 1u64, line.len(), ' ')
+        let ino = number(line, dev + 1u64, 10u64)
+        let p = ino.1
+        while p < line.len() && line[p] == ' ' { p += 1u64 }
+        out.push(Region {
+            start: a.0, end: b.0, off: o.0, ino: ino.0, exec: line[perm + 2u64] == 'x',
+            path: std.text.from_utf8_lossy(line[p..line.len()]), slot: 0u64, file: 0u64, fixed: false
+        })
+    }
+    out
+}
+
+// The index of the region holding addr; they are in address order.
+pub fn region_of(maps: [Region], addr: u64) -> Option<u64> {
+    let lo = 0u64
+    let hi = maps.len()
+    while lo < hi {
+        let m = lo + (hi - lo) / 2u64
+        if maps[m].end <= addr { lo = m + 1u64 } else { hi = m }
+    }
+    if lo < maps.len() && maps[lo].start <= addr { return .Some(lo) }
+    .None
+}

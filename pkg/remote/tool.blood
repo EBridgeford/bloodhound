@@ -1,0 +1,237 @@
+namespace bh_remote
+
+// The checker for scripts/test.d/remote.sh: starts PROGRAM (yama lets a process read its children only), reads
+// every thread's stack, and prints what it got for an outside checker to judge.
+//
+//   bh_remote [--ms N] [--rounds R] [--gap MS] [--reps K] [--live N] PROGRAM ARGS...
+//
+// After N ms it reads all threads R times, MS apart, with one Reader; then times K more reads; --live N instead
+// reads N times in a row while the program runs. Last it kills the program and reads it once more.
+//
+// Output lines: "M <maps line>", "T tid state nr wall_ns reason", "F addr..." (the chain of the T before it).
+
+@derive(Copy)
+struct Options {
+    ms: u64
+    rounds: u64
+    gap: u64
+    reps: u64
+    live: u64
+}
+
+fn say(mut out: std.bytes.Bytes, s: str) {
+    out.push_str(s)
+    out.push_byte('\n')
+}
+
+fn word_of(s: State) -> str {
+    match s {
+        .Exact => "exact",
+        .Inexact => "inexact",
+        .Running => "running",
+        .Refused => "refused",
+    }
+}
+
+fn say_chain(mut out: std.bytes.Bytes, tid: u32, g: Got, ns: u64, ips: [u64]) {
+    let state = word_of(g.state)
+    let nr = g.nr
+    let why = g.reason.clone()
+    say(mut out, "T $tid $state $nr $ns $why")
+    out.push_str("F")
+    for a in ips { out.push_str(" $a") }
+    out.push_byte('\n')
+}
+
+fn number_in(s: str) -> u64 {
+    number(std.bytes.of_str(s), 0u64, 10u64).0
+}
+
+fn threads(pid: u32) -> Vec<u32> needs { std.os.Libc } {
+    let out: Vec<u32> = Vec.new()
+    match try std.os.list_dir("/proc/$pid/task") {
+        .Ok(entries) => {
+            for e in entries {
+                out.push(number_in(e.name).to_u32())
+            }
+        },
+        .Err(_) => {},
+    }
+    out.sort()
+    out
+}
+
+// CPU time this thread has used, in ns.
+fn cpu_ns() -> u64 needs { std.os.Libc } {
+    let d = slurp("/proc/thread-self/schedstat")
+    number(d, 0u64, 10u64).0
+}
+
+fn maps_of(mut out: std.bytes.Bytes, pid: u32) needs { std.os.Libc } {
+    let text = slurp("/proc/$pid/maps")
+    let i = 0u64
+    while i < text.len() {
+        let e = text.view_of().find_byte(i, text.len(), '\n')
+        out.push_str("M ")
+        out.push_bytes(text.view_of()[i..e])
+        out.push_byte('\n')
+        i = e + 1u64
+    }
+}
+
+fn rounds(mut r: Reader, mut out: std.bytes.Bytes, pid: u32, o: Options) needs { std.os.Libc, std.sys.Clock } {
+    let ips: Vec<u64> = Vec.new()
+    for round in 0u64..o.rounds {
+        if round > 0u64 { std.sys.Clock.sleep(std.time.millis(o.gap.to_i64())) }
+        say(mut out, "ROUND $round")
+        maps_of(mut out, pid)
+        for tid in threads(pid) {
+            let t0 = std.perf.now_ns()
+            let g = Reader.read(mut r, pid, tid, mut ips)
+            say_chain(mut out, tid, g, std.perf.now_ns() - t0, ips)
+        }
+    }
+}
+
+fn timing(mut r: Reader, mut out: std.bytes.Bytes, pid: u32, reps: u64) needs { std.os.Libc } {
+    let tids = threads(pid)
+    if tids.len() == 0u64 { return }
+    let ips: Vec<u64> = Vec.new()
+    // only threads that are off the CPU are timed: a read of a running one stops at its first line
+    let still: Vec<u32> = Vec.new()
+    for tid in tids {
+        let g = Reader.read(mut r, pid, tid, mut ips)
+        if g.state == .Exact || g.state == .Inexact { still.push(tid) }
+    }
+    if still.len() == 0u64 { return }
+    let times: Vec<u64> = Vec.new()
+    let frames = 0u64
+    let c0 = cpu_ns()
+    for n in 0u64..reps {
+        let t0 = std.perf.now_ns()
+        let g = Reader.read(mut r, pid, still[n % still.len()], mut ips)
+        let dt = std.perf.now_ns() - t0
+        if g.state != .Running {
+            times.push(dt)
+            frames += ips.len()
+        }
+    }
+    let cpu = cpu_ns() - c0
+    times.sort()
+    if times.len() == 0u64 { return }
+    let n = times.len()
+    let mean = cpu / reps
+    let median = times[n / 2u64]
+    let p90 = times[n * 9u64 / 10u64]
+    let max = times[n - 1u64]
+    let depth = frames / n
+    say(mut out, "TIME reads $n cpu_mean_ns $mean wall_median_ns $median wall_p90_ns $p90 wall_max_ns $max mean_frames $depth")
+}
+
+fn live(mut r: Reader, mut out: std.bytes.Bytes, pid: u32, count: u64) needs { std.os.Libc } {
+    let ips: Vec<u64> = Vec.new()
+    let tids = threads(pid)
+    let seen: Set<str> = Set.new()
+    let reasons: Map<str, u64> = Map.new()
+    maps_of(mut out, pid)
+    let rng = 12345u64
+    for n in 0u64..count {
+        if n % 64u64 == 0u64 { tids = threads(pid) }
+        if tids.len() == 0u64 { break }
+        rng = next_random(rng)
+        let tid = tids[rng % tids.len()]
+        let g = Reader.read(mut r, pid, tid, mut ips)
+        if g.state == .Exact {
+            let key = ""
+            for a in ips { key.push("$a ") }
+            if seen.len() < 4000u64 && seen.insert(key) { say_chain(mut out, tid, g, 0u64, ips) }
+        } else {
+            let why = g.reason.clone()
+            let state = word_of(g.state)
+            let k = "$state $why"
+            let c = reasons.lookup(k.clone()) ?? 0u64
+            reasons.insert(k, c + 1u64)
+        }
+    }
+    for why in reasons.keys_view() {
+        let c = reasons.lookup(why.clone()) ?? 0u64
+        say(mut out, "WHY $c $why")
+    }
+}
+
+@overflow(wrap)
+fn next_random(x: u64) -> u64 {
+    let y = x * 6364136223846793005u64 + 1442695040888963407u64
+    y ^ (y >> 29u64)
+}
+
+fn option(args: [str], mut o: Options) -> u64 {
+    let i = 0u64
+    while i + 1u64 < args.len() {
+        let v = number_in(args[i + 1u64])
+        if args[i] == "--ms" { o.ms = v }
+        else if args[i] == "--rounds" { o.rounds = v }
+        else if args[i] == "--gap" { o.gap = v }
+        else if args[i] == "--reps" { o.reps = v }
+        else if args[i] == "--live" { o.live = v }
+        else { break }
+        i += 2u64
+    }
+    i
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+        let args = std.os.args()
+        let o = Options { ms: 300u64, rounds: 1u64, gap: 300u64, reps: 2000u64, live: 0u64 }
+        let i = option(args, mut o)
+        if i >= args.len() {
+            std.sys.Stdio.eprintln("usage: bh_remote [--ms N] [--rounds R] [--gap MS] [--reps K] [--live N] PROGRAM ARGS...")
+            return 2u8
+        }
+        let rest: Vec<str> = Vec.new()
+        for k in (i + 1u64)..args.len() { rest.push(args[k].clone()) }
+        let cmd = std.sys.Command { program: args[i].clone(), args: rest, cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0u64 }
+        let how = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: false, reset_sigpipe: true }
+        try {
+            check(std.sys.spawn_io(cmd, how)?, o)?
+            0u8
+        } catch {
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("bh_remote: cannot run the program")
+                1u8
+            },
+        }
+}
+
+fn check(move child: std.sys.IoChild, o: Options) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let pid = std.sys.IoChild.pid(child)
+    std.sys.Clock.sleep(std.time.millis(o.ms.to_i64()))
+    let r = Reader.new()
+    let out = std.bytes.Bytes.new()
+    say(mut out, "PID $pid")
+    if o.live > 0u64 {
+        live(mut r, mut out, pid, o.live)
+    } else {
+        rounds(mut r, mut out, pid, o)
+        if o.reps > 0u64 { timing(mut r, mut out, pid, o.reps) }
+    }
+    let s = Reader.stats(r)
+    let reads = s.reads
+    let exact = s.exact
+    let inexact = s.inexact
+    let running = s.running
+    let refused = s.refused
+    let reloads = s.reloads
+    let tables = s.tables
+    let dropped = s.dropped
+    let bytes = s.table_bytes
+    say(mut out, "STATS reads $reads exact $exact inexact $inexact running $running refused $refused reloads $reloads tables $tables dropped $dropped table_bytes $bytes")
+    std.sys.IoChild.abort(move child)
+    let ips: Vec<u64> = Vec.new()
+    let g = Reader.read(mut r, pid, pid, mut ips)
+    let state = word_of(g.state)
+    let why = g.reason.clone()
+    say(mut out, "DEAD $state $why")
+    Reader.forget(mut r, pid)
+    std.sys.Stdio.write_out(out)?
+}

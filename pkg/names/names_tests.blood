@@ -1,0 +1,285 @@
+namespace bh_names
+
+fn sample_source() -> Source {
+    Source { size: 1000u64, stamp: 7u64, bias: 4096u64 }
+}
+
+fn sample_base() -> std.bytes.Bytes {
+    let syms = Vec.new<bh_elf.FuncAt>()
+    syms.push(bh_elf.FuncAt { addr: 4200u64, size: 100u64, name: 11u64, order: 0u64 })
+    syms.push(bh_elf.FuncAt { addr: 4400u64, size: 0u64, name: 22u64, order: 1u64 })
+    let ranges = Vec.new<bh_dwarf.PcRange>()
+    ranges.push(bh_dwarf.PcRange { lo: 4200u64, hi: 4600u64, idx: 0u64 })
+    ranges.push(bh_dwarf.PcRange { lo: 4300u64, hi: 4350u64, idx: 1u64 })
+    let offs: [u64; 2] = [0u64, 40u64]
+    let tabs: [u64; 1] = [0u64]
+    encode_base(sample_source(), syms.view_of(), ranges.view_of(), offs[0u64..2u64], tabs[0u64..1u64])
+}
+
+// One unit: an outer function over [4200, 4300) with a call inlined at [4220, 4240) from line 9.
+fn sample_chunk() -> std.bytes.Bytes {
+    let data = std.bytes.of_str("outer\0inner\0")
+    let none = bh_dwarf.Span { at: 0u64, len: 0u64 }
+    let spans = bh_dwarf.Spans {
+        info: none, abbrev: none, line: none, str: bh_dwarf.Span { at: 0u64, len: data.len() }, line_str: none,
+        str_offsets: none, addr: none, ranges: none, rnglists: none, aranges: none,
+    }
+    let u = bh_dwarf.Unit.empty()
+    u.files.push("a.c")
+    // String references: section 1 (.debug_str), offset plus one.
+    let outer = (1u64 << 56u64) | 1u64
+    let inner = (1u64 << 56u64) | 7u64
+    u.nodes.push(bh_dwarf.Node { name: outer, linkage: 0u64, parent: bh_dwarf.NO_NODE, decl_file: 0u32, decl_line: 3u32, call_file: bh_dwarf.NO_FILE, call_line: 0u32 })
+    u.nodes.push(bh_dwarf.Node { name: inner, linkage: 0u64, parent: 0u32, decl_file: 0u32, decl_line: 1u32, call_file: 0u32, call_line: 9u32 })
+    u.segs.push(bh_dwarf.Seg { lo: 4200u64, node: 0u32 })
+    u.segs.push(bh_dwarf.Seg { lo: 4220u64, node: 1u32 })
+    u.segs.push(bh_dwarf.Seg { lo: 4240u64, node: 0u32 })
+    u.segs.push(bh_dwarf.Seg { lo: 4300u64, node: bh_dwarf.NO_NODE })
+    u.rows.push(bh_dwarf.Row { addr: 4200u64, file: 0u32, line: 4u32 })
+    u.rows.push(bh_dwarf.Row { addr: 4220u64, file: 0u32, line: 2u32 })
+    u.rows.push(bh_dwarf.Row { addr: 4300u64, file: bh_dwarf.NO_FILE, line: 0u32 })
+    let ids = Vec.new<u64>()
+    ids.push(5u64)
+    let units = Vec.new<bh_dwarf.Unit>()
+    units.push(u)
+    let blocks = Vec.new<Encoded>()
+    blocks.push(encode_block(units[0u64], data.view_of(), spans, sample_source().bias))
+    encode_chunk(sample_source(), ids.view_of(), blocks.view_of())
+}
+
+test "the base file answers symbols and units" {
+    let b = sample_base()
+    let d = b.view_of()
+    let h = check_base(d, sample_source()) ?? BaseHead { nsyms: 0u64, nranges: 0u64, nunits: 0u64, ntabs: 0u64 }
+    assert h.nsyms == 2u64
+    assert offsets_in(d, h, 0u64, h.nunits)[1u64] == 40u64 && offsets_in(d, h, h.nunits, h.ntabs).len() == 1u64
+    assert symbol_at(d, h, 4199u64) == 0u64
+    assert symbol_at(d, h, 4299u64) == 11u64
+    assert symbol_at(d, h, 4300u64) == 0u64
+    assert symbol_at(d, h, 9999u64) == 22u64
+    let units = Vec.new<u64>()
+    units_at(d, h, 4320u64, mut units)
+    assert units.len() == 2u64 && units[0u64] == 1u64 && units[1u64] == 0u64
+    units.clear()
+    units_at(d, h, 4600u64, mut units)
+    assert units.is_empty()
+}
+
+test "a chunk answers inlined frames innermost first" {
+    let b = sample_chunk()
+    let d = b.view_of()
+    let h = check_chunk(d, sample_source()) ?? ChunkHead { nunits: 0u64 }
+    assert h.nunits == 1u64 && entry_unit(d, 0u64) == 5u64
+    let block = check_block(d, h, 0u64) ?? Block { at: 0u64, len: 0u64 }
+    let out = Vec.new<Raw>()
+    assert frames_in(d, block, 4225u64 - 4096u64, mut out) == 2u64
+    assert out.len() == 2u64
+    assert block_text(d, block, out[0u64].name) == "inner" && out[0u64].line == 2u64 && out[0u64].decl_line == 1u64
+    assert block_text(d, block, out[1u64].name) == "outer" && out[1u64].line == 9u64
+    assert block_text(d, block, out[1u64].file) == "a.c"
+    out.clear()
+    assert frames_in(d, block, 4250u64 - 4096u64, mut out) == 2u64
+    assert out.len() == 1u64 && out[0u64].line == 2u64
+    out.clear()
+    assert frames_in(d, block, 4300u64 - 4096u64, mut out) == 0u64
+}
+
+// Whether any check accepts `d`: the chunk as a whole and then its only block.
+fn chunk_accepted(d: [u8]) -> bool {
+    match check_chunk(d, sample_source()) {
+        .Some(h) => h.nunits == 1u64 && check_block(d, h, 0u64).is_some(),
+        .None => false,
+    }
+}
+
+test "a cut or changed cache file is never accepted" {
+    let base = sample_base()
+    let chunk = sample_chunk()
+    for n in 0u64..base.len() { assert check_base(base.view_of()[0u64..n], sample_source()).is_none() }
+    for n in 0u64..chunk.len() { assert !chunk_accepted(chunk.view_of()[0u64..n]) }
+    for i in 0u64..base.len() {
+        let copy = base.view_of().to_vec()
+        copy[i] = copy[i] ^ 1u8
+        // Bytes 88 to 96 are reserved and unused.
+        assert i >= 88u64 && i < 96u64 || check_base(copy.view_of(), sample_source()).is_none()
+    }
+    for i in 0u64..chunk.len() {
+        let copy = chunk.view_of().to_vec()
+        copy[i] = copy[i] ^ 1u8
+        assert !chunk_accepted(copy.view_of())
+    }
+}
+
+test "a cache of another file is not used" {
+    let other = Source { size: 1001u64, stamp: 7u64, bias: 4096u64 }
+    assert check_base(sample_base().view_of(), other).is_none()
+    assert check_chunk(sample_chunk().view_of(), other).is_none()
+}
+
+test "names lose the compiler's hash" {
+    assert display("blood$$std.rt.block_release$$272b73143a65bcea7dc77b48e2f66788", false) == "std.rt.block_release"
+    assert display("fx.id_ed59d0a9ce7f23c910", true) == "fx.id"
+    assert display("guard_ensure_2dc42bf3a5d6befbe3e0ab22a588effe55b9a8bc5d7d.apply_7b87cbe322e42dc", true) == "guard_ensure.apply"
+    assert display("add_bed", true) == "add_bed"
+    assert display("_ZN4core3fmt5write17h05af221e174051e9E", false) == "core::fmt::write"
+    assert display("id_ed59d0a9ce7f23c910", false) == "id_ed59d0a9ce7f23c910"
+}
+
+// An x86-64 executable of one loaded segment and no sections at all.
+fn bare_elf() -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(std.bytes.of_str("\u{7f}ELF").view_of())
+    b.push_byte(2u8)
+    b.push_byte(1u8)
+    b.push_byte(1u8)
+    for i in 7u64..16u64 { b.push_byte(0u8) }
+    b.push_u32_le(0x003e0002u32)
+    b.push_u32_le(1u32)
+    b.push_u64_le(4096u64)
+    b.push_u64_le(64u64)
+    b.push_u64_le(0u64)
+    b.push_u32_le(0u32)
+    // e_ehsize 64, e_phentsize 56, e_phnum 1, then no section table.
+    b.push_u32_le(0x00380040u32)
+    b.push_u32_le(1u32)
+    b.push_u32_le(0u32)
+    b.push_u32_le(1u32)
+    b.push_u32_le(5u32)
+    b.push_u64_le(0u64)
+    b.push_u64_le(4096u64)
+    b.push_u64_le(4096u64)
+    b.push_u64_le(120u64)
+    b.push_u64_le(120u64)
+    b.push_u64_le(4096u64)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+struct Seen { size: u64, mtime_ns: u64 }
+
+fn seen(path: str) -> Seen needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    Seen { size: st.len, mtime_ns: std.num.max(st.modified.ns, 0i64).to_u64() }
+}
+
+// Resolves `offsets` of `path` as it is now.
+fn now(n: Names, path: str, offsets: [u64]) -> Resolved needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let s = seen(path)?
+    let returns = Vec.filled<bool>(offsets.len(), false)
+    Names.resolve(n, path, "", s.size, s.mtime_ns, offsets, returns.view_of())
+}
+
+fn one(x: u64) -> Vec<u64> {
+    let v = Vec.new<u64>()
+    v.push(x)
+    v
+}
+
+test "a file without symbols says so, and a changed or missing one gives no names" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("names")?
+        let tmp = std.r#test.TempDir.keep(move dir)
+        let path = std.path.join(tmp, "bare")
+        std.sys.Fs.write(path, bare_elf())?
+        let n = Names.open(std.path.join(tmp, "cache"))
+        let r = now(n, path, one(100u64).view_of())?
+        assert r.answers[0u64].missing == .NoSymbols && r.answers[0u64].frames.is_empty()
+        let out = now(n, path, one(5000u64).view_of())?
+        assert out.answers[0u64].missing == .NotLoaded
+        let s = seen(path)?
+        let no = Vec.filled<bool>(1u64, false)
+        let size = Names.resolve(n, path, "", s.size + 1u64, s.mtime_ns, one(100u64).view_of(), no.view_of())
+        assert size.answers[0u64].missing == .Changed
+        let time = Names.resolve(n, path, "", s.size, s.mtime_ns + 1u64, one(100u64).view_of(), no.view_of())
+        assert time.answers[0u64].missing == .Changed
+        let id = Names.resolve(n, path, "00ff", s.size, s.mtime_ns, one(100u64).view_of(), no.view_of())
+        assert id.answers[0u64].missing == .Changed
+        std.sys.Fs.remove(path)?
+        let gone = Names.resolve(n, path, "", s.size, s.mtime_ns, one(100u64).view_of(), no.view_of())
+        assert gone.answers[0u64].missing == .FileGone
+        let vdso = Names.resolve(n, "[vdso]", "", 0u64, 0u64, one(100u64).view_of(), no.view_of())
+        assert vdso.answers[0u64].missing == .Vdso
+        let text = std.path.join(tmp, "text")
+        std.sys.Fs.write(text, std.bytes.of_str("not an executable"))?
+        let other = now(n, text, one(0u64).view_of())?
+        assert other.answers[0u64].missing == .NotElf
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+// File offsets of some functions of this test binary.
+fn own_offsets() -> Vec<u64> needs { std.sys.Fs } fails { std.sys.IoError, bh_elf.ElfError } {
+    let bytes = std.sys.Fs.read("/proc/self/exe")?
+    let layout = bh_elf.Layout.parse(bytes.view_of())?
+    let funcs = bh_elf.func_index(bytes.view_of(), layout)?
+    let out = Vec.new<u64>()
+    let i: u64 = 0u64
+    while i < funcs.len() && out.len() < 200u64 {
+        for p in layout.segs {
+            let a = funcs[i].addr
+            if p.kind == bh_elf.PT_LOAD && a >= p.vaddr && a - p.vaddr < p.filesz { out.push(p.offset + (a - p.vaddr)) }
+        }
+        i = i + 1u64 + funcs.len() / 200u64
+    }
+    out
+}
+
+fn frames_text(r: Resolved) -> str {
+    let out = ""
+    for a in r.answers {
+        for f in a.frames { out.push("${f.function} ${f.file}:${f.line} ${f.decl_line};") }
+        out.push("\n")
+    }
+    out
+}
+
+test "a damaged cache gives the same answers again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("names")?
+        let tmp = std.r#test.TempDir.keep(move dir)
+        let exe = std.path.join(tmp, "self")
+        std.sys.Fs.write(exe.clone(), std.sys.Fs.read("/proc/self/exe")?)?
+        let offsets = own_offsets()?
+        let cache = std.path.join(tmp, "cache")
+        let n = Names.open(cache)
+        let first = frames_text(now(n, exe, offsets.view_of())?)
+        assert first.len() > 1000u64
+        assert frames_text(now(n, exe, offsets.view_of())?) == first
+        let entries = std.sys.Fs.list(cache)?
+        assert entries.len() == 1u64
+        let entry = std.path.join(cache, entries[0u64].name)
+        for f in std.sys.Fs.list(entry)? {
+            let path = std.path.join(entry, f.name)
+            let bytes = std.sys.Fs.read(path)?
+            if bytes.is_empty() { continue }
+            bytes[bytes.len() / 2u64] = bytes[bytes.len() / 2u64] ^ 1u8
+            std.sys.Fs.write(path, bytes)?
+        }
+        assert frames_text(now(n, exe, offsets.view_of())?) == first
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+test "the cache keeps to its limit and drops the oldest entry" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("names")?
+        let tmp = std.r#test.TempDir.keep(move dir)
+        let cache = std.path.join(tmp, "cache")
+        let old = std.path.join(cache, "old")
+        std.sys.Fs.make_dir_all(old)?
+        std.sys.Fs.write(std.path.join(old, "base"), Vec.filled<u8>(100000u64, 1u8))?
+        let path = std.path.join(tmp, "bare")
+        std.sys.Fs.write(path, bare_elf())?
+        let roomy = Names.capped(cache, 1000000u64)
+        let _ = now(roomy, path, one(100u64).view_of())?
+        assert std.sys.Fs.exists(old)?
+        let entries = std.sys.Fs.list(cache)?
+        for e in entries {
+            if e.name != "old" { std.sys.Fs.remove_tree(std.path.join(cache, e.name))? }
+        }
+        let tight = Names.capped(cache, 50000u64)
+        let _ = now(tight, path, one(100u64).view_of())?
+        assert !std.sys.Fs.exists(old)?
+        assert std.sys.Fs.list(cache)?.len() == 1u64
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
