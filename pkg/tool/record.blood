@@ -1,0 +1,26 @@
+namespace bh_main
+
+// Recording is behind this one service. bh_record is connected by giving it a layer (see connect.blood).
+
+@derive(Copy)
+pub struct RecordOptions {
+    /// --calls: record every system call.
+    pub calls: bool
+}
+
+/// `status` is as wait4 gives it.
+pub struct Recorded { pub run: str, pub status: i32 }
+
+/// The recorder runs the program whenever it can be run at all, forwards signals to it and leaves its
+/// streams alone.
+pub enum RecordError {
+    /// The program did not run.
+    NotStarted { why: str },
+    /// The program ran to `status` and no run was saved.
+    NotSaved { why: str, status: i32 },
+}
+
+pub service Recorder {
+    /// `args[0]` is the program; the rest are its arguments, as typed.
+    fn record(options: RecordOptions, args: [str]) -> Recorded fails { RecordError };
+}

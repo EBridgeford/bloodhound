@@ -1,0 +1,111 @@
+namespace bh_main
+
+// `around ID`: what every thread did around the longest event of a wait.
+
+pub const AROUND_THREADS: u64 = 24u64
+
+@derive(std.Json)
+pub struct AroundThread { pub thread: str, pub did: Vec<str> }
+
+@derive(std.Json)
+pub struct AroundFacts {
+    pub id: str, pub run: str, pub thread: str, pub t_ns: u64, pub dur_ns: u64
+    pub from_ns: u64, pub to_ns: u64
+    pub threads: Vec<AroundThread>, pub more_threads: u64
+    pub events_note: str
+}
+
+// One thing a thread did in the window.
+priv struct Part { thread: str, time: u64, events: u64, text: str }
+
+pub fn around_facts(run: str, id: str) -> AroundFacts needs { Store } fails { QueryError } {
+    let at = quote(run)
+    let e = ask(run, "SELECT t_ns,thread,dur_ns FROM events WHERE run=${at} AND wait=${quote(id)} ORDER BY dur_ns DESC,t_ns LIMIT 1")?
+    if e.len() == 0u64 { fail QueryError { msg: "no event of ${id} in ${run}" } }
+    let t = e.num(0u64, 0u64) ?? 0u64
+    let d = e.num(0u64, 2u64) ?? 0u64
+    let waiter = e.str_at(0u64, 1u64)
+    let lo = if t > d / 2u64 { t - d / 2u64 } else { 0u64 }
+    let hi = t + d + d / 2u64
+
+    let s = Store.query([run.clone()], lo, hi, "SELECT thread,kind,function,wait,count(*),sum(min(t_ns+dur_ns,${hi})-max(t_ns,${lo})) FROM events WHERE run=${at} AND t_ns<${hi} AND t_ns+dur_ns>=${lo} GROUP BY thread,kind,function,wait")?
+    let names = Map.new<str, str>()
+    let f = ask(run, "SELECT id,name FROM functions")?
+    for i in 0u64..f.len() { names.insert(f.str_at(i, 0u64), f.str_at(i, 1u64)) }
+
+    let parts = Vec.new<Part>()
+    for i in 0u64..s.len() {
+        let kind = s.str_at(i, 1u64)
+        let events = s.num(i, 4u64) ?? 0u64
+        let time = s.num(i, 5u64) ?? 0u64
+        let function = s.str_at(i, 2u64)
+        let wait = s.str_at(i, 3u64)
+        let text = if kind == "sample" {
+            let full = names.get(function.clone()) ?? ""
+            "${count(events)} samples in ${name(function, 12u64)} ${name(full, 40u64)}"
+        } else if !wait.is_empty() {
+            "blocked ${dur(time)} at ${name(wait, 12u64)}"
+        } else if kind.starts_with("push") {
+            "pushed off CPU ${dur(time)}"
+        } else if time > 0u64 {
+            "${name(kind, 16u64)} ${dur(time)}"
+        } else {
+            name(kind, 16u64)
+        }
+        parts.push(Part { thread: s.str_at(i, 0u64), time, events, text })
+    }
+    parts.sort_by { a, b => match b.time.cmp(a.time) {
+        .Equal => match b.events.cmp(a.events) { .Equal => a.text.cmp(b.text), o => o },
+        o => o,
+    } }
+
+    let alive = ask(run, "SELECT id FROM threads WHERE run=${at} AND end_ns>=${lo} AND start_ns<=${hi}")?
+    let weight = Map.new<str, u64>()
+    for i in 0u64..alive.len() { weight.insert(alive.str_at(i, 0u64), 0u64) }
+    for p in parts {
+        let had = weight.get(p.thread.clone()) ?? 0u64
+        weight.insert(p.thread.clone(), had + p.events)
+    }
+    // The waiting thread first, then those with the most events, when not all fit.
+    let order = Vec.new<(u64, u64, str)>()
+    for w in weight.entries() {
+        let rank = if w.0 == waiter { std.u64.MAX } else { w.1 }
+        order.push((rank, thread_number(w.0), w.0.clone()))
+    }
+    order.sort_by { a, b => match b.0.cmp(a.0) { .Equal => a.1.cmp(b.1), o => o } }
+    let kept = Vec.new<(u64, str)>()
+    for i in 0u64..std.num.min(AROUND_THREADS, order.len()) { kept.push((order[i].1, order[i].2.clone())) }
+    kept.sort_by { a, b => a.0.cmp(b.0) }
+
+    let threads = Vec.new<AroundThread>()
+    for k in kept {
+        let did = Vec.new<str>()
+        for p in parts {
+            if p.thread == k.1 && did.len() < 4u64 { did.push(p.text.clone()) }
+        }
+        threads.push(AroundThread { thread: name(k.1, 12u64), did })
+    }
+    AroundFacts {
+        id: id.clone(), run: run.clone(), thread: name(waiter, 12u64), t_ns: t, dur_ns: d, from_ns: lo, to_ns: hi
+        more_threads: order.len() - threads.len(), threads
+        events_note: events_kept_note(run)?
+    }
+}
+
+/// The number in "t12", for ordering.
+pub fn thread_number(id: str) -> u64 {
+    let digits = if id.starts_with("t") { id[1u64..id.len()].clone() } else { id.clone() }
+    std.num.parse_u64(digits) ?? std.u64.MAX
+}
+
+pub fn around_text(a: AroundFacts) -> str {
+    let out = Vec.new<str>()
+    out.push("${a.id} in ${a.run}: longest wait, on ${a.thread} from ${dur(a.t_ns)} for ${dur(a.dur_ns)}. What every thread did from ${dur(a.from_ns)} to ${dur(a.to_ns)}:")
+    for t in a.threads {
+        let did = if t.did.is_empty() { "no events" } else { std.text.join(t.did, "; ") }
+        out.push("  ${t.thread}  ${did}")
+    }
+    if a.more_threads > 0u64 { out.push("  ${count(a.more_threads)} more threads left out") }
+    if !a.events_note.is_empty() { out.push(a.events_note.clone()) }
+    lines_text(out)
+}

@@ -1,0 +1,322 @@
+namespace bh_main
+
+// `show ID`: everything recorded about a function, a wait, a thread or a process of one run.
+
+@derive(std.Json)
+pub struct LineRow { pub file: str, pub line: Option<u64>, pub samples: u64, pub share_of_own: f64 }
+
+@derive(std.Json)
+pub struct PathRow { pub samples: u64, pub name: str }
+
+@derive(std.Json)
+pub struct InsideWait { pub id: str, pub call: str, pub place: str, pub total_ns: u64, pub count: u64 }
+
+@derive(std.Json)
+pub struct FunctionFacts {
+    pub id: str, pub run: str, pub name: str, pub at: str, pub module: str
+    pub samples: u64
+    pub own_share: f64, pub own_range: f64, pub own_ns: Option<u64>, pub own_samples: u64
+    pub with_callees_share: f64, pub with_callees_range: f64, pub with_callees_ns: Option<u64>
+    pub lines: Vec<LineRow>, pub more_lines: u64
+    pub callers: Vec<PathRow>, pub more_callers: u64
+    pub callees: Vec<PathRow>, pub more_callees: u64
+    pub waits_inside: Vec<InsideWait>, pub more_waits_inside: u64, pub waits_note: str
+    pub calls: Vec<CallRow>, pub more_calls: u64, pub calls_counted: str
+}
+
+/// Whether events of this run were dropped, so that sums over them are of the kept ones only.
+pub fn events_kept_note(run: str) -> str needs { Store } fails { QueryError } {
+    let t = ask(run, "SELECT count(*) FROM reductions WHERE run=${quote(run)} AND what IN ('events_dropped','events_stopped')")?
+    if (t.num(0u64, 0u64) ?? 0u64) > 0u64 { "from the events kept only; some were dropped" } else { "" }
+}
+
+// The heaviest `keep` entries of a name -> samples map, and how many were left.
+fn heaviest(m: Map<str, u64>, keep: u64) -> (Vec<PathRow>, u64) {
+    let rows = Vec.new<PathRow>()
+    for e in m.entries() { rows.push(PathRow { samples: e.1, name: e.0.clone() }) }
+    rows.sort_by { a, b => match b.samples.cmp(a.samples) { .Equal => a.name.cmp(b.name), o => o } }
+    let out = Vec.new<PathRow>()
+    for i in 0u64..std.num.min(keep, rows.len()) {
+        out.push(PathRow { samples: rows[i].samples, name: name(rows[i].name, 80u64) })
+    }
+    let left = rows.len() - out.len()
+    (out, left)
+}
+
+// Where the last occurrence of `f` is in a path's frames.
+fn last_at(frames: [str], f: str) -> Option<u64> {
+    let i = frames.len()
+    while i > 0u64 {
+        i = i - 1u64
+        if frames[i] == f { return .Some(i) }
+    }
+    .None
+}
+
+pub fn function_facts(run: str, id: str) -> FunctionFacts needs { Store } fails { QueryError } {
+    let at = quote(run)
+    let key = quote(id)
+    let f = ask(run, "SELECT name,file,line,module FROM functions WHERE id=${key}")?
+    if f.len() == 0u64 { fail QueryError { msg: "no such id in ${run}: ${id}" } }
+    let raw = f.str_at(0u64, 0u64)
+    let r = ask(run, "SELECT samples FROM runs WHERE run=${at}")?
+    let n = if r.len() > 0u64 { r.num(0u64, 0u64) ?? 0u64 } else { 0u64 }
+    let c = ask(run, "SELECT self_share,total_share,self_ns,total_ns,self_samples FROM cpu WHERE run=${at} AND function=${key}")?
+    let hit = c.len() > 0u64
+    let own = if hit { c.real(0u64, 0u64) ?? 0.0 } else { 0.0 }
+    let total = if hit { c.real(0u64, 1u64) ?? 0.0 } else { 0.0 }
+
+    let l = ask(run, "SELECT file,line,samples,share FROM lines WHERE run=${at} AND function=${key} ORDER BY share DESC,samples DESC,line")?
+    let weight = 0.0
+    for i in 0u64..l.len() { weight = weight + (l.real(i, 3u64) ?? 0.0) }
+    let lines = Vec.new<LineRow>()
+    for i in 0u64..std.num.min(10u64, l.len()) {
+        lines.push(LineRow {
+            file: location(l.str_at(i, 0u64), Option.None, "", 60u64)
+            line: l.num(i, 1u64), samples: l.num(i, 2u64) ?? 0u64
+            share_of_own: if weight > 0.0 { (l.real(i, 3u64) ?? 0.0) / weight } else { 0.0 }
+        })
+    }
+
+    let s = ask(run, "SELECT id,path,count,kind FROM stacks WHERE run=${at} AND instr(path,${quote(raw)})>0")?
+    let up = Map.new<str, u64>()
+    let down = Map.new<str, u64>()
+    let holding = Set.new<str>()
+    for i in 0u64..s.len() {
+        let frames = s.str_at(i, 1u64).split(" > ")
+        let .Some(j) = last_at(frames.view_of(), raw) else { continue }
+        holding.insert(s.str_at(i, 0u64))
+        if !s.str_at(i, 3u64).starts_with("sample") { continue }
+        let hits = s.num(i, 2u64) ?? 0u64
+        let caller = if j == 0u64 { "(top)" } else { frames[j - 1u64].clone() }
+        let before = up.get(caller.clone()) ?? 0u64
+        up.insert(caller, before + hits)
+        if j + 1u64 < frames.len() {
+            let callee = frames[j + 1u64].clone()
+            let had = down.get(callee.clone()) ?? 0u64
+            down.insert(callee, had + hits)
+        }
+    }
+    let (callers, more_callers) = heaviest(up, 6u64)
+    let (callees, more_callees) = heaviest(down, 6u64)
+
+    let inside = Vec.new<InsideWait>()
+    let more_inside = 0u64
+    let note = ""
+    match try waits_inside(run, holding) {
+        .Ok(all) => {
+            for w in all {
+                if inside.len() < 6u64 {
+                    inside.push(InsideWait { id: w.id.clone(), call: w.call.clone(), place: w.place.clone(), total_ns: w.total_ns, count: w.count })
+                } else {
+                    more_inside = more_inside + 1u64
+                }
+            }
+            note = events_kept_note(run)?
+        },
+        .Err(e) => note = "not given: ${name(e.msg, 120u64)}",
+    }
+
+    let k = ask(run, "SELECT c.call,c.function,f.name,sum(c.count),sum(c.total_ns),sum(c.blocked_ns),sum(c.counted!='exact') FROM calls c LEFT JOIN functions f ON f.id=c.function WHERE c.run=${at} AND c.function=${key} GROUP BY c.call,c.function,f.name ORDER BY sum(c.total_ns) DESC,c.call")?
+    let calls = Vec.new<CallRow>()
+    let partial = false
+    for i in 0u64..k.len() {
+        if (k.num(i, 6u64) ?? 0u64) > 0u64 { partial = true }
+        if i < 6u64 { calls.push(call_row(k, i, 40u64)) }
+    }
+
+    FunctionFacts {
+        id: id.clone(), run: run.clone()
+        name: name(raw, 160u64)
+        at: location(f.str_at(0u64, 1u64), f.num(0u64, 2u64), f.str_at(0u64, 3u64), 80u64)
+        module: name(f.str_at(0u64, 3u64), 60u64)
+        samples: n
+        own_share: own, own_range: spread_of(own, n)
+        own_ns: if hit { c.num(0u64, 2u64) } else { Option.Some(0u64) }
+        own_samples: if hit { c.num(0u64, 4u64) ?? 0u64 } else { 0u64 }
+        with_callees_share: total, with_callees_range: spread_of(total, n)
+        with_callees_ns: if hit { c.num(0u64, 3u64) } else { Option.Some(0u64) }
+        lines, more_lines: l.len() - std.num.min(10u64, l.len())
+        callers, more_callers, callees, more_callees
+        waits_inside: inside, more_waits_inside: more_inside, waits_note: note
+        more_calls: k.len() - calls.len(), calls
+        calls_counted: if partial { "partial" } else { "exact" }
+    }
+}
+
+// The waits whose stack is one of `holding`, the longest total first.
+fn waits_inside(run: str, holding: Set<str>) -> Vec<InsideWait> needs { Store } fails { QueryError } {
+    let at = quote(run)
+    let e = ask(run, "SELECT wait,stack,count(*),sum(dur_ns) FROM events WHERE run=${at} AND wait IS NOT NULL GROUP BY wait,stack")?
+    let sums = Map.new<str, (u64, u64)>()
+    for i in 0u64..e.len() {
+        if !holding.contains(e.str_at(i, 1u64)) { continue }
+        let id = e.str_at(i, 0u64)
+        let had = sums.get(id.clone()) ?? (0u64, 0u64)
+        sums.insert(id, (had.0 + (e.num(i, 2u64) ?? 0u64), had.1 + (e.num(i, 3u64) ?? 0u64)))
+    }
+    let out = Vec.new<InsideWait>()
+    if sums.len() == 0u64 { return out }
+    let w = ask(run, "SELECT id,call,place FROM waits")?
+    let places = Map.new<str, u64>()
+    for i in 0u64..w.len() { places.insert(w.str_at(i, 0u64), i) }
+    for s in sums.entries() {
+        let row = places.get(s.0.clone()) ?? w.len()
+        let known = row < w.len()
+        out.push(InsideWait {
+            id: name(s.0, 12u64)
+            call: if known { name(w.str_at(row, 1u64), 20u64) } else { "" }
+            place: if known { name(w.str_at(row, 2u64), 100u64) } else { "" }
+            total_ns: s.1.1, count: s.1.0
+        })
+    }
+    out.sort_by { a, b => match b.total_ns.cmp(a.total_ns) { .Equal => a.id.cmp(b.id), o => o } }
+    out
+}
+
+pub fn function_text(f: FunctionFacts) -> str {
+    let out = Vec.new<str>()
+    out.push("${f.id} in ${f.run}: ${f.name}  ${f.at}")
+    if f.samples == 0u64 {
+        out.push("running: no samples in this run")
+    } else {
+        out.push("running, sampled (${count(f.samples)} samples): own code ${pct(f.own_share)} ±${fixed(f.own_range * 100.0, 1u64)} = ${dur_or(f.own_ns)}; with callees ${pct(f.with_callees_share)} ±${fixed(f.with_callees_range * 100.0, 1u64)} = ${dur_or(f.with_callees_ns)}")
+    }
+    if !f.lines.is_empty() {
+        out.push("own samples by line: samples, share of own code")
+        for l in f.lines {
+            let where_ = match l.line { .Some(n) => "${l.file}:${n}", .None => "${l.file}: line not recorded" }
+            out.push("  ${count(l.samples)}  ${pct(l.share_of_own)}  ${where_}")
+        }
+        if f.more_lines > 0u64 { out.push("  ${count(f.more_lines)} more lines") }
+    }
+    if !f.callers.is_empty() {
+        out.push("called from, samples:")
+        for c in f.callers { out.push("  ${count(c.samples)}  ${c.name}") }
+        if f.more_callers > 0u64 { out.push("  ${count(f.more_callers)} more") }
+    }
+    if !f.callees.is_empty() {
+        out.push("calls, samples:")
+        for c in f.callees { out.push("  ${count(c.samples)}  ${c.name}") }
+        if f.more_callees > 0u64 { out.push("  ${count(f.more_callees)} more") }
+    }
+    if !f.waits_inside.is_empty() {
+        let note = if f.waits_note.is_empty() { "exact times" } else { f.waits_note.clone() }
+        out.push("blocked inside it (with callees), ${note}:")
+        for w in f.waits_inside { out.push("  ${w.id}  ${dur(w.total_ns)}  ${count(w.count)} times  ${w.call}  ${w.place}") }
+        if f.more_waits_inside > 0u64 { out.push("  ${count(f.more_waits_inside)} more places") }
+    } else if f.waits_note.starts_with("not given") {
+        out.push("blocked inside it: ${f.waits_note}")
+    }
+    if !f.calls.is_empty() {
+        out.push("system calls made in it, ${f.calls_counted}: count, time in the kernel, time blocked")
+        for c in f.calls { out.push("  ${c.call}  ${count(c.count)}  ${dur_or(c.kernel_ns)}  ${dur_or(c.blocked_ns)}") }
+        if f.more_calls > 0u64 { out.push("  ${count(f.more_calls)} more") }
+    }
+    lines_text(out)
+}
+
+@derive(std.Json)
+pub struct LengthRow { pub from_ns: u64, pub to_ns: u64, pub count: u64, pub total_ns: u64 }
+
+@derive(std.Json)
+pub struct ByThread { pub thread: str, pub name: str, pub count: u64, pub total_ns: u64 }
+
+@derive(std.Json)
+pub struct OneWait { pub t_ns: u64, pub thread: str, pub dur_ns: u64 }
+
+@derive(std.Json)
+pub struct WaitFacts {
+    pub id: str, pub run: str, pub happened: bool
+    pub row: WaitRow
+    pub stack: Vec<str>, pub more_frames: u64
+    pub lengths: Vec<LengthRow>
+    pub threads: Vec<ByThread>, pub more_threads: u64
+    pub longest: Vec<OneWait>
+    pub events_note: str
+}
+
+pub fn wait_facts(run: str, id: str) -> WaitFacts needs { Store } fails { QueryError } {
+    let at = quote(run)
+    let key = quote(id)
+    let t = ask(run, "SELECT w.id,w.call,w.place,t.count,t.total_ns,t.max_ns,t.stack_is FROM waits w LEFT JOIN wait_times t ON t.wait=w.id AND t.run=${at} WHERE w.id=${key}")?
+    if t.len() == 0u64 { fail QueryError { msg: "no such id in ${run}: ${id}" } }
+    let happened = t.num(0u64, 3u64).is_some()
+
+    let lengths = Vec.new<LengthRow>()
+    let l = ask(run, "SELECT from_ns,to_ns,count,total_ns FROM wait_lengths WHERE run=${at} AND wait=${key} ORDER BY from_ns")?
+    for i in 0u64..l.len() {
+        lengths.push(LengthRow { from_ns: l.num(i, 0u64) ?? 0u64, to_ns: l.num(i, 1u64) ?? 0u64, count: l.num(i, 2u64) ?? 0u64, total_ns: l.num(i, 3u64) ?? 0u64 })
+    }
+
+    let stack = Vec.new<str>()
+    let threads = Vec.new<ByThread>()
+    let longest = Vec.new<OneWait>()
+    let more_frames = 0u64
+    let more_threads = 0u64
+    let note = ""
+    if happened {
+        try {
+            let top = ask(run, "SELECT s.path FROM stacks s JOIN (SELECT stack,sum(dur_ns) AS d FROM events WHERE run=${at} AND wait=${key} GROUP BY stack ORDER BY d DESC LIMIT 1) e ON s.id=e.stack WHERE s.run=${at} LIMIT 1")?
+            if top.len() > 0u64 {
+                let frames = top.str_at(0u64, 0u64).split(" > ")
+                let i = frames.len()
+                while i > 0u64 && stack.len() < 14u64 {
+                    i = i - 1u64
+                    stack.push(name(frames[i], 100u64))
+                }
+                more_frames = i
+            }
+            let b = ask(run, "SELECT e.thread,t.name,count(*),sum(e.dur_ns) FROM events e LEFT JOIN threads t ON t.run=e.run AND t.id=e.thread WHERE e.run=${at} AND e.wait=${key} GROUP BY e.thread,t.name ORDER BY sum(e.dur_ns) DESC,e.thread")?
+            for i in 0u64..std.num.min(8u64, b.len()) {
+                threads.push(ByThread { thread: name(b.str_at(i, 0u64), 12u64), name: name(b.str_at(i, 1u64), 32u64), count: b.num(i, 2u64) ?? 0u64, total_ns: b.num(i, 3u64) ?? 0u64 })
+            }
+            more_threads = b.len() - threads.len()
+            let m = ask(run, "SELECT t_ns,thread,dur_ns FROM events WHERE run=${at} AND wait=${key} ORDER BY dur_ns DESC,t_ns LIMIT 3")?
+            for i in 0u64..m.len() {
+                longest.push(OneWait { t_ns: m.num(i, 0u64) ?? 0u64, thread: name(m.str_at(i, 1u64), 12u64), dur_ns: m.num(i, 2u64) ?? 0u64 })
+            }
+            note = events_kept_note(run)?
+        } catch {
+            QueryError { msg } => note = "not given: ${name(msg, 120u64)}",
+        }
+    }
+
+    WaitFacts {
+        id: id.clone(), run: run.clone(), happened
+        row: wait_row(t, 0u64, 100u64)
+        stack, more_frames, lengths, threads, more_threads, longest, events_note: note
+    }
+}
+
+pub fn wait_text(w: WaitFacts) -> str {
+    let out = Vec.new<str>()
+    out.push("${w.id} in ${w.run}: ${w.row.call}  ${w.row.place}")
+    if !w.happened {
+        out.push("did not happen in this run")
+        return lines_text(out)
+    }
+    out.push("blocked ${dur(w.row.total_ns)} in ${count(w.row.count)} waits, exact; longest ${dur_or(w.row.max_ns)}; stack: ${w.row.stack_is}")
+    if !w.stack.is_empty() {
+        out.push("most common stack, innermost first:")
+        for s in w.stack { out.push("  ${s}") }
+        if w.more_frames > 0u64 { out.push("  ${count(w.more_frames)} more frames") }
+    } else if w.events_note.is_empty() {
+        out.push("stack: not recorded")
+    }
+    if !w.lengths.is_empty() {
+        out.push("by length, exact:")
+        for l in w.lengths { out.push("  ${dur(l.from_ns)} to ${dur(l.to_ns)}: ${count(l.count)} waits, ${dur(l.total_ns)}") }
+    }
+    if !w.threads.is_empty() {
+        out.push("by thread:")
+        for t in w.threads { out.push("  ${t.thread} ${t.name}: ${count(t.count)} waits, ${dur(t.total_ns)}") }
+        if w.more_threads > 0u64 { out.push("  ${count(w.more_threads)} more threads") }
+    }
+    if !w.longest.is_empty() {
+        out.push("longest: time in the run, thread, length")
+        for l in w.longest { out.push("  at ${dur(l.t_ns)}  ${l.thread}  ${dur(l.dur_ns)}") }
+    }
+    if !w.events_note.is_empty() { out.push("stack, threads and longest: ${w.events_note}") }
+    lines_text(out)
+}

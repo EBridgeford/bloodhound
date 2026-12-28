@@ -1,0 +1,140 @@
+namespace bh_main
+
+// Numbers and names as text.
+
+fn two(n: u64) -> str { if n < 10u64 { "0${n}" } else { "${n}" } }
+
+/// x with `places` (1 or 2) decimals. x is not negative.
+pub fn fixed(x: f64, places: u64) -> str {
+    let scale: u64 = if places == 2u64 { 100u64 } else { 10u64 }
+    let v = (x * scale.to_f64() + 0.5).to_u64()
+    let frac = v % scale
+    let whole = v / scale
+    if places == 2u64 { "${whole}.${two(frac)}" } else { "${whole}.${frac}" }
+}
+
+pub enum Unit { S, Ms, Us, Ns }
+
+pub fn unit_of(ns: f64) -> Unit {
+    if ns >= 1.0e9 { Unit.S } else if ns >= 1.0e6 { Unit.Ms } else if ns >= 1.0e3 { Unit.Us } else { Unit.Ns }
+}
+
+/// The time in the given unit, without the unit's name.
+pub fn in_unit(ns: f64, u: Unit) -> str {
+    match u {
+        .S => fixed(ns / 1.0e9, 2u64),
+        .Ms => fixed(ns / 1.0e6, 1u64),
+        .Us => fixed(ns / 1.0e3, 1u64),
+        .Ns => "${(ns + 0.5).to_u64()}",
+    }
+}
+
+pub fn unit_name(u: Unit) -> str {
+    match u { .S => "s", .Ms => "ms", .Us => "us", .Ns => "ns" }
+}
+
+pub fn dur_f(ns: f64) -> str {
+    let u = unit_of(ns)
+    "${in_unit(ns, unit_of(ns))} ${unit_name(u)}"
+}
+
+pub fn dur(ns: u64) -> str { dur_f(ns.to_f64()) }
+
+pub fn dur_or(ns: Option<u64>) -> str {
+    match ns { .Some(v) => dur(v), .None => "not recorded" }
+}
+
+/// Thousands separated by commas.
+pub fn count(n: u64) -> str {
+    if n < 1000u64 { return "${n}" }
+    let low = n % 1000u64
+    let pad = if low < 10u64 { "00" } else if low < 100u64 { "0" } else { "" }
+    "${count(n / 1000u64)},${pad}${low}"
+}
+
+pub fn count_or(n: Option<u64>) -> str {
+    match n { .Some(v) => count(v), .None => "not recorded" }
+}
+
+pub fn size(n: u64) -> str {
+    if n >= 1000000u64 { "${fixed(n.to_f64() / 1.0e6, 1u64)} MB" }
+    else if n >= 1000u64 { "${fixed(n.to_f64() / 1.0e3, 1u64)} KB" }
+    else { "${n} B" }
+}
+
+/// A share (0 to 1) as percent.
+pub fn pct(share: f64) -> str { "${fixed(share * 100.0, 1u64)}%" }
+
+/// Half the width of the 95 % range of a share estimated from n samples.
+pub fn spread_of(share: f64, n: u64) -> f64 {
+    if n == 0u64 { return 0.0 }
+    let floor = 1.0 / n.to_f64()
+    let p = if share > floor { share } else { floor }
+    let q = if share < 1.0 { 1.0 - share } else { 0.0 }
+    1.96 * std.f64.sqrt(p * q / n.to_f64())
+}
+
+fn hex2(c: u32) -> str {
+    let digits = "0123456789abcdef"
+    let hi = (c / 16u32).to_u64()
+    let lo = (c % 16u32).to_u64()
+    "\\x${digits[hi..hi + 1u64]}${digits[lo..lo + 1u64]}"
+}
+
+/// Text from the target with control and direction characters escaped, so that it stays on one line.
+pub fn clean(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < s.len() {
+        let d = std.text.decode_char(s, at)
+        let c: u32 = d.c
+        if c == 10u32 { out.push_str("\\n") }
+        else if c == 9u32 { out.push_str("\\t") }
+        else if c == 13u32 { out.push_str("\\r") }
+        else if c < 32u32 || c == 127u32 || (c >= 128u32 && c < 160u32) { out.push_str(hex2(c)) }
+        else if (c >= 0x2028u32 && c <= 0x202Eu32) || (c >= 0x2066u32 && c <= 0x2069u32) { out.push_str("?") }
+        else { out.push_str(s[at..at + d.len]) }
+        at = at + d.len
+    }
+    out.to_str() ?? ""
+}
+
+/// s in at most `max` bytes (max >= 8), with its middle replaced by "..".
+pub fn middle(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let keep = max - 2u64
+    let head = s.floor_char_boundary(keep - keep / 2u64)
+    let tail = s.len() - keep / 2u64
+    while tail < s.len() && !s.is_char_boundary(tail) { tail = tail + 1u64 }
+    "${s[0u64..head]}..${s[tail..s.len()]}"
+}
+
+/// Target text, escaped and shortened.
+pub fn name(s: str, max: u64) -> str { middle(clean(s), max) }
+
+/// Where a function is: file and line, or its module when the file says nothing about the program.
+pub fn location(file: str, line: Option<u64>, module: str, max: u64) -> str {
+    if file.is_empty() || file.contains("/library/") {
+        return if module.is_empty() { "" } else { "(${name(module, max)})" }
+    }
+    let parts = file.split("/")
+    let tail = ""
+    let first = if parts.len() > 3u64 { parts.len() - 3u64 } else { 0u64 }
+    for i in first..parts.len() {
+        if i > first { tail.push("/") }
+        tail.push(parts[i])
+    }
+    match line {
+        .Some(n) => "${name(tail, max)}:${n}",
+        .None => name(tail, max),
+    }
+}
+
+pub fn lines_text(lines: [str]) -> str {
+    let out = std.bytes.Bytes.new()
+    for l in lines {
+        out.push_str(l)
+        out.push_byte(10u8)
+    }
+    out.to_str() ?? ""
+}

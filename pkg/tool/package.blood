@@ -1,0 +1,11 @@
+Package {
+    name: "bh_main"
+    version: "0.1.0"
+    entry: "bh_main.main"
+    caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Scheduler]
+    test_caps: [.Fs, .Env, .Stdio, .Clock]
+    deps: [
+        Dep { name: "bh_sys", source: .Path { path: "../sys" }, allow_ffi: true }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

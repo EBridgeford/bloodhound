@@ -1,0 +1,190 @@
+namespace bh_main
+
+// The command line.
+
+pub struct UsageError { pub msg: str }
+
+pub enum Command {
+    Run { options: RecordOptions, args: Vec<str> },
+    Show { runs: Vec<str>, ids: Vec<str> },
+    Around { id: str, run: Option<str> },
+    Diff { a: Vec<str>, b: Vec<str> },
+    Query { runs: Vec<str>, from_ns: u64, to_ns: u64, sql: str },
+    Schema,
+    Help,
+}
+
+pub struct Line { pub json: bool, pub command: Command }
+
+pub const USAGE: str = r#"usage: bloodhound run [--calls] PROGRAM ARGS...
+       bloodhound show [RUN...] [ID...]
+       bloodhound around ID [RUN]
+       bloodhound diff A B            A and B are r1, r1..r5 or r1,r3
+       bloodhound query [RUN...] [--from S] [--to S] "SQL"
+       bloodhound query --schema
+--json gives the same facts as JSON."#
+
+pub const MOST_RUNS: u64 = 1000u64
+
+/// "r12" -> 12.
+pub fn run_number(s: str) -> Option<u64> {
+    if !s.starts_with("r") || s.len() < 2u64 { return .None }
+    digits(s[1u64..s.len()])
+}
+
+fn digits(s: str) -> Option<u64> {
+    if s.is_empty() || s.len() > 9u64 { return .None }
+    for i in 0u64..s.len() {
+        if s.byte(i) < 48u8 || s.byte(i) > 57u8 { return .None }
+    }
+    .Some(std.num.parse_u64(s) ?? 0u64)
+}
+
+pub fn is_id(s: str) -> bool {
+    if s.len() < 2u64 { return false }
+    let kind = s.byte(0u64)
+    (kind == 102u8 || kind == 119u8 || kind == 116u8 || kind == 112u8) && digits(s[1u64..s.len()]).is_some()
+}
+
+/// Whether `s` is written as runs: r1, r1..r5, r1,r3 or a mix.
+pub fn looks_like_runs(s: str) -> bool {
+    for part in s.split(",") {
+        if part.is_empty() { continue }
+        let ends = part.split("..")
+        if ends.len() > 2u64 || run_number(ends[0u64]).is_none() { return false }
+    }
+    s.starts_with("r")
+}
+
+/// The runs a run list names, in the order written.
+pub fn parse_runs(s: str) -> Vec<str> fails { UsageError } {
+    let out = Vec.new<str>()
+    for part in s.split(",") {
+        if part.is_empty() { continue }
+        let ends = part.split("..")
+        let .Some(first) = run_number(ends[0u64]) else { fail UsageError { msg: "not a run list: ${name(s, 60u64)}" } }
+        let last = first
+        if ends.len() == 2u64 {
+            // r1..r5 and r1..5 are the same.
+            let written = if ends[1u64].starts_with("r") { run_number(ends[1u64]) } else { digits(ends[1u64]) }
+            let .Some(n) = written else { fail UsageError { msg: "not a run list: ${name(s, 60u64)}" } }
+            last = n
+        }
+        if ends.len() > 2u64 || last < first || last - first >= MOST_RUNS { fail UsageError { msg: "not a run list: ${name(s, 60u64)}" } }
+        for n in first..=last { out.push("r${n}") }
+        if out.len() > MOST_RUNS { fail UsageError { msg: "too many runs" } }
+    }
+    if out.is_empty() { fail UsageError { msg: "not a run list: ${name(s, 60u64)}" } }
+    out
+}
+
+/// Seconds, such as "1.5", as nanoseconds.
+pub fn parse_seconds(s: str) -> u64 fails { UsageError } {
+    let v = std.num.parse_f64(s) ?? (0.0 - 1.0)
+    if v >= 0.0 && v <= 1.0e9 { (v * 1.0e9 + 0.5).to_u64() } else { fail UsageError { msg: "not a time in seconds: ${name(s, 30u64)}" } }
+}
+
+pub fn parse(argv: [str]) -> Line fails { UsageError } {
+    let json = false
+    let i = 0u64
+    while i < argv.len() && argv[i] == "--json" {
+        json = true
+        i = i + 1u64
+    }
+    if i >= argv.len() { fail UsageError { msg: "no command" } }
+    let verb = argv[i].clone()
+    i = i + 1u64
+    if verb == "help" || verb == "--help" || verb == "-h" { return Line { json, command: Command.Help } }
+    if verb == "run" {
+        // Options of run end at the program's name or at --; the rest is the program's.
+        let calls = false
+        while i < argv.len() && argv[i].starts_with("-") {
+            let option = argv[i].clone()
+            i = i + 1u64
+            if option == "--" { break }
+            if option == "--calls" { calls = true }
+            else if option == "--json" { json = true }
+            else { fail UsageError { msg: "unknown option of run: ${name(option, 40u64)}" } }
+        }
+        if i >= argv.len() { fail UsageError { msg: "run needs a program" } }
+        let args = Vec.new<str>()
+        for k in i..argv.len() { args.push(argv[k].clone()) }
+        return Line { json, command: Command.Run { options: RecordOptions { calls }, args } }
+    }
+
+    let rest = Vec.new<str>()
+    let schema = false
+    let from_ns = 0u64
+    let to_ns = 0u64
+    let options = true
+    while i < argv.len() {
+        let a = argv[i].clone()
+        i = i + 1u64
+        if options && a == "--json" { json = true }
+        else if options && a == "--" { options = false }
+        else if options && verb == "query" && a == "--schema" { schema = true }
+        else if options && verb == "query" && (a == "--from" || a == "--to") {
+            if i >= argv.len() { fail UsageError { msg: "${a} needs a time in seconds" } }
+            let t = parse_seconds(argv[i])?
+            i = i + 1u64
+            if a == "--from" { from_ns = t } else { to_ns = t }
+        }
+        else if options && a.starts_with("--") && verb != "query" { fail UsageError { msg: "unknown option: ${name(a, 40u64)}" } }
+        else { rest.push(a) }
+    }
+    let command = if verb == "show" { show_command(rest.view_of())? }
+        else if verb == "around" { around_command(rest.view_of())? }
+        else if verb == "diff" {
+            if rest.len() != 2u64 { fail UsageError { msg: "diff needs two run lists, A and B" } }
+            Command.Diff { a: parse_runs(rest[0u64])?, b: parse_runs(rest[1u64])? }
+        }
+        else if verb == "query" {
+            if schema {
+                Command.Schema
+            } else {
+                let runs = Vec.new<str>()
+                let sql = Vec.new<str>()
+                for a in rest {
+                    if sql.is_empty() && looks_like_runs(a) {
+                        for r in parse_runs(a)? { runs.push(r.clone()) }
+                    } else {
+                        sql.push(a.clone())
+                    }
+                }
+                if sql.len() != 1u64 { fail UsageError { msg: "query needs one SQL statement, in quotes" } }
+                if from_ns > to_ns && to_ns != 0u64 { fail UsageError { msg: "--from is after --to" } }
+                Command.Query { runs, from_ns, to_ns, sql: sql[0u64].clone() }
+            }
+        }
+        else { fail UsageError { msg: "unknown command: ${name(verb, 40u64)}" } }
+    Line { json, command }
+}
+
+fn show_command(rest: [str]) -> Command fails { UsageError } {
+    let runs = Vec.new<str>()
+    let ids = Vec.new<str>()
+    for a in rest {
+        if looks_like_runs(a) {
+            for r in parse_runs(a)? { runs.push(r.clone()) }
+            continue
+        }
+        for part in a.split(",") {
+            if part.is_empty() { continue }
+            if !is_id(part) { fail UsageError { msg: "not a run or an ID: ${name(part, 40u64)}" } }
+            ids.push(part.clone())
+        }
+    }
+    Command.Show { runs, ids }
+}
+
+fn around_command(rest: [str]) -> Command fails { UsageError } {
+    let id = ""
+    let run: Option<str> = Option.None
+    for a in rest {
+        if run.is_none() && run_number(a).is_some() { run = Option.Some(a.clone()) }
+        else if id.is_empty() && is_id(a) && a.starts_with("w") { id = a.clone() }
+        else { fail UsageError { msg: "around needs a wait ID (w1) and at most one run" } }
+    }
+    if id.is_empty() { fail UsageError { msg: "around needs a wait ID (w1) and at most one run" } }
+    Command.Around { id, run }
+}

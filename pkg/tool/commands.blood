@@ -1,0 +1,122 @@
+namespace bh_main
+
+// What each command prints.
+
+/// The saved runs, oldest first.
+pub fn saved_runs() -> Vec<str> needs { Store } fails { QueryError } {
+    let t = Store.query(Vec.new<str>().view_of(), 0u64, 0u64, "SELECT run FROM runs")?
+    let numbered = Vec.new<(u64, str)>()
+    for i in 0u64..t.len() {
+        let r = t.str_at(i, 0u64)
+        if run_number(r) is .Some(n) { numbered.push((n, r)) }
+    }
+    numbered.sort_by { a, b => a.0.cmp(b.0) }
+    let out = Vec.new<str>()
+    for n in numbered { out.push(n.1.clone()) }
+    out
+}
+
+// `wanted`, checked against the saved runs; the latest when nothing is wanted.
+fn chosen(wanted: [str]) -> Vec<str> needs { Store } fails { QueryError } {
+    let saved = saved_runs()?
+    if saved.is_empty() { fail QueryError { msg: "no saved runs" } }
+    let out = Vec.new<str>()
+    for w in wanted {
+        if !saved.contains(w.clone()) {
+            fail QueryError { msg: "no such run: ${w} (saved: ${saved[0u64]}..${saved[saved.len() - 1u64]})" }
+        }
+        out.push(w.clone())
+    }
+    if out.is_empty() { out.push(saved[saved.len() - 1u64].clone()) }
+    out
+}
+
+fn show_one(run: str, id: str, json: bool) -> str needs { Store } fails { QueryError } {
+    let kind = id.byte(0u64)
+    if kind == 102u8 {
+        let f = function_facts(run, id)?
+        if json { std.json.encode(f) } else { function_text(f) }
+    } else if kind == 119u8 {
+        let w = wait_facts(run, id)?
+        if json { std.json.encode(w) } else { wait_text(w) }
+    } else if kind == 116u8 {
+        let t = thread_facts(run, id)?
+        if json { std.json.encode(t) } else { thread_text(t) }
+    } else {
+        let p = process_facts(run, id)?
+        if json { std.json.encode(p) } else { process_text(p) }
+    }
+}
+
+fn show(runs: [str], ids: [str], json: bool) -> str needs { Store } fails { QueryError } {
+    let parts = Vec.new<str>()
+    let picked = chosen(runs)?
+    if ids.is_empty() {
+        for r in picked {
+            let text = summary_output(r, json)?
+            parts.push(if json { text.trim().clone() } else { text })
+        }
+    } else {
+        for id in ids {
+            for r in picked { parts.push(show_one(r, id, json)?) }
+        }
+    }
+    if json {
+        if parts.len() == 1u64 { "${parts[0u64]}\n" } else { "[${std.text.join(parts, ",")}]\n" }
+    } else {
+        std.text.join(parts, "\n")
+    }
+}
+
+/// What a command other than run writes on stdout.
+pub fn answer(move line: Line) -> str needs { Store } fails { QueryError, UsageError } {
+    let json = line.json
+    match move line.command {
+        .Show { runs, ids } => show(runs.view_of(), ids.view_of(), json)?,
+        .Around { id, run } => {
+            let wanted = Vec.new<str>()
+            if run is .Some(r) { wanted.push(r.clone()) }
+            let picked = chosen(wanted.view_of())?
+            let a = around_facts(picked[0u64], id)?
+            if json { "${std.json.encode(a)}\n" } else { around_text(a) }
+        },
+        .Diff { a, b } => {
+            let left = chosen(a.view_of())?
+            let right = chosen(b.view_of())?
+            diff_output(left.view_of(), right.view_of(), json)?
+        },
+        .Query { runs, from_ns, to_ns, sql } => {
+            let picked = chosen(runs.view_of())?
+            let t = Store.query(picked.view_of(), from_ns, to_ns, sql)?
+            if json { table_json(t) } else { table_text(t) }
+        },
+        .Schema => if json { "${std.json.encode(SCHEMA.clone())}\n" } else { SCHEMA.clone() },
+        .Help => "${USAGE}\n",
+        .Run { .. } => fail UsageError { msg: "run is not a query" },
+    }
+}
+
+/// Records the program, prints the summary on stderr and returns the program's status as wait4 gives it.
+/// A program that could not be started has the status of exit 127.
+pub fn run_program(options: RecordOptions, args: [str], json: bool) -> i32 needs { Store, Recorder, std.sys.Stdio } {
+    let done = try Recorder.record(options, args)
+    match done {
+        .Ok(r) => {
+            let text = try { summary_output(r.run, json)? } catch {
+                QueryError { msg } => "bloodhound: ${r.run} was saved; no summary: ${name(msg, 200u64)}\n",
+            }
+            std.sys.Stdio.eprintln(text.trim())
+            r.status
+        },
+        .Err(e) => match e {
+            .NotStarted { why } => {
+                std.sys.Stdio.eprintln("bloodhound: ${name(why, 300u64)}")
+                127i32 * 256i32
+            },
+            .NotSaved { why, status } => {
+                std.sys.Stdio.eprintln("bloodhound: ${name(why, 300u64)}")
+                status
+            },
+        },
+    }
+}
