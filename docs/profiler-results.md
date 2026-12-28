@@ -1,3 +1,107 @@
 # Profiler results
 
-Being measured.
+Stage B: the profiler as built, measured against the targets in section 3 of [profiler-spec.md](profiler-spec.md). Machine: AMD
+Zen 4, 8 cores, 16 threads, Linux 7.4, ordinary user (`perf_event_paranoid` 2), no admin helper. December 2026. Nothing was tried on
+Intel, on another kernel or in a virtual machine.
+
+| # | Target | Result | |
+|---|---|---|---|
+| P1 | Running + pushed off + blocked = lifetime, 1% | 0.000% off on every thread checked. Running time of busy threads against their own clock: within 0.6%, but 1.2% low over a run of 2,000 short threads and 6% low over 1,000 short processes | Pass; **misses for threads and processes under about 10 ms** |
+| P2 | Shares within 2 points | Within 2 points on the programs that split work, recurse, or lack frame pointers, lines or symbols. `tiny` is 8 points off, short threads 3, short processes 17 | **Miss on three programs** |
+| P3 | Every stop once, in order | 160 of 160 stops of known length, start within 0.03 ms, length within 0.15 ms | Pass |
+| P4 | At most 1% for samples, 5% with waits | Samples 1.2%, with waits 1.4% on a 10 s program. Programs of about 1 to 6 s: 1.3 to 4.6% with waits, one at 5.7%. The Blood compiler, cold: 4.7% | Samples **miss narrowly**; waits pass but for the kinds of program below |
+| P5 | 16 MB for stored data; 250 MB an hour after the first 250 | One hour, 20,915 threads: memory 48 MB in all, 27 MB more than at the start, flat after half an hour. Disk 483 MB while recording, 505 MB with the totals; the allowance is 498 | **Memory misses as measured from outside; disk misses by 1%** |
+| P6 | Report 100 ms after a 10 s run | 75 ms, start-up included (62 in an earlier session). At most 96 ms over 31 programs. 0.3 s after a cold compiler build of 19 processes, 3.3 s after the hour | Pass |
+| P7 | Exact or sampled, losses shown | Every reduction and loss tested is shown. Two silent ones were found by the hour and by agents, and fixed | Pass, as far as tested |
+| P8 | Target unchanged | Output, exit code and signals pass through; SIGKILL of the profiler, a full disk and a target that aborts are tested | Pass |
+| P9 | No setup | `bloodhound run PROGRAM ARGS` | Pass |
+| P10 | Questions under 100 ms | 2 to 9 ms on a 10 s run; summary of the hour 33 ms. `diff` of two hour-long runs 200 ms; `events` of a whole long run needs a time range | Pass but for those |
+| P11 | 9 of 10 right, 3 commands, 2,000 tokens | 65 of 66 right, no false alarm in 12. Within 3 commands: 51. Within 2,000 tokens: 32 (median 2,006) | Accuracy passes; **tokens miss** |
+
+## Cost
+
+Whole CPU time of everything started (program, recorder, report) against the program alone. Medians of 9 runs, ways taken in turn.
+
+| Program | Alone | Samples only | `bloodhound run` | After exit and before start |
+|---|---|---|---|---|
+| split-c, 10 s | 10.2 s | +1.2% | +1.4% | 75 ms |
+| 22 agent programs, 0.8 to 5.7 s of CPU | | +1.0 to 3.4% | +1.3 to 4.6%, thermal +5.7% | 20 to 96 ms |
+| memory | 3.3 s | +2.2% | +2.6% | 84 ms |
+| 2,000 short threads | 12.6 s | +1.8% | +5.6% | 95 ms |
+| 1,000 short processes | 1.9 s | +6.3% | +19.4% | 36 ms |
+| io: many small calls | 0.3 s | +4.6% | +12.6% | 23 ms |
+| pingpong: two threads passing messages | 0.1 s | +130% | +198% | 24 ms |
+
+About 25 to 35 ms of CPU is spent once for each run, which is most of the cost of a program of one second.
+The compiler building this repository cold, five pairs: 40.1 s of CPU against 38.3 (+4.7%), 9.85 s of wall time against 9.50 (+3.7%).
+
+**The limiter cannot hold 5%** for programs that mostly switch threads (pingpong, and thermal with 17,000 stops a second), start many
+short threads or processes, or are short and make many small calls. Thread stops are never given up, and with tracing off most of the cost
+of such programs stays. Its estimate is too low for them as well: it said 23% for pingpong.
+
+## Known answers
+
+`scripts/known/check.py all`: all but 10 of 483 checks held, the 10 being in tiny and shorts:
+
+- **tiny**: one tight chain of multiplies. AMD's precise sampler in cycle mode gives the function 17% where instruction latency says 25%.
+- **shorts**: threads and processes under about 10 ms. The first sample comes after 1 ms of a thread, so what runs late in it is favoured. The
+  kernel's work to remove the profiler's events after each exit is not in the thread's time.
+- Within the limits but known: about 1 sample in 40,000 of `leaf` had a caller that did not call it. AMD's sampler names an instruction slightly before the moment the stack is read.
+
+## Agents
+
+22 programs in C, Rust and Blood, each in builds A and B, 18 with a planted cause and 4 without. Fresh Sonnet agents (medium effort) were asked
+whether B is slower and why, without the source. Three trials a case. Answers were graded blind to the tool by another model (Opus),
+three votes each. Tokens are characters divided by 3. Harness: [scripts/agent-test](../scripts/agent-test/README.md).
+
+| | bloodhound | `perf` |
+|---|---|---|
+| **Round 1**, 14 cases: right | 32 of 42 | 39 of 42 |
+| **Round 2**, 22 cases: right | 65 of 66 | 63 of 66 |
+| of these, 8 cases first used in round 2 | 24 of 24 | 21 of 24 |
+| False alarms, round 2 | 0 of 12 | 0 of 12 |
+| Commands, median (most) | 2 (8) | 4 (15) |
+| Tokens read, median (most) | 2,006 (6,393) | 3,745 (14,357) |
+| Right within 3 commands and 2,000 tokens | 32 of 66 | 15 of 66 |
+
+Round 1 showed what was missing: callers of small functions were wrong, and nothing showed that a call sits in a loop. Both were fixed (call
+sites, `show --code`). One "no change" case was really 1.8% slower and was corrected. So round 2 is not a fair test on the 14 old cases;
+the 8 new ones were written by an agent that did not work on the tool and were not looked at before the trials. The one miss in round 2
+is a wait of 2 ms whose place is not recorded: waits under 5 ms outside `futex` have only the last sample before them, unless `--calls` is given.
+The recorder and storage changed after round 2 (limiter, long runs); the trials were not repeated.
+
+## One hour
+
+The compiler building this repository cold, again and again, for 3,603 s: 20,915 threads, 7,981 processes, 14,891 s of CPU.
+
+- Estimated cost 3.2%. The report took 3.3 s and 238 MB of memory.
+- **97 million records of `futex` calls were lost, about a quarter**: 137 million calls were counted, with two records each. They are
+  lost in bursts. The summary says so. No other record was lost, so thread times are exact, but `futex` counts on such a program are too low.
+- The order of events was dropped 45 times, all before 1,614 s, to keep to the disk allowance. Totals kept everything.
+- Another recording ran when it started, so its buffers were smaller than usual; the summary says that too.
+- Memory was flat at 39 MB from 200 to 1,530 s, then 48 MB to the end. What is buffers and what is stored data cannot be told
+  from outside. A made-up load of 300,000 threads held 8.6 MB of stored data. An ordinary
+  program stays at 10 to 26 MB in all, flat over the run.
+- The program was built one commit before the last change to the recorder, which concerns the caller of rare samples.
+
+## Dropped
+
+- **Call counts from recent branches**: median error 100% at a few thousand calls, for 0.5 to 0.9% more CPU.
+- **A shorter `diff`** was kept as far as it went (rows without a change left out), which did not bring agents under 2,000 tokens.
+
+## Running it again
+
+In `nix develop`, on a quiet machine:
+
+```text
+just build && scripts/known/build
+BLOODHOUND=out/bin/bloodhound scripts/known/check.py all                               # P1, P2, P3, P7, P8
+blood build bh_record_tool.main --release -o out/bin/record_tool
+scripts/measure/cost.py --bloodhound out/bin/bloodhound --tool out/bin/record_tool \
+    "split-c 1 480" memory "shorts threads" "shorts procs" pingpong io                 # P4, P6
+scripts/measure/cost.py --bloodhound out/bin/bloodhound -- PROGRAM ARGS                # P4, P6 for your own
+scripts/measure/hour.py --bloodhound out/bin/bloodhound --home DIR -- 'COMMAND'        # P5
+time out/bin/bloodhound show                                                           # P10
+```
+
+P9 is `scripts/test.d/tool.sh`. P11 is [scripts/agent-test/README.md](../scripts/agent-test/README.md). `just test` runs every check that does not need a quiet machine.
