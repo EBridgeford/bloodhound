@@ -43,7 +43,7 @@ pub struct Summary {
     pub calls: Vec<CallRow>, pub more_calls: u64, pub futex_traced: Option<f64>
     pub busiest: Vec<ProcRow>, pub more_processes: u64
     pub short_threads: Option<u64>, pub short_threads_ns: Option<u64>, pub short_threads_samples: Option<u64>
-    pub reduced: Vec<str>, pub lost_records: Option<u64>, pub lost_call_records: Option<u64>, pub unfinished: bool
+    pub reduced: Vec<str>, pub lost_records: Option<u64>, pub lost_call_records: Option<u64>, pub profiler_ns: Option<u64>, pub est_cost_ns: Option<u64>, pub unfinished: bool
     pub cut: str
     pub not_recorded: Vec<str>
 }
@@ -71,7 +71,7 @@ pub fn Caps.smaller(c: Caps) -> Option<Caps> {
     .None
 }
 
-priv const RUN_COLUMNS: str = "command,wall_ns,threads,processes,exit_code,signal,running_ns,pushed_off_ns,blocked_ns,program_ns,kernel_ns,instructions,cycles,cache_misses,branch_misses,page_faults,read_calls,read_bytes,write_calls,write_bytes,samples,sampler,futex_traced,short_threads,short_threads_ns,short_threads_samples,lost_records,complete,lost_call_records"
+priv const RUN_COLUMNS: str = "command,wall_ns,threads,processes,exit_code,signal,running_ns,pushed_off_ns,blocked_ns,program_ns,kernel_ns,instructions,cycles,cache_misses,branch_misses,page_faults,read_calls,read_bytes,write_calls,write_bytes,samples,sampler,futex_traced,short_threads,short_threads_ns,short_threads_samples,lost_records,complete,lost_call_records,own_cpu_ns,est_cost_ns"
 
 /// The summary of `run`, trimmed to `caps`.
 pub fn summary_of(run: str, caps: Caps) -> Summary needs { Store } fails { QueryError } {
@@ -165,7 +165,7 @@ pub fn summary_of(run: str, caps: Caps) -> Summary needs { Store } fails { Query
     if r.num(0u64, 23u64).is_none() { missing.push("threads too short to sample") }
     if r.num(0u64, 26u64).is_none() { missing.push("lost kernel records") }
     if traced.is_none() { missing.push("futex calls by place") }
-    if !others { missing.push("counts and places of other system calls that did not block") }
+    missing.push(if others { "counts of system calls outside the traced set" } else { "counts and places of other system calls that did not block" })
     missing.push("wake-ups")
     missing.push("kernel code")
     missing.push("disk and network delays")
@@ -191,6 +191,7 @@ pub fn summary_of(run: str, caps: Caps) -> Summary needs { Store } fails { Query
         short_threads: r.num(0u64, 23u64), short_threads_ns: r.num(0u64, 24u64), short_threads_samples: r.num(0u64, 25u64)
         reduced: reductions_of(run)?
         lost_records: r.num(0u64, 26u64), lost_call_records: r.num(0u64, 28u64)
+        profiler_ns: r.num(0u64, 29u64), est_cost_ns: r.num(0u64, 30u64)
         unfinished: (r.num(0u64, 27u64) ?? 1u64) == 0u64
         cut: name(cut_of(run)?, w + 40u64)
         not_recorded: missing
@@ -369,6 +370,10 @@ pub fn summary_text(s: Summary) -> str {
     }
     if (s.short_threads ?? 0u64) > 0u64 {
         out.push("threads too short to sample well: ${count_or(s.short_threads)}, running ${dur_or(s.short_threads_ns)} in all, ${count_or(s.short_threads_samples)} samples")
+    }
+    if s.est_cost_ns is .Some(all) && s.running_ns is .Some(ran) {
+        let part = if ran > 0u64 { " (${pct(all.to_f64() / ran.to_f64())} of running)" } else { "" }
+        out.push("recording cost, estimated: ${dur(all)} of CPU${part}, of which the profiler itself ${dur_or(s.profiler_ns)}")
     }
     for r in s.reduced { out.push("reduced: ${r}") }
     if (s.lost_records ?? 0u64) > 0u64 { out.push("lost: ${lost_text(s.lost_records, s.lost_call_records)}") }

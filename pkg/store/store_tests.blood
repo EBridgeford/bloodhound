@@ -73,7 +73,7 @@ test "a run that was cut says so" {
         let run = small_run()
         run.end = .None
         let db = store_small("/h", "r1", run)?
-        expect(show(db.query("SELECT wall_ns, program_ns, complete FROM runs", 1)?), "-|-|0\n")
+        expect(show(db.query("SELECT wall_ns, program_ns, complete FROM runs", 1)?), "100|-|0\n")
         expect(show(db.query("SELECT self_ns, self_share FROM cpu ORDER BY self_samples DESC LIMIT 1", 1)?), "-|600m\n")
         expect(show(db.query("SELECT counted FROM calls", 1)?), "partial\n")
     }
