@@ -1,0 +1,6 @@
+Package {
+    name: "wakers"
+    entry: "wakers.main"
+    caps: [.Fs, .Env, .Scheduler, .Stdio]
+    ffi: Ffi { symbols: ["clock_gettime", "gettid", "getpid", "nanosleep", "open", "read", "close", "_exit"] }
+}

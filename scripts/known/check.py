@@ -10,6 +10,7 @@ One line for each comparison: name, truth, measured, difference, limit, ok or FA
 Exit status 1 when any line is FAIL.
 """
 
+import bisect
 import collections
 import csv
 import io
@@ -51,6 +52,10 @@ KNOWN = [
 # Their limits (1 % of a lifetime or of running time, shares of runs under 10 ms) hold only on a quiet machine, and
 # shorts misses some there too: the gate runs them and prints how they did, but does not judge them.
 LEFT_OUT = ("crowd", "shorts")
+# True once bloodhound records who ended a wait (the tables wakes and locks and the last columns of events). Until then
+# "gate" and "all" do not run the cases that need it; they still run when named.
+WAKES = False
+WAKE_CASES = ("wakers", "contend")
 
 
 def line(name, truth, measured, diff, limit, ok):
@@ -697,6 +702,285 @@ def case_calls_more():
         simple(f"calls-{build}", [exe(f"calls-{build}")], check, stdout="calls_more done\n")
 
 
+# ---- who ended a wait (docs/profiler-design.md): wakers.c, its Rust and Blood twins, and contend.c ----
+
+# The waits each program makes by construction, by phase. None: as many as happened to sleep (contend's hot phases).
+WAKE_COUNTS = {
+    "wakers": {"mx_static": 6, "mx_box": 6, "mx_heap": 6, "cv_signal": 5, "cv_broadcast": 15, "barrier": 15,
+               "sem_ring": 16, "join": 4, "timeout": 8, "pshared": 10, "wait_pid": 4, "wait_any": 3, "eintr": 4},
+    "wakers-rs": {"r_mutex": 6, "r_condvar": 5, "r_mpsc": 5, "r_join": 3, "r_scope": 3},
+    "wakers-blood": {"blood_lock": 5, "blood_channel": 5, "blood_join": 3},
+    "contend": {"anchor": 1, "hot1": None, "hot3": None},
+}
+# Phases with several wakers in flight: "one of several" and the like are allowed there, a wrong answer is not.
+MANY_WAKERS = ("hot1", "hot3")
+UNANSWERED = ("one of several", "not traced", "not seen")
+WOKEN = ("thread", "thread exit", "child exit")
+WAKE_MARGIN = 100_000  # ns, for the program's clock reads against the profiler's times
+
+
+def none(v):
+    return v in (None, "", 0)
+
+
+def clock_offset(waits, events):
+    """The profiler's times are the program's monotonic clock less one number. Each pairing of a wait with an event
+    of its thread bounds that number (the event lies inside the two clock reads around the call); it is where the
+    most bounds overlap. events: tid -> [(start, end, event)] in order."""
+    def best(bounds):
+        if not bounds:
+            return None
+        edges = sorted([(lo, -1) for lo, _ in bounds] + [(hi, 1) for _, hi in bounds])
+        depth, most, span = 0, 0, None
+        for i, (at, kind) in enumerate(edges):
+            depth -= kind
+            if depth > most:
+                most, span = depth, (at, edges[i + 1][0])
+        return (span[0] + span[1]) // 2
+
+    def bounds(some, near_to=None):
+        out = []
+        for w in some:
+            mine = events.get(w["tid"], [])
+            starts = [e[0] for e in mine]
+            a, b = 0, len(mine)
+            if near_to is not None:
+                a = bisect.bisect_left(starts, w["from"] - near_to - 1_000_000)
+                b = bisect.bisect_right(starts, w["to"] - near_to + 1_000_000)
+            for start, end, _ in mine[a:b]:
+                lo, hi = end - w["to"], start - w["from"]
+                # here lo and hi bound start_on_profiler - start_on_program
+                if lo <= hi and (near_to is not None or end - start >= (w["to"] - w["from"]) // 2):
+                    out.append((lo, hi))
+        return out
+
+    long_ones = [w for w in waits if w["to"] - w["from"] >= 3_000_000][:200]
+    first = best(bounds(long_ones))
+    if first is None:
+        return None
+    # many short waits pin it far closer than a few long ones
+    sample = waits[::max(1, len(waits) // 3000)]
+    second = best(bounds(sample, near_to=-first))
+    return first if second is None else second
+
+
+def match_waits(res, waits):
+    """(offset to add to the program's clock, one event or None for each wait, waits whose events have no `how`)."""
+    tids = {x["id"]: x["tid"] for x in res.tables["threads"]}
+    events = collections.defaultdict(list)
+    for e in res.tables["events"]:
+        if is_wait(e):
+            events[tids[e["thread"]]].append((e["t_ns"], e["t_ns"] + e["dur_ns"], e))
+    off = clock_offset(waits, events)
+    found = [None] * len(waits)
+    bare = set()
+    if off is None:
+        return 0, found, bare
+    by_tid = collections.defaultdict(list)
+    for i, w in enumerate(waits):
+        by_tid[w["tid"]].append((w["from"] + off, w["to"] + off, i))
+    for tid, brackets in by_tid.items():
+        brackets.sort()
+        starts = [b[0] for b in brackets]
+        for start, end, e in events.get(tid, []):
+            at = bisect.bisect_right(starts, end)
+            over = [(min(end, hi) - max(start, lo), i, lo, hi) for lo, hi, i in brackets[max(0, at - 3):at]]
+            if not over:
+                continue
+            _, i, lo, hi = max(over)
+            if start < lo - WAKE_MARGIN or end > hi + WAKE_MARGIN:
+                continue
+            # the call's own sleep comes first; a later one in the same bracket is another (a lock taken back)
+            if e["how"] is None:
+                bare.add(i)
+            elif found[i] is None:
+                found[i] = e
+    return off, found, bare - {i for i, e in enumerate(found) if e is not None}
+
+
+def grade_wait(res, w, e, off, names, tids):
+    """What is wrong with the event of one wait: a list of (kind, detail)."""
+    bad = []
+    how, by = e["how"], e["woken_by"]
+    if not none(by) and tids.get(str(by)) != w["waker"]:
+        bad.append(("thread", f"woken_by {tids.get(str(by), by)}, truth {w['waker'] or 'none'}"))
+    if how in UNANSWERED:
+        if not none(by):
+            bad.append(("how", f"{how} with a waker"))
+        return bad
+    if how != w["how"]:
+        bad.append(("how", f"{how}, truth {w['how']}"))
+    elif how not in WOKEN:
+        if not (none(by) and none(e["woken_at"]) and none(e["waker_function"])):
+            bad.append(("how", f"{how} with a waker"))
+    else:
+        if none(by):
+            bad.append(("thread", f"no woken_by, truth {w['waker']}"))
+        at = e["woken_at"]
+        if at is None or not w["wfrom"] + off - WAKE_MARGIN <= at <= w["wto"] + off + WAKE_MARGIN:
+            late = "none" if at is None else f"{at - off - w['wfrom']:+d} ns from the call's start"
+            bad.append(("woken_at", f"{late}, call took {w['wto'] - w['wfrom']} ns"))
+        if "fn" in w:
+            got = names.get(str(e["waker_function"]), e["waker_function"])
+            if not is_function(got, w["fn"]):
+                bad.append(("waker_function", f"{got}, truth {w['fn']}"))
+    return bad
+
+
+def check_locks(label, res, matched):
+    """One lock for each word waited on, with its name and address. matched: (wait, event) with a futex word."""
+    ids = collections.defaultdict(set)
+    named = {}
+    for w, e in matched:
+        key = (w["pid"], w["addr"])
+        ids[key].add(None if none(e["lock"]) else str(e["lock"]))
+        if "name" in w:
+            named[key] = w["name"]
+    split = [(hex(k[1]), sorted(map(str, v))) for k, v in ids.items() if len(v) != 1 or None in v]
+    exact(f"{label}: words whose waits have no one lock, of {len(ids)}", [], split[:3])
+    one = [next(iter(v)) for v in ids.values() if len(v) == 1]
+    exact(f"{label}: locks that stand for two words", [], sorted({x for x in one if x and one.count(x) > 1})[:3])
+    rows = {str(r["id"]): r for r in res.tables["locks"]}
+    pids = {str(p["id"]): p["pid"] for p in res.tables["processes"]}
+    wrong_name, wrong_place = [], []
+    for key, got in ids.items():
+        row = rows.get(next(iter(got)) or "")
+        if len(got) != 1 or row is None:
+            continue
+        address = row["address"]
+        address = int(address, 0) if isinstance(address, str) else address
+        if address != key[1] or pids.get(str(row["process"])) != key[0]:
+            wrong_place.append((hex(key[1]), key[0], address, pids.get(str(row["process"]))))
+        if key not in named:
+            continue
+        want, have = named[key], row["name"]
+        if want is None:
+            if not none(have):
+                wrong_name.append(("no name", have))
+            continue
+        m = re.fullmatch(r"(.*?)(?:\+(0x[0-9a-fA-F]+|\d+))?", str(have))
+        if none(have) or not names_in(m[1], want[0]) or int(m[2] or "0", 0) != want[1]:
+            wrong_name.append((f"{want[0]}+{want[1]}", have))
+    exact(f"{label}: locks with another address or process", [], wrong_place[:3])
+    exact(f"{label}: locks named wrongly, of {len(named)} graded (truth, table)", [], wrong_name[:4])
+
+
+def check_wake_tables(label, res):
+    """The tables wakes and locks against the events they sum."""
+    names = res.tables.function_names()
+    events = res.tables["events"]
+    ends = [e for e in events if e["how"] is not None]
+    dropped = any(r["what"] in ("events_dropped", "events_stopped") for r in res.tables["reductions"])
+
+    def key(wait, how, function, lock):
+        function = None if none(function) else names.get(str(function), function)
+        return str(wait), how, function, None if none(lock) else str(lock)
+
+    from_events, from_table = {}, {}
+    for e in ends:
+        n = from_events.setdefault(key(e["wait"], e["how"], e["waker_function"], e["lock"]), [0, 0, 0])
+        n[0], n[1], n[2] = n[0] + 1, n[1] + e["dur_ns"], max(n[2], e["dur_ns"])
+    for r in res.tables["wakes"]:
+        n = from_table.setdefault(key(r["wait"], r["how"], r["function"], r["lock"]), [0, 0, 0])
+        n[0], n[1], n[2] = n[0] + r["count"], n[1] + r["total_ns"], max(n[2], r["max_ns"])
+    if dropped:  # the table counts the events no longer kept
+        off = [k for k, n in from_events.items() if k not in from_table or from_table[k][0] < n[0]]
+    else:
+        off = [k for k in from_events.keys() | from_table.keys() if from_events.get(k) != from_table.get(k)]
+    exact(f"{label}: rows of wakes that do not sum the events (wait, how, function, lock)", [], sorted(map(str, off))[:3])
+    waits = collections.Counter()
+    for r in res.tables["wait_times"]:
+        waits[str(r["wait"])] += r["count"]
+    woken = collections.Counter()
+    for r in res.tables["wakes"]:
+        woken[str(r["wait"])] += r["count"]
+    exact(f"{label}: waits with more in wakes than in wait_times", [],
+          sorted((w, n, waits[w]) for w, n in woken.items() if n > waits[w])[:3])
+    exact(f"{label}: rows of wakes with a function but no waker", 0,
+          sum(r["how"] not in WOKEN and not none(r["function"]) for r in res.tables["wakes"]))
+    exact(f"{label}: events with a waker's fields where how names no waker", 0,
+          sum(e["how"] not in WOKEN and not (none(e["woken_by"]) and none(e["woken_at"]) and none(e["waker_function"]))
+              for e in events))
+    locks = {str(r["id"]): r for r in res.tables["locks"]}
+    used = collections.defaultdict(lambda: [0, 0])
+    for e in ends:
+        if not none(e["lock"]):
+            used[str(e["lock"])][0] += 1
+            used[str(e["lock"])][1] += e["dur_ns"]
+    refs = used.keys() | {str(r["lock"]) for r in res.tables["wakes"] if not none(r["lock"])}
+    exact(f"{label}: locks referred to and not in locks", [], sorted(refs - locks.keys())[:3])
+    if not dropped:
+        off = [(i, used[i], (r["waits"], r["total_ns"])) for i, r in locks.items()
+               if tuple(used[i]) != (r["waits"], r["total_ns"])]
+        exact(f"{label}: locks whose waits and total_ns are not those of their events", [], off[:3])
+
+
+def check_wakes(label, res, counts):
+    truth = res.truth[0]
+    waits = truth["waits"]
+    by_phase = collections.defaultdict(list)
+    for i, w in enumerate(waits):
+        by_phase[w["phase"]].append(i)
+    exact(f"{label}: phases of the truth", sorted(counts), sorted(by_phase))
+    off, found, bare = match_waits(res, waits)
+    names = res.tables.function_names()
+    tids = {str(x["id"]): x["tid"] for x in res.tables["threads"]}
+    futex = []
+    for phase, mine in by_phase.items():
+        at = f"{label}: {phase}"
+        if counts.get(phase) is not None:
+            exact(f"{at} waits in the truth", counts[phase], len(mine))
+        many = phase in MANY_WAKERS
+        seen = [i for i in mine if found[i] is not None]
+        if many:
+            # a thread woken before it left the CPU has no wait
+            line(f"{at} waits with an event", len(mine), len(seen), "-", "at least one", bool(seen))
+        else:
+            exact(f"{at} waits with an event", len(mine), len(seen))
+        exact(f"{at} waits blocked with no `how`", 0, sum(i in bare for i in mine))
+        bad = collections.defaultdict(list)
+        unanswered = collections.Counter()
+        for i in seen:
+            w, e = waits[i], found[i]
+            for kind, detail in grade_wait(res, w, e, off, names, tids):
+                bad[kind].append(detail)
+            if e["how"] in UNANSWERED:
+                unanswered[e["how"]] += 1
+            if w["addr"] and w["how"] in ("thread", "signal"):
+                futex.append((w, e))
+            elif w["how"] == "child exit" and not none(e["lock"]):
+                bad["lock"].append(f"a child's wait with lock {e['lock']}")
+        for kind, what in (("thread", "wrong or missing thread"), ("how", "wrong how"),
+                           ("woken_at", "woken_at outside the waker's call"), ("waker_function", "wrong waker_function"),
+                           ("lock", "lock where there is none")):
+            if kind != "lock" or bad[kind]:
+                line(f"{at} {what}", 0, len(bad[kind]), "; ".join(bad[kind][:2]) or "-", "0", not bad[kind])
+        total = sum(unanswered.values())
+        if many:
+            share = 100 * (len(seen) - total) / len(seen) if seen else 0.0
+            line(f"{at} share answered", "-", f"{share:.1f} % of {len(seen)}", dict(unanswered) or "-", "-", None)
+        else:
+            line(f"{at} unanswered", 0, total, dict(unanswered) or "-", "0", total == 0)
+    check_locks(label, res, futex)
+    check_wake_tables(label, res)
+
+
+def wake_case(program):
+    def check(res):
+        check_wakes(program, res, WAKE_COUNTS[program])
+    simple(program, [exe(program)], check,
+           stdout="contend done\n" if program == "contend" else "wakers done\n")
+
+
+def case_wakers():
+    for program in ("wakers", "wakers-rs", "wakers-blood"):
+        wake_case(program)
+
+
+def case_contend():
+    wake_case("contend")
+
+
 # ---- ends, signals, a killed profiler, a full disk, no program ----
 
 def masked(text):
@@ -899,7 +1183,7 @@ CASES = {
     "split": case_split, "tiny": case_tiny, "waits": case_waits, "crowd": case_crowd, "pingpong": case_pingpong,
     "memory": case_memory, "recurse": case_recurse, "shorts": case_shorts, "deaths": case_deaths, "io": case_io,
     "nofp": case_nofp, "tree": case_tree, "calls_more": case_calls_more, "full_disk": case_full_disk,
-    "missing": case_missing, "leaf": case_leaf,
+    "missing": case_missing, "leaf": case_leaf, "wakers": case_wakers, "contend": case_contend,
 }
 
 
@@ -981,9 +1265,134 @@ PROGRAMS = {
     "shorts": [["shorts", "threads", "2000"], ["shorts", "procs", "1000"]], "io": [["io", "100000"]],
     "nofp": [["nofp"]], "tree": [["tree"]], "calls_more": [["calls-base"], ["calls-often"], ["calls-slow"]],
 }
+WAKE_PROGRAMS = {"wakers": ["wakers", "wakers-rs", "wakers-blood"], "contend": ["contend"]}
+
+
+# ---- --truth for the programs that say who ended each wait: against themselves and against strace ----
+
+Call = collections.namedtuple("Call", "tid name args start end ret")
+
+
+def strace_calls(argv, d):
+    """The futex and wait4 calls of a run under strace, and its truth. Times are of CLOCK_MONOTONIC."""
+    out = Path(d) / "strace"
+    real = lambda: time.clock_gettime_ns(time.CLOCK_REALTIME) - time.clock_gettime_ns(time.CLOCK_MONOTONIC)
+    off = real()
+    _, truth = run_quiet(["strace", "-f", "-qq", "--seccomp-bpf", "--absolute-timestamps=format:unix,precision:us",
+                          "--syscall-times=us", "-e", "trace=futex,wait4", "-e", "signal=none", "-o", str(out), *argv], d)
+    off = (off + real()) // 2
+    calls, open_ = [], {}
+    for text in out.read_text().splitlines():
+        m = re.match(r"(\d+)\s+([\d.]+) (.*)", text)
+        if not m:
+            continue
+        tid, at, rest = int(m[1]), round(float(m[2]) * 1e9) - off, m[3]
+        if rest.endswith("<unfinished ...>"):
+            open_[tid] = at, rest[:-len("<unfinished ...>")]
+            continue
+        end = None
+        if back := re.match(r"<\.\.\. \w+ resumed>(.*)", rest):
+            if tid not in open_:
+                continue
+            # the time of the second line is the call's end; the duration strace adds falls short of it
+            end = at
+            at, head = open_.pop(tid)
+            rest = head + back[1]
+        if done := re.match(r"(\w+)\((.*)\)\s+= (.*?)(?: <([\d.]+)>)?$", rest):
+            calls.append(Call(tid, done[1], [a.strip() for a in done[2].split(",")], at,
+                              end or at + round(float(done[4] or 0) * 1e9), done[3]))
+    return calls, truth
+
+
+def bits(call):
+    """The bitset of a bitset futex call, or None when it matches every one."""
+    last = call.args[-1]
+    return int(last, 0) if "BITSET" in call.args[1] and last.startswith("0x") and last != "0xffffffff" else None
+
+
+def against_strace(label, waits, calls):
+    slack = 20_000  # strace's times are taken while the thread is stopped, so inside the program's two clock reads
+    waiting, waking_ = collections.defaultdict(list), collections.defaultdict(list)
+    for c in calls:
+        if c.name == "wait4":
+            waiting[c.tid].append(c)
+        elif "_WAKE" in c.args[1]:
+            if c.ret.isdigit() and int(c.ret) > 0:
+                waking_[int(c.args[0], 16)].append(c)
+        elif "_WAIT" in c.args[1]:
+            waiting[c.tid].append(c)
+    for v in waking_.values():
+        v.sort(key=lambda c: c.start)
+    starts = {a: [c.start for c in v] for a, v in waking_.items()}
+    wrong = collections.defaultdict(list)
+    for w in waits:
+        ends = {"thread": r"0\b", "thread exit": r"0\b", "timeout": r"-1 ETIMEDOUT", "signal": r"(-1 EINTR|\? ERESTART)",
+                "child exit": rf"{w['waker']}\b"}[w["how"]]
+        mine = [c for c in waiting[w["tid"]]
+                if c.start >= w["from"] - slack and c.end <= w["to"] + slack and re.match(ends, c.ret)
+                and (c.name == "wait4" if w["how"] == "child exit"
+                     else c.name == "futex" and (not w["addr"] or int(c.args[0], 16) == w["addr"]))]
+        if len(mine) != 1:
+            wrong[w["phase"]].append(f"tid {w['tid']}: {len(mine)} such calls of the waiter")
+            continue
+        c = mine[0]
+        if w["how"] == "child exit":
+            continue
+        addr, mask = int(c.args[0], 16), bits(c)
+        first = bisect.bisect_left(starts.get(addr, []), c.start - 50_000_000)
+        last = bisect.bisect_right(starts.get(addr, []), c.end)
+        wakers = [k.tid for k in waking_.get(addr, [])[first:last]
+                  if k.end >= c.start and (mask is None or bits(k) in (None, mask))]
+        want = [w["waker"]] if w["how"] == "thread" else []
+        if wakers != want:
+            wrong[w["phase"]].append(f"tid {w['tid']}: woken by {wakers}, truth {want}")
+    for phase in dict.fromkeys(w["phase"] for w in waits):
+        n = sum(w["phase"] == phase for w in waits)
+        line(f"{label}: {phase}: waits of {n} where strace differs on the wait or on who woke it", 0,
+             len(wrong[phase]), "; ".join(wrong[phase][:2]) or "-", "0", not wrong[phase])
+
+
+def consistent(label, truth):
+    """What the truth must satisfy whatever the machine did."""
+    waits, counts = truth["waits"], WAKE_COUNTS[label]
+    have = collections.Counter(w["phase"] for w in waits)
+    exact(f"{label}: waits by phase", {p: n for p, n in counts.items() if n is not None},
+          {p: n for p, n in have.items() if counts.get(p) is not None})
+    for p in (p for p, n in counts.items() if n is None):
+        # fewer on a busy machine, where a thread off the CPU asks for no place
+        line(f"{label}: {p} waits that slept", "> 100", have[p], "-", "> 100", have[p] > 100)
+    bad = []
+    for w in waits:
+        ok = w["from"] < w["to"]
+        if w["how"] in WOKEN:
+            ok &= w["waker"] not in (0, w["tid"]) and w["wfrom"] <= w["to"] and w["wfrom"] <= w["wto"]
+            # one waker in flight acts only after it saw the waiter asleep; contend's may call before it
+            ok &= w["wto"] >= w["from"] and (w["phase"] in MANY_WAKERS or w["wfrom"] > w["from"])
+        else:
+            ok &= w["waker"] == 0 and (w["how"] != "timeout" or w["to"] - w["from"] >= 9_000_000)
+        if not ok:
+            bad.append(w)
+    exact(f"{label}: waits whose times or waker cannot be", [], bad[:2])
+    last, overlaps = {}, 0
+    for w in sorted(waits, key=lambda w: w["from"]):
+        overlaps += w["from"] < last.get(w["tid"], 0)
+        last[w["tid"]] = w["to"]
+    exact(f"{label}: waits of one thread that overlap", 0, overlaps)
+
+
+def oracle_wakes(program):
+    with tempfile.TemporaryDirectory() as d:
+        _, truth = run_quiet([exe(program)], d)
+        consistent(program, truth[0])
+        calls, truth = strace_calls([exe(program)], d)
+        against_strace(program, truth[0]["waits"], calls)
 
 
 def oracle(name):
+    if name in WAKE_CASES:
+        for program in WAKE_PROGRAMS[name]:
+            guarded(program, oracle_wakes, program)
+        return
     for args in PROGRAMS.get(name, []):
         argv, label = [exe(args[0]), *args[1:]], " ".join(args)
         with tempfile.TemporaryDirectory() as d:
@@ -1054,6 +1463,133 @@ print(json.dumps(rows[table]))
 '''
 
 
+# ---- --self-test for who ended a wait: tables made up from a made-up truth ----
+
+def made_up_truth():
+    """One wait or a few of each kind, in two processes, with the clocks 1 s apart from the profiler's."""
+    waits, at = [], 5_000_000_000
+
+    def add(phase, tid, how, waker=0, addr=0, pid=100, length=10_000_000, **more):
+        nonlocal at
+        w = {"phase": phase, "pid": pid, "tid": tid, "how": how, "waker": waker, "addr": addr,
+             "from": at, "to": at + length, "wfrom": 0, "wto": 0, **more}
+        if how in WOKEN:
+            w["wfrom"], w["wto"] = at + length - 30_000, at + length - 20_000
+        waits.append(w)
+        at += length + 1_000_000
+
+    for _ in range(2):
+        add("static", 101, "thread", 102, 0x1000, fn="release_a", name=["lock_a", 0])
+        add("heap", 103, "thread", 104, 0x9000, fn="release_b", name=None)
+        add("field", 103, "thread", 104, 0x2040, fn="release_b", name=["box", 64])
+        add("join", 101, "thread exit", 105, 0x7000)
+        add("child", 101, "child exit", 200)
+        add("timeout", 101, "timeout")
+        add("eintr", 101, "signal", 0, 0x3000, name=["sem", 0])
+        add("child_side", 201, "thread", 101, 0x1000, pid=200, fn="release_a", name=["lock_a", 0])
+    for k in range(40):
+        add("hot1", 101 + k % 2, "thread", 102 - k % 2, 0x4000, length=20_000, fn="release_a")
+    return {"waits": waits}
+
+
+def made_up_tables(truth, change):
+    """The tables a profiler that is always right would give, then what change(tables) does to them."""
+    base = 4_000_000_000  # the program's clock at the run's start
+    tids = sorted({w[k] for w in truth["waits"] for k in ("tid", "waker") if w[k]})
+    thread = {tid: f"t{i + 1}" for i, tid in enumerate(tids)}
+    functions = sorted({w["fn"] for w in truth["waits"] if "fn" in w})
+    words = list(dict.fromkeys((w["pid"], w["addr"]) for w in truth["waits"] if w["addr"] and w["how"] != "thread exit"))
+    lock = {k: f"l{i + 1}" for i, k in enumerate(words)}
+    pids = sorted({w["pid"] for w in truth["waits"]})
+    events = []
+    for w in truth["waits"]:
+        woken = w["how"] in WOKEN
+        events.append({
+            "t_ns": w["from"] - base + 2_000, "thread": thread[w["tid"]], "kind": "blocked",
+            "dur_ns": w["to"] - w["from"] - 4_000, "wait": "w1", "how": w["how"],
+            "woken_by": thread[w["waker"]] if woken else None,
+            "woken_at": w["wfrom"] - base + 1_000 if woken else None,
+            "waker_function": f"f{functions.index(w['fn']) + 1}" if "fn" in w else None,
+            "lock": lock.get((w["pid"], w["addr"])) if w["how"] != "thread exit" else None})
+    named = {(w["pid"], w["addr"]): w.get("name") for w in truth["waits"] if "name" in w}
+    t = {
+        "threads": [{"id": i, "tid": tid} for tid, i in thread.items()],
+        "functions": [{"id": f"f{i + 1}", "name": f"made.{n}"} for i, n in enumerate(functions)],
+        "processes": [{"id": f"p{i + 1}", "pid": p} for i, p in enumerate(pids)],
+        "events": events, "reductions": [],
+        "locks": [{"id": i, "process": f"p{pids.index(k[0]) + 1}", "address": k[1],
+                   "name": f"{named[k][0]}+{named[k][1]:#x}" if named.get(k) else None} for k, i in lock.items()],
+    }
+    change(t)
+    # the sums are taken from the events as changed
+    sums = {}
+    for e in t["events"]:
+        n = sums.setdefault((e["wait"], e["how"], e["waker_function"], e["lock"]), [0, 0, 0])
+        n[0], n[1], n[2] = n[0] + 1, n[1] + e["dur_ns"], max(n[2], e["dur_ns"])
+    t.setdefault("wakes", [{"wait": k[0], "how": k[1], "function": k[2], "lock": k[3], "count": n[0],
+                            "total_ns": n[1], "max_ns": n[2]} for k, n in sums.items()])
+    t.setdefault("wait_times", [{"wait": "w1", "count": len(t["events"])}])
+    for r in t["locks"]:
+        mine = [e["dur_ns"] for e in t["events"] if e["lock"] == r["id"]]
+        r.setdefault("waits", len(mine))
+        r.setdefault("total_ns", sum(mine))
+    return Tables(t.__getitem__)
+
+
+def self_test_wakes(expect, verdicts):
+    truth = made_up_truth()
+    counts = {p: None if p in MANY_WAKERS else 2 for p in dict.fromkeys(w["phase"] for w in truth["waits"])}
+
+    def run(change):
+        return verdicts(check_wakes, "x", Result(0, "", "", [truth], made_up_tables(truth, change), None), counts)
+
+    n, out = run(lambda t: None)
+    if n:
+        print(out)
+    expect("wakes that agree", n == 0 and "hot1 share answered | truth - | measured 100.0 %" in out)
+
+    def event(phase, **fields):
+        def change(t):
+            i = next(i for i, w in enumerate(truth["waits"]) if w["phase"] == phase)
+            t["events"][i].update(fields)
+        return change
+
+    def table(name, change_rows):
+        def change(t):
+            made = made_up_tables(truth, lambda _: None)
+            t[name] = [dict(r) for r in made[name]]
+            change_rows(t[name])
+        return change
+
+    def two_locks(rows):
+        rows[0]["name"] = "lock_a+0x8"
+
+    ok = run(event("hot1", how="one of several", woken_by=None, woken_at=None, waker_function=None))
+    expect("one of several under many wakers", ok[0] == 0 and "measured 97.5 %" in ok[1])
+    other = made_up_tables(truth, lambda _: None)["threads"][-1]["id"]
+    for what, change, says in (
+        ("a wrong thread", event("static", woken_by=other), "static wrong or missing thread"),
+        ("a wrong thread among many wakers", event("hot1", woken_by=other), "hot1 wrong or missing thread"),
+        ("a time outside the call", event("static", woken_at=1), "static woken_at outside"),
+        ("a wrong function", event("static", waker_function="f2"), "static wrong waker_function"),
+        ("an unanswered wait with one waker",
+         event("heap", how="not traced", woken_by=None, woken_at=None, waker_function=None), "heap unanswered"),
+        ("a timeout with a waker", event("timeout", woken_by="t1"), "timeout wrong"),
+        ("a timeout taken for a wake", event("timeout", how="thread"), "timeout wrong how"),
+        ("a missing event", lambda t: t["events"].pop(0), "static waits with an event"),
+        ("a wait with no how", event("static", how=None), "static waits blocked with no"),
+        ("two words under one lock", event("heap", lock="l1"), "no one lock"),
+        ("a child's wait with a lock", event("child", lock="l1"), "lock where there is none"),
+        ("a wrong name", table("locks", two_locks), "named wrongly"),
+        ("a wrong sum", table("wakes", lambda r: r[0].update(count=r[0]["count"] + 1)), "do not sum the events"),
+        ("more wakes than waits", table("wait_times", lambda r: r[0].update(count=1)), "more in wakes"),
+        ("a lock's wrong total", table("locks", lambda r: r[0].update(total_ns=1)), "waits and total_ns"),
+    ):
+        n, out = run(change)
+        failed = [x for x in out.splitlines() if x.endswith("| FAIL")]
+        expect(f"wakes: {what}", any(says in x for x in failed))
+
+
 def self_test():
     global failures
     wrong = []
@@ -1091,7 +1627,8 @@ def self_test():
                                  {"t_ns": 5 + base // 5, "thread": "t1", "kind": "blocked", "dur_ns": 2_000_000,
                                   "wait": "w2"}],
             "wait_times": [{"wait": "w1", "count": 1, "total_ns": 100_000_000, "stack_is": stack},
-                           {"wait": "w2", "count": 1, "total_ns": 2_000_000, "stack_is": stack}],
+                           # a short sleep is placed by the last sample, never exactly
+                           {"wait": "w2", "count": 1, "total_ns": 2_000_000, "stack_is": "last sample before"}],
             "wait_lengths": [{"wait": "w1", "count": 1}, {"wait": "w2", "count": 1}],
         }
         return Tables(t.__getitem__)
@@ -1113,6 +1650,8 @@ def self_test():
     n, out = verdicts(check_waits, result(tables(events=swapped), [truth]))
     expect("a stop with the wrong place", any("right place" in x and x.endswith("FAIL") for x in out.splitlines()))
 
+    self_test_wakes(expect, verdicts)
+
     with tempfile.TemporaryDirectory() as d:
         fake = Path(d) / "bloodhound"
         fake.write_text(FAKE)
@@ -1132,9 +1671,19 @@ def self_test():
     sys.exit(1 if wrong else 0)
 
 
+def waiting(name):
+    """Says so and returns True for a case that needs what bloodhound does not record yet."""
+    if name not in WAKE_CASES or WAKES:
+        return False
+    print(f"known: not checked: {name} (waiting for the feature: WAKES in scripts/known/check.py)")
+    return True
+
+
 def gate():
     global judging
     for name in CASES:
+        if waiting(name):
+            continue
         judging = name not in LEFT_OUT
         guarded(name, CASES[name])
     print(f"known: {passed} checks held, {failures} failed, {len(known)} known misses, {len(unjudged)} checks left out "
@@ -1153,10 +1702,12 @@ def main():
     elif args == ["--self-test"]:
         self_test()
     elif args and args[0] == "--truth":
-        for name in (PROGRAMS if args[1:] in ([], ["all"]) else args[1:]):
+        for name in ([*PROGRAMS, *WAKE_PROGRAMS] if args[1:] in ([], ["all"]) else args[1:]):
             guarded(name, oracle, name)
     elif args:
         for name in (CASES if args == ["all"] else args):
+            if args == ["all"] and waiting(name):
+                continue
             if name not in CASES:
                 sys.exit(f"check.py: no program {name}; one of: {' '.join(CASES)}")
             guarded(name, CASES[name])
