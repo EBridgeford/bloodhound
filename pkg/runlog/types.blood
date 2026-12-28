@@ -102,3 +102,32 @@ pub struct Run {
     pub end: Option<Final>     // none when the profiler did not finish
     pub cut: str               // what the reader had to leave out, "" when nothing
 }
+/// one of the slowest waits as the recorder holds it: its event's site is numbered within `epoch`
+@derive(Copy)
+pub struct SlowWait { pub epoch: u32, pub event: Event }
+
+/// a time range whose events are no longer on disk
+@derive(Copy)
+pub struct Gap { pub from_ns: u64, pub to_ns: u64 }
+
+/// what dropping event blocks freed, and what it lost
+pub struct Dropped { pub bytes: u64, pub gaps: Vec<Gap> }
+
+/// the histogram bucket of a wait that lasted `ns`; 0 and 1 ns are both in bucket 0
+pub fn bucket_of(ns: u64) -> u8 {
+    let v = ns >> 1u64
+    let b = 0u8
+    while v != 0u64 {
+        v = v >> 1u64
+        b += 1u8
+    }
+    b
+}
+
+/// kinds 2 to 4: the ones that have a histogram and can be among the slowest
+pub fn is_wait(kind: u8) -> bool { kind >= WAIT_TRACED && kind <= WAIT_LAST }
+
+/// when an event was over. A sample's `dur_ns` is its weight, not a time.
+pub fn end_of(e: Event) -> u64 {
+    if e.kind == SAMPLE { e.t_ns } else { e.t_ns.saturating_add(e.dur_ns) }
+}

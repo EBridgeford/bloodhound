@@ -1,0 +1,123 @@
+namespace bh_runlog_tool
+
+priv fn numbers(mut j: std.json.Writer, values: [u64]) {
+    j.array { mut j =>
+        for i in 0u64..values.len() { j.u64(values[i]) }
+    }
+}
+
+priv fn texts(mut j: std.json.Writer, values: [str]) {
+    j.array { mut j =>
+        for i in 0u64..values.len() { j.str(values[i]) }
+    }
+}
+
+priv fn event(mut j: std.json.Writer, e: bh_runlog.Event) {
+    numbers(mut j, [e.thread.to_u64(), e.kind.to_u64(), e.t_ns, e.dur_ns, e.site.to_u64()][..])
+}
+
+pub fn dump(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let run = bh_runlog.read(dir)?
+    let all = bh_runlog.events(run, 0u64, 18446744073709551615u64)?
+    let j = std.json.Writer.new()
+    j.object { mut j =>
+        j.field_str("cut", run.cut)
+        j.field_array("args") { mut j => for a in run.meta.args { j.str(a) } }
+        j.field_str("cwd", run.meta.cwd)
+        j.field_u64("started", run.meta.started_unix_ns)
+        j.field_str("sampler", run.meta.sampler)
+        j.field_array("missing") { mut j => for a in run.meta.missing { j.str(a) } }
+        j.field_array("files") { mut j =>
+            for f in run.files {
+                j.array { mut j =>
+                    j.str(f.path)
+                    j.str(f.build_id)
+                    j.u64(f.size)
+                    j.u64(f.mtime_ns)
+                }
+            }
+        }
+        j.field_array("nodes") { mut j => for n in run.nodes { numbers(mut j, [n.parent.to_u64(), n.addr][..]) } }
+        j.field_array("sites") { mut j =>
+            for i in 0u64..run.sites.len() {
+                let s = run.sites[i]
+                let c = run.counts[i]
+                numbers(mut j, [s.node.to_u64(), s.leaf, s.what.to_u64(), s.call.to_u64(), c.n, c.ns, c.max_ns, c.blocked_ns][..])
+            }
+        }
+        j.field_array("buckets") { mut j =>
+            for b in run.buckets { numbers(mut j, [b.site.to_u64(), b.bucket.to_u64(), b.n, b.ns][..]) }
+        }
+        j.field_array("slowest") { mut j => for e in run.slowest { event(mut j, e) } }
+        j.field_array("threads") { mut j =>
+            for i in 0u64..run.threads.len() {
+                j.array { mut j =>
+                    j.u64(run.threads[i].tid.to_u64())
+                    j.u64(run.threads[i].pid.to_u64())
+                    j.str(run.threads[i].name)
+                    j.u64(run.threads[i].start_ns)
+                    j.u64(run.threads[i].end_ns)
+                    j.u64(run.threads[i].run_ns)
+                    j.u64(run.threads[i].blocked_ns)
+                    j.u64(run.threads[i].pushed_ns)
+                    j.u64(run.threads[i].samples)
+                    j.u64(run.threads[i].stops)
+                }
+            }
+        }
+        j.field_array("processes") { mut j =>
+            for i in 0u64..run.processes.len() {
+                j.array { mut j =>
+                    j.u64(run.processes[i].pid.to_u64())
+                    j.u64(run.processes[i].ppid.to_u64())
+                    j.str(run.processes[i].name)
+                    j.str(run.processes[i].exe)
+                    texts(mut j, run.processes[i].args.view_of())
+                    j.u64(run.processes[i].start_ns)
+                    j.u64(run.processes[i].end_ns)
+                }
+            }
+        }
+        j.field_array("reductions") { mut j =>
+            for i in 0u64..run.reductions.len() {
+                j.array { mut j =>
+                    j.u64(run.reductions[i].t_ns)
+                    j.u64(run.reductions[i].end_ns)
+                    j.str(run.reductions[i].what)
+                    j.str(run.reductions[i].detail)
+                }
+            }
+        }
+        j.field_array("losses") { mut j => for l in run.losses { numbers(mut j, [l.t_ns, l.records][..]) } }
+        j.field_array("blocks") { mut j =>
+            for b in run.blocks {
+                numbers(mut j, [b.file.to_u64(), b.offset, b.size.to_u64(), b.epoch.to_u64(), b.from_ns, b.to_ns, b.events.to_u64()][..])
+            }
+        }
+        if run.end is .Some(f) {
+            j.field_array("end") { mut j =>
+                j.u64(f.status.to_u64() & 0xFFFF_FFFFu64)
+                j.u64(f.wall_ns)
+                j.u64(f.user_ns)
+                j.u64(f.kernel_ns)
+                j.array { mut j =>
+                    for i in 0u64..f.counters.len() {
+                        j.array { mut j =>
+                            j.str(f.counters[i].name)
+                            j.u64(f.counters[i].value)
+                        }
+                    }
+                }
+                j.u64(f.traced_ns)
+                j.u64(f.own_cpu_ns)
+                j.u64(f.est_cost_ns)
+                j.u64(f.records)
+                j.u64(f.samples)
+            }
+        }
+        j.field_array("events") { mut j => for e in all { event(mut j, e) } }
+    }
+    let out = j.finish_bytes()
+    out.push_byte(10u8)
+    std.sys.Stdio.write_out(out.view_of())?
+}

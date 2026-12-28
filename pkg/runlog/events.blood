@@ -1,0 +1,57 @@
+namespace bh_runlog
+
+// Events back from disk, decoding only the blocks asked for.
+
+/// Read and decode the given blocks, in order. A block that is no longer as it was read is passed over.
+priv fn each_block(dir: str, blocks: [BlockInfo], take: |BlockInfo, Vec<Event>| -> ())
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let buf = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < blocks.len() {
+        let file = blocks[i].file
+        let fd = std.sys.Fs.open(events_name(dir, file.to_u64()), .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        while i < blocks.len() && blocks[i].file == file {
+            let b = blocks[i]
+            i += 1u64
+            buf.clear()
+            let size = b.size.to_u64()
+            while buf.len() < size {
+                let got = std.sys.Fs.read_at(fd, b.offset + buf.len(), size - buf.len(), mut buf)?
+                if got == 0u64 { break }
+            }
+            let bytes = buf.view_of()
+            if section_at(bytes, 0u64) is .Some(h) {
+                if h.kind != BLOCK { continue }
+                let decoded = try block_events(bytes[HEADER..HEADER + h.stored], h.raw)
+                if move decoded is .Ok(pair) {
+                    let (_, events) = pair
+                    take(b, events)
+                }
+            }
+        }
+    }
+}
+
+/// The events of `run` that were going on between `from_ns` and `to_ns` (both included), over all threads, in
+/// time order. Sites are indexes of `run.sites`.
+pub fn events(run: Run, from_ns: u64, to_ns: u64) -> Vec<Event> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let want: Vec<BlockInfo> = []
+    for i in 0u64..run.blocks.len() {
+        if run.blocks[i].from_ns <= to_ns && run.blocks[i].to_ns >= from_ns { want.push(run.blocks[i]) }
+    }
+    let out: Vec<Event> = []
+    each_block(run.dir, want.view_of()) { b, list =>
+        for i in 0u64..list.len() {
+            let e = list[i]
+            if e.t_ns <= to_ns && end_of(e) >= from_ns {
+                out.push(Event { site: site_of(run.site_map, b.epoch, e.site), ..e })
+            }
+        }
+    }?
+    out.sort_by { (a: Event, b: Event) -> std.Ordering =>
+        if a.t_ns != b.t_ns { a.t_ns.cmp(b.t_ns) } else { a.thread.cmp(b.thread) }
+    }
+    out
+}
