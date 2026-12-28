@@ -40,6 +40,9 @@ memory, so they survive the profiler being killed. The reader takes them from th
   call when one is known. The leaf function of a sample is the function of the leaf address, not of the node.
 - **Epoch:** when the table is full, its totals are written out and a new table starts. The reader joins all epochs into one tree, so
   nothing is folded away.
+- **Call sites:** the address of a node is the return address minus one, so it lies in the call. Names are looked up for it as it stands. A leaf is
+  the exact address.
+- **Threads:** events name a thread by its index in the thread table, because the kernel reuses thread numbers.
 - **Weight:** each CPU sample carries the number of cycles it stands for, because the rate can change during a run. Shares are shares of
   weight. The sample count is kept as well, and gives the precision.
 
@@ -82,7 +85,7 @@ is free, event blocks stop and totals go on.
 
 ## Tables
 
-What `bloodhound query` offers. Every table has a `run` column, so several runs can be queried at once: `query r1 r2 "SQL"` or `r1..r5`.
+What `bloodhound query` offers. Every table but `functions` and `waits` has a `run` column, so several runs can be queried at once: `query r1 r2 "SQL"` or `r1..r5`.
 Without a run the latest is used. Times are ns. Columns are exact unless marked.
 
 | Table | Columns | Kind |
@@ -97,9 +100,13 @@ Without a run the latest is used. Times are ns. Columns are exact unless marked.
 | `calls` | `run, call, function, count, total_ns, blocked_ns, counted` | `counted` is `exact` or `partial` |
 | `threads` | `run, id, tid, process, name, start_ns, end_ns, running_ns, pushed_off_ns, blocked_ns, samples` | Exact |
 | `processes` | `run, id, pid, parent, name, command, start_ns, end_ns, threads, running_ns` | Exact |
-| `stacks` | `run, id, function, kind, call, count, total_ns, path` | `path` is outermost first, joined with ` > ` |
+| `slowest` | `run, wait, t_ns, thread, dur_ns, stack_is` | Up to 100 longest waits, exact |
+| `stacks` | `run, id, function, wait, kind, call, count, total_ns, path` | `path` is outermost first, joined with ` > ` |
 | `events` | `run, t_ns, thread, kind, dur_ns, function, wait, stack` | Every event, in order |
 | `reductions` | `run, from_ns, to_ns, what, detail` | |
+
+IDs are text in every table (`f12`, `w3`, `t1`, `p1`, `s1`). Shares are fractions from 0 to 1. Kinds of events and stacks: `sample`, `pushed off CPU`, `blocked`, `call`,
+and for events `start`, `end`, `exec`. `--from` and `--to` keep events that overlap the range.
 
 `stacks` and `events` are not stored in `totals.db`. They are read from the run's own files when a query names them. `--from` and `--to` limit
 `events` to part of the run; past 1,000,000 events a range is required.
