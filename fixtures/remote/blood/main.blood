@@ -1,0 +1,72 @@
+// Tasks blocked in known places, for the remote stack reader's checks. Built outside the workspace:
+// scripts/test.d/remote.sh copies this file and package.blood.in into a directory of their own.
+namespace remote_target
+
+@inline(never)
+fn nap() needs { std.tasks.Tasks } {
+    std.tasks.sleep(std.time.millis(100000)) catch { std.tasks.Cancelled { .. } => () }
+}
+
+@inline(never)
+fn down(n: u64) -> u64 needs { std.tasks.Tasks } {
+    if n == 0u64 {
+        nap()
+        return 1u64
+    }
+    down(n - 1u64) + n
+}
+
+@inline(never)
+fn consume(ch: std.sync.Channel<u64>) -> u64 {
+    let s = 0u64
+    loop {
+        let v = try { Option<u64>.Some(ch.recv()?) } catch { _ => Option<u64>.None }
+        if v is .Some(x) { s += x } else { break }
+    }
+    s
+}
+
+@inline(never)
+fn locker(m: std.sync.Mutex<u64>) needs { std.tasks.Tasks } {
+    m.with { mut v =>
+        v += 1u64
+        nap()
+    }
+}
+
+@inline(never)
+fn big_frame() -> u64 needs { std.tasks.Tasks } {
+    let a = [1u64; 4000]
+    a[17u64] = 5u64
+    nap()
+    a[17u64] + a[3999u64]
+}
+
+@inline(never)
+fn via_closure(f: u64 -> u64) -> u64 { f(3u64) + 1u64 }
+
+pub fn main() needs { std.sys.Host } {
+    let total = 0u64
+    provide { std.tasks.PoolTasks } {
+        let ch = std.sync.Channel<u64>.new(0u64)
+        let m = std.sync.Mutex.new(0u64)
+        scope {
+            let a = fork { down(40u64) }
+            let b = fork { consume(ch) }
+            let c = fork { locker(m) }
+            let d = fork { locker(m) }
+            let e = fork { big_frame() }
+            let g = fork { via_closure({ x => down(x) }) }
+            nap()
+            total += std.tasks.Task.join_ok(move a)
+            total += std.tasks.Task.join_ok(move b)
+            std.tasks.Task.join_ok(move c)
+            std.tasks.Task.join_ok(move d)
+            total += std.tasks.Task.join_ok(move e)
+            total += std.tasks.Task.join_ok(move g)
+        }
+        std.sync.Channel.release(move ch)
+        total += std.sync.Mutex.into_inner(move m)
+    }
+    std.sys.Stdio.eprintln("$total")
+}

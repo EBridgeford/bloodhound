@@ -1,0 +1,104 @@
+namespace bh_remote
+
+test "maps lines keep their fields, and addresses find their mapping" {
+    let text = "00400000-00401000 r--p 00000000 fd:01 1234                       /a/b c\n00401000-00402000 r-xp 00001000 fd:01 1234 /a/b c\n7ffd0000-7ffd2000 r-xp 00000000 00:00 0                          [vdso]\n"
+    let maps = parse_maps(std.bytes.of_str(text))
+    assert maps.len() == 3u64
+    assert maps[1u64].start == 0x401000u64 && maps[1u64].off == 0x1000u64 && maps[1u64].exec
+    assert maps[1u64].ino == 1234u64 && maps[1u64].path == "/a/b c"
+    assert !maps[0u64].exec && maps[2u64].path == "[vdso]"
+    assert (region_of(maps, 0x401fffu64) ?? 9u64) == 1u64
+    assert region_of(maps, 0x402000u64) is .None
+    assert region_of(maps, 0u64) is .None
+}
+
+test "the syscall line gives the number, sp and pc" {
+    let inside = parse_syscall(std.bytes.of_str("202 0x1 0x2 0x3 0x0 0x0 0xffffffff 0x7ffc10 0x401234\n")) ?? (0u64, 0u64, 0u64)
+    assert inside.0 == 202u64 && inside.1 == 0x7ffc10u64 && inside.2 == 0x401234u64
+    let outside = parse_syscall(std.bytes.of_str("-1 0x7ffc10 0x401234\n")) ?? (0u64, 0u64, 0u64)
+    assert outside.0 == NO_CALL && outside.1 == 0x7ffc10u64 && outside.2 == 0x401234u64
+    assert parse_syscall(std.bytes.of_str("0\n")) is .None
+}
+
+fn code(bytes: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    for b in bytes { v.push(b) }
+    v
+}
+
+test "the depth at a call is what the prologue pushed and subtracted" {
+    // push rbp; mov rbp,rsp; push rbx; sub rsp,0x28; call +0; (return address at 14)
+    let c = code(b"\x55\x48\x89\xe5\x53\x48\x83\xec\x28\xe8\x00\x00\x00\x00\xc3")
+    let d = depth_of(c, 0x1000u64, 14u64)
+    assert d.bad == .None && d.above == 8u64 + 0x28u64 && d.align == 0u64 && d.below == 0u64
+    assert Depth.fits(d, 0x8000u64, 0x8000u64 - 0x30u64)
+    assert !Depth.fits(d, 0x8000u64, 0x8000u64 - 0x38u64)
+}
+
+test "an aligned stack and an unreachable pc are told apart" {
+    // push rbp; mov rbp,rsp; and rsp,-64; sub rsp,0x40; call +0; ret
+    let c = code(b"\x55\x48\x89\xe5\x48\x83\xe4\xc0\x48\x83\xec\x40\xe8\x00\x00\x00\x00\xc3")
+    let d = depth_of(c, 0x1000u64, 17u64)
+    assert d.bad == .None && d.align == 64u64 && d.below == 0x40u64
+    assert depth_of(c, 0x1000u64, 3u64).bad == .NotReached
+    // ret, then a call nothing reaches
+    assert depth_of(code(b"\xc3\xe8\x00\x00\x00\x00"), 0u64, 6u64).bad == .NotReached
+}
+
+test "bad code never traps" {
+    let junk = code(b"\x0f\xff\xff\x48\xe8\x01")
+    for i in 0u64..junk.len() {
+        let _ = op_at(junk, i, 0u64)
+        let _ = depth_of(junk, 0u64, i)
+    }
+    assert !prologue_at(code(b"\x55"), 0u64)
+    assert prologue_at(code(b"\xf3\x0f\x1e\xfa\x55\x48\x89\xe5"), 0u64)
+}
+
+test "a process that is not there is refused" {
+    provide { std.os.Libc } { refused_check() }
+}
+
+fn refused_check() needs { std.os.Libc } {
+    let r = Reader.new()
+    let ips: Vec<u64> = Vec.new()
+    ips.push(1u64)
+    let g = Reader.read(mut r, 0x7fffffffu32, 0x7fffffffu32, mut ips)
+    assert g.state == .Refused && ips.len() == 0u64 && g.nr == NO_CALL
+    Reader.forget(mut r, 0x7fffffffu32)
+    assert Reader.stats(r).refused == 1u64
+}
+
+test "a prologue after an early exit is a candidate only behind padding" {
+    // int3; test rdx,rdx; je +0; push rbp; mov rbp,rsp
+    let c = code(b"\xcc\x48\x85\xd2\x74\x00\x55\x48\x89\xe5")
+    assert late_prologue_at(c, 1u64)
+    assert !late_prologue_at(code(b"\x90\x48\x85\xd2\x74\x00\x55\x48\x89\xe5"), 1u64)
+    // a return in between is not the same function
+    assert !late_prologue_at(code(b"\xcc\xc3\x55\x48\x89\xe5"), 1u64)
+}
+
+test "tables stay within the limit, the least recently used going first" {
+    provide { std.os.Libc } { eviction_check() }
+}
+
+fn eviction_check() needs { std.os.Libc } {
+    let t = Tables.new()
+    let slots: Vec<u64> = Vec.new()
+    for name in 0u64..3u64 {
+        let s = Tables.from_image(mut t, Vec.filled(16u64, 0u8), "image $name")
+        t.files[s].size = LIMIT / 2u64
+        t.files[s].used = name + 1u64
+        slots.push(s)
+    }
+    Tables.trim(mut t)
+    assert Tables.bytes(t) <= LIMIT && t.dropped == 1u64
+    assert Tables.known(t, "image 0") is .None
+    assert Tables.known(t, "image 2") is .Some(_)
+    // one table over the limit by its caches alone keeps its head
+    let big = slots[2u64]
+    drop_slot(mut t, slots[1u64])
+    t.files[big].size = LIMIT + 1u64
+    Tables.trim(mut t)
+    assert Tables.known(t, "image 2") is .Some(_) && Tables.bytes(t) < 1024u64
+}

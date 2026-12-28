@@ -1,0 +1,220 @@
+namespace bh_remote
+
+// One process being read: its maps, its memory, and what has been checked about its code.
+
+const WINDOW: u64 = 4096u64
+const MAX_VERDICTS: u64 = 8192u64
+
+pub struct Target {
+    pid: u32
+    mem: i32                           // /proc/PID/mem
+    maps: Vec<Region>
+    verdicts: Map<(u64, u64), u64>     // (return address, callee entry) -> what the call there is
+    code: Map<u64, u64>                // runtime address -> the 8 bytes the file has before it
+    win: Vec<u8>                       // a copy of the target's memory from `lo`
+    lo: u64
+    len: u64
+    word: Vec<u8>
+    read: u64                          // the serial of the current read
+    failed: u64                        // the read for which reading the maps again did not help
+    used: u64
+    // about the current read
+    unmapped: bool                     // an address was in no known mapping
+    stale: bool                        // the memory did not hold the code of the mapped file
+    pending: bool                      // a table was not ready
+    spent: u64                         // bytes of code analysed
+}
+
+pub fn Target.new(pid: u32) -> Target {
+    Target {
+        pid, mem: -1i32, maps: Vec.new(), verdicts: Map.new(), code: Map.new(), win: Vec.filled(WINDOW, 0u8), lo: 0u64, len: 0u64,
+        word: Vec.filled(8u64, 0u8), read: 0u64, failed: 0u64, used: 0u64, unmapped: false, stale: false, pending: false, spent: 0u64
+    }
+}
+
+pub fn Target.close(mut t: Target) needs { std.os.Libc } {
+    close_fd(t.mem)
+    t.mem = -1i32
+}
+
+// Reads the maps and opens the memory again: at first, and after anything that shows they changed.
+pub fn Target.load(mut t: Target) needs { std.os.Libc } {
+    Target.close(mut t)
+    let pid = t.pid
+    t.mem = open_ro("/proc/$pid/mem")
+    let text = slurp("/proc/$pid/maps")
+    t.maps = parse_maps(text)
+    // the program itself, the C library, the loader and the vDSO stay mapped until exec, which ends `mem`
+    let program = inode_of("/proc/$pid/exe")
+    for i in 0u64..t.maps.len() {
+        let path = t.maps[i].path.clone()
+        t.maps[i].fixed = t.maps[i].ino == program && program != 0u64 || path == "[vdso]" || path.ends_with("/libc.so.6") || path.ends_with("/ld-linux-x86-64.so.2")
+    }
+    t.verdicts = Map.new()
+    t.code = Map.new()
+    t.len = 0u64
+}
+
+// The end of the mapping holding addr, or 0.
+pub fn Target.end_of(t: Target, addr: u64) -> u64 {
+    if region_of(t.maps, addr) is .Some(i) { return t.maps[i].end }
+    0u64
+}
+
+// Whether addr is in executable memory, as far as the maps say.
+pub fn Target.runs(t: Target, addr: u64) -> bool {
+    if region_of(t.maps, addr) is .Some(i) { return t.maps[i].exec }
+    false
+}
+
+// Fills the window from addr, to at most the end of the mapping.
+pub fn Target.fill(mut t: Target, addr: u64) -> bool needs { std.os.Libc } {
+    t.len = 0u64
+    let end = Target.end_of(t, addr)
+    if end <= addr || t.mem < 0i32 { return false }
+    let n = if end - addr < WINDOW { end - addr } else { WINDOW }
+    let got = read_at(t.mem, mut t.win.slice_mut(0u64, n), addr)
+    t.lo = addr
+    t.len = got
+    got > 0u64
+}
+
+// The 8 bytes of the stack at addr.
+@overflow(wrap)
+pub fn Target.load_word(mut t: Target, addr: u64) -> Option<u64> needs { std.os.Libc } {
+    if addr < t.lo || addr - t.lo + 8u64 > t.len {
+        // a little below too: the slots saved under a frame's top are read after the return address
+        let from = if addr >= t.lo + t.len && addr >= 64u64 && Target.end_of(t, addr - 64u64) == Target.end_of(t, addr) { addr - 64u64 } else { addr }
+        if !Target.fill(mut t, from) || addr - from + 8u64 > t.len { return .None }
+    }
+    .Some(le(t.win, addr - t.lo, 8u64))
+}
+
+// A word of the target outside the stack (a GOT slot, code).
+pub fn Target.peek(mut t: Target, addr: u64) -> Option<u64> needs { std.os.Libc } {
+    if read_at(t.mem, mut t.word.slice_mut(0u64, 8u64), addr) != 8u64 { return .None }
+    .Some(le(t.word, 0u64, 8u64))
+}
+
+pub fn Target.remember(mut t: Target, key: (u64, u64), v: u64) {
+    if t.verdicts.len() >= MAX_VERDICTS { t.verdicts = Map.new() }
+    t.verdicts.insert(key, v)
+}
+
+// An executable address: its table's slot and the load bias (link address = address - bias).
+@derive(Copy)
+pub struct Place {
+    slot: u64
+    bias: u64
+}
+
+// The inode of a file, or 0.
+fn inode_of(path: str) -> u64 needs { std.os.Libc } {
+    let fd = open_ro(path)
+    if fd < 0i32 { return 0u64 }
+    let st = std.sys.zero_stat()
+    let ino = match try std.os.Libc.fstat(fd, mut st) {
+        .Ok(_) => std.sys.stat_ino(st),
+        .Err(_) => 0u64,
+    }
+    close_fd(fd)
+    ino
+}
+
+// Opens the file of region i and finds or builds its table. NO_FILE if it cannot be had.
+fn open_region(mut t: Target, mut tables: Tables, i: u64) -> u64 needs { std.os.Libc } {
+    let path = t.maps[i].path.clone()
+    let pid = t.pid
+    if path == "[vdso]" {
+        let start = t.maps[i].start
+        let len = t.maps[i].end - start
+        // every process of this boot has the same vDSO
+        if Tables.known(tables, path) is .Some(s) { return s }
+        if len > 65536u64 { return NO_FILE }
+        let image: Vec<u8> = Vec.filled(len, 0u8)
+        if read_at(t.mem, mut image.slice_mut(0u64, len), start) != len { return NO_FILE }
+        return Tables.from_image(mut tables, move image, path)
+    }
+    if !path.starts_with("/") { return NO_FILE }
+    // through the target's root; the program's own file may only be left under /proc/PID/exe
+    for attempt in 0u64..2u64 {
+        let fd = open_ro(if attempt == 0u64 { "/proc/$pid/root$path" } else { "/proc/$pid/exe" })
+        if fd < 0i32 { continue }
+        let st = std.sys.zero_stat()
+        let ok = match try std.os.Libc.fstat(fd, mut st) {
+            .Ok(_) => std.sys.stat_ino(st) == t.maps[i].ino,
+            .Err(_) => false,
+        }
+        if ok {
+            let dev = std.sys.stat_dev(st)
+            let ino = t.maps[i].ino
+            let when = std.sys.stat_mtime(st)
+            return Tables.from_fd(mut tables, fd, "$dev:$ino", when.sec.to_u64() * 1000000000u64 + when.nsec.to_u64())
+        }
+        close_fd(fd)
+    }
+    NO_FILE
+}
+
+// Whether the target's memory before addr holds what the file has there. A mapping replaced since the maps
+// were read (dlclose then dlopen, exec) does not.
+@overflow(wrap)
+fn same_code(mut t: Target, tables: Tables, at: Place, addr: u64) -> bool needs { std.os.Libc } {
+    let want = 0u64
+    if t.code.lookup(addr) is .Some(w) {
+        want = w
+    } else {
+        let d = File.at_vaddr(tables.files[at.slot], addr - at.bias - 8u64, 8u64)
+        if d.len() < 8u64 { return true }
+        want = le(d, 0u64, 8u64)
+        if t.code.len() >= MAX_VERDICTS { t.code = Map.new() }
+        t.code.insert(addr, want)
+    }
+    if Target.peek(mut t, addr - 8u64) is .Some(have) { return have == want }
+    false
+}
+
+// The file and bias of an executable address. None sets `stale` or `pending` where that is why.
+@overflow(wrap)
+pub fn Target.locate(mut t: Target, mut tables: Tables, addr: u64) -> Option<Place> needs { std.os.Libc } {
+    let i = 0u64
+    if region_of(t.maps, addr) is .Some(k) { i = k } else { return .None }
+    if !t.maps[i].exec { return .None }
+    if t.maps[i].file != NO_FILE && !Tables.holds(tables, t.maps[i].slot, t.maps[i].file) {
+        let slot = open_region(mut t, mut tables, i)
+        t.maps[i].slot = slot
+        t.maps[i].file = if slot == NO_FILE { NO_FILE } else { tables.files[slot].serial }
+    }
+    if t.maps[i].file == NO_FILE { return .None }
+    let slot = t.maps[i].slot
+    if !Tables.ready(mut tables, slot, t.read) {
+        t.pending = true
+        return .None
+    }
+    let off = t.maps[i].off
+    let start = t.maps[i].start
+    let place = Option<Place>.None
+    for s in tables.files[slot].segs {
+        // two segments may share a file page (lld): only the executable one is meant
+        if s.exec && off >= (s.off & 0xfffffffffffff000u64) && off < s.off + s.filesz {
+            place = .Some(Place { slot, bias: start - (off - s.off + s.vaddr) })
+            break
+        }
+    }
+    if place is .Some(at) {
+        // every address in code that can be unloaded is compared: two libraries can agree at one of them
+        if !t.maps[i].fixed && addr - start >= 8u64 {
+            if !same_code(mut t, tables, at, addr) {
+                t.stale = true
+                return .None
+            }
+        }
+    }
+    place
+}
+
+// The unwind rules at a located address.
+@overflow(wrap)
+pub fn step_at(mut tables: Tables, at: Place, addr: u64) -> Option<Step> needs { std.os.Libc } {
+    File.step(mut tables.files[at.slot], addr - at.bias)
+}
