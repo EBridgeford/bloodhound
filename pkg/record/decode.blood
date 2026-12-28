@@ -21,17 +21,26 @@ pub struct Decoder {
     weight_times: u64
     ips: Vec<u64>
     records: u64
-    throttled: u64
+    throttle: Throttle
     /// processes that exec'd, for the outside reader to forget
     execed: Vec<u32>
     /// stacks of traced calls that could not be read whole
     partial: u64
+    /// decoding stacks from copies, when the program keeps no frame pointers
+    deep: Deep
+    /// samples whose stack was cut, and those whose upper part comes from an earlier one
+    cut: u64
+    joined: u64
+    /// programs started later that keep no frame pointers in a run that follows them: their names, to be noted
+    unframed: Vec<str>
+    judged: u64
 }
 
 pub fn Decoder.new(move kinds: Map<u64, u32>, move calls: Vec<u16>, start_ns: u64) -> Decoder {
     Decoder {
         kinds, calls, wrappers: Wrappers.new(), start_ns, weight_times: 1u64, ips: Vec.with_capacity(HEADROOM),
-        records: 0u64, throttled: 0u64, execed: [], partial: 0u64
+        records: 0u64, throttle: Throttle.new(), execed: [], partial: 0u64, deep: Deep.new(false), cut: 0u64,
+        joined: 0u64, unframed: [], judged: 0u64
     }
 }
 
@@ -65,7 +74,20 @@ pub fn text_in(b: [u8]) -> str {
     std.text.from_utf8_lossy(b[0u64..n])
 }
 
-fn Decoder.sample(mut d: Decoder, mut core: Core, b: [u8], at: u64, end: u64, t: u64) {
+/// the registers and the copy of the stack at `at`, as far as the record holds them
+struct Copied { regs: Regs, from: u64, len: u64 }
+
+pub fn copied(b: [u8], at: u64, end: u64) -> Option<Copied> {
+    if at + 8u64 > end || u64_at(b, at) == 0u64 || end - at < 40u64 { return .None }
+    let regs = Regs { bp: u64_at(b, at + 8u64), sp: u64_at(b, at + 16u64), ip: u64_at(b, at + 24u64) }
+    let size = u64_at(b, at + 32u64)
+    let from = at + 40u64
+    // the bytes, then how many of them the kernel could read
+    if size == 0u64 || size > end - from || end - from - size < 8u64 { return .None }
+    .Some(Copied { regs, from, len: std.num.min(u64_at(b, from + size), size) })
+}
+
+fn Decoder.sample(mut d: Decoder, mut core: Core, b: [u8], at: u64, end: u64, t: u64) needs { bh_remote.Files } {
     if at + 40u64 > end { return }
     let id = u64_at(b, at + 8u64)
     let ip = u64_at(b, at + 16u64)
@@ -77,8 +99,18 @@ fn Decoder.sample(mut d: Decoder, mut core: Core, b: [u8], at: u64, end: u64, t:
     if kind == IS_SAMPLE {
         if at + 48u64 > end { return }
         let weight = u64_at(b, at + 40u64) * d.weight_times
-        let _ = chain(b, at + 48u64, end, mut d.ips)
-        if d.ips.len() == 0u64 { d.ips.push(ip) } else { d.ips[0u64] = ip }
+        let after = chain(b, at + 48u64, end, mut d.ips)
+        if d.deep.on && copied(b, after, end) is .Some(c) {
+            let proc = core.proc_for(pid, t)
+            match d.deep.unwind(core.procs, proc, tid, c.regs, b[c.from..c.from + c.len], mut d.ips) {
+                .Whole => {},
+                .Joined => d.joined += 1u64,
+                .Cut => d.cut += 1u64,
+            }
+            d.deep.sampled_at(core.procs, proc, ip, mut d.ips)
+        } else {
+            if d.ips.len() == 0u64 { d.ips.push(ip) } else { d.ips[0u64] = ip }
+        }
         core.sample(t, tid, pid, d.ips.view_of(), weight)
         return
     }
@@ -92,7 +124,13 @@ fn Decoder.sample(mut d: Decoder, mut core: Core, b: [u8], at: u64, end: u64, t:
     let after = chain(b, at + 40u64, end, mut d.ips)
     // the copied stack: its size, the bytes, and how many of them are the stack's
     let whole = false
-    if after + 8u64 <= end {
+    if d.deep.on {
+        if copied(b, after, end) is .Some(c) {
+            let proc = core.proc_for(pid, t)
+            // a joined stack is not proved, so a wait in this call is read from outside instead
+            whole = d.deep.unwind(core.procs, proc, tid, c.regs, b[c.from..c.from + c.len], mut d.ips) is .Whole
+        }
+    } else if after + 8u64 <= end {
         let size = u64_at(b, after)
         if size > 0u64 && size <= end - after - 8u64 && after + 16u64 + size <= end {
             let got = std.num.min(u64_at(b, after + 8u64 + size), size)
@@ -104,7 +142,22 @@ fn Decoder.sample(mut d: Decoder, mut core: Core, b: [u8], at: u64, end: u64, t:
     core.enter(t, tid, pid, nr, d.ips.view_of(), whole)
 }
 
-fn Decoder.mmap(mut d: Decoder, mut core: Core, b: [u8], at: u64, end: u64, misc: u64, t: u64) needs { std.sys.Fs } {
+/// programs of a run whose code is looked at for frame pointers, past the first
+const MOST_JUDGED: u64 = 8u64
+
+/// A program seen for the first time in a run that follows frame pointers: note it when it keeps none. How a run
+/// reads stacks is fixed when its events are opened, so this cannot be changed for it.
+fn Decoder.judge(mut d: Decoder, path: str) needs { std.sys.Fs, bh_remote.Files } {
+    if d.deep.on || d.judged > MOST_JUDGED || !path.starts_with("/") || path.contains(".so") { return }
+    d.judged += 1u64
+    if keeps_frame_pointers(path.clone(), "") { return }
+    let parts = path.split("/")
+    d.unframed.push(parts[parts.len() - 1u64].clone())
+}
+
+fn Decoder.mmap(mut d: Decoder, mut core: Core, b: [u8], at: u64, end: u64, misc: u64, t: u64)
+    needs { std.sys.Fs, bh_remote.Files }
+{
     if at + 72u64 + 16u64 > end || (u32_at(b, at + 64u64) & PROT_EXEC) == 0u32 { return }
     let pid = u32_at(b, at + 8u64)
     let path = text_in(b[at + 72u64..end - 16u64])
@@ -113,13 +166,17 @@ fn Decoder.mmap(mut d: Decoder, mut core: Core, b: [u8], at: u64, end: u64, misc
         let n = std.num.min(b[at + 40u64].to_u64(), 20u64)
         build_id = hex(b[at + 44u64..at + 44u64 + n])
     }
+    let known = core.procs.files.len()
     let file = core.mmap(t, pid, u64_at(b, at + 16u64), u64_at(b, at + 24u64), u64_at(b, at + 32u64), path, build_id)
     if file != 0u32 && is_wrapper(path) { d.wrappers.load(file, path) }
+    if core.procs.files.len() > known { d.judge(path) }
 }
 
 /// Hand one record to the state machine. Its ring carries `calls` alone or everything else, and the record before it
 /// in that ring happened at `before`.
-pub fn Decoder.record(mut d: Decoder, mut core: Core, b: [u8], at: u64, calls: bool, before: u64) needs { std.sys.Fs } {
+pub fn Decoder.record(mut d: Decoder, mut core: Core, b: [u8], at: u64, calls: bool, before: u64)
+    needs { std.sys.Fs, bh_remote.Files }
+{
     let kind = u32_at(b, at)
     let misc = std.bytes.load_u16_le(b, at + 4u64).to_u64()
     let end = at + size_at(b, at)
@@ -147,7 +204,9 @@ pub fn Decoder.record(mut d: Decoder, mut core: Core, b: [u8], at: u64, calls: b
         d.mmap(mut core, b, at, end, misc, t)
     } else if kind == RECORD_LOST && end >= at + 40u64 {
         core.lose(before.saturating_sub(d.start_ns), t, u64_at(b, at + 16u64), calls)
-    } else if kind == RECORD_THROTTLE {
-        d.throttled += 1u64
+    } else if kind == RECORD_THROTTLE && calls {
+        d.throttle.stop(mut core.gaps, t)
+    } else if kind == RECORD_UNTHROTTLE && calls {
+        d.throttle.go_on(mut core.gaps, t)
     }
 }

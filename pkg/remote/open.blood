@@ -1,0 +1,99 @@
+namespace bh_remote
+
+// For a caller that unwinds copied stacks or judges how a program's code is built: a file's table by its path,
+// with all of its search table read at once.
+
+/// the table of the ELF file at `path`, ready for lookups; None when it cannot be read or has no search table
+pub fn Tables.open(mut t: Tables, path: str, now: u64) -> Option<u64> needs { Files } {
+    let fd = open_ro(path)
+    if fd < 0i32 { return .None }
+    let st = std.sys.zero_stat()
+    let found = match try Files.stat_of(fd, mut st) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if !found {
+        close_fd(fd)
+        return .None
+    }
+    let dev = std.sys.stat_dev(st)
+    let ino = std.sys.stat_ino(st)
+    let when = std.sys.stat_mtime(st)
+    let slot = Tables.from_fd(mut t, fd, "$dev:$ino", when.sec.to_u64() * 1000000000u64 + when.nsec.to_u64())
+    Tables.complete(mut t, slot, now)
+}
+
+/// the vDSO, which has no file: the recorder's own is the same as every process's of this boot
+pub fn Tables.open_vdso(mut t: Tables, now: u64) -> Option<u64> needs { Files } {
+    if Tables.known(t, "[vdso]") is .Some(slot) { return Tables.complete(mut t, slot, now) }
+    let maps = parse_maps(slurp("/proc/self/maps"))
+    for i in 0u64..maps.len() {
+        if maps[i].path != "[vdso]" { continue }
+        let len = maps[i].end - maps[i].start
+        let mem = open_ro("/proc/self/mem")
+        if mem < 0i32 || len > 65536u64 { return .None }
+        let image: Vec<u8> = Vec.filled(len, 0u8)
+        let got = read_at(mem, mut image.slice_mut(0u64, len), maps[i].start)
+        close_fd(mem)
+        if got != len { return .None }
+        let slot = Tables.from_image(mut t, move image, "[vdso]")
+        return Tables.complete(mut t, slot, now)
+    }
+    .None
+}
+
+fn Tables.complete(mut t: Tables, slot: u64, now: u64) -> Option<u64> needs { Files } {
+    let read = now
+    // one step of the search table for each read serial
+    while !Tables.ready(mut t, slot, read) { read += 1u64 }
+    if t.files[slot].info.ok { .Some(slot) } else { .None }
+}
+
+/// the number of functions in the search table
+pub fn File.entries(f: File) -> u64 { if f.info.ok { f.info.count } else { 0u64 } }
+
+/// the start of the `i`th function of the search table, which is in address order
+pub fn File.entry(f: File, i: u64) -> Option<u64> {
+    if i >= File.entries(f) { return .None }
+    let got: Result<u64, bh_unwind.UnwindError> = try {
+        let size = bh_unwind.enc_fixed_size(f.info.enc)?
+        let at = f.info.tab + i * 2u64 * size
+        let c = bh_unwind.cur(f.hdr, at, at + size)?
+        bh_unwind.enc_read(f.hdr, mut c, f.info.enc, f.hdr_addr, 0u64, f.hdr_addr)?
+    }
+    match got {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// the link address of the code at file offset `off`
+pub fn File.code_address(f: File, off: u64) -> Option<u64> {
+    for s in f.segs {
+        if s.exec && off >= s.off && off - s.off < s.filesz { return .Some(s.vaddr + (off - s.off)) }
+    }
+    .None
+}
+
+/// the first `n` bytes of the file, fewer when it is shorter, none when it cannot be read
+pub fn head(path: str, n: u64) -> Vec<u8> needs { Files } {
+    let fd = open_ro(path)
+    if fd < 0i32 { return [] }
+    let out = bytes_at(fd, 0u64, n)
+    close_fd(fd)
+    out
+}
+
+/// whether the file can be opened for reading
+pub fn readable(path: str) -> bool needs { Files } {
+    let fd = open_ro(path)
+    close_fd(fd)
+    fd >= 0i32
+}
+
+/// close every file held
+pub fn Tables.close(mut t: Tables) needs { Files } {
+    for i in 0u64..t.files.len() {
+        if t.files[i].serial != 0u64 { drop_slot(mut t, i) }
+    }
+}

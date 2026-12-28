@@ -323,7 +323,7 @@ test "tracing over the budget runs part of the time, then not at all" {
 }
 
 test "the recorder's own time counts" {
-    assert estimate(Seen { samples: 1u64, switches: 2u64, enters: 3u64, exits: 4u64 }, START_NS + 100u64)
+    assert Limit.new().estimate(Seen { samples: 1u64, switches: 2u64, enters: 3u64, exits: 4u64 }, START_NS + 100u64)
         == 100u64 + PRICE_SAMPLE + 2u64 * PRICE_SWITCH + 3u64 * PRICE_ENTER + 4u64 * PRICE_EXIT
 }
 
@@ -346,4 +346,18 @@ test "a drop that bridges earlier ones makes one reduction" {
     assert g.list.len() == 1u64
     assert g.list[0u64].t_ns == 10u64 * MS
     assert g.list[0u64].end_ns == 21u64 * MS
+}
+
+test "throttled tracing is time without tracing, once for events stopped together" {
+    let g = Gaps.new()
+    let h = Throttle.new()
+    h.go_on(mut g, 5u64 * MS)
+    h.stop(mut g, 10u64 * MS)
+    h.stop(mut g, 11u64 * MS)
+    h.go_on(mut g, 12u64 * MS)
+    h.go_on(mut g, 14u64 * MS)
+    assert h.lost_ns(100u64 * MS) == 4u64 * MS
+    assert g.spans(13u64 * MS, 13u64 * MS) && !g.spans(20u64 * MS, 30u64 * MS)
+    h.stop(mut g, 40u64 * MS)
+    assert h.lost_ns(41u64 * MS) == 5u64 * MS
 }

@@ -35,3 +35,39 @@ pub fn Gaps.spans(g: Gaps, from: u64, to: u64) -> bool {
     }
     false
 }
+
+/// The kernel stops an event that fires too often until its next tick, without counting what it missed. The time
+/// during which some traced call was stopped on some CPU is time without tracing.
+pub struct Throttle {
+    stopped: u64    // events stopped now
+    from: u64
+    first: u64
+    ns: u64         // before `from`
+    times: u64
+}
+
+pub fn Throttle.new() -> Throttle { Throttle { stopped: 0u64, from: 0u64, first: 0u64, ns: 0u64, times: 0u64 } }
+
+pub fn Throttle.stop(mut h: Throttle, mut g: Gaps, t: u64) {
+    if h.times == 0u64 { h.first = t }
+    h.times += 1u64
+    if h.stopped == 0u64 {
+        h.from = t
+        g.open(t)
+    }
+    h.stopped += 1u64
+}
+
+pub fn Throttle.go_on(mut h: Throttle, mut g: Gaps, t: u64) {
+    if h.stopped == 0u64 { return }
+    h.stopped -= 1u64
+    if h.stopped == 0u64 {
+        h.ns += t.saturating_sub(h.from)
+        g.close(t)
+    }
+}
+
+/// the time without tracing up to the run's end at `t`
+pub fn Throttle.lost_ns(h: Throttle, t: u64) -> u64 {
+    if h.stopped == 0u64 { h.ns } else { h.ns + t.saturating_sub(h.from) }
+}

@@ -1,0 +1,146 @@
+namespace bh_record
+
+// The walk over a copied stack and the frame pointer judgement, on made-up stacks and rules. Code is one file
+// mapped at CODE; its rules are learned by hand, so nothing is read.
+
+const CODE: u64 = 0x10000u64
+const STACK_AT: u64 = 0x7000000u64
+
+priv fn one_file() -> (Procs, u32) {
+    let p = Procs.new()
+    let slot = p.add(1u32, 0u32, 0u64)
+    let file = p.file("/x", "")
+    p.map(slot, CODE, 0x10000u64, file, 0u64)
+    (p, slot)
+}
+
+priv fn frame(size: u64) -> Rule {
+    Rule {
+        step: bh_remote.Step {
+            lo: 0u64, hi: 0u64, cfa: .Reg { reg: bh_unwind.REG_RSP, off: size.to_i64() }, rbp: .Same, ra: .At { off: -8i64 },
+            signal: false
+        },
+        slot: 0u64
+    }
+}
+
+priv fn outermost() -> Rule {
+    let r = frame(8u64)
+    r.step.ra = .Gone
+    r
+}
+
+/// the rules of the call sites and pcs the test walks through; frames of 32 bytes, the last without a caller
+priv fn learned(procs: Procs, proc: u32, pcs: [u64], rets: [u64], last: u64) -> Deep {
+    let d = Deep.new(true)
+    for i in 0u64..pcs.len() { d.learn(procs.norm(proc, pcs[i]), .Some(frame(32u64))) }
+    for i in 0u64..rets.len() {
+        let r = if rets[i] == last { outermost() } else { frame(32u64) }
+        d.learn(procs.norm(proc, rets[i] - 1u64), .Some(r))
+    }
+    d
+}
+
+/// a copy of the stack from STACK_AT in which each of `rets` sits at the top of its 32 byte frame
+priv fn stack_of(rets: [u64]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.zeroed(rets.len() * 32u64)
+    for i in 0u64..rets.len() { b.put_u64_le(i * 32u64 + 24u64, rets[i]) }
+    b
+}
+
+// every address is learned or in no file, so no file is ever read
+priv fn walk(mut d: Deep, procs: Procs, proc: u32, tid: u32, ip: u64, stack: [u8], mut ips: Vec<u64>) -> Walked needs { bh_remote.Files } {
+    d.unwind(procs, proc, tid, Regs { ip, sp: STACK_AT, bp: 0u64 }, stack, mut ips)
+}
+
+test "a copy that holds the whole stack gives every caller" {
+    provide { bh_remote.Files } {
+    let (procs, proc) = one_file()
+    let rets: Vec<u64> = [CODE + 0x200u64, CODE + 0x300u64, CODE + 0x400u64]
+    let d = learned(procs, proc, [CODE + 0x100u64], rets.view_of(), CODE + 0x400u64)
+    let copy = stack_of(rets.view_of())
+    let ips: Vec<u64> = []
+    assert walk(mut d, procs, proc, 7u32, CODE + 0x100u64, copy.view_of(), mut ips) is .Whole
+    assert ips.len() == 4u64 && ips[0u64] == CODE + 0x100u64 && ips[3u64] == CODE + 0x400u64
+    }
+}
+
+test "a cut stack is joined to the last whole one only where it has the same return address in the same place" {
+    provide { bh_remote.Files } {
+    let (procs, proc) = one_file()
+    let rets: Vec<u64> = [CODE + 0x200u64, CODE + 0x300u64, CODE + 0x400u64]
+    let d = learned(procs, proc, [CODE + 0x100u64], rets.view_of(), CODE + 0x400u64)
+    let copy = stack_of(rets.view_of())
+    let part = copy.view_of()[0u64..64u64]
+    let ips: Vec<u64> = []
+    // nothing whole seen yet
+    assert walk(mut d, procs, proc, 7u32, CODE + 0x100u64, part, mut ips) is .Cut
+    assert ips.len() == 3u64
+    assert walk(mut d, procs, proc, 7u32, CODE + 0x100u64, copy.view_of(), mut ips) is .Whole
+    assert walk(mut d, procs, proc, 7u32, CODE + 0x100u64, part, mut ips) is .Joined
+    assert ips.len() == 4u64 && ips[3u64] == CODE + 0x400u64
+    // another thread has seen nothing
+    assert walk(mut d, procs, proc, 8u32, CODE + 0x100u64, part, mut ips) is .Cut
+    // the frame at the cut returns elsewhere
+    let other = std.bytes.Bytes.zeroed(64u64)
+    other.put_u64_le(24u64, CODE + 0x200u64)
+    other.put_u64_le(56u64, CODE + 0x200u64)
+    assert walk(mut d, procs, proc, 7u32, CODE + 0x100u64, other.view_of(), mut ips) is .Cut
+    }
+}
+
+test "stacks that lead nowhere are cut, never followed out of the copy" {
+    provide { bh_remote.Files } {
+    let (procs, proc) = one_file()
+    let d = learned(procs, proc, [CODE + 0x100u64], [], 0u64)
+    let ips: Vec<u64> = []
+    // no copy at all, a short one, one full of nonsense, a pc in no file
+    assert walk(mut d, procs, proc, 1u32, CODE + 0x100u64, b"", mut ips) is .Cut
+    assert walk(mut d, procs, proc, 1u32, CODE + 0x100u64, b"\x01\x02\x03", mut ips) is .Cut
+    let junk = std.bytes.Bytes.zeroed(64u64)
+    for i in 0u64..8u64 { junk.put_u64_le(i * 8u64, 0xffff_ffff_ffff_ffffu64) }
+    assert walk(mut d, procs, proc, 1u32, CODE + 0x100u64, junk.view_of(), mut ips) is .Cut
+    assert walk(mut d, procs, proc, 1u32, 0x5u64, junk.view_of(), mut ips) is .Cut
+    assert ips.len() == 1u64
+    // a frame that would end below the stack pointer
+    let bad = frame(32u64)
+    bad.step.cfa = .Reg { reg: bh_unwind.REG_RSP, off: -64i64 }
+    d.learn(procs.norm(proc, CODE + 0x900u64), .Some(bad))
+    assert walk(mut d, procs, proc, 1u32, CODE + 0x900u64, junk.view_of(), mut ips) is .Cut
+    }
+}
+
+test "a record's registers and stack are read only as far as the record goes" {
+    let b = std.bytes.Bytes.zeroed(64u64)
+    b.put_u64_le(0u64, 2u64)
+    b.put_u64_le(32u64, 8u64)
+    b.put_u64_le(48u64, 8u64)
+    let got = copied(b.view_of(), 0u64, 56u64)
+    assert got is .Some(_)
+    assert copied(b.view_of(), 0u64, 40u64) is .None
+    b.put_u64_le(32u64, 0xffff_ffff_ffff_ff00u64)
+    assert copied(b.view_of(), 0u64, 56u64) is .None
+    b.put_u64_le(0u64, 0u64)
+    assert copied(b.view_of(), 0u64, 56u64) is .None
+    assert copied(b.view_of(), 60u64, 56u64) is .None
+}
+
+priv fn step_of(size: u64, reg: u64) -> bh_remote.Step {
+    bh_remote.Step {
+        lo: 0x1000u64, hi: 0x1000u64 + size, cfa: .Reg { reg, off: 16i64 }, rbp: .Same, ra: .At { off: -8i64 },
+        signal: false
+    }
+}
+
+test "a little code without frame pointers is noise, much of it is a program without" {
+    let t = Tally { bytes: 0u64, without: 0u64 }
+    tally_one(mut t, step_of(9000u64, bh_unwind.REG_RBP))
+    tally_one(mut t, step_of(500u64, bh_unwind.REG_RSP))
+    // too short to have a main part
+    tally_one(mut t, step_of(16u64, bh_unwind.REG_RSP))
+    assert !lacks_frame_pointers(t)
+    tally_one(mut t, step_of(1000u64, bh_unwind.REG_RSP))
+    assert lacks_frame_pointers(t)
+    assert !lacks_frame_pointers(Tally { bytes: 0u64, without: 0u64 })
+    assert is_runtime("libc.so.6") && !is_runtime("libssl.so.3")
+}

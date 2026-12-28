@@ -214,6 +214,76 @@ slept = sum(s["n"] for s in calls if s["call"] in (35, 230))
 check(slept == 160, f"--calls: {slept} sleeps counted, the program makes 160 (105 naps and 55 while holding)")
 note(f"--calls: {sum(s['n'] for s in calls)} calls at {len(calls)} places")
 
+# --- programs built without frame pointers: callers come from copies of the stack
+def under(r, program, name):
+    """the share of the samples' weight whose stack holds the function `name`"""
+    total = got = 0
+    for i, s in enumerate(r["sites"]):
+        if s["what"] != SAMPLE:
+            continue
+        total += s["ns"]
+        if any(name in n for n in places(r, i, program)):
+            got += s["ns"]
+    return got / total if total else 0.0
+
+def counter(r, name):
+    return next((c["value"] for c in r["counters"] if c["name"] == name), None)
+
+def frameless(label, program, args, want, cut=0):
+    path = os.path.join(known, program)
+    r = record(label, [path, *args], truth=True)
+    check(r["exit"] == 0, f"{label}: exit {r['exit']}")
+    sound(r, label)
+    check(counter(r, "cut_stacks") == cut, f"{label}: cut_stacks {counter(r, 'cut_stacks')}, not {cut}")
+    check(counter(r, "joined_stacks") == 0, f"{label}: joined_stacks {counter(r, 'joined_stacks')}, though every stack fits the copy")
+    t = r["truth"][0]
+    got = {f: under(r, path, f) for f in want}
+    for f, ns in want.items():
+        truth = t["under" if f in t.get("under", {}) else "funcs"][f] / t["cpu_ns"]
+        check(abs(got[f] - truth) <= 0.02, f"{label}: {f} is on {got[f]:.3f} of the sampled stacks, truth {truth:.3f}")
+    note(f"{label}: " + ", ".join(f"{f} {v:.3f}" for f, v in got.items()) + f", {r['samples']} samples, recorder CPU {r['own_cpu_ns'] / 1e6:.0f} ms")
+    return r
+
+frameless("nofp", "nofp", [], {"outer_1": 0, "outer_2": 0})
+frameless("deep", "frameless", ["deep"], {"foot": 0})
+frameless("alloca", "frameless", ["alloca"], {"over_sized": 0})
+frameless("signal", "frameless", ["signal"], {"raising": 0})
+frameless("thread", "frameless", ["thread"], {"thread_body": 0})
+frameless("cpp", "frameless-cpp", [], {"over_all": 0})
+r = record("rust-release", [os.path.join(known, "split-rs-nofp")], truth=True)
+sound(r, "rust release without frame pointers")
+check(counter(r, "cut_stacks") == 0, f"rust release: cut_stacks {counter(r, 'cut_stacks')}")
+path = os.path.join(known, "split-rs-nofp")
+check(under(r, path, "main") >= 0.97, f"rust release: main is on {under(r, path, 'main'):.3f} of the sampled stacks")
+note(f"rust release: main on {under(r, path, 'main'):.3f} of the sampled stacks")
+
+# a frame larger than the copy: cut, counted, never guessed
+r = record("big", [os.path.join(known, "frameless"), "big"], truth=True)
+sound(r, "big frame")
+check(counter(r, "cut_stacks") >= 0.95 * r["samples"] > 0, f"big frame: {counter(r, 'cut_stacks')} of {r['samples']} stacks cut")
+check(under(r, os.path.join(known, "frameless"), "main") <= 0.05, "big frame: callers shown that were not in the copy")
+
+# programs with frame pointers are recorded as before
+for name, program in [("split-c", "split-c"), ("waits-fp", "waits")]:
+    r = record(name, [os.path.join(known, program)])
+    check(counter(r, "cut_stacks") is None, f"{name}: judged to have no frame pointers")
+
+# lock waits several calls deep: exact, named, and never different from a read from outside
+path = os.path.join(known, "frameless")
+r = record("locks", [path, "locks"], flags=["--check"], truth=True)
+sound(r, "lock waits")
+check(r["differ"] == 0 and r["same"] > 0, f"lock waits: {r['same']} same, {r['differ']} differ against reads from outside")
+waits = {}
+for w in r["waits"]:
+    if w["kind"] == TRACED:
+        stack = places(r, w["site"], path)
+        for chain in ("short", "long"):
+            if f"take_{chain}" in stack:
+                waits[chain] = waits.get(chain, 0) + 1
+                check(all(f"{chain}_{i}" in stack for i in range(1, 5)) and "main" in stack, f"lock waits: traced stack {stack}")
+check(waits.get("short", 0) >= 95 and waits.get("long", 0) == 5, f"lock waits with an exact stack: {waits}")
+note(f"lock waits without frame pointers: {waits} exact, {r['same']} same and {r['differ']} differ from outside reads, {r['partial_stacks']} cut")
+
 sys.exit(1 if failures else 0)
 EOF
 echo "record: passed"

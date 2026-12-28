@@ -1,0 +1,224 @@
+namespace bh_record
+
+// Whether a program's code keeps frame pointers, told from its unwind tables: a function that does sets the frame
+// address from rbp for its main part. A sample of the functions of the program and its own libraries is read; the
+// runtime libraries, which keep none and are walked past in another way, are left out.
+
+/// functions read over all files
+const SAMPLED: u64 = 384u64
+/// shorter functions have no main part to speak of
+const MIN_BODY: u64 = 32u64
+/// more of the code than this, in percent, without frame pointers makes the whole program one without. Code built
+/// with them has up to 5 % of functions that set no frame (hand-written and shrink-wrapped ones); code built
+/// without has nearly all.
+const MOST_WITHOUT: u64 = 10u64
+const MOST_FILES: u64 = 24u64
+const PT_DYNAMIC: u64 = 2u64
+const DT_NEEDED: u64 = 1u64
+const DT_STRTAB: u64 = 5u64
+const DT_RPATH: u64 = 15u64
+const DT_RUNPATH: u64 = 29u64
+
+/// bytes of code seen in functions, and of those in functions that keep no frame pointer
+@derive(Copy)
+pub struct Tally { bytes: u64, without: u64 }
+
+pub fn lacks_frame_pointers(t: Tally) -> bool {
+    t.bytes > 0u64 && t.without.saturating_mul(100u64) > t.bytes.saturating_mul(MOST_WITHOUT)
+}
+
+/// count one function from the rules at its middle
+pub fn tally_one(mut t: Tally, s: bh_remote.Step) {
+    let size = s.hi.saturating_sub(s.lo)
+    if size < MIN_BODY || s.ra is .Gone { return }
+    if s.cfa is .Reg { reg, off } {
+        t.bytes += size
+        if reg != bh_unwind.REG_RBP { t.without += size }
+    }
+}
+
+/// a file of the runtime, whose frames do not say how the program was built
+pub fn is_runtime(name: str) -> bool {
+    for p in ["libc.so", "libc-", "ld-", "libm.so", "libgcc_s", "libstdc++", "libpthread", "librt.so", "libdl.so"] {
+        if name.starts_with(p) { return true }
+    }
+    false
+}
+
+priv fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() == 0u64 { path.clone() } else { parts[parts.len() - 1u64].clone() }
+}
+
+priv fn load(d: [u8], at: u64) -> u64 {
+    if at + 8u64 > d.len() { 0u64 } else { std.bytes.load_u64_le(d, at) }
+}
+
+/// the NUL-ended text at link address `at`
+priv fn text_at(f: bh_remote.File, at: u64) -> str needs { bh_remote.Files } {
+    let b = bh_remote.File.at_vaddr(f, at, 512u64)
+    text_in(b.view_of())
+}
+
+/// the libraries the file names, and where it says to look for them
+struct Needs { libs: Vec<str>, dirs: Vec<str> }
+
+priv fn needs_of(f: bh_remote.File, origin: str) -> Needs needs { bh_remote.Files } {
+    let out = Needs { libs: [], dirs: [] }
+    let eh = bh_remote.File.bytes(f, 0u64, 64u64)
+    if eh.len() < 64u64 { return out }
+    let count = std.num.min(std.bytes.load_u16_le(eh.view_of(), 56u64).to_u64(), 128u64)
+    let ph = bh_remote.File.bytes(f, load(eh.view_of(), 32u64), count * 56u64)
+    for i in 0u64..count {
+        let at = i * 56u64
+        if at + 56u64 > ph.len() { break }
+        if u32_at(ph.view_of(), at).to_u64() != PT_DYNAMIC { continue }
+        let size = std.num.min(load(ph.view_of(), at + 32u64), 4096u64)
+        let dyn = bh_remote.File.bytes(f, load(ph.view_of(), at + 8u64), size)
+        let strings = 0u64
+        let k = 0u64
+        while k + 16u64 <= dyn.len() {
+            if load(dyn.view_of(), k) == DT_STRTAB { strings = load(dyn.view_of(), k + 8u64) }
+            k += 16u64
+        }
+        if strings == 0u64 { return out }
+        k = 0u64
+        while k + 16u64 <= dyn.len() {
+            let tag = load(dyn.view_of(), k)
+            let value = load(dyn.view_of(), k + 8u64)
+            k += 16u64
+            if tag == DT_NEEDED {
+                out.libs.push(text_at(f, strings + value))
+            } else if tag == DT_RPATH || tag == DT_RUNPATH {
+                let all = text_at(f, strings + value)
+                for dir in all.split(":") { out.dirs.push(dir.replace("$$ORIGIN", origin).replace("$${ORIGIN}", origin)) }
+            }
+        }
+    }
+    out
+}
+
+/// the interpreter a script names, "" for anything else
+priv fn interpreter(path: str) -> str needs { bh_remote.Files } {
+    let b = bh_remote.head(path, 256u64)
+    let v = b.view_of()
+    if v.len() < 3u64 || v[0u64] != '#' || v[1u64] != '!' { return "" }
+    let end = 2u64
+    while end < v.len() && v[end] != '\n' { end += 1u64 }
+    let line = std.text.from_utf8_lossy(v[2u64..end]).trim().clone()
+    let words = line.split(" ")
+    if words.len() == 0u64 { "" } else { words[0u64].clone() }
+}
+
+priv fn find_library(name: str, dirs: Vec<str>) -> str needs { bh_remote.Files } {
+    if name.starts_with("/") { return name.clone() }
+    for dir in dirs {
+        let path = "$dir/$name"
+        if bh_remote.readable(path.clone()) { return path }
+    }
+    ""
+}
+
+/// count a sample of the functions of one file
+priv fn count_file(mut tables: bh_remote.Tables, slot: u64, most: u64, mut t: Tally) needs { bh_remote.Files } {
+    let n = bh_remote.File.entries(tables.files[slot])
+    let take = std.num.min(n, most)
+    let got = Tally { bytes: 0u64, without: 0u64 }
+    for i in 0u64..take {
+        // the middle of each of `take` equal parts of the table
+        let k = (i * 2u64 + 1u64) * n / (take * 2u64)
+        let .Some(start) = bh_remote.File.entry(tables.files[slot], k) else { continue }
+        let .Some(first) = bh_remote.File.step(mut tables.files[slot], start) else { continue }
+        let .Some(middle) = bh_remote.File.step(mut tables.files[slot], start + first.hi.saturating_sub(start) / 2u64) else { continue }
+        tally_one(mut got, middle)
+    }
+    // what was sampled stands for the whole table
+    if take > 0u64 {
+        t.bytes += got.bytes * n / take
+        t.without += got.without * n / take
+    }
+}
+
+/// where the file's `main` is: what its entry code puts in the first argument before it calls into libc
+priv fn main_of(f: bh_remote.File) -> Option<u64> needs { bh_remote.Files } {
+    let head = bh_remote.File.bytes(f, 0u64, 64u64)
+    if head.len() < 64u64 { return .None }
+    let entry = load(head.view_of(), 24u64)
+    let code = bh_remote.File.at_vaddr(f, entry, 64u64)
+    let v = code.view_of()
+    let i = 0u64
+    while i + 7u64 <= v.len() {
+        // lea d(%rip), %rdi    or, in a program at a fixed address, mov $main, %rdi
+        if v[i] == 0x48u8 && v[i + 1u64] == 0x8du8 && v[i + 2u64] == 0x3du8 {
+            return .Some(wrapping_offset(entry + i + 7u64, u32_at(v, i + 3u64)))
+        }
+        if v[i] == 0x48u8 && v[i + 1u64] == 0xc7u8 && v[i + 2u64] == 0xc7u8 { return .Some(u32_at(v, i + 3u64).to_u64()) }
+        i += 1u64
+    }
+    .None
+}
+
+/// `at` moved by the signed 32-bit `by`
+@overflow(wrap)
+priv fn wrapping_offset(at: u64, by: u32) -> u64 {
+    let d = by.to_u64()
+    if d < 0x8000_0000u64 { at + d } else { at - (0x1_0000_0000u64 - d) }
+}
+
+/// whether `main`, which is of the program's own code, sets the frame address from something else than rbp
+/// wherever it is looked at. A program linked against a runtime built with frame pointers is mostly the runtime.
+priv fn main_lacks(mut tables: bh_remote.Tables, slot: u64) -> bool needs { bh_remote.Files } {
+    let .Some(at) = main_of(tables.files[slot]) else { return false }
+    let .Some(first) = bh_remote.File.step(mut tables.files[slot], at) else { return false }
+    if first.lo != at { return false }
+    let size = first.hi.saturating_sub(first.lo)
+    let seen = false
+    for quarter in 1u64..4u64 {
+        let .Some(s) = bh_remote.File.step(mut tables.files[slot], at + size * quarter / 4u64) else { continue }
+        if s.cfa is .Reg { reg, off } {
+            if reg == bh_unwind.REG_RBP { return false }
+            seen = true
+        }
+    }
+    seen
+}
+
+/// whether the program at `path` (or the interpreter of a script) keeps frame pointers in its own code. What
+/// cannot be told counts as keeping them, so that nothing is added to a run on a guess.
+pub fn keeps_frame_pointers(path: str, search: str) -> bool needs { bh_remote.Files } {
+    let named = interpreter(path.clone())
+    let program = if named == "" { path.clone() } else { named }
+    let tables = bh_remote.Tables.new()
+    let found: Vec<str> = [program.clone()]
+    let seen: Set<str> = Set.new()
+    let slots: Vec<u64> = []
+    let i = 0u64
+    let functions = 0u64
+    while i < found.len() && i < MOST_FILES {
+        let at = found[i].clone()
+        i += 1u64
+        let .Some(slot) = bh_remote.Tables.open(mut tables, at.clone(), i) else { continue }
+        functions += bh_remote.File.entries(tables.files[slot])
+        slots.push(slot)
+        let parts = at.split("/")
+        let origin = std.text.join(parts[0u64..parts.len() - 1u64].to_vec(), "/")
+        let needed = needs_of(tables.files[slot], origin)
+        let dirs = needed.dirs.clone()
+        for d in search.split(":") { if d != "" { dirs.push(d.clone()) } }
+        for name in needed.libs {
+            if is_runtime(base_name(name.clone())) || !seen.insert(name.clone()) { continue }
+            let lib = find_library(name.clone(), dirs.clone())
+            if lib != "" { found.push(lib) }
+        }
+    }
+    let t = Tally { bytes: 0u64, without: 0u64 }
+    // the first file opened is the program
+    let own = slots.len() > 0u64 && main_lacks(mut tables, slots[0u64])
+    for slot in slots {
+        let n = bh_remote.File.entries(tables.files[slot])
+        let share = if functions == 0u64 { 0u64 } else { SAMPLED * n / functions }
+        count_file(mut tables, slot, std.num.max(share, 16u64), mut t)
+    }
+    bh_remote.Tables.close(mut tables)
+    !own && !lacks_frame_pointers(t)
+}
