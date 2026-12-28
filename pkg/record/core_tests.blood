@@ -306,8 +306,8 @@ test "samples over their share halve the rate, down to one in eight" {
 
 test "tracing over the budget runs part of the time, then not at all" {
     let l = Limit.new()
-    // 100 ms of CPU allows 24.5 ms: a burst of 10,000 calls fits
-    l.check(100u64 * MS, 0u64, Seen { samples: 0u64, switches: 0u64, enters: 10000u64, exits: 10000u64 })
+    // 100 ms of CPU allows 13.5 ms: a burst of 7,000 calls fits
+    l.check(100u64 * MS, 0u64, Seen { samples: 0u64, switches: 0u64, enters: 7000u64, exits: 7000u64 })
     assert l.tracing
     l.check(200u64 * MS, 0u64, Seen { samples: 0u64, switches: 0u64, enters: 40000u64, exits: 40000u64 })
     assert !l.tracing
@@ -324,7 +324,7 @@ test "tracing over the budget runs part of the time, then not at all" {
 
 test "the recorder's own time counts" {
     assert Limit.new().estimate(Seen { samples: 1u64, switches: 2u64, enters: 3u64, exits: 4u64 }, START_NS + 100u64)
-        == 100u64 + PRICE_SAMPLE + 2u64 * PRICE_SWITCH + 3u64 * PRICE_ENTER + 4u64 * PRICE_EXIT
+        == 100u64 + PRICE_SAMPLE_HIGH + 2u64 * PRICE_SWITCH + 3u64 * PRICE_ENTER + 4u64 * PRICE_EXIT
 }
 
 test "disk: the rate first, then blocks, and nothing when little is free" {

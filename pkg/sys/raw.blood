@@ -41,6 +41,7 @@ pub shareable extern service Raw {
 pub shareable extern service Child {
     fn read_raw(fd: i32, @ptr mut buf: [u8], n: u64) -> i64 = "read"
     fn close_raw(fd: i32) -> i32 = "close"
+    fn close_range_raw(first: u32, last: u32, flags: i32) -> i32 = "close_range"
     fn execve_raw(path: u64, argv: u64, envp: u64) -> i32 = "execve"
     fn exit_raw(code: i32) -> i32 = "_exit"
     fn sigprocmask_raw(how: i32, @ptr set: [u8], old: u64) -> i32 = "sigprocmask"

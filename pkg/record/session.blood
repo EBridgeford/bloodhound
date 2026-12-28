@@ -348,6 +348,14 @@ pub fn Session.counts(s: Session, mut out: Vec<bh_runlog.Counter>, mut multiplex
 }
 
 pub fn Session.close(mut s: Session) needs { bh_sys.Sys } {
+    // Trace events are opened one after another, above everything the caller gave us, so the child holds no other file.
+    let first = std.i32.MAX
+    let last = -1i32
+    for fd in s.traces {
+        first = std.num.min(first, fd)
+        last = std.num.max(last, fd)
+    }
+    if first > 2i32 && last >= first { let _ = bh_sys.Sys.hold_in_child(first, last) }
     for r in s.rings {
         if r.base != 0u64 { let _ = bh_sys.Sys.munmap(r.base, r.size + PAGE) }
     }
