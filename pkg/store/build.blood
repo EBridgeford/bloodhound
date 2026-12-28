@@ -231,7 +231,7 @@ priv fn call_rows(name: str, run: bh_runlog.Run, b: Builder, fid: Vec<u32>, mut 
     let gap = lost_records(run.losses) > 0 || (run.end is .Some(e) && e.traced_ns < e.wall_ns) || run.end.is_none()
     let futex_gap = false
     for r in run.reductions {
-        if r.what == "futex_partial" || r.what == "futex_closed" { futex_gap = true }
+        if r.what == "futex_partial" { futex_gap = true }
     }
     for s in b.calls {
         let call = call_name(s.call)

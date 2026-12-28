@@ -4,7 +4,6 @@ namespace bh_record
 
 /// copy what the kernel has written since last time behind what is still held; returns how much
 pub fn Ring.fill(mut r: Ring) -> u64 needs { bh_sys.Raw } {
-    if r.base == 0u64 { return 0u64 }
     let head = bh_sys.load_u64(r.base + bh_sys.PERF_DATA_HEAD)
     std.sync.fence(std.sync.Ordering.Acquire)
     let n = head.saturating_sub(r.tail)

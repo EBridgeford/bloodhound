@@ -1,39 +1,79 @@
 namespace bh_record
 
 // When call tracing was off, or records were lost: a call entered before such a moment may have returned unseen, so
-// nothing that spans one is trusted.
+// nothing that spans one is trusted. Tracing that runs in windows makes thousands of such times in a run.
 
-pub const GAP_KEPT: u64 = 16u64
+/// times kept; when there are more, everything before the latest one dropped is distrusted
+pub const GAP_KEPT: u64 = 4096u64
 /// the slack between the clock of a record and the moment a switch takes effect
 pub const GAP_MARGIN: u64 = 1000000u64
+/// no time: a moment that has not come
+const NEVER: u64 = 18446744073709551615u64
 
-pub struct Gaps { at: Vec<(u64, u64)>, oldest_dropped: u64 }
+pub struct Gaps {
+    /// the gaps that are over, apart from each other and in time order
+    at: Vec<(u64, u64)>
+    room: u64
+    oldest_dropped: u64
+    /// since when tracing is switched off, and since when the kernel holds it back
+    off_from: u64
+    held_from: u64
+}
 
-pub fn Gaps.new() -> Gaps { Gaps { at: Vec.with_capacity(GAP_KEPT), oldest_dropped: 0u64 } }
+pub fn Gaps.new() -> Gaps { Gaps.with_room(GAP_KEPT) }
 
-/// tracing was off from `from` (0 open ends are recorded with `to` = `from` until it is switched on again)
-pub fn Gaps.open(mut g: Gaps, t: u64) {
-    if g.at.len() >= GAP_KEPT {
+pub fn Gaps.with_room(room: u64) -> Gaps requires room > 0u64 {
+    Gaps { at: [], room, oldest_dropped: 0u64, off_from: NEVER, held_from: NEVER }
+}
+
+/// nothing from `from` to `to` was recorded
+pub fn Gaps.add(mut g: Gaps, from: u64, to: u64) {
+    let lo = from
+    let hi = to
+    while g.at.len() > 0u64 && g.at[g.at.len() - 1u64].1 >= lo {
+        let last = g.at[g.at.len() - 1u64]
+        lo = std.num.min(lo, last.0)
+        hi = std.num.max(hi, last.1)
+        g.at.truncate(g.at.len() - 1u64)
+    }
+    if g.at.len() >= g.room {
         let first = g.at.remove(0u64) ?? (0u64, 0u64)
         g.oldest_dropped = first.1
     }
-    g.at.push((t, std.u64.MAX))
+    g.at.push((lo, hi))
 }
 
+/// tracing is switched off at `t`, until `close`
+pub fn Gaps.open(mut g: Gaps, t: u64) { if g.off_from == NEVER { g.off_from = t } }
+
 pub fn Gaps.close(mut g: Gaps, t: u64) {
-    if g.at.len() == 0u64 { return }
-    let last = g.at.len() - 1u64
-    if g.at[last].1 == std.u64.MAX { g.at[last].1 = t }
+    if g.off_from == NEVER { return }
+    g.add(g.off_from, t)
+    g.off_from = NEVER
+}
+
+/// the kernel holds tracing back from `t`, until `release`
+pub fn Gaps.hold(mut g: Gaps, t: u64) { if g.held_from == NEVER { g.held_from = t } }
+
+pub fn Gaps.release(mut g: Gaps, t: u64) {
+    if g.held_from == NEVER { return }
+    g.add(g.held_from, t)
+    g.held_from = NEVER
 }
 
 /// whether anything between `from` and `to` went unrecorded
 pub fn Gaps.spans(g: Gaps, from: u64, to: u64) -> bool {
     if from < g.oldest_dropped.saturating_add(GAP_MARGIN) { return true }
-    for i in 0u64..g.at.len() {
-        let gap = g.at[i]
-        if gap.0 <= to.saturating_add(GAP_MARGIN) && gap.1.saturating_add(GAP_MARGIN) >= from { return true }
+    let until = to.saturating_add(GAP_MARGIN)
+    if g.off_from <= until || g.held_from <= until { return true }
+    // the first gap that ends late enough; the ones after it start later still
+    let lo = 0u64
+    let hi = g.at.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2u64
+        if g.at[mid].1.saturating_add(GAP_MARGIN) < from { lo = mid + 1u64 } else { hi = mid }
     }
-    false
+    lo < g.at.len() && g.at[lo].0 <= until
 }
 
 /// The kernel stops an event that fires too often until its next tick, without counting what it missed. The time
@@ -44,16 +84,19 @@ pub struct Throttle {
     first: u64
     ns: u64         // before `from`
     times: u64
+    since: u64      // when tracing was last switched off: what was stopped then no longer is
 }
 
-pub fn Throttle.new() -> Throttle { Throttle { stopped: 0u64, from: 0u64, first: 0u64, ns: 0u64, times: 0u64 } }
+pub fn Throttle.new() -> Throttle { Throttle { stopped: 0u64, from: 0u64, first: 0u64, ns: 0u64, times: 0u64, since: 0u64 } }
 
 pub fn Throttle.stop(mut h: Throttle, mut g: Gaps, t: u64) {
+    // a record from before tracing was switched off, read after
+    if t < h.since { return }
     if h.times == 0u64 { h.first = t }
     h.times += 1u64
     if h.stopped == 0u64 {
         h.from = t
-        g.open(t)
+        g.hold(t)
     }
     h.stopped += 1u64
 }
@@ -63,8 +106,19 @@ pub fn Throttle.go_on(mut h: Throttle, mut g: Gaps, t: u64) {
     h.stopped -= 1u64
     if h.stopped == 0u64 {
         h.ns += t.saturating_sub(h.from)
-        g.close(t)
+        g.release(t)
     }
+}
+
+/// Tracing is switched off at `t`. The kernel says nothing more of the events it had stopped, which start
+/// again when tracing is switched on.
+pub fn Throttle.switched_off(mut h: Throttle, mut g: Gaps, t: u64) {
+    if h.stopped > 0u64 {
+        h.ns += t.saturating_sub(h.from)
+        g.release(t)
+        h.stopped = 0u64
+    }
+    h.since = t
 }
 
 /// the time without tracing up to the run's end at `t`

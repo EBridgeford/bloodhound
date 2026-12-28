@@ -348,8 +348,7 @@ pub fn Core.mmap(mut c: Core, t: u64, pid: u32, start: u64, len: u64, offset: u6
 pub fn Core.lose(mut c: Core, from: u64, t: u64, records: u64, calls: bool) {
     c.lost += records
     if calls { c.lost_calls += records }
-    c.gaps.open(from)
-    c.gaps.close(t)
+    c.gaps.add(from, t)
     c.losses.push(bh_runlog.Loss { t_ns: t, records })
 }
 

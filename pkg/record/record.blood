@@ -5,7 +5,6 @@ namespace bh_record
 
 /// records are merged this far behind the clock, so that every ring has delivered what came before
 const LAG_NS: u64 = 1000000u64
-const CHECK_EVERY: u64 = 50000000u64
 const BLOCK_NS: u64 = 500000000u64
 const CHECK_AFTER_NS: u64 = 100000u64
 /// the longest sleep: a stop is seen this late at most, so that its stack is read in time

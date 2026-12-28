@@ -55,7 +55,7 @@ pub struct Process {
 pub struct Event { pub thread: u32, pub kind: u8, pub t_ns: u64, pub dur_ns: u64, pub site: u32 }
 
 /// something recorded in less detail from t_ns to end_ns.
-/// `what` is one of: sample_rate, futex_partial, futex_closed, events_dropped, events_stopped
+/// `what` is one of: sample_rate, futex_partial, events_dropped, events_stopped
 pub struct Reduction { pub t_ns: u64, pub end_ns: u64, pub what: str, pub detail: str }
 
 /// kernel records that were lost, and when that was noticed

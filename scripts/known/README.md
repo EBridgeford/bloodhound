@@ -33,6 +33,7 @@ and lifetimes, the thread or process CPU clock for work.
 | `nofp`, `noline`, `stripped` | As split, two levels of callers; no frame pointers | The clock |
 | `tree` | 7 processes: parent and CPU time of each | The clock, up to the truth line; a process's exit is not in it |
 | `calls-base`, `-often`, `-slow` | CPU time of `target` and `other`, calls made | The clock. No table holds a call count |
+| `phases` | futex calls in each of four 2 s phases, at a set rate, so many that tracing runs in windows | Counts exact. The program's clock starts a moment after the run's |
 | `deaths` | Output and exit status without the profiler | Exact |
 
 The full disk is `ulimit -f` (RLIMIT_FSIZE) on the profiler: an ordinary user cannot make a small filesystem.

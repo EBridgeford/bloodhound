@@ -80,11 +80,18 @@ It wakes at least every 5 ms, on `epoll`. Each CPU has two rings of 64 pages, on
 lose only calls and never a stop or a sample; with `--calls`, or without frame pointers, the second has 128 pages.
 
 1. Samples may use 0.9%. Above that the rate halves, down to 125 a second. Weights keep shares right.
-2. Everything together may use 3.5%, by prices that are too low for some programs. Above that, once there are 25,000 samples, the sample
-   rate halves too (twice at most), and `futex` tracing runs for part of the time only. Waits in the gaps get the last sample
-   before them or an outside read, and `futex` counts become partial.
-3. If the program costs more than that even with tracing off, for 5 s of its CPU time, the trace events are closed for good. With `--calls`
-   tracing stays on whatever it costs, and the summary says what that is.
+2. Everything together may use 3.5%, by prices that are too low for some programs. While it fits, `futex` tracing is on all the time.
+   Once it does not, tracing runs in windows for the rest of the run, never closed for good: each check (every 50 ms) draws whether it is
+   on, with a chance that makes calls cost what the rest leaves of the total, as measured in earlier windows (the newest weighing most),
+   less what was overspent or plus what was left. A burst of calls lowers the chance and a calm time raises it again, up to always on.
+   Where switching takes long (many threads: about 0.6 ms with 35) a window lasts at least 50 times as long. A traced call counts with
+   0.6 us of the recorder's time besides the price of its records.
+3. Calls get at least 1% of the program's CPU time, so the total can pass 3.5% by that much. Above 3.5%, once there are 25,000
+   samples, the sample rate halves too (twice at most), at any check. With `--calls` tracing stays on whatever it costs, and the summary
+   says what that is.
+
+Counts in the windows are exact and are never scaled up: they are of the share of the run in `runs.futex_traced`. Waits in the gaps get
+the last sample before them or an outside read. One `futex_partial` reduction covers all the windows and says how many there were.
 
 Every change is a reduction record: when, what, and why. Other kinds of reduction: `counters_multiplexed`, `calls_partial` (the kernel held
 traced calls back), `cut` (an unfinished run: what could not be read back). Stops and starts of threads are never reduced.

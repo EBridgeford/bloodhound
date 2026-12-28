@@ -26,6 +26,13 @@ says why; `dir` is then "". The caller provides `bh_sys.Sys.Live`, `bh_sys.Raw`,
 | `limit.blood`, `disk.blood`, `govern.blood` | Cost and disk budgets, and the reductions |
 | `sink.blood` | State machine to `bh_runlog.Writer` |
 
+## Tracing in windows
+
+`limit.blood` decides and `govern.blood` applies it; the rule is in docs/profiler-design.md, Cost limit. `gaps.blood` keeps up to
+4,096 times without tracing apart from each other, so that a call entered in one window is not believed past the next gap; with
+more, everything before the oldest dropped one is distrusted. A wait is taken for traced only when its entry was seen and no gap
+lies between the entry and the block.
+
 ## Programs without frame pointers
 
 Judged from the unwind tables before the events are opened: `main` keeps none, or more than 10 % of a sample of

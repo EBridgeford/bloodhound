@@ -888,11 +888,46 @@ def case_leaf():
         simple(label, [exe(label)], check, stdout="leaf done\n")
 
 
+def check_phases(label, steady):
+    def check(res):
+        phases = res.truth[0]["phases"]
+        run, names = res.tables.run(), res.tables.function_names()
+        made = sum(p["calls"] for p in phases)
+        rows = [r for r in res.tables["calls"] if is_function(names.get(str(r["function"])), "hammer")]
+        counted = sum(r["count"] for r in rows)
+        line(f"{label}: futex calls counted of those made", made, counted, "-", "never more", 0 < counted <= made)
+        exact(f"{label}: counts marked partial", ["partial"], sorted({r["counted"] for r in rows}))
+        share = run["futex_traced"]
+        line(f"{label}: windows were needed", "share < 0.9", share, "-", "-", 0 < share < 0.9)
+        windows = [r["detail"] for r in res.tables["reductions"] if r["what"] == "futex_partial"]
+        line(f"{label}: one reduction for the windows", 1, len(windows), "-", "exact",
+             len(windows) == 1 and " windows" in windows[0])
+        exact(f"{label}: summary says in how many windows", True,
+              bool(re.search(r"counted for \d+ % of the run, in [\d,]+ windows", res.stderr)))
+        calls = [e["t_ns"] for e in res.tables["events"] if e["kind"] == "call"]
+        for i, p in enumerate(phases):
+            got = sum(p["from_ns"] <= t < p["to_ns"] for t in calls)
+            # the program's clock starts a moment after the run's: a few calls fall into the next phase
+            most = p["calls"] + max(q["calls"] for q in phases) // 100
+            line(f"{label}: calls counted in phase {i + 1}", p["calls"], got, "-", "some, no more than made", 0 < got <= most)
+        if steady:
+            near(f"{label}: share of calls counted vs share of the run traced", 100 * share, 100 * counted / made,
+                 10 * share + 2, "points")
+    return check
+
+
+def case_phases():
+    for args in ([], ["steady"]):
+        label = " ".join(["phases", *args])
+        simple(label, [exe("phases"), *args], check_phases(label, bool(args)), stdout="phases done\n")
+
+
 CASES = {
     "split": case_split, "tiny": case_tiny, "waits": case_waits, "crowd": case_crowd, "pingpong": case_pingpong,
     "memory": case_memory, "recurse": case_recurse, "shorts": case_shorts, "deaths": case_deaths, "io": case_io,
     "nofp": case_nofp, "tree": case_tree, "calls_more": case_calls_more, "full_disk": case_full_disk,
     "missing": case_missing, "leaf": case_leaf,
+    "phases": case_phases,
 }
 
 
@@ -973,6 +1008,7 @@ PROGRAMS = {
     "memory": [["memory"]], "recurse": [["recurse"], ["known-blood", "recurse"]],
     "shorts": [["shorts", "threads", "2000"], ["shorts", "procs", "1000"]], "io": [["io", "100000"]],
     "nofp": [["nofp"]], "tree": [["tree"]], "calls_more": [["calls-base"], ["calls-often"], ["calls-slow"]],
+    "phases": [["phases"], ["phases", "steady"]],
 }
 
 
