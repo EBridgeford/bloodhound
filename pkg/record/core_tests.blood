@@ -358,6 +358,16 @@ test "tracing over the budget runs part of the time, then not at all" {
     assert l.closed
 }
 
+test "with samples in plenty their rate gives way with the tracing" {
+    let l = Limit.new()
+    let seen = Seen { samples: 26000u64, switches: 0u64, enters: 400000u64, exits: 400000u64 }
+    l.check(30000u64 * MS, 0u64, seen)
+    assert !l.tracing && l.level == 1u64
+    let few = Limit.new()
+    few.check(30000u64 * MS, 0u64, Seen { samples: 5000u64, switches: 0u64, enters: 700000u64, exits: 700000u64 })
+    assert !few.tracing && few.level == 0u64
+}
+
 test "the recorder's own time counts" {
     assert Limit.new().estimate(Seen { samples: 1u64, switches: 2u64, enters: 3u64, exits: 4u64 }, START_NS + 100u64)
         == 100u64 + PRICE_SAMPLE_HIGH + 2u64 * PRICE_SWITCH + 3u64 * PRICE_ENTER + 4u64 * PRICE_EXIT

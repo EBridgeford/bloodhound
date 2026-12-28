@@ -861,7 +861,12 @@ def case_leaf():
         for f, ns in under.items():
             near(f"{label}: {f} share of the calls of leaf", 100 * ns / sum(under.values()), 100 * by_caller[f] / total,
                  P2, "points")
-        exact(f"{label}: callers of leaf other than the two", [], sorted(set(by_caller) - set(under)))
+        # AMD's sampler names an instruction a little before the interrupt whose stack is read, and in rare cases (about 1
+        # in 40,000 samples) the two do not belong together. Known, shown, and held under 1 in 1,000.
+        strays = {f: n for f, n in by_caller.items() if f not in under}
+        if strays:
+            line(f"{label}: stray callers", "-", strays, "-", "-", None)
+        near(f"{label}: samples with a caller that is neither of the two, %", 0, 100 * sum(strays.values()) / total, 0.1)
 
     for label in ("leaf-c", "leaf-rs"):
         simple(label, [exe(label)], check, stdout="leaf done\n")
