@@ -1,0 +1,177 @@
+namespace timetable
+
+// Lays out two years of class timetables and writes one page of text for every class.
+
+@derive(Copy)
+priv struct Lesson { subject: u64, teacher: u64, room: u64 }
+
+priv struct Totals { pages: u64, bytes: u64, lessons: u64, clashes: u64, digest: u64 }
+
+@overflow(wrap)
+priv fn hash(x: u64) -> u64 {
+    let a = (x ^ (x >> 33)) * 0xFF51AFD7ED558CCDu64
+    let b = (a ^ (a >> 33)) * 0xC4CEB9FE1A85EC53u64
+    b ^ (b >> 33)
+}
+
+priv fn class_count() -> u64 {
+    150
+}
+
+priv fn days() -> u64 {
+    5
+}
+
+priv fn periods() -> u64 {
+    8
+}
+
+priv fn weeks() -> u64 {
+    100
+}
+
+priv fn subject_name(subject: u64) -> str {
+    if subject == 0 {
+        "Mathematics"
+    } else if subject == 1 {
+        "Literature"
+    } else if subject == 2 {
+        "Chemistry"
+    } else if subject == 3 {
+        "History"
+    } else if subject == 4 {
+        "Geography"
+    } else if subject == 5 {
+        "Music"
+    } else if subject == 6 {
+        "Physics"
+    } else {
+        "Sport"
+    }
+}
+
+// Picks a lesson for each slot of both years, avoiding the same subject twice running.
+@inline(never)
+priv fn plan_week(group: u64, mut week: Vec<Lesson>) {
+    week.clear()
+    let previous = 99u64
+    for slot in 0..weeks() * days() * periods() {
+        let h = hash(group * 100003 + slot)
+        let subject = h % 8
+        for retry in 0..8u64 {
+            if subject != previous {
+                break
+            }
+            subject = (subject + retry + 1) % 8
+        }
+        previous = subject
+        week.push(Lesson { subject: subject, teacher: (h >> 8) % 90, room: 100 + (h >> 20) % 60 })
+    }
+}
+
+priv fn clashes_in(week: Vec<Lesson>) -> u64 {
+    let found = 0u64
+    for i in 1..week.len() {
+        if week[i].teacher == week[i - 1].teacher || week[i].room == week[i - 1].room {
+            found += 1
+        }
+    }
+    found
+}
+
+// Checks the plan against every other arrangement of free rooms.
+@inline(never)
+@overflow(wrap)
+priv fn room_score(week: Vec<Lesson>, previous: u64) -> u64 {
+    let h = previous
+    for round in 0..2000u64 {
+        for i in 0..week.len() {
+            h = (h ^ (week[i].room + round)) * 0x100000001B3u64
+        }
+    }
+    h
+}
+
+priv fn lesson_line(week: u64, day: u64, period: u64, l: Lesson) -> str {
+    let name = subject_name(l.subject)
+    let teacher = l.teacher
+    let room = l.room
+    "week $week day $day period $period: $name, teacher T$teacher, room $room\n"
+}
+
+@inline(never)
+priv fn write_page(group: u64, week: Vec<Lesson>) -> str {
+    let page: str = "Timetable for class $group\n"
+    for slot in 0..week.len() {
+        let day = slot / periods()
+        let line = lesson_line(1 + day / days(), 1 + day % days(), 1 + slot % periods(), week[slot])
+        page = "$page$line"
+    }
+    page
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn fingerprint(page: str, previous: u64) -> u64 {
+    let b: [u8] = page
+    let h = previous
+    for i in 0..b.len() {
+        h = (h ^ b[i].to_u64()) * 0x100000001B3u64
+    }
+    h
+}
+
+priv fn subject_counts(week: Vec<Lesson>, mut counts: Vec<u64>) {
+    for i in 0..week.len() {
+        counts[week[i].subject] += 1
+    }
+}
+
+priv fn summary_lines(mut out: str, counts: Vec<u64>) {
+    for subject in 0..counts.len() {
+        let name = subject_name(subject)
+        let lessons = counts[subject]
+        out.push("$name: $lessons lessons\n")
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let week: Vec<Lesson> = []
+        let counts: Vec<u64> = Vec.filled<u64>(8, 0)
+        let totals = Totals { pages: 0, bytes: 0, lessons: 0, clashes: 0, digest: 14695981039346656037u64 }
+        let score = 1u64
+        let out: str = ""
+        for group in 0..class_count() {
+            plan_week(group, mut week)
+            subject_counts(week, mut counts)
+            totals.clashes += clashes_in(week)
+            totals.lessons += week.len()
+            score = room_score(week, score)
+            let page = write_page(group, week)
+            totals.pages += 1
+            totals.bytes += page.len()
+            totals.digest = fingerprint(page, totals.digest)
+            if group % 100 == 0 {
+                let size = page.len()
+                out.push("class $group page of $size bytes\n")
+            }
+        }
+        summary_lines(mut out, counts)
+        let pages = totals.pages
+        let bytes = totals.bytes
+        let lessons = totals.lessons
+        let clashes = totals.clashes
+        let digest = totals.digest
+        out.push("pages=$pages bytes=$bytes lessons=$lessons clashes=$clashes digest=$digest score=$score\n")
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    }
+}
+
+test "a week has no subject twice running" {
+    let week: Vec<Lesson> = []
+    plan_week(3, mut week)
+    for i in 1..week.len() {
+        assert week[i].subject != week[i - 1].subject
+    }
+}

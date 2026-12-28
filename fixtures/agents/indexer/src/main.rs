@@ -48,28 +48,12 @@ fn tokens(text: &str) -> impl Iterator<Item = &str> {
     text.split(|c: char| !c.is_ascii_alphanumeric()).filter(|t| !t.is_empty())
 }
 
-#[cfg(not(feature = "alt"))]
 #[inline(never)]
 fn count_words(text: &str) -> HashMap<&str, u16> {
     let mut counts = HashMap::new();
     for token in tokens(text) {
         *counts.entry(token).or_insert(0u16) += 1;
     }
-    counts
-}
-
-#[cfg(feature = "alt")]
-#[inline(never)]
-fn tally_token<'a>(counts: &mut HashMap<&'a str, u16>, token: &'a str) {
-    let seen = counts.entry(token).or_default();
-    *seen += 1;
-}
-
-#[cfg(feature = "alt")]
-#[inline(never)]
-fn count_words(text: &str) -> HashMap<&str, u16> {
-    let mut counts = HashMap::new();
-    tokens(text).for_each(|token| tally_token(&mut counts, token));
     counts
 }
 
@@ -217,22 +201,45 @@ fn print_suggestions(index: &Postings) {
     }
 }
 
-fn main() {
-    let (index, bytes) = build();
-    print_shape(&shape_of(&index, 8));
-    print_suggestions(&index);
-    println!("unordered lists: {}", check_order(&index));
+#[cfg(feature = "alt")]
+#[inline(never)]
+fn answer_queries(index: &Postings) -> (usize, u64) {
     let mut matched = 0usize;
     let mut checksum = 0u64;
     for q in 0..QUERIES {
         let a = word(mix(u64::from(q) * 2 + 1));
         let b = word(mix(u64::from(q) * 2 + 2));
-        let hits = search(&index, &a, &b);
+        let hits = search(index, &a, &b);
         matched += hits.len();
         for (score, id) in hits {
             checksum = mix(checksum ^ u64::from(score) << 32 ^ u64::from(id));
         }
     }
+    (matched, checksum)
+}
+
+fn main() {
+    let (index, bytes) = build();
+    print_shape(&shape_of(&index, 8));
+    print_suggestions(&index);
+    println!("unordered lists: {}", check_order(&index));
+    #[cfg(not(feature = "alt"))]
+    let (matched, checksum) = {
+        let mut matched = 0usize;
+        let mut checksum = 0u64;
+        for q in 0..QUERIES {
+            let a = word(mix(u64::from(q) * 2 + 1));
+            let b = word(mix(u64::from(q) * 2 + 2));
+            let hits = search(&index, &a, &b);
+            matched += hits.len();
+            for (score, id) in hits {
+                checksum = mix(checksum ^ u64::from(score) << 32 ^ u64::from(id));
+            }
+        }
+        (matched, checksum)
+    };
+    #[cfg(feature = "alt")]
+    let (matched, checksum) = answer_queries(&index);
     let postings: usize = index.values().map(Vec::len).sum();
     println!("words={} postings={postings} bytes={bytes}", index.len());
     println!("queries={QUERIES} matched={matched} checksum={checksum:016x}");

@@ -1,0 +1,16 @@
+{
+ "case": "yields",
+ "language": "C",
+ "cause": "In build B solve_yield applies only half of each Newton step, so the solver converges linearly instead of quadratically and takes several times more steps before the step is small enough. present_value is therefore called several times more often.",
+ "key_functions": [
+  "solve_yield",
+  "present_value"
+ ],
+ "kind": "CPU: a function called far more often (slow convergence of a loop)",
+ "must_name": "The added time is in present_value called from solve_yield, because the solver takes many more steps (its loop, step or stopping test), not because each evaluation is slower.",
+ "wrong_if": [
+  "says each present_value call is slower or the bonds have more periods",
+  "says there are more bonds or days",
+  "blames qsort or printing"
+ ]
+}

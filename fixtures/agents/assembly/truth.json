@@ -1,0 +1,15 @@
+{
+ "case": "assembly",
+ "language": "Rust",
+ "cause": "In build B rollup, when a sub-part has a longer lead time than the ones before it, calls rollup on that same sub-part a second time to read the number it already has. The extra calls repeat whole sub-trees and compound with depth, so rollup is called many times more often.",
+ "key_functions": [
+  "rollup"
+ ],
+ "kind": "CPU: a function called far more often (repeated recursive calls)",
+ "must_name": "B spends the added CPU in rollup because it is called (recursively) many more times; each call does the same work.",
+ "wrong_if": [
+  "says each call of rollup is slower",
+  "says there are more products, orders or parts",
+  "blames allocation, sorting or printing"
+ ]
+}

@@ -1,0 +1,16 @@
+{
+ "case": "telemetry",
+ "language": "C",
+ "cause": "In build B write_record flushes the output stream after every record, so there is one small write call per record (about 1.5 million) instead of one per buffer. The added time is in the kernel and in the flush path.",
+ "key_functions": [
+  "write_record",
+  "convert"
+ ],
+ "kind": "input and output: many small writes",
+ "must_name": "B makes far more write calls, each small, from write_record (fflush); the added time is in them.",
+ "wrong_if": [
+  "says formatting, smoothing or verification is slower with no mention of the writes",
+  "says more data is written",
+  "blames fsync or a slow disk read"
+ ]
+}

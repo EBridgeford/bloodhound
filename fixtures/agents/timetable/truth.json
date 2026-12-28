@@ -1,0 +1,15 @@
+{
+ "case": "timetable",
+ "language": "Blood",
+ "cause": "In build B write_page rebuilds the whole page as a new string for every line added (interpolating page and line) instead of appending to it. Each page is copied hundreds of times, so write_page takes much longer per call, in memory copying and allocation.",
+ "key_functions": [
+  "write_page"
+ ],
+ "kind": "memory: repeated copying of a growing buffer",
+ "must_name": "The added time is in copying (and allocating) under write_page as the page text grows, e.g. memcpy/allocation from string building; the number of pages is the same.",
+ "wrong_if": [
+  "says room_score or fingerprint is slower",
+  "says write_page or lesson_line is called more often",
+  "says only that write_page is slower, with no mention of copying or allocation"
+ ]
+}
