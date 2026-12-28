@@ -1,0 +1,27 @@
+namespace bh_record
+
+pub struct Options {
+    home: str
+    /// trace the wider set of system calls, not only futex
+    calls: bool = false
+    /// read the stacks of traced waits from outside too, and count whether both ways agree
+    check: bool = false
+}
+
+pub struct Outcome {
+    dir: str = ""              // "" when nothing was recorded
+    status: i32 = 0i32         // the program's, as wait4 gives it
+    problem: str = ""          // why nothing, or not everything, was recorded; "" when nothing went wrong
+    left_running: u64 = 0u64   // processes the program left behind, not waited for
+    start_mono_ns: u64 = 0u64  // the run's time 0 on the monotonic clock
+    own_cpu_ns: u64 = 0u64
+    stored_bytes: u64 = 0u64   // the most memory held for stored data
+    lost: u64 = 0u64
+    unmatched: u64 = 0u64      // switch records whose partner was lost
+    same: u64 = 0u64           // traced waits also read from outside, and whether the stacks agree
+    differ: u64 = 0u64
+    partial_stacks: u64 = 0u64 // traced calls whose stack could not be read whole
+}
+
+/// the program could not be started
+pub struct NotStarted { program: str, reason: str }

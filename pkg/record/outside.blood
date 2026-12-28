@@ -1,0 +1,21 @@
+namespace bh_record
+
+// Reading a blocked thread's stack from outside, through bh_remote. The only file that names it.
+
+/// waits at least this long are read
+pub const OUTSIDE_AFTER_NS: u64 = 5000000u64
+
+pub struct Outside { reader: bh_remote.Reader, ips: Vec<u64> }
+
+pub fn Outside.new() -> Outside { Outside { reader: bh_remote.Reader.new(), ips: Vec.with_capacity(HEADROOM) } }
+
+pub fn Outside.look(mut o: Outside, mut core: Core, w: Want, start_ns: u64) needs { std.os.Libc, bh_sys.Sys } {
+    let got = o.reader.read(w.pid, w.tid, mut o.ips)
+    let end = bh_sys.mono_ns().saturating_sub(start_ns)
+    let exact = got.state == .Exact
+    let nr = if got.nr < bh_runlog.NO_CALL.to_u64() { got.nr.to_u16() } else { bh_runlog.NO_CALL }
+    core.outside(w, end, exact, nr, o.ips.view_of())
+}
+
+/// the process exec'd or ended
+pub fn Outside.forget(mut o: Outside, pid: u32) needs { std.os.Libc } { o.reader.forget(pid) }

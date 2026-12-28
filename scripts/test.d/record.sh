@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# bh_record on the running kernel: records the programs with known answers through bh_record_tool and compares the
+# run directory with what each program says about itself. Skips where an ordinary user may not open kernel events.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+
+fail() { echo "record: FAIL: $*" >&2; exit 1; }
+
+if [ -e "$HOME/.local/state/btrfs-space-warning" ]; then
+    echo "record: btrfs-space-warning is set; not compiling:"
+    cat "$HOME/.local/state/btrfs-space-warning"
+    exit 1
+fi
+command -v python3 >/dev/null || { echo "record: skipped: no python3 for the checker"; exit 0; }
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+blood build bh_record_tool.main --release -o "$work/rt" >"$work/build.log" 2>&1 || { cat "$work/build.log"; fail "build"; }
+scripts/known/build >"$work/known.log" 2>&1 || { cat "$work/known.log"; fail "known programs"; }
+python3 -I - "$work" "$PWD/out/known" <<'EOF'
+import json, os, signal, subprocess, sys, time
+
+work, known = sys.argv[1], sys.argv[2]
+home = os.path.join(work, "home")
+failures = []
+SAMPLE, PUSHED, TRACED, OUTSIDE, LAST = 0, 1, 2, 3, 4
+
+def check(ok, what):
+    if not ok:
+        failures.append(what)
+        print("record: FAIL:", what)
+    return ok
+
+def note(what):
+    print("record: ok:" if not what.startswith("!") else "record:", what.lstrip("!"))
+
+def record(name, program, flags=(), truth=False, send=None):
+    out = os.path.join(work, name + ".json")
+    env = dict(os.environ)
+    path = os.path.join(work, name + ".truth")
+    if truth:
+        env["KNOWN_TRUTH"] = path
+    argv = [os.path.join(work, "rt"), home, out, *flags, "--", *program]
+    p = subprocess.Popen(argv, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    said = []
+    if send:
+        for wanted, sig in send:
+            line = p.stdout.readline()
+            while line and wanted not in line:
+                said.append(line)
+                line = p.stdout.readline()
+            said.append(line)
+            time.sleep(0.1)
+            p.send_signal(sig)
+    stdout, stderr = p.communicate(timeout=300)
+    stdout = "".join(said) + stdout
+    with open(out) as f:
+        r = json.load(f)
+    r["exit"], r["stdout"], r["stderr"] = p.returncode, stdout, stderr
+    if truth:
+        with open(path) as f:
+            r["truth"] = [json.loads(l) for l in f]
+    return r
+
+def sound(r, name):
+    """what every recorded run must satisfy"""
+    check(r["finished"] and r["cut"] == "" and r["problem"] == "", f"{name}: run not whole: {r['cut']} {r['problem']}")
+    check(r["lost"] == 0, f"{name}: {r['lost']} records lost")
+    worst, at = 0.0, None
+    for t in r["threads"]:
+        life = t["end_ns"] - t["start_ns"]
+        parts = t["run_ns"] + t["blocked_ns"] + t["pushed_ns"]
+        off = abs(life - parts)
+        # a microsecond is below what two records can say
+        if off > max(life // 100, 1000) and off > worst:
+            worst, at = off, (t["tid"], life, parts)
+    check(at is None, f"{name}: running + blocked + pushed off is not the life of a thread (tid, life, sum): {at}")
+    check(r["unmatched"] == 0, f"{name}: {r['unmatched']} switch records without a partner")
+
+# symbols of one file, by offset in it
+segments = {}
+def names(path, offsets):
+    if path not in segments:
+        loads = []
+        for l in subprocess.run(["readelf", "-lW", path], capture_output=True, text=True).stdout.split("\n"):
+            w = l.split()
+            if w and w[0] == "LOAD":
+                loads.append((int(w[1], 16), int(w[2], 16), int(w[4], 16)))
+        segments[path] = loads
+    out = []
+    for off in offsets:
+        for o, v, n in segments[path]:
+            if o <= off < o + n:
+                got = subprocess.run(["llvm-symbolizer", "--obj=" + path, "--functions=linkage", "--inlines", hex(v + off - o)],
+                                     capture_output=True, text=True).stdout.split("\n")
+                out.extend(got[0::2])
+    return out
+
+def places(r, site, program):
+    s = r["sites"][site]
+    offs = [f["offset"] for f in s["stack"] if f["file"] and r["files"][f["file"] - 1] == program]
+    return names(program, offs)
+
+# --- waits of known length
+prog = os.path.join(known, "waits")
+r = record("waits", [prog], truth=True)
+check(r["exit"] == 0 and r["stdout"] == "waits done\n", f"waits: exit {r['exit']}, output {r['stdout']!r}")
+sound(r, "waits")
+truth = r["truth"][0]
+tids = {i: t["tid"] for i, t in enumerate(r["threads"])}
+found, kinds, placed, wrong, errors = 0, {}, 0, [], []
+used = set()
+for tid, place, start, dur in truth["stops"]:
+    start -= r["start_mono_ns"]
+    best = None
+    for k, w in enumerate(r["waits"]):
+        if k not in used and tids[w["thread"]] == tid and start - 1000000 <= w["t_ns"] <= start + dur:
+            if best is None or w["dur_ns"] > r["waits"][best]["dur_ns"]:
+                best = k
+    if best is None:
+        continue
+    used.add(best)
+    w = r["waits"][best]
+    found += 1
+    errors.append(dur - w["dur_ns"])
+    kinds[(place, w["kind"])] = kinds.get((place, w["kind"]), 0) + 1
+    if w["kind"] in (TRACED, OUTSIDE):
+        if place in places(r, w["site"], prog):
+            placed += 1
+        else:
+            wrong.append((place, w["kind"], places(r, w["site"], prog)))
+errors.sort()
+check(found == len(truth["stops"]), f"waits: {found} of {len(truth['stops'])} stops found")
+check(all(-200000 <= e <= max(2000000, 0) for e in errors[:int(len(errors) * 0.95)]) and errors[0] > -200000,
+      f"waits: recorded lengths against the program's (ns, least, median, most): {errors[:1]} {errors[len(errors)//2:][:1]} {errors[-1:]}")
+check(not wrong, f"waits: exact stacks without the place: {wrong[:4]}")
+exact_locks = sum(n for (p, k), n in kinds.items() if p.startswith("lock") and k == TRACED)
+check(exact_locks >= 54, f"waits: only {exact_locks} of 55 lock waits have the traced stack: {kinds}")
+outside_naps = kinds.get(("nap_long", OUTSIDE), 0)
+check(outside_naps == 5, f"waits: {outside_naps} of 5 long sleeps read from outside: {kinds}")
+note(f"waits: {found} stops found, length short of the program's by median {errors[len(errors)//2] // 1000} us, "
+     f"most {errors[-1] // 1000} us; {placed} exact stacks name the place")
+note(f"!waits: by place and kind (2 traced, 3 outside, 4 last sample): {sorted(kinds.items())}")
+
+# --- exits, signals, output
+for mode, status in [("exit7", 7), ("term", 143), ("abort", 134), ("segv", 139)]:
+    r = record(mode, [os.path.join(known, "deaths"), mode])
+    check(r["exit"] == status, f"deaths {mode}: exit {r['exit']}, not {status}")
+    check(r["stdout"].startswith("ready ") and f"deaths: {mode} on stderr" in r["stderr"], f"deaths {mode}: output")
+    sound(r, "deaths " + mode)
+r = record("catch", [os.path.join(known, "deaths"), "catch"], send=[("ready", signal.SIGTERM)])
+check(r["exit"] == 3 and "got 15" in r["stdout"], f"SIGTERM not forwarded: exit {r['exit']} {r['stdout']!r}")
+sound(r, "catch")
+r = record("twice", [os.path.join(known, "deaths"), "ignore-once"], send=[("ready", signal.SIGINT), ("ignored", signal.SIGHUP)])
+check("ignored" in r["stdout"], f"SIGINT not forwarded: {r['stdout']!r}")
+r = record("quit", [os.path.join(known, "deaths"), "forever"], send=[("ready", signal.SIGQUIT)])
+check(r["exit"] == 131 and r["finished"], f"SIGQUIT: exit {r['exit']}, finished {r['finished']}")
+note("exit codes 7, 143, 134, 139 and forwarded SIGTERM, SIGINT, SIGQUIT")
+
+# --- many threads, many processes
+r = record("threads", [os.path.join(known, "shorts"), "threads", "5000"], truth=True)
+check(r["exit"] == 0, f"5,000 threads: exit {r['exit']}")
+sound(r, "5,000 threads")
+check(len(r["threads"]) == 5001, f"5,000 threads: {len(r['threads'])} recorded")
+t = r["truth"][0]
+ran = sum(x["run_ns"] for x in r["threads"])
+own = t["own_ns"] + t["main_ns"]
+check(abs(ran - own) <= own * 0.05, f"5,000 threads: running {ran} against the program's CPU {own}")
+note(f"5,000 threads: running {ran / own:.4f} of the program's own CPU clocks, {r['samples']} samples, "
+     f"stored {r['stored_bytes'] / 1e6:.1f} MB, recorder CPU {r['own_cpu_ns'] / 1e6:.0f} ms of {(r['user_ns'] + r['kernel_ns']) / 1e6:.0f}")
+
+r = record("procs", [os.path.join(known, "shorts"), "procs", "1000"], truth=True)
+check(r["exit"] == 0, f"1,000 processes: exit {r['exit']}")
+sound(r, "1,000 processes")
+check(len(r["processes"]) == 1001, f"1,000 processes: {len(r['processes'])} recorded")
+root = r["processes"][0]["pid"]
+check(all(p["ppid"] == root and p["end_ns"] >= p["start_ns"] for p in r["processes"][1:]), "1,000 processes: parents or ends")
+note("1,000 processes with parents")
+
+# programs that are exec'd and end at once, as in a build
+r = record("execs", ["sh", "-c", "i=0; while [ $i -lt 300 ]; do env true $i; i=$((i+1)); done"])
+sound(r, "300 short programs")
+trues = [p for p in r["processes"] if p["name"] == "true"]
+named = [p for p in trues if p["args"][:1] == ["true"] and p["exe"]]
+check(len(trues) == 300, f"300 short programs: {len(trues)} recorded")
+check(len(named) >= 270, f"300 short programs: arguments of only {len(named)}")
+note(f"300 short programs: arguments read for {len(named)}")
+
+r = record("left", ["sh", "-c", "sleep 3 & exit 0"])
+check(r["left_running"] == 1, f"background child: left_running {r['left_running']}")
+sound(r, "background child")
+
+r = record("crowd", [os.path.join(known, "crowd")], truth=True)
+sound(r, "crowd")
+pushed = sum(x["pushed_ns"] for x in r["threads"])
+blocked = sum(x["blocked_ns"] for x in r["threads"][1:])
+check(pushed > 4 * blocked, f"crowd: waiting for a CPU {pushed} counted as blocked {blocked}")
+note(f"crowd: {pushed / 1e9:.1f} s pushed off against {blocked / 1e9:.2f} s blocked")
+
+# --- both ways of getting a stack must agree
+same = differ = 0
+for name, program in [("check-waits", [prog]), ("check-ping", [os.path.join(known, "pingpong")])]:
+    r = record(name, program, flags=["--check"])
+    sound(r, name)
+    same, differ = same + r["same"], differ + r["differ"]
+check(same > 0 and differ == 0, f"outside reads against traced stacks: {same} same, {differ} differ")
+note(f"outside reads against traced stacks: {same} same, {differ} differ")
+
+r = record("calls", [prog], flags=["--calls"])
+sound(r, "--calls")
+check(r["exit"] == 0, "--calls: exit")
+calls = [s for s in r["sites"] if s["what"] == 5]
+slept = sum(s["n"] for s in calls if s["call"] in (35, 230))
+check(slept == 160, f"--calls: {slept} sleeps counted, the program makes 160 (105 naps and 55 while holding)")
+note(f"--calls: {sum(s['n'] for s in calls)} calls at {len(calls)} places")
+
+sys.exit(1 if failures else 0)
+EOF
+echo "record: passed"

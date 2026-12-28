@@ -1,0 +1,450 @@
+namespace bh_record
+
+// Running the program and recording it: the program is started held, the events are opened on it, it is released,
+// and the rings are drained until it ends.
+
+/// records are merged this far behind the clock, so that every ring has delivered what came before
+const LAG_NS: u64 = 1000000u64
+const CHECK_EVERY: u64 = 50000000u64
+const BLOCK_NS: u64 = 500000000u64
+const CHECK_AFTER_NS: u64 = 100000u64
+const LISTS_EVERY: u64 = 10000000000u64
+const READS_EACH_ROUND: u64 = 64u64
+const MEMORY_OF_WRITER: u64 = 4194304u64
+const SYS_PIDFD_OPEN: i64 = 434i64
+const PROCESS_CPU_CLOCK: i32 = 2i32
+const REALTIME_CLOCK: i32 = 0i32
+const POLL_IN: u64 = 1u64
+const POLL_GONE: u64 = 24u64
+
+/// Run `args` and record it under `o.home`. Fails only when the program could not be started: when it cannot be
+/// recorded it runs all the same, and the outcome says why.
+pub fn record(o: Options, args: Vec<str>) -> Outcome
+    needs { bh_sys.Sys, bh_sys.Raw, bh_traceid.Probe, std.sys.Fs, std.sys.Env, std.os.Libc } fails { NotStarted }
+{
+    if args.len() == 0u64 { fail NotStarted { program: "", reason: "no program named" } }
+    let program = args[0u64].clone()
+    let found: Result<str, bh_sys.ExecNotFound> = try bh_sys.resolve_exe(program.clone())
+    let .Ok(exe) = found else { fail NotStarted { program, reason: "not found" } }
+    let opened = try bh_sys.SignalForwarder.open()
+    match move opened {
+        .Ok(signals) => {
+            let done: Result<Outcome, NotStarted> = try start(o, exe, args, signals.fd())
+            signals.close()
+            done?
+        },
+        .Err(_) => start(o, exe, args, -1i32)?,
+    }
+}
+
+fn start(o: Options, exe: str, args: Vec<str>, signals: i32) -> Outcome
+    needs { bh_sys.Sys, bh_sys.Raw, bh_traceid.Probe, std.sys.Fs, std.sys.Env, std.os.Libc } fails { NotStarted }
+{
+    let spawned = try bh_sys.spawn_held(exe.clone(), args.clone(), bh_sys.inherited_env())
+    let held = match move spawned {
+        .Ok(h) => h,
+        .Err(e) => { fail NotStarted { program: exe.clone(), reason: "cannot be started (error ${e.errno})" } },
+    }
+    let wanted: Vec<str> = if o.calls { bh_traceid.call_names() } else { ["futex"] }
+    let ids = bh_traceid.find(o.home.clone(), wanted.view_of())
+    let session = Session.open(held.pid, ids.found.clone())
+    for m in ids.missing { session.missing.push("${m.name} is not traced: ${m.reason}") }
+    if !o.calls { session.missing.push("System calls other than futex are not recorded.") }
+    session.missing.push("Kernel code and which thread woke which are not recorded.")
+    let out = Outcome {}
+    if !session.usable() {
+        out = unrecorded(move held, signals, std.text.join(session.missing.clone(), " "))
+    } else {
+        let meta = describe_run(session, args)
+        let made = try claim_run(o.home.clone(), meta)
+        match move made {
+            .Ok(claimed) => {
+                let (writer, dir) = claimed
+                out = watch(o, exe, args, move held, mut session, move writer, signals)
+                out.dir = dir
+            },
+            .Err(e) => out = unrecorded(move held, signals, "The run cannot be saved: $e"),
+        }
+    }
+    session.close()
+    // closing a trace event nobody else holds is slow, so this comes last
+    bh_traceid.Ids.release(move ids)
+    out
+}
+
+priv fn now_unix() -> u64 needs { bh_sys.Sys } {
+    let v = bh_sys.Sys.clock_ns(REALTIME_CLOCK)
+    if v < 0i64 { 0u64 } else { v.to_u64() }
+}
+
+priv fn describe_run(s: Session, args: Vec<str>) -> bh_runlog.Meta needs { bh_sys.Sys } {
+    let traced: Vec<u16> = []
+    if s.traces.len() > 0u64 {
+        for c in s.calls { traced.push(c.nr.to_u16()) }
+    }
+    bh_runlog.Meta {
+        args: args.clone(), cwd: bh_sys.realpath("."), started_unix_ns: now_unix(), sampler: s.sampler.clone(),
+        period: s.period, outside_after_ns: OUTSIDE_AFTER_NS, traced, missing: s.missing.clone()
+    }
+}
+
+/// the highest run number in `runs`, counting ones since removed
+priv fn last_run(runs: str) -> u64 needs { std.sys.Fs } {
+    let b = std.sys.Fs.read_regular_bounded("$runs/.last", 32u64) ?? std.bytes.Bytes.new()
+    let t = (b.to_str() ?? "").trim().clone()
+    let most = std.num.parse_u64(t) ?? 0u64
+    let listed = std.sys.Fs.list(runs) ?? []
+    for entry in listed {
+        if !entry.name.starts_with("r") { continue }
+        let tail: view str = entry.name[1u64..entry.name.len()]
+        let n = std.num.parse_u64(tail) ?? 0u64
+        if n > most { most = n }
+    }
+    most
+}
+
+/// make the next run directory and its writer
+priv fn claim_run(home: str, meta: bh_runlog.Meta) -> (bh_runlog.Writer, str)
+    needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError }
+{
+    let runs = "$home/runs"
+    std.sys.Fs.make_dir_all(runs)?
+    let n = last_run(runs) + 1u64
+    let tries = 0u64
+    loop {
+        let dir = "$runs/r$n"
+        let made = try bh_runlog.Writer.create(dir, meta)
+        match move made {
+            .Ok(w) => {
+                try { std.sys.Fs.write_atomic("$runs/.last", "$n")? } catch { std.sys.IoError { .. } => {} }
+                break (w, dir)
+            },
+            .Err(e) => {
+                // another run may have taken the number first
+                if tries >= 20u64 { fail e }
+                tries += 1u64
+                n += 1u64
+            },
+        }
+    }
+}
+
+priv fn put_poll(mut polls: std.bytes.Bytes, fd: i32) {
+    polls.push_u32_le(if fd < 0i32 { 4294967295u32 } else { fd.to_i64().to_u64().to_u32() })
+    polls.push_u16_le(1u16)
+    polls.push_u16_le(0u16)
+}
+
+priv fn revents(polls: std.bytes.Bytes, i: u64) -> u64 {
+    std.bytes.load_u16_le(polls.view_of(), i * 8u64 + 6u64).to_u64()
+}
+
+priv fn wait_fds(mut polls: std.bytes.Bytes, timeout_ms: i32) needs { bh_sys.Raw } {
+    let n = polls.len() / 8u64
+    let size = polls.len()
+    match try bh_sys.Raw.c_poll(mut polls.slice_mut(0u64, size), n, timeout_ms) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+priv fn pidfd(pid: i32) -> i32 needs { bh_sys.Raw } {
+    match try bh_sys.Raw.c_syscall6(SYS_PIDFD_OPEN, pid.to_i64(), 0i64, 0i64, 0i64, 0i64) {
+        .Ok(fd) => fd.to_i32(),
+        .Err(_) => -1i32,
+    }
+}
+
+@derive(Copy)
+struct Ended { status: i32, user_ns: u64, kernel_ns: u64 }
+
+/// reap the program: its status and the CPU time of it and the children it waited for
+priv fn reap(pid: i32) -> Ended needs { bh_sys.Raw } {
+    let st = std.bytes.Bytes.zeroed(8u64)
+    let ru = std.bytes.Bytes.zeroed(144u64)
+    let done = false
+    while !done {
+        done = match try bh_sys.Raw.c_wait4(pid, mut st.slice_mut(0u64, 8u64), 0i32, mut ru.slice_mut(0u64, 144u64)) {
+            .Ok(_) => true,
+            .Err(e) => e.code != std.os.EINTR,
+        }
+    }
+    let r = ru.view_of()
+    Ended {
+        status: std.bytes.load_u32_le(st.view_of(), 0u64).to_i64().to_i32(),
+        user_ns: std.bytes.load_u64_le(r, 0u64) * 1000000000u64 + std.bytes.load_u64_le(r, 8u64) * 1000u64,
+        kernel_ns: std.bytes.load_u64_le(r, 16u64) * 1000000000u64 + std.bytes.load_u64_le(r, 24u64) * 1000u64
+    }
+}
+
+/// run the held program without recording it
+priv fn unrecorded(move held: bh_sys.HeldChild, signals: i32, problem: str) -> Outcome needs { bh_sys.Sys, bh_sys.Raw } {
+    let pid = held.pid
+    let released = try held.release()
+    let out = Outcome { problem: problem.clone() }
+    if released is .Err(_) { out.problem = "The program could not be released." }
+    let fd = pidfd(pid)
+    if fd >= 0i32 && signals >= 0i32 {
+        let polls = std.bytes.Bytes.new()
+        put_poll(mut polls, fd)
+        put_poll(mut polls, signals)
+        loop {
+            wait_fds(mut polls, -1i32)
+            if revents(polls, 1u64) != 0u64 { let _ = bh_sys.forward_pending(signals, pid) }
+            if revents(polls, 0u64) != 0u64 { break }
+        }
+    }
+    if fd >= 0i32 { let _ = bh_sys.Sys.close(fd) }
+    out.status = reap(pid).status
+    out
+}
+
+/// "name: value" lines of /proc/PID/io
+priv fn io_value(text: str, name: str) -> Option<u64> {
+    for l in text.lines() {
+        let w = l.split(": ")
+        if w.len() == 2u64 && w[0u64] == name {
+            let n: Option<u64> = try std.num.parse_u64(w[1u64])
+            return n
+        }
+    }
+    .None
+}
+
+/// keep going with totals alone when the run's files cannot be written
+priv fn note_failure(mut told: Told, mut g: Governor, mut core: Core, t: u64, e: std.sys.IoError) {
+    core.out.clear()
+    if told.events {
+        told.events = false
+        told.failed = "The run's files cannot be written: $e"
+        g.begin(t, "events_stopped", "a write failed")
+    }
+}
+
+priv fn hand_on(mut w: bh_runlog.Writer, mut told: Told, mut g: Governor, mut core: Core, t: u64)
+    needs { std.sys.Fs, bh_sys.Sys, bh_sys.Raw }
+{
+    let done: Result<(), std.sys.IoError> = try {
+        if core.stacks.full() { next_epoch(mut w, mut told, mut core)? } else { pass(mut w, mut told, mut core)? }
+    }
+    if done is .Err(e) { note_failure(mut told, mut g, mut core, t, e) }
+}
+
+/// merge everything older than `limit` (on the records' clock) into the state machine
+priv fn merge(
+    mut s: Session, mut heads: Vec<u64>, limit: u64, mut d: Decoder, mut core: Core, mut w: bh_runlog.Writer,
+    mut told: Told, mut g: Governor
+) needs { std.sys.Fs, bh_sys.Sys, bh_sys.Raw } {
+    begin_merge(s.rings, mut heads)
+    while earliest(heads, limit) is .Some(i) {
+        d.record(mut core, s.rings[i].stage.view_of(), s.rings[i].lo)
+        advance(mut s.rings, i, mut heads)
+        if core.out.len() >= HELD_EVENTS || core.stacks.full() {
+            hand_on(mut w, mut told, mut g, mut core, core.threads.list.len())
+        }
+    }
+}
+
+priv fn forget_gone(mut o: Outside, mut d: Decoder, mut core: Core) needs { std.os.Libc } {
+    for p in d.execed { o.forget(p) }
+    d.execed.clear()
+    for p in core.ended { o.forget(p) }
+    core.ended.clear()
+}
+
+priv fn save_lists(mut w: bh_runlog.Writer, core: Core, g: Governor, t: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.threads(core.threads.list.view_of())?
+    w.processes(core.procs.list.view_of())?
+    w.reductions(g.reductions(t).view_of())?
+    w.losses(core.losses.view_of())?
+    w.slowest(core.slow.list.view_of())?
+}
+
+priv fn check_disk(mut w: bh_runlog.Writer, mut told: Told, mut g: Governor, mut core: Core, dir: str, t: u64)
+    needs { std.sys.Fs, bh_sys.Sys, bh_sys.Raw }
+{
+    let used = told.block_bytes + file_facts("$dir/stacks").0
+    match disk_step(used, t, disk_free(dir), g.disk_level > 0u64) {
+        .Keep => {},
+        .Halve => {
+            g.disk_level = 1u64
+        },
+        .Drop { bytes } => {
+            let done: Result<(), std.sys.IoError> = try {
+                // the totals must hold what the dropped blocks did
+                w.totals(core.stacks.epoch, core.stacks.counts.view_of(), core.stacks.buckets.view_of())?
+                let keep: Vec<bh_runlog.Event> = []
+                for i in 0u64..core.slow.list.len() { keep.push(core.slow.list[i].event) }
+                let gone = w.drop_middle(bytes, keep.view_of())?
+                told.block_bytes = told.block_bytes.saturating_sub(gone.bytes)
+                for i in 0u64..gone.gaps.len() {
+                    let gap = gone.gaps[i]
+                    g.list.push(bh_runlog.Reduction {
+                        t_ns: gap.from_ns, end_ns: gap.to_ns, what: "events_dropped",
+                        detail: "event blocks removed to keep within the disk budget; totals hold them"
+                    })
+                }
+            }
+            if done is .Err(e) { note_failure(mut told, mut g, mut core, t, e) }
+        },
+        .Stop => {
+            if told.events {
+                told.events = false
+                g.begin(t, "events_stopped", "less than 1 GB of disk is free")
+            }
+        },
+    }
+}
+
+/// release the held program and record it until it ends
+priv fn watch(
+    o: Options, exe: str, args: Vec<str>, move held: bh_sys.HeldChild, mut s: Session, move writer: bh_runlog.Writer,
+    signals: i32
+) -> Outcome needs { std.sys.Fs, std.os.Libc, bh_sys.Sys, bh_sys.Raw } {
+    let w = writer
+    let pid = held.pid
+    let parts = exe.split("/")
+    let name = if parts.len() > 0u64 { parts[parts.len() - 1u64].clone() } else { exe.clone() }
+    let core = Core.new(pid.to_u64().to_u32(), name, exe.clone(), args.clone(), true, o.check)
+    let nrs: Vec<u16> = []
+    for c in s.calls { nrs.push(c.nr.to_u16()) }
+    let start_ns = bh_sys.mono_ns()
+    let d = Decoder.new(s.kinds.clone(), nrs, start_ns)
+    let names = Names.new()
+    let outside = Outside.new()
+    let told = Told.new()
+    let g = Governor.new(start_ns)
+    let heads: Vec<u64> = Vec.with_capacity(s.rings.len())
+    let exit_fd = pidfd(pid)
+
+    let polls = std.bytes.Bytes.new()
+    put_poll(mut polls, exit_fd)
+    put_poll(mut polls, signals)
+    for r in s.rings { put_poll(mut polls, r.fd) }
+    for r in s.execs { put_poll(mut polls, r.fd) }
+
+    let cpu0 = bh_sys.Sys.clock_ns(PROCESS_CPU_CLOCK).to_u64()
+    let released = try held.release()
+    if released is .Err(_) { told.failed = "The program could not be released." }
+
+    let next_check = CHECK_EVERY
+    let next_flush = BLOCK_NS
+    let next_lists = LISTS_EVERY
+    let flushed_to = 0u64
+    let most_stored = 0u64
+    let io_text = ""
+    let ended_at = 0u64
+    let timeout: i32 = 1i32
+    // when the two ways are being compared, short waits are read too
+    let age = if o.check { CHECK_AFTER_NS } else { OUTSIDE_AFTER_NS }
+    loop {
+        wait_fds(mut polls, timeout)
+        let gone = revents(polls, 0u64) != 0u64 || exit_fd < 0i32
+        if revents(polls, 1u64) != 0u64 { let _ = bh_sys.forward_pending(signals, pid) }
+        // an event that has nothing more to say stays ready for ever
+        for i in 2u64..polls.len() / 8u64 {
+            if (revents(polls, i) & POLL_GONE) != 0u64 { polls.put_u32_le(i * 8u64, 4294967295u32) }
+        }
+        let now = bh_sys.mono_ns()
+        let t = now - start_ns
+        for i in 0u64..s.execs.len() { names.ring(mut core, mut s.execs[i], start_ns) }
+        names.again(mut core)
+        if gone {
+            ended_at = t
+            // not reaped yet: the kernel still has its totals
+            io_text = std.sys.Fs.read_text("/proc/$pid/io") catch { _ => "" }
+            break
+        }
+        for i in 0u64..s.rings.len() { let _ = s.rings[i].fill() }
+        merge(mut s, mut heads, now - LAG_NS, mut d, mut core, mut w, mut told, mut g)
+        hand_on(mut w, mut told, mut g, mut core, t)
+        forget_gone(mut outside, mut d, mut core)
+        let reads = 0u64
+        while reads < READS_EACH_ROUND {
+            let .Some(want) = core.next_want(t, age) else { break }
+            outside.look(mut core, want, start_ns)
+            reads += 1u64
+        }
+
+        if t >= next_check {
+            let cpu = core.threads.cpu_ns(t.saturating_sub(LAG_NS))
+            let own = bh_sys.Sys.clock_ns(PROCESS_CPU_CLOCK).to_u64() - cpu0
+            g.check(mut s, mut core, mut d, t, cpu, own)
+            next_check = t + CHECK_EVERY
+        }
+        if t >= next_flush {
+            let done: Result<u64, std.sys.IoError> = try { w.flush(flushed_to, t)? }
+            match done {
+                .Ok(n) => told.block_bytes += n,
+                .Err(e) => note_failure(mut told, mut g, mut core, t, e),
+            }
+            flushed_to = t
+            next_flush = t + BLOCK_NS
+            check_disk(mut w, mut told, mut g, mut core, o.home.clone(), t)
+            most_stored = std.num.max(most_stored, core.bytes() + MEMORY_OF_WRITER)
+        }
+        if t >= next_lists {
+            let done: Result<(), std.sys.IoError> = try { save_lists(mut w, core, g, t)? }
+            if done is .Err(e) { note_failure(mut told, mut g, mut core, t, e) }
+            next_lists = t + LISTS_EVERY
+        }
+
+        // sleep until the next thing to do; a ring a quarter full wakes us before that
+        let wait = std.num.min(next_check, next_flush).saturating_sub(t)
+        if core.next_due(age) is .Some(due) { wait = std.num.min(wait, due.saturating_sub(t)) }
+        for i in 0u64..s.rings.len() {
+            if s.rings[i].hi > s.rings[i].lo { wait = std.num.min(wait, LAG_NS) }
+        }
+        if names.waiting.len() > 0u64 { wait = std.num.min(wait, LAG_NS) }
+        timeout = (wait / 1000000u64 + 1u64).to_i32()
+    }
+
+    s.stop()
+    for i in 0u64..s.rings.len() {
+        while s.rings[i].fill() > 0u64 {}
+    }
+    merge(mut s, mut heads, std.u64.MAX, mut d, mut core, mut w, mut told, mut g)
+    let ended = reap(pid)
+    if exit_fd >= 0i32 { let _ = bh_sys.Sys.close(exit_fd) }
+    let left = core.finish(ended_at)
+    hand_on(mut w, mut told, mut g, mut core, ended_at)
+    most_stored = std.num.max(most_stored, core.bytes() + MEMORY_OF_WRITER)
+
+    let counters: Vec<bh_runlog.Counter> = []
+    let multiplexed: Vec<str> = []
+    s.counts(mut counters, mut multiplexed)
+    if multiplexed.len() > 0u64 {
+        let which = std.text.join(multiplexed, ", ")
+        g.list.push(bh_runlog.Reduction {
+            t_ns: 0u64, end_ns: ended_at, what: "counters_multiplexed", detail: "not exact, so left out: $which"
+        })
+    }
+    let io: [(str, str); 4] = [("syscr", "read_calls"), ("rchar", "read_bytes"), ("syscw", "write_calls"), ("wchar", "write_bytes")]
+    for i in 0u64..4u64 {
+        if io_value(io_text, io[i].0) is .Some(v) { counters.push(bh_runlog.Counter { name: io[i].1.clone(), value: v }) }
+    }
+    counters.push(bh_runlog.Counter { name: "stored_bytes", value: most_stored })
+    if left > 0u64 { counters.push(bh_runlog.Counter { name: "left_running", value: left }) }
+
+    let own = bh_sys.Sys.clock_ns(PROCESS_CPU_CLOCK).to_u64() - cpu0
+    let seen = Seen { samples: core.samples, switches: core.switches, enters: core.enters, exits: core.leaves }
+    let traced = g.traced(ended_at)
+    let last = bh_runlog.Final {
+        status: ended.status, wall_ns: ended_at, user_ns: ended.user_ns, kernel_ns: ended.kernel_ns, counters,
+        traced_ns: if s.calls.len() > 0u64 { traced } else { 0u64 }, own_cpu_ns: own,
+        est_cost_ns: estimate(seen, own), records: d.records, samples: core.samples
+    }
+    let finished: Result<(), std.sys.IoError> = try {
+        w.totals(core.stacks.epoch, core.stacks.counts.view_of(), core.stacks.buckets.view_of())?
+        save_lists(mut w, core, g, ended_at)?
+    }
+    if finished is .Err(e) { note_failure(mut told, mut g, mut core, ended_at, e) }
+    let closed: Result<(), std.sys.IoError> = try { bh_runlog.Writer.finish(move w, last)? }
+    if closed is .Err(e) { told.failed = "The run's files cannot be written: $e" }
+
+    Outcome {
+        status: ended.status, problem: told.failed.clone(), left_running: left, start_mono_ns: start_ns,
+        own_cpu_ns: own, stored_bytes: most_stored, lost: core.lost, unmatched: core.unmatched, same: core.same,
+        differ: core.differ, partial_stacks: d.partial
+    }
+}

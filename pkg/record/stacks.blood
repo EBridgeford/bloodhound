@@ -1,0 +1,154 @@
+namespace bh_record
+
+// The stack table of one epoch: a tree of call sites, the sites (node, exact address, what happened there) and
+// their counts. Full tables are written out and started again, so nothing is folded away.
+
+pub const NODE_CAP: u64 = 32768u64
+pub const SITE_CAP: u64 = 32768u64
+pub const BUCKET_CAP: u64 = 32768u64
+/// room a table must have left before another record, which may add a whole stack
+pub const HEADROOM: u64 = 256u64
+
+/// a stack: the node holding the call sites and the exact address inside it
+@derive(Copy, Eq, Show)
+pub struct Stack { node: u32, leaf: u64 }
+
+pub const NO_STACK: Stack = Stack { node: 0u32, leaf: 0u64 }
+
+pub struct Stacks {
+    epoch: u32
+    nodes: Vec<bh_runlog.Node>
+    sites: Vec<bh_runlog.Site>
+    counts: Vec<bh_runlog.Counts>
+    buckets: Vec<bh_runlog.Bucket>
+    node_ids: Tab
+    site_ids: Tab
+    bucket_ids: Tab
+    /// call sites from the root to the node being built, and their nodes: recursion folds back to them
+    path: Vec<u64>
+    path_node: Vec<u32>
+}
+
+pub fn Stacks.new() -> Stacks {
+    let s = Stacks {
+        epoch: 0u32, nodes: Vec.with_capacity(NODE_CAP), sites: Vec.with_capacity(SITE_CAP), counts: Vec.with_capacity(SITE_CAP)
+        buckets: Vec.with_capacity(BUCKET_CAP), node_ids: Tab.new(NODE_CAP * 2u64), site_ids: Tab.new(SITE_CAP * 2u64)
+        bucket_ids: Tab.new(BUCKET_CAP * 2u64), path: Vec.with_capacity(HEADROOM), path_node: Vec.with_capacity(HEADROOM)
+    }
+    s.nodes.push(bh_runlog.Node { parent: 0u32, addr: 0u64 })
+    s
+}
+
+/// another table: every number given out so far means nothing afterwards
+pub fn Stacks.next_epoch(mut s: Stacks) {
+    s.epoch += 1u32
+    s.nodes.truncate(1u64)
+    s.sites.clear()
+    s.counts.clear()
+    s.buckets.clear()
+    s.node_ids.clear()
+    s.site_ids.clear()
+    s.bucket_ids.clear()
+}
+
+pub fn Stacks.full(s: Stacks) -> bool {
+    s.nodes.len() + HEADROOM > NODE_CAP || s.sites.len() + 8u64 > SITE_CAP || s.buckets.len() + 8u64 > BUCKET_CAP
+}
+
+fn Stacks.step(mut s: Stacks, node: u32, addr: u64) -> u32 {
+    let j = s.path.len()
+    while j > 0u64 {
+        j -= 1u64
+        if s.path[j] == addr {
+            let back = s.path_node[j]
+            s.path.truncate(j + 1u64)
+            s.path_node.truncate(j + 1u64)
+            return back
+        }
+    }
+    let k = key_of(mix(mix(node.to_u64() + 1u64, addr), 0x51u64))
+    let at = s.node_ids.slot(k)
+    while s.node_ids.keys[at] == k {
+        let n = s.nodes[s.node_ids.vals[at].to_u64()]
+        if n.parent == node && n.addr == addr { break }
+        k = key_of(mix(k, 1u64))
+        at = s.node_ids.slot(k)
+    }
+    let id = 0u32
+    if s.node_ids.keys[at] == k { id = s.node_ids.vals[at] } else {
+        id = s.nodes.len().to_u32()
+        s.nodes.push(bh_runlog.Node { parent: node, addr })
+        s.node_ids.put(at, k, id)
+    }
+    s.path.push(addr)
+    s.path_node.push(id)
+    id
+}
+
+/// `addrs` is innermost first: the exact address, then the call sites (return address minus one)
+pub fn Stacks.intern(mut s: Stacks, addrs: [u64]) -> Stack {
+    if addrs.len() == 0u64 { return NO_STACK }
+    s.path.clear()
+    s.path_node.clear()
+    let node = 0u32
+    let i = addrs.len()
+    while i > 1u64 {
+        i -= 1u64
+        node = s.step(node, addrs[i])
+    }
+    Stack { node, leaf: addrs[0u64] }
+}
+
+/// the addresses of a stack, innermost first, as `intern` takes them
+pub fn Stacks.addresses(s: Stacks, st: Stack, mut out: Vec<u64>) {
+    out.clear()
+    out.push(st.leaf)
+    let n = st.node.to_u64()
+    while n != 0u64 {
+        out.push(s.nodes[n].addr)
+        n = s.nodes[n].parent.to_u64()
+    }
+}
+
+pub fn Stacks.site(mut s: Stacks, st: Stack, what: u8, call: u16) -> u32 {
+    let k = key_of(mix(mix(mix(st.node.to_u64() + 1u64, st.leaf), what.to_u64()), call.to_u64()))
+    let at = s.site_ids.slot(k)
+    while s.site_ids.keys[at] == k {
+        let x = s.sites[s.site_ids.vals[at].to_u64()]
+        if x.node == st.node && x.leaf == st.leaf && x.what == what && x.call == call { return s.site_ids.vals[at] }
+        k = key_of(mix(k, 1u64))
+        at = s.site_ids.slot(k)
+    }
+    let id = s.sites.len().to_u32()
+    s.sites.push(bh_runlog.Site { node: st.node, leaf: st.leaf, what, call })
+    s.counts.push(bh_runlog.Counts { n: 0u64, ns: 0u64, max_ns: 0u64, blocked_ns: 0u64 })
+    s.site_ids.put(at, k, id)
+    id
+}
+
+pub fn Stacks.count(mut s: Stacks, site: u32, ns: u64, blocked_ns: u64) {
+    let i = site.to_u64()
+    s.counts[i].n += 1u64
+    s.counts[i].ns += ns
+    s.counts[i].blocked_ns += blocked_ns
+    if ns > s.counts[i].max_ns { s.counts[i].max_ns = ns }
+}
+
+/// add a wait to the histogram of its site
+pub fn Stacks.bucket(mut s: Stacks, site: u32, ns: u64) {
+    let b = bh_runlog.bucket_of(ns)
+    let k = key_of(((site.to_u64() << 8u64) | b.to_u64()) << 1u64)
+    let at = s.bucket_ids.slot(k)
+    if s.bucket_ids.keys[at] != k {
+        s.bucket_ids.put(at, k, s.buckets.len().to_u32())
+        s.buckets.push(bh_runlog.Bucket { site, bucket: b, n: 0u64, ns: 0u64 })
+    }
+    let i = s.bucket_ids.vals[at].to_u64()
+    s.buckets[i].n += 1u64
+    s.buckets[i].ns += ns
+}
+
+pub fn Stacks.bytes(s: Stacks) -> u64 {
+    NODE_CAP * 16u64 + SITE_CAP * 56u64 + BUCKET_CAP * 32u64
+        + s.node_ids.bytes() + s.site_ids.bytes() + s.bucket_ids.bytes()
+}

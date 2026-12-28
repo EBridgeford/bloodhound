@@ -1,0 +1,43 @@
+namespace bh_record
+
+// When call tracing was off, or records were lost: a call entered before such a moment may have returned unseen, so
+// nothing that spans one is trusted.
+
+pub const GAP_KEPT: u64 = 16u64
+/// the slack between the clock of a record and the moment a switch takes effect
+pub const GAP_MARGIN: u64 = 1000000u64
+
+pub struct Gaps { at: Vec<(u64, u64)>, oldest_dropped: u64 }
+
+pub fn Gaps.new() -> Gaps { Gaps { at: Vec.with_capacity(GAP_KEPT), oldest_dropped: 0u64 } }
+
+/// tracing was off from `from` (0 open ends are recorded with `to` = `from` until it is switched on again)
+pub fn Gaps.open(mut g: Gaps, t: u64) {
+    if g.at.len() >= GAP_KEPT {
+        let first = g.at.remove(0u64) ?? (0u64, 0u64)
+        g.oldest_dropped = first.1
+    }
+    g.at.push((t, std.u64.MAX))
+}
+
+pub fn Gaps.close(mut g: Gaps, t: u64) {
+    if g.at.len() == 0u64 { return }
+    let last = g.at.len() - 1u64
+    if g.at[last].1 == std.u64.MAX { g.at[last].1 = t }
+}
+
+/// a moment at which records were lost
+pub fn Gaps.point(mut g: Gaps, t: u64) {
+    g.open(t)
+    g.close(t)
+}
+
+/// whether anything between `from` and `to` went unrecorded
+pub fn Gaps.spans(g: Gaps, from: u64, to: u64) -> bool {
+    if from < g.oldest_dropped.saturating_add(GAP_MARGIN) { return true }
+    for i in 0u64..g.at.len() {
+        let gap = g.at[i]
+        if gap.0 <= to.saturating_add(GAP_MARGIN) && gap.1.saturating_add(GAP_MARGIN) >= from { return true }
+    }
+    false
+}

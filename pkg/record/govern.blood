@@ -1,0 +1,123 @@
+namespace bh_record
+
+// Applying the limits to the running events, and writing down every change as a reduction.
+
+/// the reductions kept; later ones of a kind extend the last one of it
+const MOST_REDUCTIONS: u64 = 200u64
+
+pub struct Governor {
+    limit: Limit
+    disk_level: u64         // 1 once the disk budget has halved the sample rate
+    level: u64              // the level in force
+    sampling: bool
+    tracing: bool
+    closed: bool
+    random: u64
+    traced_ns: u64
+    since: u64              // when tracing was last looked at
+    list: Vec<bh_runlog.Reduction>
+}
+
+pub fn Governor.new(seed: u64) -> Governor {
+    Governor {
+        limit: Limit.new(), disk_level: 0u64, level: 0u64, sampling: true, tracing: true, closed: false,
+        random: seed | 1u64, traced_ns: 0u64, since: 0u64, list: []
+    }
+}
+
+/// start a reduction of `what` at `t`; it lasts until `end` closes it, or the run does
+pub fn Governor.begin(mut g: Governor, t: u64, what: str, detail: str) {
+    if g.list.len() >= MOST_REDUCTIONS {
+        for i in 0u64..g.list.len() {
+            let j = g.list.len() - 1u64 - i
+            if g.list[j].what == what {
+                g.list[j].end_ns = std.u64.MAX
+                return
+            }
+        }
+    }
+    g.list.push(bh_runlog.Reduction { t_ns: t, end_ns: std.u64.MAX, what: what.clone(), detail: detail.clone() })
+}
+
+pub fn Governor.end(mut g: Governor, t: u64, what: str) {
+    for i in 0u64..g.list.len() {
+        if g.list[i].what == what && g.list[i].end_ns == std.u64.MAX { g.list[i].end_ns = t }
+    }
+}
+
+/// the reductions as of `t`, open ones ending there
+pub fn Governor.reductions(g: Governor, t: u64) -> Vec<bh_runlog.Reduction> {
+    let out: Vec<bh_runlog.Reduction> = []
+    for r in g.list {
+        out.push(bh_runlog.Reduction {
+            t_ns: r.t_ns, end_ns: std.num.min(r.end_ns, t), what: r.what.clone(), detail: r.detail.clone()
+        })
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn Governor.draw(mut g: Governor) -> u64 {
+    let x = g.random
+    x = x ^ (x << 13u64)
+    x = x ^ (x >> 7u64)
+    x = x ^ (x << 17u64)
+    g.random = x
+    x >> 33u64
+}
+
+priv fn Governor.account(mut g: Governor, t: u64) {
+    if g.tracing { g.traced_ns += t.saturating_sub(g.since) }
+    g.since = t
+}
+
+/// one check, at run time `t`: move the events to what the limits now allow
+pub fn Governor.check(
+    mut g: Governor, mut s: Session, mut core: Core, mut d: Decoder, t: u64, cpu_ns: u64, own_ns: u64
+) needs { bh_sys.Sys } {
+    g.account(t)
+    let seen = Seen { samples: core.samples, switches: core.switches, enters: core.enters, exits: core.leaves }
+    g.limit.check(cpu_ns, own_ns, seen)
+
+    let level = std.num.min(g.limit.level + g.disk_level, MAX_LEVEL)
+    if level != g.level {
+        g.level = level
+        g.end(t, "sample_rate")
+        let n = 1u64 << level
+        g.begin(t, "sample_rate", "sampling 1 in $n of the time, each sample weighing $n times")
+        d.weight_times = n
+    }
+    // short windows of sampling, picked at random so that they do not beat with a loop of the program
+    let on = level == 0u64 || (g.draw() & ((1u64 << level) - 1u64)) == 0u64
+    if on != g.sampling {
+        g.sampling = on
+        s.sampling(on)
+    }
+
+    if s.traces.len() == 0u64 || g.closed { return }
+    if g.limit.closed {
+        g.closed = true
+        g.tracing = false
+        core.gaps.open(t)
+        s.drop_traces()
+        g.end(t, "futex_partial")
+        g.begin(t, "futex_closed", "system call tracing closed: it did not fit the cost limit")
+    } else if g.limit.tracing != g.tracing {
+        g.tracing = g.limit.tracing
+        if g.tracing {
+            s.tracing(true)
+            core.gaps.close(t)
+            g.end(t, "futex_partial")
+        } else {
+            core.gaps.open(t)
+            s.tracing(false)
+            g.begin(t, "futex_partial", "system call tracing off to keep within the cost limit")
+        }
+    }
+}
+
+/// how long tracing has been on up to `t`
+pub fn Governor.traced(mut g: Governor, t: u64) -> u64 {
+    g.account(t)
+    g.traced_ns
+}

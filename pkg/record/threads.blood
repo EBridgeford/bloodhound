@@ -1,0 +1,127 @@
+namespace bh_record
+
+// The live threads and the record of every thread of the run. A thread that ended frees its live state; a reused
+// thread id is a new thread.
+
+@derive(Copy)
+pub struct Th {
+    id: u32            // its index in the thread list
+    tid: u32
+    pid: u32
+    proc: u32          // slot in Procs
+    off: bool          // not on a CPU
+    preempted: bool    // it could have run
+    since: u64         // when it last went on or off a CPU
+    // the traced call it is in, if any
+    call: u16
+    call_t: u64
+    call_blocked: u64
+    call_ok: bool      // its stack is whole
+    call_stack: Stack
+    last: Stack        // of its last CPU sample
+    // the stack read from outside during the stop that began at out_off
+    out_off: u64
+    out_end: u64
+    out_ok: bool
+    out_nr: u16
+    out_stack: Stack
+}
+
+pub struct Threads {
+    live: Vec<Th>
+    free: Vec<u32>
+    by_tid: Map<u32, u32>
+    list: Vec<bh_runlog.Thread>
+    // for the CPU time of the whole tree so far: finished intervals, and the running threads' starts
+    ran: u64
+    running: u64
+    since_sum: u64
+}
+
+pub fn Threads.new() -> Threads {
+    Threads { live: [], free: [], by_tid: Map.new(), list: [], ran: 0u64, running: 0u64, since_sum: 0u64 }
+}
+
+pub fn Threads.find(t: Threads, tid: u32) -> Option<u32> { t.by_tid.lookup(tid) }
+
+pub fn Threads.live_count(t: Threads) -> u64 { t.by_tid.len() }
+
+/// a thread that starts at `now`, on a CPU unless `off`
+pub fn Threads.add(mut t: Threads, tid: u32, pid: u32, proc: u32, name: str, now: u64, off: bool) -> u32 {
+    let id = t.list.len().to_u32()
+    t.list.push(bh_runlog.Thread {
+        tid, pid, name: name.clone(), start_ns: now, end_ns: 0u64, run_ns: 0u64, blocked_ns: 0u64, pushed_ns: 0u64,
+        samples: 0u64, stops: 0u64
+    })
+    let th = Th {
+        id, tid, pid, proc, off, preempted: true, since: now, call: bh_runlog.NO_CALL, call_t: 0u64, call_blocked: 0u64,
+        call_ok: false, call_stack: NO_STACK, last: NO_STACK, out_off: std.u64.MAX, out_end: 0u64, out_ok: false,
+        out_nr: bh_runlog.NO_CALL, out_stack: NO_STACK
+    }
+    let slot: u32 = 0u32
+    if t.free.len() > 0u64 {
+        slot = t.free[t.free.len() - 1u64]
+        t.free.truncate(t.free.len() - 1u64)
+        t.live[slot.to_u64()] = th
+    } else {
+        slot = t.live.len().to_u32()
+        t.live.push(th)
+    }
+    t.by_tid.insert(tid, slot)
+    if !off {
+        t.running += 1u64
+        t.since_sum += now
+    }
+    slot
+}
+
+/// it went off a CPU at `now`
+pub fn Threads.go_off(mut t: Threads, slot: u32, now: u64, preempted: bool) {
+    let s = slot.to_u64()
+    if t.live[s].off { return }
+    let dur = now.saturating_sub(t.live[s].since)
+    t.list[t.live[s].id.to_u64()].run_ns += dur
+    t.ran += dur
+    t.running = t.running.saturating_sub(1u64)
+    t.since_sum = t.since_sum.saturating_sub(t.live[s].since)
+    t.live[s].off = true
+    t.live[s].preempted = preempted
+    t.live[s].since = now
+}
+
+pub fn Threads.go_on(mut t: Threads, slot: u32, now: u64) {
+    let s = slot.to_u64()
+    if !t.live[s].off { return }
+    t.live[s].off = false
+    t.live[s].since = now
+    t.running += 1u64
+    t.since_sum += now
+}
+
+/// its running interval was lost: drop it without counting
+pub fn Threads.restart(mut t: Threads, slot: u32, now: u64) {
+    let s = slot.to_u64()
+    if t.live[s].off { return }
+    t.since_sum = t.since_sum.saturating_sub(t.live[s].since) + now
+    t.live[s].since = now
+}
+
+pub fn Threads.remove(mut t: Threads, slot: u32, now: u64) {
+    let s = slot.to_u64()
+    t.go_off(slot, now, false)
+    t.list[t.live[s].id.to_u64()].end_ns = now
+    let _ = t.by_tid.remove(t.live[s].tid)
+    t.live[s].tid = 0u32
+    t.free.push(slot)
+}
+
+/// CPU time of all threads up to `now`
+pub fn Threads.cpu_ns(t: Threads, now: u64) -> u64 {
+    t.ran + (t.running * now).saturating_sub(t.since_sum)
+}
+
+pub fn Threads.bytes(t: Threads) -> u64 {
+    let n = t.list.len() * 120u64 + t.live.len() * 128u64 + t.by_tid.len() * 24u64
+    for x in t.list { n += if x.name.len() > 23u64 { x.name.len() } else { 0u64 } }
+    n
+}

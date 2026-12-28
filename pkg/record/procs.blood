@@ -1,0 +1,166 @@
+namespace bh_record
+
+// Processes: their mapped files, to turn an address into a file and an offset, and the facts kept for the run. The
+// maps of a process are freed when its last thread ends.
+
+/// argument text kept for one process, and for all of them
+pub const ARGS_EACH: u64 = 1024u64
+pub const ARGS_ALL: u64 = 2097152u64
+
+@derive(Copy)
+pub struct Range { start: u64, end: u64, base: u64 }    // base: the address of `start` in file form
+
+pub struct Proc {
+    pid: u32
+    uid: u32           // its index in the process list
+    gen: u32           // bumped when an address may mean something else now
+    ranges: Vec<Range>
+    threads: u32
+    exec_t: u64        // when it last exec'd, 0 for never
+}
+
+pub struct Procs {
+    slots: Vec<Proc>
+    free: Vec<u32>
+    by_pid: Map<u32, u32>
+    list: Vec<bh_runlog.Process>
+    files: Vec<bh_runlog.File>
+    file_ids: Map<str, u32>
+    args_bytes: u64
+}
+
+pub fn Procs.new() -> Procs {
+    Procs { slots: [], free: [], by_pid: Map.new(), list: [], files: [], file_ids: Map.new(), args_bytes: 0u64 }
+}
+
+pub fn Procs.find(p: Procs, pid: u32) -> Option<u32> { p.by_pid.lookup(pid) }
+
+/// a new process. Its maps and names start as those of `parent`, when that is known.
+pub fn Procs.add(mut p: Procs, pid: u32, ppid: u32, t: u64) -> u32 {
+    let ranges: Vec<Range> = []
+    let name = ""
+    let exe = ""
+    let args: Vec<str> = []
+    if p.by_pid.lookup(ppid) is .Some(from) {
+        ranges = p.slots[from.to_u64()].ranges.clone()
+        let u = p.slots[from.to_u64()].uid.to_u64()
+        name = p.list[u].name.clone()
+        exe = p.list[u].exe.clone()
+        args = p.list[u].args.clone()
+    }
+    let uid = p.list.len().to_u32()
+    p.list.push(bh_runlog.Process { pid, ppid, name, exe, args, start_ns: t, end_ns: 0u64 })
+    let proc = Proc { pid, uid, gen: 0u32, ranges, threads: 0u32, exec_t: 0u64 }
+    let slot: u32 = 0u32
+    if p.free.len() > 0u64 {
+        slot = p.free[p.free.len() - 1u64]
+        p.free.truncate(p.free.len() - 1u64)
+        p.slots[slot.to_u64()] = proc
+    } else {
+        slot = p.slots.len().to_u32()
+        p.slots.push(proc)
+    }
+    p.by_pid.insert(pid, slot)
+    slot
+}
+
+/// one thread fewer; true when it was the last, which frees the process
+pub fn Procs.leave(mut p: Procs, slot: u32, t: u64) -> bool {
+    let s = slot.to_u64()
+    if p.slots[s].threads > 0u32 { p.slots[s].threads -= 1u32 }
+    if p.slots[s].threads > 0u32 { return false }
+    let u = p.slots[s].uid.to_u64()
+    p.list[u].end_ns = t
+    p.slots[s].ranges = []
+    let _ = p.by_pid.remove(p.slots[s].pid)
+    p.free.push(slot)
+    true
+}
+
+/// the process replaced its program
+pub fn Procs.exec(mut p: Procs, slot: u32, name: str) {
+    let s = slot.to_u64()
+    p.slots[s].ranges.clear()
+    p.slots[s].gen += 1u32
+    let u = p.slots[s].uid.to_u64()
+    p.list[u].name = name.clone()
+    p.list[u].exe = ""
+    p.list[u].args = []
+}
+
+/// what was read of an exec'd program from /proc
+pub fn Procs.describe(mut p: Procs, slot: u32, exe: str, args: Vec<str>) {
+    let u = p.slots[slot.to_u64()].uid.to_u64()
+    p.list[u].exe = exe.clone()
+    let kept: Vec<str> = []
+    let n = 0u64
+    for a in args {
+        if n + a.len() > ARGS_EACH || p.args_bytes + a.len() > ARGS_ALL { break }
+        n += a.len()
+        p.args_bytes += a.len() + 24u64
+        kept.push(a.clone())
+    }
+    p.list[u].args = kept
+}
+
+/// the number of `path`, a new one the first time. Numbers start at 1.
+pub fn Procs.file(mut p: Procs, path: str, build_id: str) -> u32 {
+    let key = if build_id == "" { path.clone() } else { "$path\n$build_id" }
+    if p.file_ids.lookup(key.clone()) is .Some(n) { return n }
+    p.files.push(bh_runlog.File { path: path.clone(), build_id: build_id.clone(), size: 0u64, mtime_ns: 0u64 })
+    let n = p.files.len().to_u32()
+    p.file_ids.insert(key, n)
+    n
+}
+
+/// map `len` bytes at `start` to `offset` of file `file` (0: no file)
+pub fn Procs.map(mut p: Procs, slot: u32, start: u64, len: u64, file: u32, offset: u64) {
+    if len == 0u64 { return }
+    let s = slot.to_u64()
+    let end = start.saturating_add(len)
+    let out: Vec<Range> = Vec.with_capacity(p.slots[s].ranges.len() + 2u64)
+    let placed = false
+    let replaced = false
+    let fresh = Range { start, end, base: bh_runlog.addr_of(file.to_u64(), offset) }
+    for i in 0u64..p.slots[s].ranges.len() {
+        let m = p.slots[s].ranges[i]
+        if m.end <= start {
+            out.push(m)
+            continue
+        }
+        if m.start < end { replaced = true }
+        if m.start < start { out.push(Range { start: m.start, end: start, base: m.base }) }
+        if !placed {
+            out.push(fresh)
+            placed = true
+        }
+        if m.start >= end {
+            out.push(m)
+        } else if m.end > end {
+            out.push(Range { start: end, end: m.end, base: m.base + (end - m.start) })
+        }
+    }
+    if !placed { out.push(fresh) }
+    p.slots[s].ranges = out
+    if replaced { p.slots[s].gen += 1u32 }
+}
+
+/// the mapping holding `ip`
+pub fn Procs.range_of(p: Procs, slot: u32, ip: u64) -> Option<Range> {
+    let s = slot.to_u64()
+    let lo = 0u64
+    let hi = p.slots[s].ranges.len()
+    while lo < hi {
+        let m = (lo + hi) / 2u64
+        if p.slots[s].ranges[m].end <= ip { lo = m + 1u64 } else { hi = m }
+    }
+    if lo < p.slots[s].ranges.len() && p.slots[s].ranges[lo].start <= ip { .Some(p.slots[s].ranges[lo]) } else { .None }
+}
+
+/// file number and offset in the file, so that processes and runs share code addresses; file 0 when unknown
+pub fn Procs.norm(p: Procs, slot: u32, ip: u64) -> u64 {
+    match p.range_of(slot, ip) {
+        .Some(m) => m.base + (ip - m.start),
+        .None => bh_runlog.addr_offset(ip),
+    }
+}

@@ -1,0 +1,29 @@
+namespace bh_record
+
+// The disk budget of a run: 250 MB at once, then 69,000 bytes a second on average.
+
+pub const DISK_AT_ONCE: u64 = 250000000u64
+pub const DISK_PER_SECOND: u64 = 69000u64
+/// event blocks stop when less than this is free
+pub const DISK_FREE_LEAST: u64 = 1000000000u64
+/// dropped at once, so that blocks are not dropped one at a time
+const DROP_STEP: u64 = 8388608u64
+
+@derive(Copy, Eq, Show)
+pub enum DiskStep {
+    Keep
+    Halve                    // the sample rate
+    Drop { bytes: u64 }      // of the oldest middle event files
+    Stop                     // event blocks
+}
+
+pub fn disk_budget(elapsed_ns: u64) -> u64 { DISK_AT_ONCE + elapsed_ns / 1000000000u64 * DISK_PER_SECOND }
+
+/// `used` bytes of the run after `elapsed_ns`, with `free` left on the disk; `halved` once the rate has been
+pub fn disk_step(used: u64, elapsed_ns: u64, free: u64, halved: bool) -> DiskStep {
+    if free < DISK_FREE_LEAST { return .Stop }
+    let budget = disk_budget(elapsed_ns)
+    if used <= budget { return .Keep }
+    if !halved { return .Halve }
+    .Drop { bytes: used - budget + DROP_STEP }
+}
