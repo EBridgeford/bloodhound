@@ -1,13 +1,13 @@
 # bloodhound
 
 A strace/perf-style observer for compiled Rust and Blood programs, written in Blood
-(https://github.com/anomalyco/blood, pinned 0.0.25). Read docs/profiler-design.md (the contract: packages,
+(https://github.com/anomalyco/blood, pinned 0.0.26). Read docs/profiler-design.md (the contract: packages,
 run directory, commands) and docs/profiler-spec.md first; docs/design.md has the principles, package map and
 conventions.
 
 ## Rules
 
-- Enter the toolchain with `nix develop` (Blood 0.0.25, clang/lld/LLVM 21 as test oracles, cargo,
+- Enter the toolchain with `nix develop` (Blood 0.0.26, clang/lld/LLVM 21 as test oracles, cargo,
   just, strace, sqlite3, jq, qemu). Install nothing; one-off tools via `nix shell nixpkgs#<pkg> -c ...`.
 - Zero non-Blood runtime dependencies: no C, no libbpf/libelf/libsqlite, no LLVM at runtime. Blood std and
   first-party packages (bsqlite, binfmt where adequate, std.compress, ...) are welcome; reimplement only

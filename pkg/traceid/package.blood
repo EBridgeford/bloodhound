@@ -1,9 +1,8 @@
 Package {
     name: "bh_traceid"
     version: "0.1.0"
-    entry: "bh_traceid.main"
     deps: [Dep { name: "bh_sys", source: .Path { path: "../sys" }, allow_ffi: true }]
-    caps: [.Fs, .Env, .Stdio]
+    caps: [.Fs]
     test_caps: [.Fs, .Env, .Stdio]
     ffi: Ffi { symbols: ["syscall"] }
 }

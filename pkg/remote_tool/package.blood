@@ -1,0 +1,10 @@
+Package {
+    name: "bh_remote_tool"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "bh_remote", source: .Path { path: "../remote" }, allow_ffi: true, caps: [.Fs] }
+    ]
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
+    test_caps: []
+    ffi: Ffi {}
+}

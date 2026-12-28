@@ -16,7 +16,7 @@ fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-blood build bh_traceid.main --release -o "$work/traceid" >"$work/build.log" 2>&1 || { cat "$work/build.log"; fail "build"; }
+blood build bh_traceid_tool.main --release -o "$work/traceid" >"$work/build.log" 2>&1 || { cat "$work/build.log"; fail "build"; }
 run() { "$work/traceid" "$work/home" --calls 2>&1; }
 
 run >"$work/first"

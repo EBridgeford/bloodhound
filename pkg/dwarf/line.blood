@@ -14,6 +14,40 @@ pub fn row_cmp(a: LineRow, b: LineRow) -> std.Ordering {
     a.seq.cmp(b.seq)
 }
 
+@derive(Copy) struct Seq { lo: u64, hi: u64, first: u64, end: u64 }
+
+// Drops every sequence that starts inside one emitted before it. A linker that folds identical functions onto
+// one address leaves a sequence for each of them there; rows of two must not mix, and llvm-symbolizer reads the
+// first. `rows` are in emission order.
+pub fn first_sequences(move rows: Vec<LineRow>) -> Vec<LineRow> {
+    let seqs = Vec.new<Seq>()
+    let first: u64 = 0u64
+    while first < rows.len() {
+        let end = first
+        while end + 1u64 < rows.len() && !rows[end].end { end = end + 1u64 }
+        seqs.push(Seq { lo: rows[first].addr, hi: rows[end].addr, first: first, end: end + 1u64 })
+        first = end + 1u64
+    }
+    seqs.sort_by({ (a: Seq, b: Seq) -> std.Ordering => a.lo.cmp(b.lo).then(a.first.cmp(b.first)) })
+    let drop = Vec.filled<bool>(rows.len(), false)
+    let covered: u64 = 0u64
+    let any = false
+    for s in seqs {
+        if s.lo >= covered {
+            covered = s.hi
+        } else {
+            any = true
+            for i in s.first..s.end { drop[i] = true }
+        }
+    }
+    if !any { return rows }
+    let out = Vec.with_capacity<LineRow>(rows.len())
+    for i in 0u64..rows.len() {
+        if !drop[i] { out.push(rows[i]) }
+    }
+    out
+}
+
 // The full path of a file: its name, joined with its directory, which is joined with comp_dir when
 // relative. Absolute names are returned unchanged.
 pub fn join_path(dir: str, name: str, comp: str) -> str {
@@ -240,8 +274,9 @@ pub fn parse_lines(s: DwarfSections, off: u64, comp_dir: str) -> (Vec<str>, Vec<
     run_lines(s.line, mut h, mut rows)?
     let files = Vec.new<str>()
     for i in 0u64..h.names.len() { files.push(LineHeader.path(h, i, comp_dir)) }
-    rows.sort_by({ (a: LineRow, b: LineRow) -> std.Ordering => row_cmp(a, b) })
-    (files, rows)
+    let kept = first_sequences(move rows)
+    kept.sort_by({ (a: LineRow, b: LineRow) -> std.Ordering => row_cmp(a, b) })
+    (files, kept)
 }
 
 // The code ranges of one line program: [start, end) per sequence, from each sequence's set_address and its

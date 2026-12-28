@@ -498,6 +498,7 @@ fn mark(mut out: Vec<Seg>, lo: u64, node: u32) {
 @overflow(wrap) fn rows_of(d: [u8], sp: Spans, mut lh: LineHeader) -> Vec<Row> {
     let raw = Vec.new<LineRow>()
     let _ = try run_lines(part(d, sp.line), mut lh, mut raw)
+    raw = first_sequences(move raw)
     let out = Vec.with_capacity<Row>(raw.len())
     let sorted = true
     let first: u64 = 0u64

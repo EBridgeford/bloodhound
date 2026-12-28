@@ -1,9 +1,9 @@
-namespace bh_remote
+namespace bh_remote_tool
 
 // The checker for scripts/test.d/remote.sh: starts PROGRAM (yama lets a process read its children only), reads
 // every thread's stack, and prints what it got for an outside checker to judge.
 //
-//   bh_remote [--ms N] [--rounds R] [--gap MS] [--reps K] [--live N] PROGRAM ARGS...
+//   remote_tool [--ms N] [--rounds R] [--gap MS] [--reps K] [--live N] PROGRAM ARGS...
 //
 // After N ms it reads all threads R times, MS apart, with one Reader; then times K more reads; --live N instead
 // reads N times in a row while the program runs. Last it kills the program and reads it once more.
@@ -24,7 +24,7 @@ fn say(mut out: std.bytes.Bytes, s: str) {
     out.push_byte('\n')
 }
 
-fn word_of(s: State) -> str {
+fn word_of(s: bh_remote.State) -> str {
     match s {
         .Exact => "exact",
         .Inexact => "inexact",
@@ -33,7 +33,7 @@ fn word_of(s: State) -> str {
     }
 }
 
-fn say_chain(mut out: std.bytes.Bytes, tid: u32, g: Got, ns: u64, ips: [u64]) {
+fn say_chain(mut out: std.bytes.Bytes, tid: u32, g: bh_remote.Got, ns: u64, ips: [u64]) {
     let state = word_of(g.state)
     let nr = g.nr
     let why = g.reason.clone()
@@ -43,11 +43,26 @@ fn say_chain(mut out: std.bytes.Bytes, tid: u32, g: Got, ns: u64, ips: [u64]) {
     out.push_byte('\n')
 }
 
+// The decimal number at the start of s; 0 when there is none.
+@overflow(wrap)
 fn number_in(s: str) -> u64 {
-    number(std.bytes.of_str(s), 0u64, 10u64).0
+    let v = 0u64
+    for c in std.bytes.of_str(s) {
+        if c < 48u8 || c > 57u8 { break }
+        v = v * 10u64 + (c - 48u8).to_u64()
+    }
+    v
 }
 
-fn threads(pid: u32) -> Vec<u32> needs { Files, std.os.Libc } {
+// A whole /proc file; empty when it cannot be read.
+fn slurp(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    match try std.sys.Fs.read(path) {
+        .Ok(d) => d,
+        .Err(_) => Vec.new<u8>(),
+    }
+}
+
+fn threads(pid: u32) -> Vec<u32> needs { bh_remote.Files, std.os.Libc } {
     let out: Vec<u32> = Vec.new()
     match try std.os.list_dir("/proc/$pid/task") {
         .Ok(entries) => {
@@ -62,12 +77,12 @@ fn threads(pid: u32) -> Vec<u32> needs { Files, std.os.Libc } {
 }
 
 // CPU time this thread has used, in ns.
-fn cpu_ns() -> u64 needs { Files, std.os.Libc } {
+fn cpu_ns() -> u64 needs { std.sys.Fs, bh_remote.Files, std.os.Libc } {
     let d = slurp("/proc/thread-self/schedstat")
-    number(d, 0u64, 10u64).0
+    number_in(std.text.from_utf8_lossy(d.view_of()))
 }
 
-fn maps_of(mut out: std.bytes.Bytes, pid: u32) needs { Files, std.os.Libc } {
+fn maps_of(mut out: std.bytes.Bytes, pid: u32) needs { std.sys.Fs, bh_remote.Files, std.os.Libc } {
     let text = slurp("/proc/$pid/maps")
     let i = 0u64
     while i < text.len() {
@@ -79,7 +94,7 @@ fn maps_of(mut out: std.bytes.Bytes, pid: u32) needs { Files, std.os.Libc } {
     }
 }
 
-fn rounds(mut r: Reader, mut out: std.bytes.Bytes, pid: u32, o: Options) needs { Files, std.os.Libc, std.sys.Clock } {
+fn rounds(mut r: bh_remote.Reader, mut out: std.bytes.Bytes, pid: u32, o: Options) needs { std.sys.Fs, bh_remote.Files, std.os.Libc, std.sys.Clock } {
     let ips: Vec<u64> = Vec.new()
     for round in 0u64..o.rounds {
         if round > 0u64 { std.sys.Clock.sleep(std.time.millis(o.gap.to_i64())) }
@@ -87,20 +102,20 @@ fn rounds(mut r: Reader, mut out: std.bytes.Bytes, pid: u32, o: Options) needs {
         maps_of(mut out, pid)
         for tid in threads(pid) {
             let t0 = std.perf.now_ns()
-            let g = Reader.read(mut r, pid, tid, mut ips)
+            let g = bh_remote.Reader.read(mut r, pid, tid, mut ips)
             say_chain(mut out, tid, g, std.perf.now_ns() - t0, ips)
         }
     }
 }
 
-fn timing(mut r: Reader, mut out: std.bytes.Bytes, pid: u32, reps: u64) needs { Files, std.os.Libc } {
+fn timing(mut r: bh_remote.Reader, mut out: std.bytes.Bytes, pid: u32, reps: u64) needs { std.sys.Fs, bh_remote.Files, std.os.Libc } {
     let tids = threads(pid)
     if tids.len() == 0u64 { return }
     let ips: Vec<u64> = Vec.new()
     // only threads that are off the CPU are timed: a read of a running one stops at its first line
     let still: Vec<u32> = Vec.new()
     for tid in tids {
-        let g = Reader.read(mut r, pid, tid, mut ips)
+        let g = bh_remote.Reader.read(mut r, pid, tid, mut ips)
         if g.state == .Exact || g.state == .Inexact { still.push(tid) }
     }
     if still.len() == 0u64 { return }
@@ -109,7 +124,7 @@ fn timing(mut r: Reader, mut out: std.bytes.Bytes, pid: u32, reps: u64) needs { 
     let c0 = cpu_ns()
     for n in 0u64..reps {
         let t0 = std.perf.now_ns()
-        let g = Reader.read(mut r, pid, still[n % still.len()], mut ips)
+        let g = bh_remote.Reader.read(mut r, pid, still[n % still.len()], mut ips)
         let dt = std.perf.now_ns() - t0
         if g.state != .Running {
             times.push(dt)
@@ -128,7 +143,7 @@ fn timing(mut r: Reader, mut out: std.bytes.Bytes, pid: u32, reps: u64) needs { 
     say(mut out, "TIME reads $n cpu_mean_ns $mean wall_median_ns $median wall_p90_ns $p90 wall_max_ns $max mean_frames $depth")
 }
 
-fn live(mut r: Reader, mut out: std.bytes.Bytes, pid: u32, count: u64) needs { Files, std.os.Libc } {
+fn live(mut r: bh_remote.Reader, mut out: std.bytes.Bytes, pid: u32, count: u64) needs { std.sys.Fs, bh_remote.Files, std.os.Libc } {
     let ips: Vec<u64> = Vec.new()
     let tids = threads(pid)
     let seen: Set<str> = Set.new()
@@ -140,7 +155,7 @@ fn live(mut r: Reader, mut out: std.bytes.Bytes, pid: u32, count: u64) needs { F
         if tids.len() == 0u64 { break }
         rng = next_random(rng)
         let tid = tids[rng % tids.len()]
-        let g = Reader.read(mut r, pid, tid, mut ips)
+        let g = bh_remote.Reader.read(mut r, pid, tid, mut ips)
         if g.state == .Exact {
             let key = ""
             for a in ips { key.push("$a ") }
@@ -180,13 +195,13 @@ fn option(args: [str], mut o: Options) -> u64 {
     i
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
-    provide { Files, std.os.Libc } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    provide { bh_remote.Files, std.os.Libc } {
         let args = std.os.args()
         let o = Options { ms: 300u64, rounds: 1u64, gap: 300u64, reps: 2000u64, live: 0u64 }
         let i = option(args, mut o)
         if i >= args.len() {
-            std.sys.Stdio.eprintln("usage: bh_remote [--ms N] [--rounds R] [--gap MS] [--reps K] [--live N] PROGRAM ARGS...")
+            std.sys.Stdio.eprintln("usage: remote_tool [--ms N] [--rounds R] [--gap MS] [--reps K] [--live N] PROGRAM ARGS...")
             return 2u8
         }
         let rest: Vec<str> = Vec.new()
@@ -198,17 +213,17 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys
             0u8
         } catch {
             std.sys.IoError { path, kind } => {
-                std.sys.Stdio.eprintln("bh_remote: cannot run the program")
+                std.sys.Stdio.eprintln("remote_tool: cannot run the program")
                 1u8
             },
         }
     }
 }
 
-fn check(move child: std.sys.IoChild, o: Options) needs { Files, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+fn check(move child: std.sys.IoChild, o: Options) needs { std.sys.Fs, bh_remote.Files, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let pid = std.sys.IoChild.pid(child)
     std.sys.Clock.sleep(std.time.millis(o.ms.to_i64()))
-    let r = Reader.new()
+    let r = bh_remote.Reader.new()
     let out = std.bytes.Bytes.new()
     say(mut out, "PID $pid")
     if o.live > 0u64 {
@@ -217,7 +232,7 @@ fn check(move child: std.sys.IoChild, o: Options) needs { Files, std.os.Libc, st
         rounds(mut r, mut out, pid, o)
         if o.reps > 0u64 { timing(mut r, mut out, pid, o.reps) }
     }
-    let s = Reader.stats(r)
+    let s = bh_remote.Reader.stats(r)
     let reads = s.reads
     let exact = s.exact
     let inexact = s.inexact
@@ -230,10 +245,10 @@ fn check(move child: std.sys.IoChild, o: Options) needs { Files, std.os.Libc, st
     say(mut out, "STATS reads $reads exact $exact inexact $inexact running $running refused $refused reloads $reloads tables $tables dropped $dropped table_bytes $bytes")
     std.sys.IoChild.abort(move child)
     let ips: Vec<u64> = Vec.new()
-    let g = Reader.read(mut r, pid, pid, mut ips)
+    let g = bh_remote.Reader.read(mut r, pid, pid, mut ips)
     let state = word_of(g.state)
     let why = g.reason.clone()
     say(mut out, "DEAD $state $why")
-    Reader.forget(mut r, pid)
+    bh_remote.Reader.forget(mut r, pid)
     std.sys.Stdio.write_out(out)?
 }

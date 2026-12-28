@@ -1,0 +1,10 @@
+Package {
+    name: "bh_names_tool"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "bh_names", source: .Path { path: "../names" }, caps: [.Fs, .Scheduler] }
+        Dep { name: "bh_elf", source: .Path { path: "../elf" } }
+    ]
+    caps: [.Env, .Fs, .Scheduler, .Stdio]
+    test_caps: []
+}

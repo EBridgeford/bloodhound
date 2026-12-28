@@ -1,8 +1,7 @@
 Package {
     name: "bh_remote"
     version: "0.1.0"
-    entry: "bh_remote.main"
-    caps: [.Fs, .Process, .Stdio, .Env, .Clock]
+    caps: [.Fs]
     test_caps: []
     ffi: Ffi { symbols: ["open", "pread", "fstat", "close"] }
     deps: [

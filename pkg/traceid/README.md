@@ -37,7 +37,7 @@ confirms each entry. After a reboot of the same kernel its IDs are first guesses
 
 ## Tool
 
-`blood build bh_traceid.main`, then `bh_traceid HOME [--calls | NAME...]` prints `name number enter exit` and the time
+`blood build bh_traceid_tool.main` (`pkg/traceid_tool`), then `traceid_tool HOME [--calls | NAME...]` prints `name number enter exit` and the time
 to find and to release. `scripts/test.d/traceid.sh` checks it on the running kernel.
 
 The list of calls without a number was checked on Linux 7.4 only. On another kernel a wrong rank costs wrong guesses;

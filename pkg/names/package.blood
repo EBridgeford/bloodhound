@@ -1,8 +1,7 @@
 Package {
     name: "bh_names"
     version: "0.1.0"
-    entry: "bh_names.main"
-    caps: [.Env, .Fs, .Scheduler, .Stdio]
+    caps: [.Fs, .Scheduler]
     test_caps: [.Env, .Fs, .Scheduler, .Stdio]
     deps: [
         Dep { name: "bh_elf", source: .Path { path: "../elf" } }
