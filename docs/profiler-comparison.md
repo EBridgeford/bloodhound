@@ -71,7 +71,8 @@ library's path in the profile. Samply is refused here (section 4), so this parse
 **Parsing** of perf output follows `oracle_shares` in `check.py`: `[.]` rows, the function matched by name. A share "among the
 named" divides by the sum of the program's known functions; a share "of program code" is the printed one.
 
-**Choosing "best".** By pilot on programs that are not scored: `frameless deep` and `split-rs-nofp`, 5 runs each.
+**Choosing "best".** By pilot on programs that are not scored, 5 runs each: `split-rs-nofp` (shares of four functions) for `E`
+and `R`; it and `frameless deep` (a deep stack without frame pointers) for `N`.
 - `E` and `R` for time shares: of `cycles:u`, `ibs_op/swfilt=1/u`, `ibs_op/swfilt=1,cnt_ctl=1/u`, each at 999 and 4999, the lowest
   mean error. Within 0.5 points, the one with less CPU.
 - `G`: `fp` for programs built with frame pointers. Otherwise `dwarf,N`, N of 8192, 16384, 32768: the smallest that names the callers
