@@ -10,6 +10,8 @@ namespace bh_runlog
 /// is the root.
 pub struct Epoch {
     pub number: u32
+    pub files: Vec<File>       // every file the run has named so far
+    pub main: str              // the path of the first process's program, "" when not yet written
     pub nodes: Vec<Node>
     /// each node's address as a small number that stands for it in every epoch; 0 where there is none
     pub node_addr_ids: Vec<u32>
@@ -59,7 +61,7 @@ priv fn one_more(old: Counts, c: Counts) -> Counts {
 }
 
 /// Count what the open epoch holds and hand it on.
-fn Reading.complete(mut r: Reading, take: |Epoch| -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+fn Reading.complete(mut r: Reading, take: |move Epoch| -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
     let .Some(open) = std.mem.replace(mut r.open, .None) else { return }
     let Open { number, nodes, sites, totals, upto } = move open
     let _ = r.done.insert(number)
@@ -113,11 +115,13 @@ fn Reading.complete(mut r: Reading, take: |Epoch| -> ()) needs { std.sys.Fs } fa
     }
     let ids = r.book.nodes.clone()
     while ids.len() < nodes.len() { ids.push(0u32) }
-    take(Epoch { number, nodes, node_addr_ids: ids, sites, counts, buckets, waits })
+    let main = if r.processes.get_view(0u32) is .Some(p) { p.exe.clone() } else { "" }
+    let files: Vec<File> = [File { path: f.path.clone(), build_id: f.build_id.clone(), size: f.size, mtime_ns: f.mtime_ns } for f in r.run.files]
+    take(Epoch { number, files, main, nodes, node_addr_ids: ids, sites, counts, buckets, waits })
 }
 
 /// make `number` the open epoch, handing on the one before
-fn Reading.turn_to(mut r: Reading, number: u32, take: |Epoch| -> ()) needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+fn Reading.turn_to(mut r: Reading, number: u32, take: |move Epoch| -> ()) needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
     if r.open is .Some(o) {
         if o.number == number { return }
     }
@@ -144,7 +148,7 @@ priv fn Reading.table(mut r: Reading, mut c: Cur) fails { Bad } {
 }
 
 /// one section of `stacks`
-priv fn Reading.section(mut r: Reading, kind: u8, move raw: Vec<u8>, take: |Epoch| -> ())
+priv fn Reading.section(mut r: Reading, kind: u8, move raw: Vec<u8>, take: |move Epoch| -> ())
     needs { std.sys.Fs } fails { std.sys.IoError, Bad }
 {
     let c = Cur { b: raw }
@@ -231,7 +235,7 @@ priv fn Reading.survey(mut r: Reading, fd: std.os.Fd, size: u64) needs { std.sys
     }
 }
 
-priv fn Reading.stacks(mut r: Reading, take: |Epoch| -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn Reading.stacks(mut r: Reading, take: |move Epoch| -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
     let path = stacks_name(r.run.dir)
     let size = std.sys.Fs.stat(path)?.len
     let fd = std.sys.Fs.open(path, .Read)?
@@ -296,7 +300,7 @@ priv fn Reading.blocks(mut r: Reading, dir: str, number: u32) needs { std.sys.Fs
 }
 
 /// Read the run, handing on each epoch. Also the slowest waits with their epochs.
-priv fn walk(dir: str, take: |Epoch| -> ()) -> (Run, Vec<SlowWait>) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn walk(dir: str, take: |move Epoch| -> ()) -> (Run, Vec<SlowWait>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let r = Reading {
         run: Run {
             dir: dir.clone(), meta: empty_meta(), files: [], nodes: [Node { parent: 0u32, addr: 0u64 }], sites: [], counts: []
@@ -340,7 +344,7 @@ priv fn walk(dir: str, take: |Epoch| -> ()) -> (Run, Vec<SlowWait>) needs { std.
 
 /// Read the run in `dir` one epoch at a time. The run it returns has no stack table: no nodes, sites, counts or
 /// histograms, and no site for the slowest waits.
-pub fn scan(dir: str, take: |Epoch| -> ()) -> Run needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn scan(dir: str, take: |move Epoch| -> ()) -> Run needs { std.sys.Fs } fails { std.sys.IoError } {
     let (run, _) = walk(dir, take)?
     run
 }

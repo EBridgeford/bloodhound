@@ -1,0 +1,47 @@
+namespace bh_store
+
+// A hash table from a pair of numbers to the order in which the pair was first seen. The build looks one up for
+// every node and site of every epoch, millions of times in a long run.
+
+@derive(Copy)
+priv struct Pair { hi: u64, lo: u64, number: u32 }   // `number` plus one, 0 when the slot is free
+
+struct PairIds {
+    slots: Vec<Pair> = []      // a power of two of them, at most half taken
+    count: u64 = 0u64
+}
+
+@overflow(wrap)
+priv fn pair_hash(hi: u64, lo: u64) -> u64 {
+    let x = (lo ^ (hi * 0x9E37_79B9_7F4A_7C15u64)) * 0xD6E8_FEB8_6659_FD93u64
+    x ^ (x >> 32u64)
+}
+
+/// the number of the pair, a new one (the count before the call) when it was not there
+fn PairIds.number(mut k: PairIds, hi: u64, lo: u64) -> u64 {
+    if (k.count + 1u64) * 2u64 > k.slots.len() { k.grow() }
+    let mask = k.slots.len() - 1u64
+    let at = pair_hash(hi, lo) & mask
+    while true {
+        let s = k.slots[at]
+        if s.number == 0u32 { break }
+        if s.lo == lo && s.hi == hi { return s.number.to_u64() - 1u64 }
+        at = (at + 1u64) & mask
+    }
+    let n = k.count
+    k.count += 1u64
+    k.slots[at] = Pair { hi, lo, number: k.count.to_u32() }
+    n
+}
+
+fn PairIds.grow(mut k: PairIds) {
+    let size = if k.slots.is_empty() { 1024u64 } else { k.slots.len() * 2u64 }
+    let slots: Vec<Pair> = Vec.filled(size, Pair { hi: 0u64, lo: 0u64, number: 0u32 })
+    for s in k.slots {
+        if s.number == 0u32 { continue }
+        let at = pair_hash(s.hi, s.lo) & (size - 1u64)
+        while slots[at].number != 0u32 { at = (at + 1u64) & (size - 1u64) }
+        slots[at] = s
+    }
+    k.slots = slots
+}

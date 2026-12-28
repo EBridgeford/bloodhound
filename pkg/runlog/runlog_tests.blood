@@ -752,7 +752,7 @@ test "the epochs one at a time add up to the run joined" {
             let dir = "$tmp/$name"
             let m = write_random(dir, 12u64, ending, 2000u64, 200u64)?
             let got = Summed {}
-            let bare = scan(dir) { e => got.add(e) }?
+            let bare = scan(dir) { move e => got.add(e) }?
             let run = read(dir)?
             assert bare.sites.is_empty() && bare.blocks.len() == run.blocks.len() && bare.cut == run.cut
             assert got.epochs == [0u32, 1u32, 2u32]

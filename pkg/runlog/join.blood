@@ -98,7 +98,7 @@ priv fn site_of(map: Vec<Vec<u32>>, epoch: u32, site: u32) -> u32 {
 /// Read the run in `dir`. Fails only when the files cannot be read at all, or were written in another format.
 pub fn read(dir: str) -> Run needs { std.sys.Fs } fails { std.sys.IoError } {
     let joined = Joined { node_ids: Map.new(), site_ids: Map.new() }
-    let (run, slow) = walk(dir) { e => joined.add(e) }?
+    let (run, slow) = walk(dir) { move e => joined.add(e) }?
     let waits: Vec<Event> = [Event { site: site_of(joined.site_map, w.epoch, w.event.site), ..w.event } for w in slow]
     let buckets = joined.sorted_buckets()
     let Joined { nodes, sites, counts, site_map, .. } = move joined

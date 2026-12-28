@@ -58,10 +58,14 @@ pub fn Store.build(s: Store, run: str) needs { std.sys.Fs, RunSource, Resolver }
     let dir = "${s.home}/runs/$run"
     if !exists("$dir/stacks")? { fail Error.NoTotals { run: run.clone() } }
     try {
-        let data = RunSource.run(dir)?
-        save(s.home, run, data)?.write("$dir/totals.db")?
+        let db = if RunSource.on_disk() { save_dir(s.home, run, dir)? } else { save(s.home, run, RunSource.run(dir)?)? }
+        db.write("$dir/totals.db")?
     } catch {
         LoadError { message } => fail damaged(dir, message)
+        std.sys.IoError { kind, path } => {
+            if kind == .Invalid { fail damaged(dir, path) }
+            fail io_error(std.sys.IoError { kind, path })
+        }
         e => fail e
     }
 }

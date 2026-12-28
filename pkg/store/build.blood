@@ -1,6 +1,6 @@
 namespace bh_store
 
-// From a run to the rows of totals.db.
+// From a run to the rows of totals.db: the names the rows use, and the rows made of a builder's sums.
 
 priv const SHORT_NS: u64 = 10_000_000
 
@@ -46,125 +46,11 @@ pub fn Lines.add(mut l: Lines, file: str, line: u32) {
 }
 
 /// The stand-in for an address with no name: the rows say why there is none.
-priv fn unnamed(run: bh_runlog.Run, addr: u64, missing: str) -> Frame {
+priv fn unnamed(files: Vec<bh_runlog.File>, addr: u64, missing: str) -> Frame {
     let file = bh_runlog.addr_file(addr)
-    let module = if file == 0 || file > run.files.len() { "" } else { run.files[file - 1].path.clone() }
+    let module = if file == 0 || file > files.len() { "" } else { files[file - 1].path.clone() }
     let function = if missing.is_empty() { "[unknown]" } else { "[no name: $missing]" }
     Frame { function, file: "", line: 0u32, module, decl_file: "", decl_line: 0u32 }
-}
-
-/// Names the distinct addresses of the run, all at once.
-priv fn resolve(run: bh_runlog.Run, mut frames: Frames, mut funcs: Funcs, mut lines: Lines) needs { Resolver } {
-    let main = main_program(run)
-    let wanted: Vec<u64> = []
-    let seen: Set<u64> = Set.new()
-    for site in run.sites {
-        if seen.insert(site.leaf) { wanted.push(site.leaf) }
-    }
-    for n in 1..run.nodes.len() {
-        if seen.insert(run.nodes[n].addr) { wanted.push(run.nodes[n].addr) }
-    }
-    let named = Resolver.frames(run.files.view_of(), wanted.view_of())
-    for i in 0..wanted.len() {
-        let _ = frames.add(wanted[i])
-        if i >= named.len() || named[i].frames.is_empty() {
-            let missing = if i < named.len() { named[i].missing.clone() } else { "" }
-            frames.push(funcs.intern(unnamed(run, wanted[i], missing)), false, "", 0u32)
-            lines.add("", 0u32)
-            continue
-        }
-        for fr in named[i].frames {
-            let own = !is_system_module(fr.module, main) && !is_std_source(fr.file)
-            frames.push(funcs.intern(fr), own, fr.file, fr.line)
-        }
-        lines.add(named[i].frames[0].file, named[i].frames[0].line)
-    }
-}
-
-@derive(Copy)
-priv struct Line { func: u32, file: u32, line: u32, n: u64, weight: u64 }
-
-/// Sampled weight by function and by line.
-priv struct Cpu {
-    self_n: Vec<u64>, self_w: Vec<u64>, total_n: Vec<u64>, total_w: Vec<u64>
-    line_at: Map<u64, u32> = Map.new()
-    lines: Vec<Line> = []
-    samples: u64 = 0, weight: u64 = 0
-}
-
-priv fn count_cpu(run: bh_runlog.Run, frames: Frames, lines: Lines, functions: u64) -> Cpu {
-    let c = Cpu {
-        self_n: Vec.filled(functions, 0u64), self_w: Vec.filled(functions, 0u64)
-        total_n: Vec.filled(functions, 0u64), total_w: Vec.filled(functions, 0u64)
-    }
-    let seen: Vec<u64> = Vec.filled(functions, 0u64)
-    let stack: Vec<u32> = []
-    for i in 0..run.sites.len() {
-        if run.sites[i].what != bh_runlog.SAMPLE || i >= run.counts.len() { continue }
-        let n = run.counts[i].n
-        let w = run.counts[i].ns
-        c.samples += n
-        c.weight += w
-        frames.stack(run, run.sites[i], mut stack)
-        if stack.is_empty() { continue }
-        let leaf = frames.func[stack[0].to_u64()].to_u64()
-        c.self_n[leaf] += n
-        c.self_w[leaf] += w
-        for k in stack {
-            let g = frames.func[k.to_u64()].to_u64()
-            if seen[g] == i + 1 { continue }
-            seen[g] = i + 1
-            c.total_n[g] += n
-            c.total_w[g] += w
-        }
-        if frames.at.lookup(run.sites[i].leaf) is .Some(a) {
-            let file = lines.file[a.to_u64()]
-            let line = lines.line[a.to_u64()]
-            let key = (leaf << 44u64) | (file.to_u64() << 24u64) | (line.to_u64() & 0xFF_FFFFu64)
-            let at = match c.line_at.lookup(key) {
-                .Some(at) => at.to_u64()
-                .None => {
-                    c.line_at.insert(key, c.lines.len().to_u32())
-                    c.lines.push(Line { func: leaf.to_u32(), file, line, n: 0, weight: 0 })
-                    c.lines.len() - 1
-                }
-            }
-            c.lines[at].n += n
-            c.lines[at].weight += w
-        }
-    }
-    c
-}
-
-/// A wait place: a system call and the functions there.
-priv struct Place { call: str, text: str, ns: u64 }
-
-priv struct Places { at: Map<str, u32> = Map.new(), list: Vec<Place> = [], of_site: Vec<u32> }
-
-priv const NO_PLACE: u32 = 4294967295u32
-
-priv fn count_places(run: bh_runlog.Run, frames: Frames, names: Map<u32, str>) -> Places {
-    let p = Places { of_site: Vec.filled(run.sites.len(), NO_PLACE) }
-    let stack: Vec<u32> = []
-    for i in 0..run.sites.len() {
-        if !bh_runlog.is_wait(run.sites[i].what) || i >= run.counts.len() { continue }
-        frames.stack(run, run.sites[i], mut stack)
-        let call = call_name(run.sites[i].call)
-        let at_text = place_text(frames.place(stack), names)
-        let key = id_key(call, at_text)
-        let at = match p.at.lookup(key.clone()) {
-            .Some(at) => at
-            .None => {
-                let at = p.list.len().to_u32()
-                p.at.insert(key.clone(), at)
-                p.list.push(Place { call: call.clone(), text: at_text.clone(), ns: 0 })
-                at
-            }
-        }
-        p.list[at.to_u64()].ns += run.counts[i].ns
-        p.of_site[i] = at
-    }
-    p
 }
 
 /// Indexes of `n` items, by the pair of weights (largest first), then by key.
@@ -184,63 +70,95 @@ priv fn by_weight(a: Vec<u64>, b: Vec<u64>, key: Vec<str>) -> Vec<u32> {
     order
 }
 
-/// Builds every stored table. IDs are read from and added to `home`.
-priv fn build_rows(home: str, name: str, run: bh_runlog.Run) -> Rows needs { std.sys.Fs, Resolver } fails { std.sys.IoError } {
-    let frames = Frames {}
-    let funcs = Funcs {}
-    let lines = Lines {}
-    resolve(run, mut frames, mut funcs, mut lines)
-    let count = funcs.name.len()
-    let cpu = count_cpu(run, frames, lines, count)
-    let local: Map<u32, str> = Map.new()
-    for i in 0..count { local.insert(i.to_u32(), funcs.name[i].clone()) }
-    let places = count_places(run, frames, local)
+/// The builder's places as rows: two places whose names read the same are one.
+struct Places { call: Vec<str> = [], text: Vec<str> = [], ns: Vec<u64> = [], of: Vec<u32> = [] }
+
+priv fn name_places(b: Builder) -> Places {
+    let names: Map<u32, str> = Map.new()
+    for i in 0..b.funcs.name.len() { names.insert(i.to_u32(), b.funcs.name[i].clone()) }
+    let p = Places {}
+    let at: Map<str, u32> = Map.new()
+    for x in b.places {
+        let call = call_name(x.call)
+        let funcs: Vec<u32> = []
+        if x.funcs.a != NOBODY { funcs.push(x.funcs.a) }
+        if x.funcs.b != NOBODY { funcs.push(x.funcs.b) }
+        if x.funcs.c != NOBODY { funcs.push(x.funcs.c) }
+        let at_text = place_text(funcs, names)
+        let key = id_key(call, at_text)
+        if at.lookup(key.clone()) is .Some(known) {
+            p.of.push(known)
+            continue
+        }
+        let n = p.call.len().to_u32()
+        at.insert(key, n)
+        p.of.push(n)
+        p.call.push(call)
+        p.text.push(at_text)
+        p.ns.push(0u64)
+    }
+    for w in b.waits {
+        let i = p.of[w.place.to_u64()].to_u64()
+        p.ns[i] += w.ns
+    }
+    p
+}
+
+/// Every stored table, from the sums of a run's epochs and the rest of the run. IDs are read from and added to
+/// `home`.
+priv fn build_rows(home: str, name: str, run: bh_runlog.Run, move b: Builder) -> Rows
+    needs { std.sys.Fs, Resolver } fails { std.sys.IoError }
+{
+    b.count_held()
+    let count = b.funcs.name.len()
+    let places = name_places(b)
 
     // IDs, largest CPU time first.
-    let order = by_weight(cpu.self_w, cpu.total_w, funcs.key)
-    let place_ns: Vec<u64> = [p.ns for p in places.list]
-    let place_keys: Vec<str> = [id_key(p.call, p.text) for p in places.list]
-    let none: Vec<u64> = Vec.filled(place_ns.len(), 0u64)
-    let place_order = by_weight(place_ns, none, place_keys)
+    let order = by_weight(b.cpu.self_w, b.cpu.total_w, b.funcs.key)
+    let place_keys: Vec<str> = [id_key(places.call[i], places.text[i]) for i in 0..places.call.len()]
+    let none: Vec<u64> = Vec.filled(places.ns.len(), 0u64)
+    let place_order = by_weight(places.ns, none, place_keys)
     let (fids, wids) = assign_ids(home,
-        [funcs.key[i.to_u64()].clone() for i in order],
+        [b.funcs.key[i.to_u64()].clone() for i in order],
         [place_keys[i.to_u64()].clone() for i in place_order])?
     let fid: Vec<u32> = Vec.filled(count, 0u32)
     for k in 0..order.len() { fid[order[k].to_u64()] = fids[k] }
-    let wid: Vec<u32> = Vec.filled(places.list.len(), 0u32)
+    let wid: Vec<u32> = Vec.filled(places.call.len(), 0u32)
     for k in 0..place_order.len() { wid[place_order[k].to_u64()] = wids[k] }
+    // a builder's place -> its ID number
+    let place_id: Vec<u32> = [wid[p.to_u64()] for p in places.of]
 
     let rows = Rows.new()
     let totals = run_totals(run)
+    let weight = b.cpu.weight
     for k in 0..order.len() {
         let i = order[k].to_u64()
         rows.add(FUNCTIONS, [
-            id_text("f", fid[i].to_u64()), text(funcs.name[i]), some_text(funcs.file[i])
-            if funcs.line[i] == 0u32 { .Null } else { int(funcs.line[i].to_u64()) }, some_text(funcs.module[i])
+            id_text("f", fid[i].to_u64()), text(b.funcs.name[i]), some_text(b.funcs.file[i])
+            if b.funcs.line[i] == 0u32 { .Null } else { int(b.funcs.line[i].to_u64()) }, some_text(b.funcs.module[i])
         ])
-        if cpu.total_n[i] == 0 { continue }
+        if b.cpu.total_n[i] == 0 { continue }
         rows.add(CPU, [
-            text(name), id_text("f", fid[i].to_u64()), int(cpu.self_n[i]), int(cpu.total_n[i])
-            share(cpu.self_w[i], cpu.weight), share(cpu.total_w[i], cpu.weight)
-            opt_int(part_ns(cpu.self_w[i], cpu.weight, totals.program_ns))
-            opt_int(part_ns(cpu.total_w[i], cpu.weight, totals.program_ns))
+            text(name), id_text("f", fid[i].to_u64()), int(b.cpu.self_n[i]), int(b.cpu.total_n[i])
+            share(b.cpu.self_w[i], weight), share(b.cpu.total_w[i], weight)
+            opt_int(part_ns(b.cpu.self_w[i], weight, totals.program_ns))
+            opt_int(part_ns(b.cpu.total_w[i], weight, totals.program_ns))
         ])
     }
-    for l in cpu.lines {
+    for l in b.cpu.lines {
         rows.add(LINES, [
-            text(name), id_text("f", fid[l.func.to_u64()].to_u64()), some_text(lines.files[l.file.to_u64()])
-            if l.line == 0u32 { .Null } else { int(l.line.to_u64()) }, int(l.n), share(l.weight, cpu.weight)
+            text(name), id_text("f", fid[l.func.to_u64()].to_u64()), some_text(b.lines.files[l.file.to_u64()])
+            if l.line == 0u32 { .Null } else { int(l.line.to_u64()) }, int(l.n), share(l.weight, weight)
         ])
     }
     for i in place_order {
-        let p = places.list[i.to_u64()]
-        rows.add(WAITS, [id_text("w", wid[i.to_u64()].to_u64()), some_text(p.call), text(p.text)])
+        rows.add(WAITS, [id_text("w", wid[i.to_u64()].to_u64()), some_text(places.call[i.to_u64()]), text(places.text[i.to_u64()])])
     }
-    wait_rows(name, run, places, wid, mut rows)
-    call_rows(name, run, frames, fid, mut rows)
-    run_row(name, run, totals, cpu.samples, mut rows)
+    wait_rows(name, b, place_id, mut rows)
+    call_rows(name, run, b, fid, mut rows)
+    run_row(name, run, totals, b.cpu.samples, mut rows)
     thread_rows(name, run, mut rows)
-    slowest_rows(name, run, places, wid, mut rows)
+    slowest_rows(name, run, b, place_id, mut rows)
     // What the reader had to leave out is a loss like the others.
     if !run.cut.is_empty() {
         rows.add(REDUCTIONS, [text(name), .Null, .Null, text("cut"), text(run.cut)])
@@ -248,22 +166,23 @@ priv fn build_rows(home: str, name: str, run: bh_runlog.Run) -> Rows needs { std
     for r in run.reductions {
         rows.add(REDUCTIONS, [text(name), int(r.t_ns), int(r.end_ns), text(r.what), text(r.detail)])
     }
-    for k in 0..frames.func.len() { frames.func[k] = fid[frames.func[k].to_u64()] }
-    rows.add(FRAMES, [bsqlite.OwnedVal.Blob(frames.encode())])
-    rows.add(FRAMES, [bsqlite.OwnedVal.Blob(frames.encode_lines())])
+    for k in 0..b.frames.func.len() { b.frames.func[k] = fid[b.frames.func[k].to_u64()] }
+    rows.add(FRAMES, [bsqlite.OwnedVal.Blob(b.frames.encode())])
+    rows.add(FRAMES, [bsqlite.OwnedVal.Blob(b.frames.encode_lines())])
     rows
 }
 
 priv fn stack_is(what: u8) -> str { if what == bh_runlog.WAIT_LAST { "last sample before" } else { "exact" } }
 
-priv fn slowest_rows(name: str, run: bh_runlog.Run, places: Places, wid: Vec<u32>, mut rows: Rows) {
+priv fn slowest_rows(name: str, run: bh_runlog.Run, b: Builder, place_id: Vec<u32>, mut rows: Rows) {
     let ids = number_ids(run)
     for e in run.slowest {
-        let i = e.site.to_u64()
-        let wait: bsqlite.OwnedVal = if e.site != bh_runlog.NO_SITE && i < places.of_site.len() && places.of_site[i] != NO_PLACE {
-            id_text("w", wid[places.of_site[i].to_u64()].to_u64())
-        } else {
-            .Null
+        let wait: bsqlite.OwnedVal = .Null
+        for s in b.slow {
+            if s.t_ns == e.t_ns && s.dur_ns == e.dur_ns && s.thread == e.thread && s.kind == e.kind && s.place != NOBODY {
+                wait = id_text("w", place_id[s.place.to_u64()].to_u64())
+                break
+            }
         }
         rows.add(SLOWEST, [
             text(name), wait, int(e.t_ns), number_or_null("t", ids.of_thread(e.thread)), int(e.dur_ns), text(stack_is(e.kind))
@@ -271,95 +190,49 @@ priv fn slowest_rows(name: str, run: bh_runlog.Run, places: Places, wid: Vec<u32
     }
 }
 
-@derive(Copy)
-priv struct WaitSum { place: u32, last: bool, n: u64, ns: u64, max_ns: u64 }
-@derive(Copy)
-priv struct LengthSum { place: u32, bucket: u8, n: u64, ns: u64 }
-
-priv fn wait_rows(name: str, run: bh_runlog.Run, places: Places, wid: Vec<u32>, mut rows: Rows) {
-    let at: Map<u64, u32> = Map.new()
+/// Sums whose places have one ID, added up.
+priv fn wait_rows(name: str, b: Builder, place_id: Vec<u32>, mut rows: Rows) {
+    let keys = PairIds {}
     let sums: Vec<WaitSum> = []
-    for i in 0..run.sites.len() {
-        let place = places.of_site[i]
-        if place == NO_PLACE { continue }
-        let last = run.sites[i].what == bh_runlog.WAIT_LAST
-        let key = place.to_u64() * 2 + if last { 1u64 } else { 0u64 }
-        let k = match at.lookup(key) {
-            .Some(k) => k.to_u64()
-            .None => {
-                at.insert(key, sums.len().to_u32())
-                sums.push(WaitSum { place, last, n: 0, ns: 0, max_ns: 0 })
-                sums.len() - 1
-            }
-        }
-        sums[k].n += run.counts[i].n
-        sums[k].ns += run.counts[i].ns
-        sums[k].max_ns = std.num.max(sums[k].max_ns, run.counts[i].max_ns)
+    for w in b.waits {
+        let id = place_id[w.place.to_u64()]
+        let k = keys.number(0u64, id.to_u64() * 2u64 + if w.last { 1u64 } else { 0u64 })
+        if k == sums.len() { sums.push(WaitSum { place: id, last: w.last, n: 0, ns: 0, max_ns: 0 }) }
+        sums[k].n += w.n
+        sums[k].ns += w.ns
+        sums[k].max_ns = std.num.max(sums[k].max_ns, w.max_ns)
     }
     for s in sums {
         rows.add(WAIT_TIMES, [
-            text(name), id_text("w", wid[s.place.to_u64()].to_u64()), int(s.n), int(s.ns), int(s.max_ns)
+            text(name), id_text("w", s.place.to_u64()), int(s.n), int(s.ns), int(s.max_ns)
             text(stack_is(if s.last { bh_runlog.WAIT_LAST } else { bh_runlog.WAIT_TRACED }))
         ])
     }
-    let length_at: Map<u64, u32> = Map.new()
+    let length_keys = PairIds {}
     let lengths: Vec<LengthSum> = []
-    for b in run.buckets {
-        if b.site.to_u64() >= places.of_site.len() || b.bucket >= 63u8 { continue }
-        let place = places.of_site[b.site.to_u64()]
-        if place == NO_PLACE { continue }
-        let key = place.to_u64() * 64 + b.bucket.to_u64()
-        let k = match length_at.lookup(key) {
-            .Some(k) => k.to_u64()
-            .None => {
-                length_at.insert(key, lengths.len().to_u32())
-                lengths.push(LengthSum { place, bucket: b.bucket, n: 0, ns: 0 })
-                lengths.len() - 1
-            }
-        }
-        lengths[k].n += b.n
-        lengths[k].ns += b.ns
+    for l in b.lengths {
+        let id = place_id[l.place.to_u64()]
+        let k = length_keys.number(0u64, id.to_u64() * 64u64 + l.bucket.to_u64())
+        if k == lengths.len() { lengths.push(LengthSum { place: id, bucket: l.bucket, n: 0, ns: 0 }) }
+        lengths[k].n += l.n
+        lengths[k].ns += l.ns
     }
     for l in lengths {
         rows.add(WAIT_LENGTHS, [
-            text(name), id_text("w", wid[l.place.to_u64()].to_u64())
-            int(1u64 << l.bucket.to_u64()), int(1u64 << (l.bucket.to_u64() + 1)), int(l.n), int(l.ns)
+            text(name), id_text("w", l.place.to_u64())
+            int(1u64 << l.bucket.to_u64()), int(1u64 << (l.bucket.to_u64() + 1u64)), int(l.n), int(l.ns)
         ])
     }
 }
 
-@derive(Copy)
-priv struct CallSum { call: u16, func: u32, n: u64, ns: u64, blocked_ns: u64 }
-
-priv fn call_rows(name: str, run: bh_runlog.Run, frames: Frames, fid: Vec<u32>, mut rows: Rows) {
-    let at: Map<u64, u32> = Map.new()
-    let sums: Vec<CallSum> = []
-    let stack: Vec<u32> = []
-    for i in 0..run.sites.len() {
-        let site = run.sites[i]
-        if site.what != bh_runlog.CALL || i >= run.counts.len() { continue }
-        frames.stack(run, site, mut stack)
-        let .Some(func) = frames.caller(stack) else { continue }
-        let key = (func.to_u64() << 16u64) | site.call.to_u64()
-        let k = match at.lookup(key) {
-            .Some(k) => k.to_u64()
-            .None => {
-                at.insert(key, sums.len().to_u32())
-                sums.push(CallSum { call: site.call, func, n: 0, ns: 0, blocked_ns: 0 })
-                sums.len() - 1
-            }
-        }
-        sums[k].n += run.counts[i].n
-        sums[k].ns += run.counts[i].ns
-        sums[k].blocked_ns += run.counts[i].blocked_ns
-    }
+priv fn call_rows(name: str, run: bh_runlog.Run, b: Builder, fid: Vec<u32>, mut rows: Rows) {
     // Any gap in tracing, or a lost record, makes a count partial.
     let gap = lost_records(run.losses) > 0 || (run.end is .Some(e) && e.traced_ns < e.wall_ns) || run.end.is_none()
     let futex_gap = false
     for r in run.reductions {
         if r.what == "futex_partial" || r.what == "futex_closed" { futex_gap = true }
     }
-    for s in sums {
+    for s in b.calls {
         let call = call_name(s.call)
         let partial = gap || (futex_gap && call == "futex")
         rows.add(CALLS, [
