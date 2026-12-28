@@ -30,23 +30,23 @@ Frame pointers are not needed: without them the stack is copied and decoded with
 
 ```text
 $ bloodhound run out/fixtures/rfx mixed 2
-r1  1.89 s wall  13 threads  11 processes  exit 0  out/fixtures/rfx mixed 2
-thread time, exact: running 1.79 s, pushed off CPU 1.3 ms, blocked 119.2 ms
-running, by the kernel's clock tick: 1.75 s in program code, 39.7 ms in the kernel
-counted, exact: 17,275,315,566 instructions, 8,495,788,495 cycles, 94,630 cache misses, 341,653 branch misses, 9,246 page faults
-read calls 102 (66.2 KB), write calls 64,883 (40.1 MB), whole process tree, exact
-program code by function, sampled (1,705 samples, precise (AMD IBS)): own code, with callees
-  f1  69.3% ±2.2  69.3%  rfx::hot_spin  ./src/main.rs:110
-  f2  19.8% ±1.9  19.8%  rfx::warm_spin  ./src/main.rs:115
-  f3  9.9% ±1.4  9.9%  rfx::cold_spin  ./src/main.rs:120
-  f4  0.9% ±0.5  0.9%  rfx::buffered_writes  ./src/main.rs:88
-  more by time with callees (5 to 95%):
-  f25  0.0% ±0.2  19.8%  rfx::hot_path_parent  ./src/main.rs:126
-  25 more functions, 0.1%
+r1  2.08 s wall  13 threads  11 processes  exit 0  out/fixtures/rfx mixed 2
+thread time, exact: running 1.96 s, pushed off CPU 5.7 ms, blocked 152.5 ms
+running, by the kernel's clock tick: 1.91 s in program code, 46.4 ms in the kernel
+counted, exact: 17,280,803,290 instructions, 8,624,458,809 cycles, 177,911 cache misses, 369,403 branch misses, 10,895 page faults
+read calls 132 (96.9 KB), write calls 64,883 (40.1 MB), whole process tree, exact
+running time by program, exact:
+  p1  1.94 s  99.2%  rfx mixed 2  3 threads
+  p2  15.2 ms  0.8%  true: 10 processes, the longest 2.1 ms
+program code by function, sampled (1,732 samples, precise (AMD IBS)): own code, with callees
+  f1  68.5% ±2.2  68.5%  rfx::hot_spin  ./src/main.rs:110
+  f2  19.7% ±1.9  19.7%  rfx::warm_spin  ./src/main.rs:115
+  f3  10.0% ±1.4  10.0%  rfx::cold_spin  ./src/main.rs:120
+  f4  1.6% ±0.6  1.6%  rfx::buffered_writes  ./src/main.rs:88
+  32 more functions, 0.2%
 blocked by place, exact times:
-  w1  101.1 ms  10 times  longest 10.3 ms  clock_nanosleep  rfx::sleepy < rfx::mixed < rfx::main
-  w2  13.5 ms  20 times  longest 1.5 ms  (call not known)  rfx::faults < rfx::mixed < rfx::main (last sample before)
-  w3  4.5 ms  2 times  longest 4.4 ms  futex  rfx::mixed < rfx::main < main
+  w1  100.9 ms  10 times  longest 10.1 ms  clock_nanosleep  rfx::sleepy < rfx::mixed < rfx::main
+  w2  25.6 ms  21 times  longest 7.8 ms  (call not known)  rfx::faults < rfx::mixed < rfx::main (last sample before)
 ...
 not recorded: counts and places of other system calls that did not block, wake-ups, kernel code, disk and network delays
 ```
@@ -56,6 +56,7 @@ The summary goes to stderr; the program's own streams, exit code and signals pas
 ```text
 bloodhound show w1            # the stack of a wait, its lengths, the threads
 bloodhound show f1            # a function's lines and call sites: file, line, whether in a loop
+bloodhound show t1            # the main thread over time; --from 1 --to 2 --slices 40 for a part
 bloodhound show r1 r2 f1 --code   # its instructions with the samples on each
 bloodhound around w1 r1       # what every thread did around the longest wait
 bloodhound diff r1,r3 r2,r4   # several runs a side: medians and spread

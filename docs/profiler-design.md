@@ -135,6 +135,7 @@ CPU time, so important ones stay short. `t1` (thread) and `p1` (process) count w
 
     bloodhound run [--calls] PROGRAM ARGS...
     bloodhound show [RUN...] [ID...] [--code]
+    bloodhound show [RUN...] [t1] [--from S] [--to S] [--slices N]
     bloodhound around ID [RUN]
     bloodhound diff A B            A and B are r1, r1..r5 or r1,r3
     bloodhound query [RUN...] [--from S] [--to S] "SQL"      or query --schema [TABLE]
@@ -145,12 +146,47 @@ CPU time, so important ones stay short. `t1` (thread) and `p1` (process) count w
 - If the profiler cannot work, the program still runs, and one line on stderr says what is missing.
 - `--json` before or after any command's arguments (but before PROGRAM for `run`) gives the same facts as JSON.
 - Exit codes: `run` gives the program's; the others 0, or 2 for a wrong request.
-- The summary is at most 2,048 bytes, `diff` at most 3,000, one `--code` listing at most 3,000 and `query --schema` at most 2,048. Rows
+- The summary is at most 2,048 bytes, `diff` at most 3,000, one `--code` listing at most 3,000, a thread at most 3,000 (more only when over 20 slices are asked for) and `query --schema` at most 2,048. Rows
   left out are counted.
+- `query` prints at most 30 rows as text, or as many as the statement's LIMIT. When rows are left out, the first line says how many, and so does a
+  line on stderr. `--json` holds every row.
 - `show` prints what there is for each ID and run, and one line where there is nothing: `f12 in r1: no samples` (threads, processes and
   waits: `not in this run`). An ID that no run knows is named on stderr with exit code 2, after the others are printed.
 - `diff` leaves out a function on over 95 % of the samples on both sides with the same own time (`main` and what calls it), and counts
   these in one line. Counts of 100 million and more are printed with four digits; `--json` has them whole.
+
+### Which functions get a row
+
+One rule, in `pkg/tool/parts.blood`, serves the summary, `diff` and a thread's slices. It cuts the tree of sampled stacks so that each
+sample counts for exactly one function:
+
+1. Standard library and C library functions, and functions a compiler made up (thunks, drop code), are not rows here: their time counts for the
+   program's function that called them. If a stack has no such function, its innermost library function stands for it.
+2. Each stack is given to its outermost function. Functions on over 95 % of the samples are *opened*: what they call takes their place.
+3. The function with the most time over 10 % is opened if the parts of at least 2 % then hold at least half of what it had. Otherwise it stays.
+   This repeats until none is left.
+4. Parts under 2 % are not listed; their sum is.
+
+The summary lists functions by own code (at least 0.5 %, up to 8), then parts that are not in that list. When space is short the smallest row of
+either list goes first. Compiler-made functions get no row by own code; one line gives their number and share. Processes are added up by
+program name.
+
+`diff` applies the rule to the change between the medians: a function is opened if changes of what it calls, in the same direction, hold at least
+half of its own. Changes within the runs' or the sampling range count as none. A function with time on one side only is not opened. Then come up to three
+other functions by change of own code, library functions included.
+
+### A thread over time
+
+`show t1` gives the thread's totals and its life in 20 equal slices; `--from`, `--to` and `--slices` (up to 200) choose others and leave out the totals.
+Without an ID they mean `t1`, the main thread. It is part of `show` because it answers a question about one ID, like a function's or a wait's page.
+
+- Running, blocked and pushed-off time in a slice is exact. Functions are the parts of the slice by the rule above, but opened over 50 % and
+  listed from 10 %, at most 3. Samples share the running time; a wait counts with its own length at the place it happened.
+- `±` is the most a share can be off by sampling, in points of the slice, 95 %. Under 20 samples the line says how many there were.
+- Neighbours are joined when the same function has at least half of both and both are mostly blocked or neither is.
+- A slice blocked for half its time or more also shows running time of the process's other threads, with their functions, and of other processes
+  by program name. It states what ran at the time, not that the thread waited for it.
+- Where the order of events was dropped, the slice says that it is not known.
 
 ### Call sites
 

@@ -40,7 +40,8 @@ while IFS= read -r span; do
         "bloodhound show [RUN...] [ID...]") args=(show) ;;
         "show r1 r2 f1 w1") args=(show r1 r2 f1 w1) ;;
         "show f1 --code") args=(show f1 --code) ;;
-        ";") continue ;;
+        "show t1") args=(show t1) ;;
+        "show r1 t1 --from 2 --to 3 --slices 40") args=(show r1 t1 --from 0.2 --to 0.3 --slices 40) ;;
         "bloodhound diff A B" | "diff") args=(diff r1 r2) ;;
         "diff r1,r3,r5 r2,r4,r6") args=(diff r1,r3,r5 r2,r4,r6) ;;
         "r1..r5") args=(diff r1..r5 r6..r10) ;;
