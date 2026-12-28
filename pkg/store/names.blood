@@ -1,50 +1,45 @@
 namespace bh_store
 
-// Names from ELF symbol tables alone: functions, with no files, lines or inlined frames.
-// A stand-in until bh_names is connected here.
+// Names from bh_names, one file of the run at a time.
 
 priv fn unnamed_all(n: u64, why: str) -> Vec<Named> { [Named { frames: [], missing: why.clone() } for _ in 0..n] }
 
-priv fn symbol_frames(file: bh_runlog.File, offsets: [u64]) -> Vec<Named> needs { std.sys.Fs } {
-    let meta = match try std.sys.Fs.stat(file.path) {
-        .Ok(m) => m
-        .Err(_) => return unnamed_all(offsets.len(), "the file is gone")
-    }
-    if meta.len != file.size || std.num.max(meta.modified.ns, 0i64).to_u64() != file.mtime_ns {
-        return unnamed_all(offsets.len(), "the file changed since the run")
-    }
-    let opened: Option<bh_elf.Elf> = try bh_elf.Elf.open(file.path)
-    let .Some(elf) = move opened else { return unnamed_all(offsets.len(), "the file cannot be read as ELF") }
-    let table = match try bh_elf.SymbolTable.functions(elf) {
-        .Ok(t) => t
-        .Err(_) => return unnamed_all(offsets.len(), "its symbols cannot be read")
-    }
+priv fn file_names(cache: bh_names.Names, file: bh_runlog.File, offsets: [u64]) -> Vec<Named>
+    needs { std.sys.Fs, std.tasks.Tasks }
+{
+    // node addresses already lie in the call and leaves are exact: nothing is moved here
+    let exact: Vec<bool> = Vec.filled(offsets.len(), false)
+    let found = bh_names.Names.resolve(cache, file.path, file.build_id, file.size, file.mtime_ns, offsets, exact.view_of())
     let out: Vec<Named> = []
-    for off in offsets {
-        let found = if elf.offset_to_vaddr(off) is .Some(v) {
-            if table.lookup(v) is .Some(f) { bh_demangle.demangle(f.name).name.clone() } else { "" }
-        } else {
-            ""
+    for a in found.answers {
+        let frames: Vec<Frame> = []
+        for f in a.frames {
+            frames.push(Frame {
+                function: f.function.clone(), file: f.file.clone(), line: std.num.min(f.line, 4294967295u64).to_u32()
+                module: file.path.clone(), decl_file: f.decl_file.clone()
+                decl_line: std.num.min(f.decl_line, 4294967295u64).to_u32()
+            })
         }
-        if found.is_empty() {
-            out.push(Named { frames: [], missing: "no symbols cover the address" })
-        } else {
-            let frame = Frame { function: found, file: "", line: 0u32, module: file.path.clone(), decl_file: "", decl_line: 0u32 }
-            out.push(Named { frames: [frame], missing: "" })
-        }
+        out.push(Named { frames, missing: bh_names.Missing.sentence(a.missing) })
     }
     out
 }
 
-pub layer Resolver.Symbols: Resolver needs { std.sys.Fs } {
+/// Names through the cache kept in `dir`, which is `$BLOODHOUND_HOME/names`.
+pub layer Resolver.Names(move dir: str): Resolver needs { std.sys.Fs, std.tasks.Tasks } {
     fn frames(files: [bh_runlog.File], addrs: [u64]) -> Vec<Named> {
-        let out: Vec<Named> = [Named { frames: [], missing: "no file is known for the address" } for _ in addrs]
+        let cache = bh_names.Names.open(dir)
+        let out: Vec<Named> = unnamed_all(addrs.len(), "no file is known for the address")
         for n in 1..=files.len() {
             let at: Vec<u64> = [i for i in 0..addrs.len() if bh_runlog.addr_file(addrs[i]) == n]
             if at.is_empty() { continue }
             let offsets: Vec<u64> = [bh_runlog.addr_offset(addrs[i]) for i in at]
-            let named = symbol_frames(files[n - 1], offsets.view_of())
-            for k in 0..at.len() { out[at[k]] = Named { frames: named[k].frames.clone(), missing: named[k].missing.clone() } }
+            let named = file_names(cache, files[n - 1], offsets.view_of())
+            for k in 0..at.len() {
+                if k < named.len() {
+                    out[at[k]] = Named { frames: named[k].frames.clone(), missing: named[k].missing.clone() }
+                }
+            }
         }
         out
     }

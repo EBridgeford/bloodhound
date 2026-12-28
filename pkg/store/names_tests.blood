@@ -1,0 +1,31 @@
+namespace bh_store
+
+test "names of the C library this program runs on, through the cache" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bh-names")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let maps = std.text.from_utf8_lossy(std.sys.Fs.read("/proc/self/maps")?.view_of())
+        let libc = ""
+        for line in maps.split("\n") {
+            if line.contains("/libc.so") { libc = line[line.find("/") ?? 0u64..line.len()].clone() }
+        }
+        assert !libc.is_empty()
+        let meta = std.sys.Fs.stat(libc.clone())?
+        let elf = bh_elf.Elf.open(libc.clone())?
+        let offset: Option<u64> = .None
+        for f in bh_elf.SymbolTable.functions(elf)?.funcs() {
+            if f.name == "getpid" || f.name == "__getpid" { offset = elf.vaddr_to_offset(f.addr) }
+        }
+        assert offset.is_some()
+        let files = [bh_runlog.File {
+            path: libc.clone(), build_id: "", size: meta.len, mtime_ns: std.num.max(meta.modified.ns, 0i64).to_u64()
+        }]
+        provide { Resolver.Names("${dir.path()}/names") } {
+            let got = Resolver.frames(files, [bh_runlog.addr_of(1u64, offset ?? 0u64), 5u64])
+            assert got.len() == 2
+            let outer = got[0].frames[got[0].frames.len() - 1].function.clone()
+            assert outer.contains("getpid")
+            assert got[1].frames.is_empty() && !got[1].missing.is_empty()
+        }
+    }
+}
