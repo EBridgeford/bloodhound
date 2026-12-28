@@ -1,0 +1,98 @@
+namespace bh_names
+
+// Addresses of a binary to function names, files and lines, with the inlined frames, through a cache for each
+// build. resolve never fails: what cannot be said about an address is named in its answer.
+
+pub const DEFAULT_CAP: u64 = 524288000u64
+
+pub struct Names { dir: str, cap: u64 }
+
+// `dir` is the cache directory ($BLOODHOUND_HOME/names); it is made when something is first written there.
+pub fn Names.open(dir: str) -> Names {
+    Names { dir: dir.clone(), cap: DEFAULT_CAP }
+}
+
+// The same cache with another size limit.
+pub fn Names.capped(dir: str, cap: u64) -> Names {
+    Names { dir: dir.clone(), cap }
+}
+
+// One function at an address. `symbol` is the name as the binary spells it, `function` the readable one.
+// `file` is "" and `line` 0 when no line information says; `decl_file` and `decl_line` are where the function
+// itself is declared.
+@derive(Eq, Show)
+pub struct Frame {
+    pub function: str,
+    pub symbol: str,
+    pub file: str,
+    pub line: u64,
+    pub decl_file: str,
+    pub decl_line: u64,
+}
+
+@derive(Copy, Eq, Show)
+pub enum Missing { Nothing, FileGone, Unreadable, Changed, NotElf, Vdso, NotLoaded, NoSymbols, NoLines }
+
+pub fn Missing.sentence(m: Missing) -> str {
+    match m {
+        .Nothing => "",
+        .FileGone => "the file is gone",
+        .Unreadable => "the file cannot be read",
+        .Changed => "the file changed since the run",
+        .NotElf => "the file is not an ELF file this reader takes",
+        .Vdso => "code of the kernel's vdso, which has no file",
+        .NotLoaded => "the address is not in a loaded part of the file",
+        .NoSymbols => "no symbols cover the address",
+        .NoLines => "no line information for the address",
+    }
+}
+
+// What is known about one address: its frames, innermost first, and what is not.
+pub struct Answer { pub frames: Vec<Frame>, pub missing: Missing }
+
+// `units_cached` and `units_parsed` count the compilation units answered from the cache and read from the
+// binary.
+pub struct Resolved { pub answers: Vec<Answer>, pub units_cached: u64, pub units_parsed: u64 }
+
+fn all_missing(n: u64, why: Missing) -> Resolved {
+    let answers = Vec.with_capacity<Answer>(n)
+    for i in 0u64..n { answers.push(Answer { frames: Vec.new<Frame>(), missing: why }) }
+    Resolved { answers, units_cached: 0u64, units_parsed: 0u64 }
+}
+
+// Frames for each file offset of `path`. `build_id` (hex, or ""), `size` and `mtime_ns` are what the run saw;
+// a file that no longer matches them gives no names. `is_return[i]` says that offset i is a call site the
+// caller already moved back by one from the return address; the offsets are used as given.
+pub fn Names.resolve(n: Names, path: str, build_id: str, size: u64, mtime_ns: u64, offsets: [u64], is_return: [bool]) -> Resolved needs { std.sys.Fs, std.tasks.Tasks } {
+    let count = offsets.len()
+    if path.starts_with("[vdso]") || path.starts_with("[vsyscall]") { return all_missing(count, .Vdso) }
+    let st = match try std.sys.Fs.stat(path.clone()) {
+        .Ok(s) => s,
+        .Err(e) => return all_missing(count, if e.kind is .NotFound { Missing.FileGone } else { Missing.Unreadable }),
+    }
+    if st.len != size || std.num.max(st.modified.ns, 0i64).to_u64() != mtime_ns { return all_missing(count, .Changed) }
+    if !(st.kind is .File) { return all_missing(count, .Unreadable) }
+    let map = match try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path.clone())) {
+        .Ok(m) => m,
+        .Err(_) => return all_missing(count, .Unreadable),
+    }
+    defer unmap(move map)
+    let d = map.view_of()
+    if d.len() != size { return all_missing(count, .Changed) }
+    let img = match try Image.read(d) {
+        .Ok(i) => i,
+        .Err(_) => return all_missing(count, .NotElf),
+    }
+    if build_id.len() > 0u64 && img.build_id != build_id { return all_missing(count, .Changed) }
+    let key = if img.build_id.len() > 0u64 {
+        img.build_id.clone()
+    } else {
+        "${st.dev}-${st.inode}-${size}-${mtime_ns}"
+    }
+    let data = if img.debug.is_empty() { d } else { img.debug.view_of() }
+    answer(n, key, d, data, img, offsets)
+}
+
+fn unmap(move m: std.ReadMap) {
+    let _ = try std.ReadMap.close(move m)
+}

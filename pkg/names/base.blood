@@ -1,0 +1,102 @@
+namespace bh_names
+
+// The base file of a cache entry: the function symbols sorted by address and the address ranges of the units.
+// Everything is read by offset, so a lookup touches little of the file. Layout: an 80-byte header, then
+// `nsyms` records (address, size, name offset in the binary) and `nranges` records (lo, hi, highest hi so
+// far, unit).
+
+const BASE_MAGIC: u32 = 0x424e4842u32
+const FORMAT: u32 = 1u32
+const BASE_HEADER: u64 = 80u64
+const SYM_BYTES: u64 = 24u64
+const RANGE_BYTES: u64 = 32u64
+
+// Which file a cache entry was built from.
+@derive(Copy)
+pub struct Source { pub size: u64, pub stamp: u64, pub bias: u64 }
+
+pub fn encode_base(src: Source, syms: [bh_elf.FuncAt], ranges: [bh_dwarf.PcRange]) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.with_capacity(syms.len() * SYM_BYTES + ranges.len() * RANGE_BYTES)
+    for s in syms {
+        body.push_u64_le(s.addr)
+        body.push_u64_le(s.size)
+        body.push_u64_le(s.name)
+    }
+    let top: u64 = 0u64
+    for r in ranges {
+        top = std.num.max(top, r.hi)
+        body.push_u64_le(r.lo)
+        body.push_u64_le(r.hi)
+        body.push_u64_le(top)
+        body.push_u64_le(r.idx)
+    }
+    let out = std.bytes.Bytes.with_capacity(BASE_HEADER + body.len())
+    out.push_u32_le(BASE_MAGIC)
+    out.push_u32_le(FORMAT)
+    out.push_u64_le(BASE_HEADER + body.len())
+    out.push_u64_le(src.size)
+    out.push_u64_le(src.stamp)
+    out.push_u64_le(src.bias)
+    out.push_u64_le(syms.len())
+    out.push_u64_le(ranges.len())
+    out.push_u64_le(std.hash.xxh64(body.view_of(), 0u64))
+    out.push_u64_le(std.hash.xxh64(out.view_of(), 0u64))
+    out.push_u64_le(0u64)
+    out.push_bytes(body.view_of())
+    out
+}
+
+// The counts of a base file that is whole, unchanged and built from `src`.
+@derive(Copy)
+pub struct BaseHead { pub nsyms: u64, pub nranges: u64 }
+
+pub fn check_base(d: [u8], src: Source) -> Option<BaseHead> {
+    if d.len() < BASE_HEADER { return .None }
+    if std.bytes.load_u32_le(d, 0u64) != BASE_MAGIC || std.bytes.load_u32_le(d, 4u64) != FORMAT { return .None }
+    if std.hash.xxh64(d[0u64..64u64], 0u64) != std.bytes.load_u64_le(d, 64u64) { return .None }
+    if std.bytes.load_u64_le(d, 8u64) != d.len() { return .None }
+    if std.bytes.load_u64_le(d, 16u64) != src.size || std.bytes.load_u64_le(d, 24u64) != src.stamp || std.bytes.load_u64_le(d, 32u64) != src.bias { return .None }
+    let nsyms = std.bytes.load_u64_le(d, 40u64)
+    let nranges = std.bytes.load_u64_le(d, 48u64)
+    let body = d.len() - BASE_HEADER
+    if nsyms > body / SYM_BYTES || nranges > body / RANGE_BYTES || nsyms * SYM_BYTES + nranges * RANGE_BYTES != body { return .None }
+    if std.hash.xxh64(d[BASE_HEADER..d.len()], 0u64) != std.bytes.load_u64_le(d, 56u64) { return .None }
+    .Some(BaseHead { nsyms, nranges })
+}
+
+// The name offset of the function symbol covering `addr`, or 0: the last one starting at or before it, if it
+// is open-ended or reaches past `addr`.
+pub fn symbol_at(d: [u8], h: BaseHead, addr: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = h.nsyms
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if std.bytes.load_u64_le(d, BASE_HEADER + mid * SYM_BYTES) <= addr { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 { return 0u64 }
+    let at = BASE_HEADER + (lo - 1u64) * SYM_BYTES
+    let start = std.bytes.load_u64_le(d, at)
+    let size = std.bytes.load_u64_le(d, at + 8u64)
+    if size > 0u64 && addr - start >= size { return 0u64 }
+    std.bytes.load_u64_le(d, at + 16u64)
+}
+
+// Appends the units whose ranges hold `addr`, nearest start first.
+pub fn units_at(d: [u8], h: BaseHead, addr: u64, mut out: Vec<u64>) {
+    let first = BASE_HEADER + h.nsyms * SYM_BYTES
+    let lo: u64 = 0u64
+    let hi: u64 = h.nranges
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if std.bytes.load_u64_le(d, first + mid * RANGE_BYTES) <= addr { lo = mid + 1u64 } else { hi = mid }
+    }
+    while lo > 0u64 {
+        lo = lo - 1u64
+        let at = first + lo * RANGE_BYTES
+        if std.bytes.load_u64_le(d, at + 16u64) <= addr { break }
+        if std.bytes.load_u64_le(d, at + 8u64) > addr {
+            let u = std.bytes.load_u64_le(d, at + 24u64)
+            if !out.contains(u) { out.push(u) }
+        }
+    }
+}

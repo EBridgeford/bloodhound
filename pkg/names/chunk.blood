@@ -1,0 +1,225 @@
+namespace bh_names
+
+// A chunk holds reduced units (bh_dwarf.Unit), each a block that is searched where it lies, plus the strings
+// they use. A cache entry is its base file and any number of chunks. Layout: an 80-byte header, a directory of
+// (unit, offset, length, hash), the blocks, then the string pool (u32 length and bytes each; a reference is
+// the offset plus 1, and 0 is no string).
+
+const CHUNK_MAGIC: u32 = 0x434e4842u32
+const CHUNK_HEADER: u64 = 80u64
+const ENTRY_BYTES: u64 = 32u64
+const BLOCK_HEADER: u64 = 24u64
+const SEG_BYTES: u64 = 8u64
+const NODE_BYTES: u64 = 28u64
+const ROW_BYTES: u64 = 12u64
+const BLOOD_FLAG: u32 = 1u32
+
+struct Pool { bytes: std.bytes.Bytes, seen: Map<str, u32> }
+
+fn Pool.add(mut p: Pool, s: str) -> u32 {
+    if s.len() == 0u64 { return 0u32 }
+    if p.seen.lookup(s.clone()) is .Some(r) { return r }
+    let r = (p.bytes.len() + 1u64).to_u32()
+    p.bytes.push_u32_le(s.len().to_u32())
+    p.bytes.push_str(s.clone())
+    let _ = p.seen.insert(s.clone(), r)
+    r
+}
+
+fn Pool.add_ref(mut p: Pool, mut known: Map<u64, u32>, d: [u8], sp: bh_dwarf.Spans, r: u64) -> u32 {
+    if r == 0u64 { return 0u32 }
+    if known.lookup(r) is .Some(x) { return x }
+    let x = Pool.add(mut p, std.text.from_utf8_lossy(bh_dwarf.sref_text(d, sp, r)))
+    let _ = known.insert(r, x)
+    x
+}
+
+// Addresses in a block are relative to the bias, in 32 bits; higher ones are left out.
+fn rel(addr: u64, bias: u64) -> u32 {
+    if addr < bias { return 0u32 }
+    std.num.min(addr - bias, 4294967295u64).to_u32()
+}
+
+fn encode_block(u: bh_dwarf.Unit, mut pool: Pool, mut known: Map<u64, u32>, d: [u8], sp: bh_dwarf.Spans, bias: u64, mut out: std.bytes.Bytes) {
+    out.push_u32_le(u.segs.len().to_u32())
+    out.push_u32_le(u.nodes.len().to_u32())
+    out.push_u32_le(u.rows.len().to_u32())
+    out.push_u32_le(u.files.len().to_u32())
+    out.push_u32_le(if u.blood { BLOOD_FLAG } else { 0u32 })
+    out.push_u32_le(0u32)
+    for s in u.segs {
+        out.push_u32_le(rel(s.lo, bias))
+        out.push_u32_le(s.node)
+    }
+    for n in u.nodes {
+        out.push_u32_le(Pool.add_ref(mut pool, mut known, d, sp, n.name))
+        out.push_u32_le(Pool.add_ref(mut pool, mut known, d, sp, n.linkage))
+        out.push_u32_le(n.parent)
+        out.push_u32_le(n.decl_file)
+        out.push_u32_le(n.decl_line)
+        out.push_u32_le(n.call_file)
+        out.push_u32_le(n.call_line)
+    }
+    for r in u.rows {
+        out.push_u32_le(rel(r.addr, bias))
+        out.push_u32_le(r.file)
+        out.push_u32_le(r.line)
+    }
+    for f in u.files { out.push_u32_le(Pool.add(mut pool, f.clone())) }
+}
+
+// A chunk of `units`, whose numbers are `ids`.
+pub fn encode_chunk(src: Source, ids: [u64], units: [bh_dwarf.Unit], d: [u8], sp: bh_dwarf.Spans) -> std.bytes.Bytes {
+    let pool = Pool { bytes: std.bytes.Bytes.new(), seen: Map.new<str, u32>() }
+    let known = Map.new<u64, u32>()
+    let dir = std.bytes.Bytes.new()
+    let blocks = std.bytes.Bytes.new()
+    let first = CHUNK_HEADER + ids.len() * ENTRY_BYTES
+    for i in 0u64..ids.len() {
+        let at = blocks.len()
+        encode_block(units[i], mut pool, mut known, d, sp, src.bias, mut blocks)
+        dir.push_u64_le(ids[i])
+        dir.push_u64_le(first + at)
+        dir.push_u64_le(blocks.len() - at)
+        dir.push_u64_le(std.hash.xxh64(blocks.view_of()[at..blocks.len()], 0u64))
+    }
+    let pool_at = first + blocks.len()
+    let out = std.bytes.Bytes.with_capacity(pool_at + pool.bytes.len())
+    out.push_u32_le(CHUNK_MAGIC)
+    out.push_u32_le(FORMAT)
+    out.push_u64_le(pool_at + pool.bytes.len())
+    out.push_u64_le(src.size)
+    out.push_u64_le(src.stamp)
+    out.push_u64_le(src.bias)
+    out.push_u64_le(ids.len())
+    out.push_u64_le(pool_at)
+    out.push_u64_le(std.hash.xxh64(dir.view_of(), 0u64))
+    out.push_u64_le(std.hash.xxh64(pool.bytes.view_of(), 0u64))
+    out.push_u64_le(std.hash.xxh64(out.view_of(), 0u64))
+    out.push_bytes(dir.view_of())
+    out.push_bytes(blocks.view_of())
+    out.push_bytes(pool.bytes.view_of())
+    out
+}
+
+@derive(Copy)
+pub struct ChunkHead { pub nunits: u64, pub pool_at: u64 }
+
+// The header of a chunk whose header, directory and strings are whole and unchanged and which was built from
+// `src`. Each block is checked when it is first used (check_block).
+pub fn check_chunk(d: [u8], src: Source) -> Option<ChunkHead> {
+    if d.len() < CHUNK_HEADER { return .None }
+    if std.bytes.load_u32_le(d, 0u64) != CHUNK_MAGIC || std.bytes.load_u32_le(d, 4u64) != FORMAT { return .None }
+    if std.hash.xxh64(d[0u64..72u64], 0u64) != std.bytes.load_u64_le(d, 72u64) { return .None }
+    if std.bytes.load_u64_le(d, 8u64) != d.len() { return .None }
+    if std.bytes.load_u64_le(d, 16u64) != src.size || std.bytes.load_u64_le(d, 24u64) != src.stamp || std.bytes.load_u64_le(d, 32u64) != src.bias { return .None }
+    let nunits = std.bytes.load_u64_le(d, 40u64)
+    let pool_at = std.bytes.load_u64_le(d, 48u64)
+    if pool_at > d.len() || pool_at < CHUNK_HEADER || nunits > (pool_at - CHUNK_HEADER) / ENTRY_BYTES { return .None }
+    if std.hash.xxh64(d[CHUNK_HEADER..CHUNK_HEADER + nunits * ENTRY_BYTES], 0u64) != std.bytes.load_u64_le(d, 56u64) { return .None }
+    if std.hash.xxh64(d[pool_at..d.len()], 0u64) != std.bytes.load_u64_le(d, 64u64) { return .None }
+    .Some(ChunkHead { nunits, pool_at })
+}
+
+// Where a block lies in its chunk.
+@derive(Copy)
+pub struct Block { pub at: u64, pub len: u64 }
+
+pub fn entry_unit(d: [u8], i: u64) -> u64 {
+    std.bytes.load_u64_le(d, CHUNK_HEADER + i * ENTRY_BYTES)
+}
+
+// Entry `i`'s block, if it is whole and unchanged.
+pub fn check_block(d: [u8], h: ChunkHead, i: u64) -> Option<Block> {
+    let e = CHUNK_HEADER + i * ENTRY_BYTES
+    let at = std.bytes.load_u64_le(d, e + 8u64)
+    let len = std.bytes.load_u64_le(d, e + 16u64)
+    if at > h.pool_at || len > h.pool_at - at || len < BLOCK_HEADER { return .None }
+    if std.hash.xxh64(d[at..at + len], 0u64) != std.bytes.load_u64_le(d, e + 24u64) { return .None }
+    let need = BLOCK_HEADER + u32_at(d, at) * SEG_BYTES + u32_at(d, at + 4u64) * NODE_BYTES + u32_at(d, at + 8u64) * ROW_BYTES + u32_at(d, at + 12u64) * 4u64
+    if need != len { return .None }
+    .Some(Block { at, len })
+}
+
+fn u32_at(d: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(d, at).to_u64()
+}
+
+// The string of pool reference `r`.
+pub fn pool_text(d: [u8], h: ChunkHead, r: u64) -> str {
+    let pool = d[h.pool_at..d.len()]
+    if r == 0u64 || r + 3u64 > pool.len() { return "" }
+    let n = u32_at(pool, r - 1u64)
+    let at = r + 3u64
+    if n > pool.len() - at { return "" }
+    std.text.from_utf8_lossy(pool[at..at + n])
+}
+
+// One frame as a block stores it: string references, not strings.
+@derive(Copy)
+pub struct Raw { pub name: u64, pub linkage: u64, pub file: u64, pub line: u64, pub decl_file: u64, pub decl_line: u64 }
+
+pub fn block_is_blood(d: [u8], b: Block) -> bool {
+    u32_at(d, b.at + 16u64) % 2u64 == 1u64
+}
+
+// The index of the last record at or before `x` in a table sorted by its leading u32, plus 1.
+fn upper(d: [u8], at: u64, n: u64, size: u64, x: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = n
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if u32_at(d, at + mid * size) <= x { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+const NO_REF: u64 = 4294967295u64
+
+// Appends the frames of relative address `x` to `out`, innermost first, and says how much the unit knew: 2
+// when a function covers it, 1 when only the line table does (one frame with no names), 0 when neither.
+pub fn frames_in(d: [u8], b: Block, x: u64, mut out: Vec<Raw>) -> u64 {
+    let nsegs = u32_at(d, b.at)
+    let nnodes = u32_at(d, b.at + 4u64)
+    let nrows = u32_at(d, b.at + 8u64)
+    let nfiles = u32_at(d, b.at + 12u64)
+    let segs = b.at + BLOCK_HEADER
+    let nodes = segs + nsegs * SEG_BYTES
+    let rows = nodes + nnodes * NODE_BYTES
+    let files = rows + nrows * ROW_BYTES
+    let i = upper(d, segs, nsegs, SEG_BYTES, x)
+    let node = if i == 0u64 { NO_REF } else { u32_at(d, segs + (i - 1u64) * SEG_BYTES + 4u64) }
+    let k = upper(d, rows, nrows, ROW_BYTES, x)
+    let file: u64 = 0u64
+    let line: u64 = 0u64
+    let has_row = false
+    if k > 0u64 {
+        let at = rows + (k - 1u64) * ROW_BYTES
+        let f = u32_at(d, at + 4u64)
+        if f != NO_REF {
+            has_row = true
+            file = if f < nfiles { u32_at(d, files + f * 4u64) } else { 0u64 }
+            line = u32_at(d, at + 8u64)
+        }
+    }
+    if node >= nnodes {
+        if !has_row { return 0u64 }
+        out.push(Raw { name: 0u64, linkage: 0u64, file, line, decl_file: 0u64, decl_line: 0u64 })
+        return 1u64
+    }
+    let depth: u64 = 0u64
+    while node < nnodes && depth <= nnodes {
+        let at = nodes + node * NODE_BYTES
+        let df = u32_at(d, at + 12u64)
+        out.push(Raw {
+            name: u32_at(d, at), linkage: u32_at(d, at + 4u64), file, line,
+            decl_file: if df < nfiles { u32_at(d, files + df * 4u64) } else { 0u64 }, decl_line: u32_at(d, at + 16u64),
+        })
+        let cf = u32_at(d, at + 20u64)
+        file = if cf < nfiles { u32_at(d, files + cf * 4u64) } else { 0u64 }
+        line = u32_at(d, at + 24u64)
+        node = u32_at(d, at + 8u64)
+        depth = depth + 1u64
+    }
+    2u64
+}
