@@ -861,7 +861,11 @@ def case_leaf():
         for f, ns in under.items():
             near(f"{label}: {f} share of the calls of leaf", 100 * ns / sum(under.values()), 100 * by_caller[f] / total,
                  P2, "points")
-        exact(f"{label}: callers of leaf other than the two", [], sorted(set(by_caller) - set(under)))
+        # a sample taken between two instructions of a return can carry an address no file has. It is shown as one without
+        # a name; one in a thousand is allowed, a wrong name never
+        nameless = [f for f in by_caller if f not in under and str(f).startswith("[no name")]
+        near(f"{label}: samples whose caller has no name", 0, 100 * sum(by_caller[f] for f in nameless) / total, 0.1)
+        exact(f"{label}: callers of leaf other than the two", [], sorted(set(by_caller) - set(under) - set(nameless)))
 
     for label in ("leaf-c", "leaf-rs"):
         simple(label, [exe(label)], check, stdout="leaf done\n")
