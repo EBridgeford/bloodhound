@@ -77,3 +77,49 @@ Every change is a reduction record: when, what, and why. Stops and starts of thr
 middle `events` files are dropped, keeping the first, the latest and the blocks around the slowest waits. Totals already hold everything
 that was in a dropped block. Each drop is a reduction record with the time range that lost its order. If a write fails or less than 1 GB
 is free, event blocks stop and totals go on.
+
+## Tables
+
+What `bloodhound query` offers. Every table has a `run` column, so several runs can be queried at once: `query r1 r2 "SQL"` or `r1..r5`.
+Without a run the latest is used. Times are ns. Columns are exact unless marked.
+
+| Table | Columns | Kind |
+|---|---|---|
+| `runs` | `run, command, wall_ns, exit_code, signal, processes, threads, running_ns, program_ns, kernel_ns, pushed_off_ns, blocked_ns, samples, sampler, instructions, cycles, cache_misses, branch_misses, page_faults, read_calls, read_bytes, write_calls, write_bytes, futex_traced, short_threads, short_threads_ns, short_threads_samples, lost_records, own_cpu_ns, complete` | Exact, except `program_ns` and `kernel_ns` (kernel's clock tick). NULL means not recorded. `futex_traced` is the share of the run it was on |
+| `functions` | `id, name, file, line, module` | |
+| `cpu` | `run, function, self_samples, total_samples, self_share, total_share, self_ns, total_ns` | Sampled. Shares and ns are of program code |
+| `lines` | `run, function, file, line, samples, share` | Sampled |
+| `waits` | `id, call, place` | One row for each place. `place` is up to three of the program's own functions, innermost first |
+| `wait_times` | `run, wait, count, total_ns, max_ns, stack_is` | Times exact. `stack_is` is `exact` or `last sample before` |
+| `wait_lengths` | `run, wait, from_ns, to_ns, count, total_ns` | Exact |
+| `calls` | `run, call, function, count, total_ns, blocked_ns, counted` | `counted` is `exact` or `partial` |
+| `threads` | `run, id, tid, process, name, start_ns, end_ns, running_ns, pushed_off_ns, blocked_ns, samples` | Exact |
+| `processes` | `run, id, pid, parent, name, command, start_ns, end_ns, threads, running_ns` | Exact |
+| `stacks` | `run, id, function, kind, call, count, total_ns, path` | `path` is outermost first, joined with ` > ` |
+| `events` | `run, t_ns, thread, kind, dur_ns, function, wait, stack` | Every event, in order |
+| `reductions` | `run, from_ns, to_ns, what, detail` | |
+
+`stacks` and `events` are not stored in `totals.db`. They are read from the run's own files when a query names them. `--from` and `--to` limit
+`events` to part of the run; past 1,000,000 events a range is required.
+
+**IDs.** `f12` is the same function and `w3` the same place in every run: `$BLOODHOUND_HOME/ids` holds them. A function is its module's file
+name and its name without the compiler's hash. A place is the system call and its functions. New IDs go to a run's functions in order of
+CPU time, so important ones stay short. `t1` (thread) and `p1` (process) count within one run.
+
+## Commands
+
+    bloodhound run [--calls] PROGRAM ARGS...
+    bloodhound show [RUN...] [ID...]
+    bloodhound around ID [RUN]
+    bloodhound diff A B            A and B are r1, r1..r5 or r1,r3
+    bloodhound query [RUN...] [--from S] [--to S] "SQL"      or query --schema
+
+- Everything after PROGRAM belongs to it. Options of `run` come before it. `--` is accepted and not needed.
+- `run` prints the summary on stderr. The program's stdin, stdout, stderr, exit code and death by signal pass through. SIGINT, SIGTERM and
+  the like sent to `bloodhound` go to the target; the profile is still finished.
+- If the profiler cannot work, the program still runs, and one line on stderr says what is missing.
+- `--json` before or after any command's arguments (but before PROGRAM for `run`) gives the same facts as JSON.
+- Exit codes: `run` gives the program's; the others 0, or 2 for a wrong request.
+- The summary is at most 2,048 bytes and `diff` at most 3,000. Rows left out are counted.
+- No output names a cause, judges a number or suggests a command.
+- Names, paths and text from the target are printed with control characters escaped.
