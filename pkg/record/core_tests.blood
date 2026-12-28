@@ -252,6 +252,22 @@ test "what is left running at the end is counted and closed" {
     assert life_is_whole(c)
 }
 
+test "a thread left behind and recorded past the end of the program is saved with its whole life" {
+    let c = app()
+    c.fork(1u64 * MS, 200u32, APP, 200u32, APP)
+    c.switch(1u64 * MS, 200u32, 200u32, false, false)
+    // the program ends at 5 ms; the kernel's events are stopped a moment later
+    c.exit(4u64 * MS, APP)
+    c.switch(5u64 * MS + 20000u64, 200u32, 200u32, true, true)
+    c.switch(5u64 * MS + 50000u64, 200u32, 200u32, false, false)
+    c.switch(5u64 * MS + 90000u64, 200u32, 200u32, true, false)
+    let _ = c.finish(5u64 * MS)
+    let (_, live) = c.threads.snapshot(5u64 * MS)
+    assert live.len() == 1u64
+    assert live[0u64].end_ns - live[0u64].start_ns == live[0u64].run_ns + live[0u64].blocked_ns + live[0u64].pushed_ns
+    assert live[0u64].pushed_ns == 30000u64
+}
+
 test "lost records are kept, and nothing that spans them is trusted" {
     let c = app()
     c.enter(MS, APP, APP, 202u16, ips(4300u64, 4400u64).view_of(), true)

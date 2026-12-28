@@ -136,14 +136,15 @@ pub fn Threads.cpu_ns(t: Threads, now: u64) -> u64 {
     t.ran + (t.running * now).saturating_sub(t.since_sum)
 }
 
-/// the records of the live threads as of `now`, and their indexes
+/// The records of the live threads as of `now`, and their indexes. One that `Core.finish` gave an end keeps it: a
+/// thread left behind may have been recorded a little past the end of the program.
 pub fn Threads.snapshot(t: Threads, now: u64) -> (Vec<u32>, Vec<bh_runlog.Thread>) {
     let ids: Vec<u32> = []
     let out: Vec<bh_runlog.Thread> = []
     for s in 0u64..t.live.len() {
         if t.live[s].tid == 0u32 { continue }
         let rec = t.recs[s].clone()
-        rec.end_ns = std.num.max(now, rec.start_ns)
+        if rec.end_ns == 0u64 { rec.end_ns = std.num.max(now, rec.start_ns) }
         ids.push(t.live[s].id)
         out.push(rec)
     }
