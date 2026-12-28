@@ -8,14 +8,12 @@ pub struct Told {
     nodes: u64     // the next node to add; 0 is the root and never is
     sites: u64
     threads: u64
-    /// bytes of event blocks written and still on disk
-    block_bytes: u64
     events: bool   // false once event blocks have stopped
     failed: str
 }
 
 pub fn Told.new() -> Told {
-    Told { files: 0u64, nodes: 1u64, sites: 0u64, threads: 0u64, block_bytes: 0u64, events: true, failed: "" }
+    Told { files: 0u64, nodes: 1u64, sites: 0u64, threads: 0u64, events: true, failed: "" }
 }
 
 /// size and modification time of `path`, zero when it cannot be seen

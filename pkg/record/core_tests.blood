@@ -336,3 +336,14 @@ test "disk: the rate first, then blocks, and nothing when little is free" {
     assert step is .Drop { bytes: _ }
     assert disk_step(0u64, 0u64, DISK_FREE_LEAST - 1u64, false) == .Stop
 }
+
+test "a drop that bridges earlier ones makes one reduction" {
+    let g = Governor.new(1u64)
+    g.dropped(10u64 * MS, 11u64 * MS)
+    g.dropped(20u64 * MS, 21u64 * MS)
+    assert g.list.len() == 2u64
+    g.dropped(11u64 * MS, 20u64 * MS)
+    assert g.list.len() == 1u64
+    assert g.list[0u64].t_ns == 10u64 * MS
+    assert g.list[0u64].end_ns == 21u64 * MS
+}

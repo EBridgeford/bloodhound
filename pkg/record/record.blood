@@ -60,7 +60,7 @@ fn start(o: Options, exe: str, args: Vec<str>, signals: i32) -> Outcome
         match move made {
             .Ok(claimed) => {
                 let (writer, dir) = claimed
-                out = watch(o, exe, args, move held, mut session, move writer, signals)
+                out = watch(o, exe, args, move held, mut session, move writer, dir.clone(), signals)
                 out.dir = dir
             },
             .Err(e) => out = unrecorded(move held, signals, "The run cannot be saved: $e"),
@@ -240,7 +240,8 @@ priv fn merge(
         d.record(mut core, s.rings[i].stage.view_of(), s.rings[i].lo)
         advance(mut s.rings, i, mut heads)
         if core.out.len() >= HELD_EVENTS || core.stacks.full() {
-            hand_on(mut w, mut told, mut g, mut core, core.threads.list.len())
+            let at = core.latest
+            hand_on(mut w, mut told, mut g, mut core, at)
         }
     }
 }
@@ -263,7 +264,10 @@ priv fn save_lists(mut w: bh_runlog.Writer, core: Core, g: Governor, t: u64) nee
 priv fn check_disk(mut w: bh_runlog.Writer, mut told: Told, mut g: Governor, mut core: Core, dir: str, t: u64)
     needs { std.sys.Fs, bh_sys.Sys, bh_sys.Raw }
 {
-    let used = told.block_bytes + file_facts("$dir/stacks").0
+    // the writer also writes on its own when what it holds is full, so the files are what counts
+    let used = 0u64
+    let files = std.sys.Fs.list(dir) ?? []
+    for f in files { used += file_facts("$dir/${f.name}").0 }
     match disk_step(used, t, disk_free(dir), g.disk_level > 0u64) {
         .Keep => {},
         .Halve => {
@@ -276,14 +280,7 @@ priv fn check_disk(mut w: bh_runlog.Writer, mut told: Told, mut g: Governor, mut
                 let keep: Vec<bh_runlog.Event> = []
                 for i in 0u64..core.slow.list.len() { keep.push(core.slow.list[i].event) }
                 let gone = w.drop_middle(bytes, keep.view_of())?
-                told.block_bytes = told.block_bytes.saturating_sub(gone.bytes)
-                for i in 0u64..gone.gaps.len() {
-                    let gap = gone.gaps[i]
-                    g.list.push(bh_runlog.Reduction {
-                        t_ns: gap.from_ns, end_ns: gap.to_ns, what: "events_dropped",
-                        detail: "event blocks removed to keep within the disk budget; totals hold them"
-                    })
-                }
+                for i in 0u64..gone.gaps.len() { g.dropped(gone.gaps[i].from_ns, gone.gaps[i].to_ns) }
             }
             if done is .Err(e) { note_failure(mut told, mut g, mut core, t, e) }
         },
@@ -299,7 +296,7 @@ priv fn check_disk(mut w: bh_runlog.Writer, mut told: Told, mut g: Governor, mut
 /// release the held program and record it until it ends
 priv fn watch(
     o: Options, exe: str, args: Vec<str>, move held: bh_sys.HeldChild, mut s: Session, move writer: bh_runlog.Writer,
-    signals: i32
+    dir: str, signals: i32
 ) -> Outcome needs { std.sys.Fs, std.os.Libc, bh_sys.Sys, bh_sys.Raw } {
     let w = writer
     let pid = held.pid
@@ -329,7 +326,9 @@ priv fn watch(
 
     let next_check = CHECK_EVERY
     let next_flush = BLOCK_NS
-    let next_lists = LISTS_EVERY
+    // soon at first, so that a run killed early has its threads' names; then further apart
+    let lists_after = BLOCK_NS
+    let next_lists = lists_after
     let flushed_to = 0u64
     let most_stored = 0u64
     let io_text = ""
@@ -373,24 +372,22 @@ priv fn watch(
             next_check = t + CHECK_EVERY
         }
         if t >= next_flush {
-            let done: Result<u64, std.sys.IoError> = try { w.flush(flushed_to, t)? }
-            match done {
-                .Ok(n) => told.block_bytes += n,
-                .Err(e) => note_failure(mut told, mut g, mut core, t, e),
-            }
+            let done: Result<(), std.sys.IoError> = try { let _ = w.flush(flushed_to, t)? }
+            if done is .Err(e) { note_failure(mut told, mut g, mut core, t, e) }
             flushed_to = t
             next_flush = t + BLOCK_NS
-            check_disk(mut w, mut told, mut g, mut core, o.home.clone(), t)
+            check_disk(mut w, mut told, mut g, mut core, dir.clone(), t)
             most_stored = std.num.max(most_stored, core.bytes() + MEMORY_OF_WRITER)
         }
         if t >= next_lists {
             let done: Result<(), std.sys.IoError> = try { save_lists(mut w, core, g, t)? }
             if done is .Err(e) { note_failure(mut told, mut g, mut core, t, e) }
-            next_lists = t + LISTS_EVERY
+            lists_after = std.num.min(lists_after * 2u64, LISTS_EVERY)
+            next_lists = t + lists_after
         }
 
         // sleep until the next thing to do; a ring a quarter full wakes us before that
-        let wait = std.num.min(next_check, next_flush).saturating_sub(t)
+        let wait = std.num.min(std.num.min(next_check, next_flush), next_lists).saturating_sub(t)
         if core.next_due(age) is .Some(due) { wait = std.num.min(wait, due.saturating_sub(t)) }
         for i in 0u64..s.rings.len() {
             if s.rings[i].hi > s.rings[i].lo { wait = std.num.min(wait, LAG_NS) }

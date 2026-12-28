@@ -4,6 +4,8 @@ namespace bh_record
 
 /// the reductions kept; later ones of a kind extend the last one of it
 const MOST_REDUCTIONS: u64 = 200u64
+const DROPS_APART: u64 = 1000000u64
+const DROPPED: str = "events_dropped"
 
 pub struct Governor {
     limit: Limit
@@ -43,6 +45,31 @@ pub fn Governor.end(mut g: Governor, t: u64, what: str) {
     for i in 0u64..g.list.len() {
         if g.list[i].what == what && g.list[i].end_ns == std.u64.MAX { g.list[i].end_ns = t }
     }
+}
+
+/// events between `from` and `to` are no longer on disk; drops that touch are one reduction
+pub fn Governor.dropped(mut g: Governor, from: u64, to: u64) {
+    let lo = from
+    let hi = to
+    // with no room left, a drop joins the others however far apart they are
+    let full = g.list.len() >= MOST_REDUCTIONS
+    let kept: Vec<bh_runlog.Reduction> = []
+    // a drop can bridge two earlier ones, so every one it reaches is taken up
+    for i in 0u64..g.list.len() {
+        let r = g.list[i].clone()
+        let touches = lo <= r.end_ns.saturating_add(DROPS_APART) && r.t_ns <= hi.saturating_add(DROPS_APART)
+        if r.what == DROPPED && (full || touches) {
+            lo = std.num.min(lo, r.t_ns)
+            hi = std.num.max(hi, r.end_ns)
+        } else {
+            kept.push(r)
+        }
+    }
+    kept.push(bh_runlog.Reduction {
+        t_ns: lo, end_ns: hi, what: DROPPED,
+        detail: "event blocks removed to keep within the disk budget; totals hold them"
+    })
+    g.list = kept
 }
 
 /// the reductions as of `t`, open ones ending there
