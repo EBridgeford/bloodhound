@@ -220,28 +220,12 @@ fn index_find(rows: [Fde], pc: u64) -> Option<Fde> {
     .None
 }
 
-// Binary search over the header table for the entry with the largest start <= pc; decodes its FDE.
+// The FDE the header table names for pc.
 fn hdr_find(t: UnwindTable, pc: u64) -> Fde fails { UnwindError } {
-    let esz = enc_fixed_size(t.hdr_enc)?
-    let lo: u64 = 0u64
-    let hi: u64 = t.hdr_count
-    let best: u64 = 0u64
-    let found = false
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2u64
-        let c = cur(t.hdr, t.hdr_tab + mid * 2u64 * esz, t.hdr_tab + (mid + 1u64) * 2u64 * esz)?
-        let loc = enc_read(t.hdr, mut c, t.hdr_enc, t.hdr_addr, t.text_addr, t.hdr_addr)?
-        let fde_addr = enc_read(t.hdr, mut c, t.hdr_enc, t.hdr_addr, t.text_addr, t.hdr_addr)?
-        if loc <= pc {
-            best = fde_addr
-            found = true
-            lo = mid + 1u64
-        } else {
-            hi = mid
-        }
-    }
-    if !found {
-        fail .Malformed { what: "no header entry covers pc" }
+    let info = HdrInfo { ok: t.hdr_ok, count: t.hdr_count, tab: t.hdr_tab, enc: t.hdr_enc }
+    let best = match hdr_search(t.hdr, t.hdr_addr, info, pc) {
+        .Some(found) => found.1,
+        .None => fail .Malformed { what: "no header entry covers pc" },
     }
     if best < t.eh_addr || best - t.eh_addr >= t.eh.len() {
         fail .Malformed { what: "header entry outside .eh_frame" }

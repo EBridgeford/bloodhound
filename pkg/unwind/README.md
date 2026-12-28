@@ -15,6 +15,10 @@ no usable CFI. No C, no libbpf, no runtime dependency outside Blood.
   first. `Unwinder.frames` also reports, per frame, whether CFI or the frame-pointer fallback produced it.
 - `UserRegs` carries rip, rsp, rbp, rbx and r12–r15 with a `known` mask: an unknown register stays unknown.
 
+- `record_row(cie, cie_rec, cie_addr, fde_rec, fde_addr, hdr_addr, pc)` and `hdr_search(hdr, hdr_addr, info, pc)`
+  decode one frame description from its own two records, for a caller that holds only `.eh_frame_hdr`
+  (`bh_remote`).
+
 ## Behaviour
 
 - Parsed FDE rows are cached per table: a sorted index of FDEs (binary search) finds the FDE, and each computed CFI

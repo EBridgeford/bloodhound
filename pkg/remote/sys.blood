@@ -1,0 +1,83 @@
+namespace bh_remote
+
+// The few descriptor calls the reader makes: all positioned reads, so no descriptor has a state to reset.
+
+const O_CLOEXEC: i32 = 524288i32
+
+// A read-only descriptor, or -1.
+priv fn open_ro(path: str) -> i32 needs { std.os.Libc } {
+    match try std.os.Libc.open(path, O_CLOEXEC, 0u32) {
+        .Ok(fd) => fd,
+        .Err(_) => -1i32,
+    }
+}
+
+priv fn close_fd(fd: i32) needs { std.os.Libc } {
+    if fd < 0i32 { return }
+    match try std.os.close(std.os.from_raw(fd)) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+// Bytes read at `at`; 0 for an error or the end.
+priv fn read_at(fd: i32, mut buf: [u8], at: u64) -> u64 needs { std.os.Libc } {
+    match try std.os.Libc.pread(fd, mut buf, at.to_i64()) {
+        .Ok(n) => if n > 0i64 { n.to_u64() } else { 0u64 },
+        .Err(_) => 0u64,
+    }
+}
+
+// n bytes of a file at off; shorter at its end.
+priv fn bytes_at(fd: i32, off: u64, n: u64) -> Vec<u8> needs { std.os.Libc } {
+    let out: Vec<u8> = Vec.filled(n, 0u8)
+    let have = read_at(fd, mut out.slice_mut(0u64, n), off)
+    out.truncate(have)
+    out
+}
+
+// A whole /proc file.
+priv fn slurp(path: str) -> Vec<u8> needs { std.os.Libc } {
+    let out = std.bytes.Bytes.new()
+    let fd = open_ro(path)
+    if fd < 0i32 { return out.into_vec() }
+    let buf: Vec<u8> = Vec.filled(65536u64, 0u8)
+    loop {
+        let n = read_at(fd, mut buf.slice_mut(0u64, 65536u64), out.len())
+        if n == 0u64 { break }
+        out.push_bytes(buf.view_of()[0u64..n])
+    }
+    close_fd(fd)
+    out.into_vec()
+}
+
+// The number in d at `at`, in base 10 or 16, and where it ends.
+@overflow(wrap)
+priv fn number(d: [u8], at: u64, base: u64) -> (u64, u64) {
+    let v = 0u64
+    let i = at
+    while i < d.len() {
+        let c = d[i]
+        let x = if c >= 48u8 && c <= 57u8 { (c - 48u8).to_u64() } else if c >= 97u8 && c <= 102u8 { (c - 87u8).to_u64() } else { 99u64 }
+        if x >= base { break }
+        v = v * base + x
+        i += 1u64
+    }
+    (v, i)
+}
+
+// The little-endian value of n bytes at `at`; 0 past the end.
+@overflow(wrap)
+priv fn le(d: [u8], at: u64, n: u64) -> u64 {
+    if at > d.len() || n > d.len() - at { return 0u64 }
+    let v = 0u64
+    for i in 0u64..n { v = v | (d[at + i].to_u64() << (i * 8u64)) }
+    v
+}
+
+@overflow(wrap)
+priv fn sign_extend(v: u64, bytes: u64) -> u64 {
+    if bytes >= 8u64 { return v }
+    let sign = 1u64 << (bytes * 8u64 - 1u64)
+    if (v & sign) != 0u64 { v | (0xffffffffffffffffu64 << (bytes * 8u64)) } else { v }
+}

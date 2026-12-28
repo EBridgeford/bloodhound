@@ -1,0 +1,12 @@
+Package {
+    name: "bh_remote"
+    version: "0.1.0"
+    entry: "bh_remote.main"
+    caps: [.Fs, .Process, .Stdio, .Env, .Clock]
+    test_caps: []
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "bh_unwind", source: .Path { path: "../unwind" } }
+        Dep { name: "binfmt", source: .Blood }
+    ]
+}

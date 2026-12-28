@@ -234,3 +234,24 @@ test "corrupted input never traps" {
         let _ = Unwinder.unwind(mut u, frame_regs(0x1002u64), s, 0x7000u64)
     }
 }
+
+test "a frame description decodes from its two records alone" {
+    let eh = eh_frame_fixture()
+    let hdr = hdr_fixture()
+    let info = hdr_info(hdr, 0x3000u64)
+    let found = hdr_search(hdr, 0x3000u64, info, 0x1005u64) ?? (0u64, 0u64)
+    assert found.0 == 0x1000u64 && found.1 == 0x1016u64
+    // the CIE is the first 22 bytes, the first FDE the next 25
+    let cie_rec: Vec<u8> = Vec.new()
+    for i in 0u64..22u64 { cie_rec.push(eh[i]) }
+    let fde_rec: Vec<u8> = Vec.new()
+    for i in 22u64..47u64 { fde_rec.push(eh[i]) }
+    let cie = parse_cie(cie_rec, 0u64, 4u64, 22u64, false, 0x1000u64, 0u64, 0x3000u64)?
+    let got = record_row(cie, cie_rec, 0x1000u64, fde_rec, 0x1016u64, 0x3000u64, 0x1005u64)?
+    assert got.lo == 0x1000u64 && got.hi == 0x1020u64 && !got.signal
+    assert got.row.cfa == .RegOff { reg: REG_RBP, off: 16i64 }
+    assert got.row.rules[REG_RBP] == .Offset { n: -16i64 }
+    assert got.row.rules[RA_COLUMN] == .Offset { n: -8i64 }
+    assert hdr_search(hdr, 0x3000u64, info, 0x10u64) is .None
+    assert (try record_row(cie, cie_rec, 0x1000u64, fde_rec, 0x1016u64, 0x3000u64, 0x2000u64)) is .Err(_)
+}

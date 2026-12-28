@@ -1,0 +1,107 @@
+namespace bh_remote
+
+// Whether a word on the stack is a return address, and whether the call before it can have entered a function.
+
+pub const CALL_NONE: u64 = 0u64       // no call instruction ends at the address
+pub const CALL_INDIRECT: u64 = 1u64   // an indirect call: its target cannot be checked
+pub const CALL_HERE: u64 = 2u64       // a direct call to the entry (maybe through a PLT stub or tail jumps)
+pub const CALL_OTHER: u64 = 3u64      // a direct call to some other function
+pub const CALL_SIGNAL: u64 = 4u64     // no call: the address is a signal trampoline, entered by the kernel
+
+// Follows a PLT stub ([endbr64] [bnd] jmp *got(%rip)) at runtime address a.
+@overflow(wrap)
+fn through_stub(mut t: Target, mut tables: Tables, a: u64) -> u64 needs { std.os.Libc } {
+    if Target.locate(mut t, mut tables, a) is .Some(l) {
+        let d = File.at_vaddr(tables.files[l.slot], a - l.bias, 16u64)
+        let i = if le(d, 0u64, 4u64) == 0xfa1e0ff3u64 { 4u64 } else { 0u64 }
+        if i < d.len() && d[i] == 0xf2u8 { i += 1u64 }
+        if i + 6u64 <= d.len() && d[i] == 0xffu8 && d[i + 1u64] == 0x25u8 {
+            let slot = a + i + 6u64 + sign_extend(le(d, i + 2u64, 4u64), 4u64)
+            if Target.peek(mut t, slot) is .Some(v) { return v }
+        }
+    }
+    a
+}
+
+// Whether control entering the function at `from` reaches `entry` by direct tail jumps.
+@overflow(wrap)
+fn tail_reaches(mut t: Target, mut tables: Tables, from: u64, entry: u64, depth: u64) -> bool needs { std.os.Libc } {
+    let l = Place { slot: 0u64, bias: 0u64 }
+    if Target.locate(mut t, mut tables, from) is .Some(x) { l = x } else { return false }
+    let lo = from - l.bias
+    let size = 4096u64
+    let described = false
+    if step_at(mut tables, l, from) is .Some(s) {
+        if s.hi - s.lo > 65536u64 { return false }
+        lo = s.lo
+        size = s.hi - s.lo
+        described = true
+    }
+    let code = File.at_vaddr(tables.files[l.slot], lo, size)
+    let n = code.len()
+    if !described {
+        let end = 16u64
+        while end < n && !prologue_at(code, end) { end += 16u64 }
+        if end < n { n = end }
+    }
+    let base = lo + l.bias
+    let outs: Vec<u64> = Vec.new()
+    let i = 0u64
+    while i < n {
+        let o = op_at(code.view_of()[0u64..n], i, base)
+        if o.len == 0u64 { break }
+        if (o.flow == .Jump || o.flow == .Branch) && (o.target < base || o.target >= base + n) { outs.push(o.target) }
+        i += o.len
+    }
+    for k in 0u64..outs.len() {
+        let u = through_stub(mut t, mut tables, outs[k])
+        if u == entry { return true }
+        outs[k] = u
+    }
+    if depth > 0u64 {
+        for k in 0u64..outs.len() {
+            if tail_reaches(mut t, mut tables, outs[k], entry, depth - 1u64) { return true }
+        }
+    }
+    false
+}
+
+@overflow(wrap)
+fn judge(mut t: Target, mut tables: Tables, ra: u64, entry: u64) -> u64 needs { std.os.Libc } {
+    if Target.locate(mut t, mut tables, ra) is .Some(at) {
+        if step_at(mut tables, at, ra) is .Some(s) {
+            if s.signal { return CALL_SIGNAL }
+        }
+    }
+    let l = Place { slot: 0u64, bias: 0u64 }
+    if Target.locate(mut t, mut tables, ra - 1u64) is .Some(x) { l = x } else { return CALL_NONE }
+    let d = File.at_vaddr(tables.files[l.slot], ra - l.bias - 8u64, 8u64)
+    if d.len() < 8u64 { return CALL_NONE }
+    let target = Option<u64>.None
+    if d[3u64] == 0xe8u8 {
+        let a = ra + sign_extend(le(d, 4u64, 4u64), 4u64)
+        if Target.locate(mut t, mut tables, a) is .Some(_) { target = .Some(through_stub(mut t, mut tables, a)) }
+    }
+    if target is .None && d[2u64] == 0xffu8 && d[3u64] == 0x15u8 {
+        target = Target.peek(mut t, ra + sign_extend(le(d, 4u64, 4u64), 4u64))
+    }
+    if target is .Some(a) {
+        if entry == 0u64 || a == entry || tail_reaches(mut t, mut tables, a, entry, 2u64) { return CALL_HERE }
+        return CALL_OTHER
+    }
+    // ff /2: 2 to 7 bytes, plus an optional REX
+    for n in 2u64..9u64 {
+        let o = op_at(d, 8u64 - n, 0u64)
+        if o.len == n && o.opc == 0xffu64 && o.flow == .Call { return CALL_INDIRECT }
+    }
+    CALL_NONE
+}
+
+// What the call ending at runtime address ra is, judged against the callee's entry (0: any).
+pub fn call_at(mut t: Target, mut tables: Tables, ra: u64, entry: u64) -> u64 needs { std.os.Libc } {
+    if t.verdicts.lookup((ra, entry)) is .Some(v) { return v }
+    let v = judge(mut t, mut tables, ra, entry)
+    // a verdict reached with a table missing is not a fact
+    if !t.pending && !t.stale { Target.remember(mut t, (ra, entry), v) }
+    v
+}

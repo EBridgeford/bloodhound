@@ -1,0 +1,139 @@
+namespace bh_remote
+
+// The unwind from a thread's pc and stack pointer to its outermost frame. Every step is either a rule the
+// compiler wrote, or a fact the code proves; anything else ends the walk with the reason.
+
+pub const MAX_FRAMES: u64 = 1024u64
+
+fn evaluate(mut t: Target, tables: Tables, slot: u64, id: u64, fr: Frame, cfa: u64) -> u64 needs { std.os.Libc } fails { Unsure } {
+    // these expressions read a signal frame, at and just above rsp
+    if Target.load_word(mut t, fr.sp + 248u64) is .None { fail Unsure { reason: "stack unreadable" } }
+    if fr.sp < t.lo && !Target.fill(mut t, fr.sp) { fail Unsure { reason: "stack unreadable" } }
+    let regs: Vec<u64> = Vec.filled(bh_unwind.NREGS, 0u64)
+    regs[bh_unwind.REG_RSP] = fr.sp
+    regs[bh_unwind.REG_RBP] = fr.bp
+    regs[bh_unwind.RA_COLUMN] = fr.pc
+    let known = (1u64 << bh_unwind.REG_RSP) | (1u64 << bh_unwind.RA_COLUMN)
+    if fr.bp_known { known = known | (1u64 << bh_unwind.REG_RBP) }
+    let n = tables.files[slot].exprs[id].len()
+    match try bh_unwind.eval_expr(tables.files[slot].exprs[id], 0u64, n, regs, known, t.win.view_of()[0u64..t.len], t.lo, cfa) {
+        .Ok(v) => v,
+        .Err(_) => fail Unsure { reason: "an unwind expression cannot be evaluated" },
+    }
+}
+
+fn word(mut t: Target, addr: u64) -> u64 needs { std.os.Libc } fails { Unsure } {
+    if Target.load_word(mut t, addr) is .Some(v) { return v }
+    fail Unsure { reason: "stack unreadable" }
+}
+
+// Why an address has no table.
+fn missing(t: Target) -> Unsure {
+    Unsure { reason: if t.pending { "table not ready" } else { "no readable code file at an address" } }
+}
+
+// Unwinds from start into out: the pc first, then return addresses.
+@overflow(wrap)
+pub fn walk(mut t: Target, mut tables: Tables, start: Frame, mut out: Vec<u64>) needs { std.os.Libc } fails { Unsure } {
+    let fr = start
+    let stack_end = Target.end_of(t, fr.sp)
+    let doubt = Option<str>.None
+    loop {
+        if out.len() >= MAX_FRAMES { fail Unsure { reason: "more than 1024 frames" } }
+        out.push(fr.pc)
+        let look = if fr.is_ret { fr.pc - 1u64 } else { fr.pc }
+        let l = Place { slot: 0u64, bias: 0u64 }
+        if Target.locate(mut t, mut tables, look) is .Some(x) {
+            l = x
+        } else {
+            if !Target.runs(t, look) { t.unmapped = true }
+            fail missing(t)
+        }
+        let s = Step { lo: 0u64, hi: 0u64, cfa: .Unknown, rbp: .Same, ra: .Same, signal: false }
+        if step_at(mut tables, l, look) is .Some(x) {
+            s = x
+        } else {
+            let entry = Option<u64>.None
+            if fr.is_ret { entry = undescribed_start(mut t, mut tables, l, mut fr, stack_end)? }
+            if t.pending { fail missing(t) }
+            if entry is .Some(g) {
+                // the standard frame: CFA = rbp + 16
+                s = Step { lo: g, hi: 0u64, cfa: .Reg { reg: bh_unwind.REG_RBP, off: 16i64 }, rbp: .At { off: -16i64 }, ra: .At { off: -8i64 }, signal: false }
+            } else {
+                fail Unsure { reason: "no unwind rules, and no function start could be confirmed" }
+            }
+        }
+        if s.ra is .Gone { break }
+        let needs_bp = match s.cfa {
+            .Reg { reg, off } => reg == bh_unwind.REG_RBP,
+            .Expr { id } => !s.signal,
+            .Unknown => false,
+        }
+        if needs_bp && !fr.bp_known {
+            let d = recover_rbp(mut t, mut tables, l, s, mut fr, stack_end)?
+            if doubt is .None { doubt = d }
+        }
+        let cfa = 0u64
+        match s.cfa {
+            .Reg { reg, off } => {
+                if reg == bh_unwind.REG_RSP {
+                    cfa = fr.sp + off.to_u64()
+                } else if reg == bh_unwind.REG_RBP && fr.bp_known {
+                    cfa = fr.bp + off.to_u64()
+                } else {
+                    fail Unsure { reason: "the frame is based on an untracked register" }
+                }
+            },
+            .Expr { id } => cfa = evaluate(mut t, tables, l.slot, id, fr, 0u64)?,
+            .Unknown => fail Unsure { reason: "no frame address rule" },
+        }
+        if !s.signal && (cfa <= fr.sp || cfa > stack_end) { fail Unsure { reason: "a frame does not move up the stack" } }
+        let ra = 0u64
+        match s.ra {
+            .At { off } => ra = word(mut t, cfa + off.to_u64())?,
+            .Expr { id } => ra = word(mut t, evaluate(mut t, tables, l.slot, id, fr, cfa)?)?,
+            _ => fail Unsure { reason: "no return address rule" },
+        }
+        let bp = fr.bp
+        let known = fr.bp_known
+        match s.rbp {
+            .Same => {},
+            .At { off } => {
+                bp = word(mut t, cfa + off.to_u64())?
+                known = true
+            },
+            .Expr { id } => {
+                bp = word(mut t, evaluate(mut t, tables, l.slot, id, fr, cfa)?)?
+                known = true
+            },
+            .Gone | .Unsupported => known = false,
+        }
+        if ra == 0u64 { break }
+        let next_sp = cfa
+        let is_ret = true
+        if s.signal {
+            // the interrupted context's own rsp is in the signal frame (ucontext gregs[REG_RSP])
+            is_ret = false
+            next_sp = word(mut t, fr.sp + 160u64)?
+            stack_end = Target.end_of(t, next_sp)
+        } else {
+            // a frame located through rbp must have been called the way the code says
+            let entry = if needs_bp { s.lo + l.bias } else { 0u64 }
+            let c = call_at(mut t, mut tables, ra, entry)
+            if c == CALL_SIGNAL {
+                is_ret = false
+            } else if c == CALL_NONE {
+                if t.pending || t.stale { fail missing(t) }
+                if !Target.runs(t, ra) {
+                    t.unmapped = true
+                    fail missing(t)
+                }
+                fail Unsure { reason: "no call before a return address" }
+            } else if c == CALL_OTHER {
+                fail Unsure { reason: "the call before a return address goes to another function" }
+            }
+        }
+        fr = Frame { pc: ra, sp: next_sp, bp, bp_known: known, is_ret }
+    }
+    if doubt is .Some(why) { fail Unsure { reason: why } }
+}

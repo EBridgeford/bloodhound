@@ -1,0 +1,70 @@
+namespace bh_unwind
+
+// The rules of one frame description read on its own, for a caller that holds no whole section: the CIE and FDE
+// records as they are in the file, each with its link address.
+
+// The function [lo, hi) the FDE covers and the rules at one pc of it. Expression ranges in `row` are offsets in
+// the FDE record.
+pub struct RecordRow {
+    lo: u64
+    hi: u64
+    signal: bool
+    row: Row
+}
+
+// `cie` is parse_cie of `cie_rec` at offset 0 (sec_addr = cie_addr); data_addr is .eh_frame_hdr's address. Fails
+// if pc is outside the FDE's range, if the return address column is not x86-64's, or if the CIE's own
+// instructions use an expression (its offsets would be in the other record).
+@overflow(wrap)
+pub fn record_row(cie: Cie, cie_rec: [u8], cie_addr: u64, fde_rec: [u8], fde_addr: u64, data_addr: u64, pc: u64) -> RecordRow fails { UnwindError } {
+    let c = cur(fde_rec, 8u64, fde_rec.len())?
+    let lo = enc_read(fde_rec, mut c, cie.fde_enc, fde_addr, 0u64, data_addr)?
+    let range = enc_read(fde_rec, mut c, cie.fde_enc & 0x0fu64, fde_addr, 0u64, data_addr)?
+    if pc < lo || pc - lo >= range { fail .Malformed { what: "no FDE covers pc" } }
+    if cie.has_z {
+        let n = uleb_of(fde_rec, mut c)?
+        need(c, n)?
+        c.at = c.at + n
+    }
+    if cie.ra_reg != RA_COLUMN { fail .Unsupported { what: "return address column" } }
+    let m = new_machine()
+    exec(cie_rec, cie.insn_at, cie.insn_end, cie, mut m, 0xffffffffffffffffu64, cie_addr, 0u64, data_addr)?
+    if m.cfa is .CfaExpr { at, end } { fail .Unsupported { what: "expression in a CIE" } }
+    for r in m.rules {
+        if r is .Expr { at, end } | .ValExpr { at, end } { fail .Unsupported { what: "expression in a CIE" } }
+    }
+    m.init = m.rules.clone()
+    m.loc = lo
+    exec(fde_rec, c.at, fde_rec.len(), cie, mut m, pc, fde_addr, 0u64, data_addr)?
+    RecordRow { lo, hi: lo + range, signal: cie.signal, row: Row { cfa: m.cfa, rules: m.rules } }
+}
+
+// The entry of .eh_frame_hdr's search table with the largest start at or below pc: (start, FDE address). `info`
+// is hdr_info of the same bytes.
+pub fn hdr_search(h: [u8], hdr_addr: u64, info: HdrInfo, pc: u64) -> Option<(u64, u64)> {
+    if !info.ok { return .None }
+    match try search(h, hdr_addr, info, pc) {
+        .Ok(found) => found,
+        .Err(_) => .None,
+    }
+}
+
+fn search(h: [u8], hdr_addr: u64, info: HdrInfo, pc: u64) -> Option<(u64, u64)> fails { UnwindError } {
+    let esz = enc_fixed_size(info.enc)?
+    let lo: u64 = 0u64
+    let hi: u64 = info.count
+    let best = Option<(u64, u64)>.None
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let c = cur(h, info.tab + mid * 2u64 * esz, info.tab + (mid + 1u64) * 2u64 * esz)?
+        let loc = enc_read(h, mut c, info.enc, hdr_addr, 0u64, hdr_addr)?
+        let fde = enc_read(h, mut c, info.enc, hdr_addr, 0u64, hdr_addr)?
+        if loc <= pc {
+            best = .Some((loc, fde))
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    best
+}

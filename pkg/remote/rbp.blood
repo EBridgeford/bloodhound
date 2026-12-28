@@ -1,0 +1,209 @@
+namespace bh_remote
+
+// rbp is not given by the kernel. A function that keeps a frame pointer, or has no unwind description, gets it
+// from its own instructions: they fix where rbp is relative to rsp, and the call before [rbp+8] checks it.
+
+// Why a stack cannot be proved.
+pub struct Unsure {
+    reason: str
+}
+
+@derive(Copy)
+pub struct Frame {
+    pc: u64
+    sp: u64
+    bp: u64
+    bp_known: bool
+    is_ret: bool   // pc is a return address
+}
+
+const MAX_FUNCTION: u64 = 262144u64
+// Code bytes analysed in one read before the rest is left to the next: about a millisecond.
+const MAX_SPENT: u64 = 262144u64
+
+fn spend(mut t: Target, n: u64) fails { Unsure } {
+    if t.spent >= MAX_SPENT { fail Unsure { reason: "analysis unfinished" } }
+    t.spent += n
+}
+
+fn depth(mut t: Target, mut tables: Tables, slot: u64, lo: u64, hi: u64, pc: u64) -> Depth needs { std.os.Libc } fails { Unsure } {
+    if tables.files[slot].depths.lookup(pc) is .Some(d) { return d }
+    let d = Depth { above: 0u64, align: 0u64, below: 0u64, bad: .TooLarge }
+    if hi - lo <= MAX_FUNCTION {
+        spend(mut t, hi - lo)?
+        let code = File.at_vaddr(tables.files[slot], lo, hi - lo)
+        d = depth_of(code, lo, pc - lo)
+    }
+    tables.files[slot].depths.insert(pc, d)
+    tables.files[slot].size += DEPTH_COST
+    d
+}
+
+// Whether `saved` is exactly the rbp of the function that ra returns into, given its rsp at that call.
+@overflow(wrap)
+fn caller_fits(mut t: Target, mut tables: Tables, ra: u64, sp: u64, saved: u64) -> bool needs { std.os.Libc } fails { Unsure } {
+    let l = Place { slot: 0u64, bias: 0u64 }
+    if Target.locate(mut t, mut tables, ra - 1u64) is .Some(x) { l = x } else { return false }
+    let s = Step { lo: 0u64, hi: 0u64, cfa: .Unknown, rbp: .Same, ra: .Same, signal: false }
+    if step_at(mut tables, l, ra - 1u64) is .Some(x) { s = x }
+    if !uses_rbp(s) { return false }
+    let d = depth(mut t, mut tables, l.slot, s.lo, s.hi, ra - l.bias)?
+    d.bad == .None && d.align == 0u64 && saved == sp + d.below + d.above
+}
+
+fn uses_rbp(s: Step) -> bool {
+    if s.cfa is .Reg { reg, off } { return reg == bh_unwind.REG_RBP }
+    false
+}
+
+fn caller_uses_rbp(mut t: Target, mut tables: Tables, ra: u64) -> bool needs { std.os.Libc } {
+    if Target.locate(mut t, mut tables, ra - 1u64) is .Some(l) {
+        if step_at(mut tables, l, ra - 1u64) is .Some(s) { return uses_rbp(s) }
+    }
+    false
+}
+
+// Finds rbp of a described frame-pointer function and checks it. When padding from stack alignment leaves
+// several values that all pass, the lowest is taken only if the call into the function is confirmed, and the
+// returned reason says the stack is not proved.
+@overflow(wrap)
+pub fn recover_rbp(mut t: Target, mut tables: Tables, l: Place, s: Step, mut fr: Frame, stack_end: u64) -> Option<str> needs { std.os.Libc } fails { Unsure } {
+    let d = depth(mut t, mut tables, l.slot, s.lo, s.hi, fr.pc - l.bias)?
+    if d.bad != .None { fail Unsure { reason: Depth.why(d) } }
+    let entry = s.lo + l.bias
+    // without alignment one candidate; with it, one for each 8-byte step of the padding
+    let first = fr.sp + d.below + d.above
+    let span = if d.align == 0u64 { 1u64 } else { d.align }
+    if span > 4096u64 { fail Unsure { reason: "rbp: alignment too large" } }
+    let hits = 0u64
+    let hit = 0u64
+    let hit_direct = false
+    let why = "rbp check failed: no candidate is 16-byte aligned"
+    let k = 0u64
+    while k < span {
+        let x = first + k
+        k += 8u64
+        if (x & 15u64) != 0u64 { continue }
+        if d.align != 0u64 && !Depth.fits(d, x, fr.sp) { continue }
+        if x < fr.sp || x + 16u64 > stack_end {
+            why = "rbp check failed: the frame would be outside the stack"
+            continue
+        }
+        let saved = 0u64
+        let ra = 0u64
+        if Target.load_word(mut t, x) is .Some(v) { saved = v } else { fail Unsure { reason: "stack unreadable" } }
+        if Target.load_word(mut t, x + 8u64) is .Some(v) { ra = v } else { fail Unsure { reason: "stack unreadable" } }
+        let direct = false
+        if ra != 0u64 {
+            let c = call_at(mut t, mut tables, ra, entry)
+            if c == CALL_NONE {
+                why = "rbp check failed: no return address above it"
+                continue
+            }
+            if c == CALL_OTHER {
+                why = "rbp check failed: the call above it goes to another function"
+                continue
+            }
+            direct = c == CALL_HERE
+            if d.align != 0u64 && !direct && hits == 0u64 { direct = caller_fits(mut t, mut tables, ra, x + 16u64, saved)? }
+            // [rbp] matters only if the caller keeps its frame in rbp
+            if caller_uses_rbp(mut t, mut tables, ra) && !(saved > x && saved < stack_end) {
+                why = "rbp check failed: the saved rbp is not an outer frame"
+                continue
+            }
+        }
+        if hits == 0u64 {
+            hit = x
+            hit_direct = direct
+        }
+        hits += 1u64
+    }
+    if t.pending { fail Unsure { reason: "table not ready" } }
+    if hits == 0u64 { fail Unsure { reason: why } }
+    if hits > 1u64 && !hit_direct { fail Unsure { reason: "rbp is ambiguous: the frame is aligned" } }
+    fr.bp = hit
+    fr.bp_known = true
+    if hits > 1u64 { return .Some("rbp is one of several in an aligned frame") }
+    .None
+}
+
+// A possible start of a function without a description, and the depth at the pc if it is the start.
+@derive(Copy)
+pub struct Start {
+    at: u64
+    depth: Depth
+}
+
+// The frame-pointer prologues below pc from which pc is reached, nearest first (at most 3). Found once per pc.
+@overflow(wrap)
+fn starts(mut t: Target, mut tables: Tables, slot: u64, pc: u64) -> Vec<Start> needs { std.os.Libc } fails { Unsure } {
+    if tables.files[slot].starts.get_cloned(pc) is .Some(v) { return v }
+    spend(mut t, 1u64)?
+    let found: Vec<Start> = Vec.new()
+    let from = 0u64
+    let inside = false
+    if File.function_below(tables.files[slot], pc) is .Some(f) {
+        from = f.0
+        if File.step(mut tables.files[slot], f.0) is .Some(s) {
+            inside = s.hi > pc
+            from = s.hi
+        }
+    }
+    if from == 0u64 || pc - from > 65536u64 { from = if pc > 65536u64 { pc - 65536u64 } else { 0u64 } }
+    from = (from + 15u64) & 0xfffffffffffffff0u64
+    if !inside && from < pc && pc >= 16u64 {
+        // the whole function is needed: blocks laid out after pc can lead back to it
+        let code = File.at_vaddr(tables.files[slot], from, pc - from + 16384u64)
+        let end = ((pc - from) + 15u64) & 0xfffffffffffffff0u64
+        while end < code.len() && !prologue_at(code, end) { end += 16u64 }
+        if end > code.len() { end = code.len() }
+        let g = (pc - 1u64) & 0xfffffffffffffff0u64
+        // the nearest prologue is nearly always the function's own: try only a few
+        let tries = 0u64
+        while g >= from && tries < 3u64 {
+            if g - from < code.len() && (prologue_at(code, g - from) || late_prologue_at(code, g - from)) {
+                tries += 1u64
+                spend(mut t, end - (g - from))?
+                let d = depth_of(code.view_of()[(g - from)..end], g, pc - g)
+                if d.bad == .None { found.push(Start { at: g, depth: d }) }
+            }
+            if g < 16u64 { break }
+            g = g - 16u64
+        }
+    }
+    tables.files[slot].starts.insert(pc, found.clone())
+    tables.files[slot].size += START_COST
+    found
+}
+
+// A function without a description (every Blood function in a build without --symbols) has no known start. A
+// candidate is taken only on proof: with rbp known, rsp at this call must be where its prologue puts it; with
+// rbp unknown, the call before [rbp+8] must go directly to it. Returns the start's link address and sets rbp.
+@overflow(wrap)
+pub fn undescribed_start(mut t: Target, mut tables: Tables, l: Place, mut fr: Frame, stack_end: u64) -> Option<u64> needs { std.os.Libc } fails { Unsure } {
+    let found = starts(mut t, mut tables, l.slot, fr.pc - l.bias)?
+    for i in 0u64..found.len() {
+        let g = found[i].at
+        let d = found[i].depth
+        if fr.bp_known {
+            if Depth.fits(d, fr.bp, fr.sp) { return .Some(g) }
+        } else if d.align <= 4096u64 {
+            let span = if d.align == 0u64 { 1u64 } else { d.align }
+            let k = 0u64
+            while k < span {
+                let x = fr.sp + d.below + d.above + k
+                k += 8u64
+                if (x & 15u64) != 0u64 || x + 16u64 > stack_end { continue }
+                if d.align != 0u64 && !Depth.fits(d, x, fr.sp) { continue }
+                let ra = 0u64
+                if Target.load_word(mut t, x + 8u64) is .Some(v) { ra = v } else { fail Unsure { reason: "stack unreadable" } }
+                if ra != 0u64 && call_at(mut t, mut tables, ra, g + l.bias) == CALL_HERE {
+                    fr.bp = x
+                    fr.bp_known = true
+                    return .Some(g)
+                }
+            }
+        }
+    }
+    .None
+}
