@@ -324,24 +324,24 @@ pub fn ref_of(av: Av) -> u64 {
 }
 
 // An address-class index into .debug_addr.
-@overflow(wrap) pub fn addr_index(s: DwarfSections, b: Bases, i: u64) -> u64 fails { DwarfError } {
-    fixed_at(s.addr, b.addr_base + i * b.addr_size, b.addr_size)?
+@overflow(wrap) pub fn addr_index(addr: [u8], b: Bases, i: u64) -> u64 fails { DwarfError } {
+    fixed_at(addr, b.addr_base + i * b.addr_size, b.addr_size)?
 }
 
-@overflow(wrap) pub fn addr_of(s: DwarfSections, b: Bases, av: Av) -> u64 fails { DwarfError } {
+@overflow(wrap) pub fn addr_of(addr: [u8], b: Bases, av: Av) -> u64 fails { DwarfError } {
     match av {
         .Addr(a) => a,
-        .AddrIdx(i) => addr_index(s, b, i)?,
+        .AddrIdx(i) => addr_index(addr, b, i)?,
         _ => fail .Malformed { what: "address expected" },
     }
 }
 
 // An absolute high pc: DW_FORM_addr is absolute, a constant is an offset from low.
-@overflow(wrap) pub fn high_abs(s: DwarfSections, b: Bases, av: Av, low: u64) -> u64 fails { DwarfError } {
+@overflow(wrap) pub fn high_abs(addr: [u8], b: Bases, av: Av, low: u64) -> u64 fails { DwarfError } {
     match av {
         .Num(off) => low + off,
         .Addr(a) => a,
-        .AddrIdx(i) => addr_index(s, b, i)?,
+        .AddrIdx(i) => addr_index(addr, b, i)?,
         _ => fail .Malformed { what: "high_pc" },
     }
 }
@@ -353,14 +353,19 @@ pub fn push_pc(mut out: Vec<PcRange>, lo: u64, hi: u64) {
 
 // A DW_AT_ranges value as pc ranges, relative to `base`. Any failure yields no ranges.
 @overflow(wrap) pub fn read_ranges(s: DwarfSections, b: Bases, version: u64, av: Av, base: u64) -> Vec<PcRange> fails { DwarfError } {
+    ranges_in(s.addr, s.ranges, s.rnglists, b, version, av, base)?
+}
+
+// read_ranges over borrowed sections.
+@overflow(wrap) pub fn ranges_in(addr: [u8], ranges: [u8], rnglists: [u8], b: Bases, version: u64, av: Av, base: u64) -> Vec<PcRange> fails { DwarfError } {
     let out = Vec.new<PcRange>()
     match av {
         .Num(off) => {
-            if version >= 5u64 { rnglist5(s, b, off, base, mut out)? } else { ranges4(s, b, off, base, mut out)? }
+            if version >= 5u64 { rnglist5(addr, rnglists, b, off, base, mut out)? } else { ranges4(ranges, b, off, base, mut out)? }
         },
         .RngIdx(i) => {
-            let off = fixed_at(s.rnglists, b.rng_base + i * 4u64, 4u64)?
-            rnglist5(s, b, b.rng_base + off, base, mut out)?
+            let off = fixed_at(rnglists, b.rng_base + i * 4u64, 4u64)?
+            rnglist5(addr, rnglists, b, b.rng_base + off, base, mut out)?
         },
         _ => {},
     }
@@ -368,48 +373,48 @@ pub fn push_pc(mut out: Vec<PcRange>, lo: u64, hi: u64) {
 }
 
 // DWARF 4 .debug_ranges: (begin, end) pairs, a (max, addr) pair selects a new base, (0, 0) ends.
-@overflow(wrap) fn ranges4(s: DwarfSections, b: Bases, start: u64, base0: u64, mut out: Vec<PcRange>) fails { DwarfError } {
-    let c = cur(s.ranges, start, s.ranges.len())?
+@overflow(wrap) fn ranges4(sec: [u8], b: Bases, start: u64, base0: u64, mut out: Vec<PcRange>) fails { DwarfError } {
+    let c = cur(sec, start, sec.len())?
     let base = base0
     let all = if b.addr_size == 4u64 { 0xffffffffu64 } else { NONE }
     while true {
-        let lo = fixed(s.ranges, mut c, b.addr_size)?
-        let hi = fixed(s.ranges, mut c, b.addr_size)?
+        let lo = fixed(sec, mut c, b.addr_size)?
+        let hi = fixed(sec, mut c, b.addr_size)?
         if lo == 0u64 && hi == 0u64 { break }
         if lo == all { base = hi } else { push_pc(mut out, base + lo, base + hi) }
     }
 }
 
 // DWARF 5 .debug_rnglists entries (DW_RLE_*).
-@overflow(wrap) fn rnglist5(s: DwarfSections, b: Bases, start: u64, base0: u64, mut out: Vec<PcRange>) fails { DwarfError } {
-    let c = cur(s.rnglists, start, s.rnglists.len())?
+@overflow(wrap) fn rnglist5(addr: [u8], sec: [u8], b: Bases, start: u64, base0: u64, mut out: Vec<PcRange>) fails { DwarfError } {
+    let c = cur(sec, start, sec.len())?
     let base = base0
     while true {
-        let kind = fixed(s.rnglists, mut c, 1u64)?
+        let kind = fixed(sec, mut c, 1u64)?
         if kind == 0u64 { break }
         if kind == 1u64 {
-            base = addr_index(s, b, uleb(s.rnglists, mut c)?)?
+            base = addr_index(addr, b, uleb(sec, mut c)?)?
         } else if kind == 2u64 {
-            let lo = addr_index(s, b, uleb(s.rnglists, mut c)?)?
-            let hi = addr_index(s, b, uleb(s.rnglists, mut c)?)?
+            let lo = addr_index(addr, b, uleb(sec, mut c)?)?
+            let hi = addr_index(addr, b, uleb(sec, mut c)?)?
             push_pc(mut out, lo, hi)
         } else if kind == 3u64 {
-            let lo = addr_index(s, b, uleb(s.rnglists, mut c)?)?
-            let len = uleb(s.rnglists, mut c)?
+            let lo = addr_index(addr, b, uleb(sec, mut c)?)?
+            let len = uleb(sec, mut c)?
             push_pc(mut out, lo, lo + len)
         } else if kind == 4u64 {
-            let lo = uleb(s.rnglists, mut c)?
-            let hi = uleb(s.rnglists, mut c)?
+            let lo = uleb(sec, mut c)?
+            let hi = uleb(sec, mut c)?
             push_pc(mut out, base + lo, base + hi)
         } else if kind == 5u64 {
-            base = fixed(s.rnglists, mut c, b.addr_size)?
+            base = fixed(sec, mut c, b.addr_size)?
         } else if kind == 6u64 {
-            let lo = fixed(s.rnglists, mut c, b.addr_size)?
-            let hi = fixed(s.rnglists, mut c, b.addr_size)?
+            let lo = fixed(sec, mut c, b.addr_size)?
+            let hi = fixed(sec, mut c, b.addr_size)?
             push_pc(mut out, lo, hi)
         } else if kind == 7u64 {
-            let lo = fixed(s.rnglists, mut c, b.addr_size)?
-            let len = uleb(s.rnglists, mut c)?
+            let lo = fixed(sec, mut c, b.addr_size)?
+            let len = uleb(sec, mut c)?
             push_pc(mut out, lo, lo + len)
         } else {
             fail .Unsupported { what: "range list entry kind" }

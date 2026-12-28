@@ -1,0 +1,87 @@
+namespace bh_names
+
+// The binary a run used, mapped: what identifies it and where its debug sections are.
+
+// What an ELF image says that this package needs. `debug` holds the debug sections when any of them is stored
+// compressed (decompressed and laid end to end); `spans` then point into it, else into the file.
+pub struct Image {
+    pub layout: bh_elf.Layout,
+    pub build_id: str,
+    pub bias: u64,
+    pub stamp: u64,
+    pub spans: bh_dwarf.Spans,
+    pub debug: Vec<u8>,
+}
+
+pub fn Image.has_dwarf(i: Image) -> bool {
+    i.spans.info.len > 0u64 && i.spans.abbrev.len > 0u64
+}
+
+// Lowercase hex, as build ids are written.
+pub fn hex(b: [u8]) -> str {
+    std.text.to_hex(b.to_vec())
+}
+
+// A hash of the section header table: with the file size, what tells two files with one build id apart (a
+// stripped copy, say), whose symbol names lie at different offsets.
+fn stamp_of(d: [u8]) -> u64 {
+    if d.len() < 64u64 { return 0u64 }
+    let at = std.bytes.load_u64_le(d, 40u64)
+    let size = (std.bytes.load_u32_le(d, 60u64).to_u64() % 65536u64) * 64u64
+    if at > d.len() || size > d.len() - at { return 0u64 }
+    std.hash.xxh64(d[at..at + size], 0u64)
+}
+
+const SECTIONS: [str; 10] = [".debug_info", ".debug_abbrev", ".debug_line", ".debug_str", ".debug_line_str", ".debug_str_offsets", ".debug_addr", ".debug_ranges", ".debug_rnglists", ".debug_aranges"]
+
+pub fn Image.read(d: [u8]) -> Image fails { bh_elf.ElfError } {
+    let layout = bh_elf.Layout.parse(d)?
+    let found = Vec.new<bh_dwarf.Span>()
+    let packed = Vec.new<bool>()
+    let any_packed = false
+    for i in 0u64..10u64 {
+        let span = bh_dwarf.Span { at: 0u64, len: 0u64 }
+        let compressed = false
+        for s in layout.secs {
+            if s.name == SECTIONS[i] && s.kind != bh_elf.SHT_NOBITS {
+                span = bh_dwarf.Span { at: s.offset, len: s.size }
+                compressed = (s.flags & bh_elf.SHF_COMPRESSED) != 0u64
+            }
+        }
+        any_packed = any_packed || compressed
+        found.push(span)
+        packed.push(compressed)
+    }
+    let debug = Vec.new<u8>()
+    if any_packed {
+        for i in 0u64..10u64 {
+            let s = found[i]
+            let at = debug.len()
+            let raw = d[s.at..s.at + s.len]
+            if packed[i] {
+                // A section that does not decompress counts as absent.
+                match try bh_elf.decompress(raw) {
+                    .Ok(v) => for b in v { debug.push(b) },
+                    .Err(_) => {},
+                }
+            } else {
+                for b in raw { debug.push(b) }
+            }
+            found[i] = bh_dwarf.Span { at, len: debug.len() - at }
+        }
+    }
+    let spans = bh_dwarf.Spans {
+        info: found[0u64], abbrev: found[1u64], line: found[2u64], str: found[3u64], line_str: found[4u64],
+        str_offsets: found[5u64], addr: found[6u64], ranges: found[7u64], rnglists: found[8u64], aranges: found[9u64],
+    }
+    let bias = std.u64.MAX
+    for p in layout.segs {
+        if p.kind == bh_elf.PT_LOAD && p.vaddr < bias { bias = p.vaddr }
+    }
+    if bias == std.u64.MAX { bias = 0u64 }
+    let build_id = match layout.build_id(d) {
+        .Some(id) => hex(id.view_of()),
+        .None => "",
+    }
+    Image { layout, build_id, bias, stamp: stamp_of(d), spans, debug }
+}

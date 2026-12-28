@@ -1,0 +1,619 @@
+namespace bh_dwarf
+
+// One unit reduced to what turning an address into frames needs, without a string copied per DIE. It reads from a
+// buffer the caller holds (`d`, a mapped file) at the positions in `Spans`, so several units can be reduced in
+// parallel over one mapping. Names are string references (see sref_text).
+
+@derive(Copy)
+pub struct Span { pub at: u64, pub len: u64 }
+
+// Where each debug section lies in the buffer (len 0 when the file has none).
+@derive(Copy)
+pub struct Spans {
+    pub info: Span, pub abbrev: Span, pub line: Span, pub str: Span, pub line_str: Span,
+    pub str_offsets: Span, pub addr: Span, pub ranges: Span, pub rnglists: Span, pub aranges: Span,
+}
+
+pub fn part(d: [u8], s: Span) -> [u8] {
+    d[s.at..s.at + s.len]
+}
+
+pub const NO_NODE: u32 = 4294967295u32
+pub const NO_FILE: u32 = 4294967295u32
+
+// The function covering the addresses from `lo` up to the next segment's `lo`.
+@derive(Copy)
+pub struct Seg { pub lo: u64, pub node: u32 }
+
+// A function or inlined call that has code. `parent` is the node it was inlined into; `call_file` and
+// `call_line` say where. Files index Unit.files.
+@derive(Copy)
+pub struct Node {
+    pub name: u64, pub linkage: u64, pub parent: u32,
+    pub decl_file: u32, pub decl_line: u32, pub call_file: u32, pub call_line: u32,
+}
+
+// The line table from `addr` up to the next row; `file` is NO_FILE where a sequence has ended.
+@derive(Copy)
+pub struct Row { pub addr: u64, pub file: u32, pub line: u32 }
+
+pub struct Unit {
+    pub segs: Vec<Seg>,
+    pub nodes: Vec<Node>,
+    pub rows: Vec<Row>,
+    pub files: Vec<str>,
+    pub blood: bool,
+}
+
+pub fn Unit.empty() -> Unit {
+    Unit { segs: Vec.new<Seg>(), nodes: Vec.new<Node>(), rows: Vec.new<Row>(), files: Vec.new<str>(), blood: false }
+}
+
+const LANG_BLOOD: u64 = 45312u64
+
+// Where the units with code lie in .debug_info and which abbreviation tables they use (both ascending), with
+// the tables parsed once (a table that does not parse is empty). Unit headers are read as they are needed, so a
+// caller that kept the two offset lists does not walk .debug_info again.
+pub struct Units {
+    pub offs: Vec<u64>,
+    pub tab_offs: Vec<u64>,
+    pub tabs: Vec<Vec<Abbrev>>,
+}
+
+pub fn Units.read(d: [u8], sp: Spans) -> Units fails { DwarfError } {
+    let info = part(d, sp.info)
+    let offs = Vec.new<u64>()
+    let seen = Set.new<u64>()
+    let tab_offs = Vec.new<u64>()
+    let pos: u64 = 0u64
+    while pos < info.len() {
+        let h = read_header(info, pos)?
+        // Type units hold no code.
+        if h.unit_type != 2u64 && h.unit_type != 6u64 {
+            offs.push(pos)
+            if seen.insert(h.abbrev_off) { tab_offs.push(h.abbrev_off) }
+        }
+        pos = h.end
+    }
+    tab_offs.sort()
+    Units.load(d, sp, move offs, move tab_offs)
+}
+
+// The units at `offs` with the tables at `tab_offs`, as Units.read found them before.
+pub fn Units.load(d: [u8], sp: Spans, move offs: Vec<u64>, move tab_offs: Vec<u64>) -> Units {
+    let tabs = Vec.with_capacity<Vec<Abbrev>>(tab_offs.len())
+    for at in tab_offs { tabs.push(parse_abbrevs(part(d, sp.abbrev), at) ?? Vec.new<Abbrev>()) }
+    Units { offs, tab_offs, tabs }
+}
+
+fn Units.header(u: Units, d: [u8], sp: Spans, i: u64) -> Hdr fails { DwarfError } {
+    read_header(part(d, sp.info), u.offs[i])?
+}
+
+fn Units.table(u: Units, abbrev_off: u64) -> u64 fails { DwarfError } {
+    let k = at_or_before(u.tab_offs.view_of(), abbrev_off)
+    if k == NONE || u.tab_offs[k] != abbrev_off { fail .Malformed { what: "unknown abbreviation table" } }
+    k
+}
+
+// The index of the last element of the ascending `v` that is at most `x`, or NONE.
+fn at_or_before(v: [u64], x: u64) -> u64 {
+    let lo: u64 = 0u64
+    let hi: u64 = v.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if v[mid] <= x { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 { NONE } else { lo - 1u64 }
+}
+
+// A string reference: section (1 .debug_str, 2 .debug_line_str, 3 .debug_info) and offset; 0 is no string.
+const SREF_SHIFT: u64 = 56u64
+
+fn sref(tag: u64, off: u64) -> u64 {
+    (tag << SREF_SHIFT) | ((off & 0xFFFF_FFFF_FFFFu64) + 1u64)
+}
+
+// The bytes a string reference names; empty for 0 or a bad one.
+pub fn sref_text(d: [u8], sp: Spans, r: u64) -> [u8] {
+    if r == 0u64 { return d[0u64..0u64] }
+    let tag = r >> SREF_SHIFT
+    let off = (r & 0xFFFF_FFFF_FFFFu64) - 1u64
+    let s = if tag == 1u64 { sp.str } else if tag == 2u64 { sp.line_str } else { sp.info }
+    let sec = part(d, s)
+    if off >= sec.len() { return d[0u64..0u64] }
+    sec[off..sec.find_byte(off, sec.len(), 0u8)]
+}
+
+// What the root DIE of a unit says.
+@derive(Copy)
+struct Head {
+    bases: Bases,
+    low: u64,
+    has_low: bool,
+    high: u64,
+    has_high: bool,
+    ranges_num: u64,
+    ranges_form: u64,
+    stmt_list: u64,
+    language: u64,
+    comp_dir: u64,
+    children: bool,
+    next: u64,
+    hdr: Hdr,
+}
+
+// The attributes of one DIE this reader uses. Offsets in origin and spec are absolute .debug_info offsets.
+@derive(Copy)
+struct Die {
+    name: u64,
+    linkage: u64,
+    origin: u64,
+    spec: u64,
+    low: u64,
+    has_low: bool,
+    high: u64,
+    high_form: u64,
+    ranges_num: u64,
+    ranges_form: u64,
+    decl_file: u64,
+    decl_line: u64,
+    call_file: u64,
+    call_line: u64,
+}
+
+fn no_die() -> Die {
+    Die { name: 0u64, linkage: 0u64, origin: NONE, spec: NONE, low: 0u64, has_low: false, high: 0u64, high_form: 0u64, ranges_num: 0u64, ranges_form: 0u64, decl_file: NONE, decl_line: 0u64, call_file: NONE, call_line: 0u64 }
+}
+
+const FORM_STRING: u64 = 0x08u64
+
+// Steps over one attribute value.
+fn skip_value(info: [u8], mut c: Cur, form: u64, ic: u64, cx: Ctx) fails { DwarfError } {
+    if form == FORM_STRING {
+        c.at = cstr_end(info, c.at, c.end)? + 1u64
+    } else {
+        let _ = read_form(info, mut c, form, ic, cx)?
+    }
+}
+
+// A string attribute as a reference, without copying it.
+fn read_sref(d: [u8], sp: Spans, mut c: Cur, form: u64, ic: u64, cx: Ctx, b: Bases) -> u64 fails { DwarfError } {
+    let info = part(d, sp.info)
+    if form == FORM_STRING {
+        let at = c.at
+        c.at = cstr_end(info, c.at, c.end)? + 1u64
+        return sref(3u64, at)
+    }
+    match read_form(info, mut c, form, ic, cx)? {
+        .StrOff(o) => sref(1u64, o),
+        .LineStrOff(o) => sref(2u64, o),
+        .StrIdx(i) => {
+            let off = fixed_at(part(d, sp.str_offsets), b.str_base.wrapping_add(i.wrapping_mul(4u64)), 4u64)?
+            sref(1u64, off)
+        },
+        _ => 0u64,
+    }
+}
+
+// The value of an address-class or constant attribute: (value, whether it is an address).
+fn value_of(d: [u8], sp: Spans, av: Av, b: Bases) -> (u64, bool) {
+    match av {
+        .Addr(a) => (a, true),
+        .AddrIdx(i) => (addr_index(part(d, sp.addr), b, i) ?? 0u64, true),
+        .Num(v) => (v, false),
+        .Ref(v) => (v, false),
+        .RngIdx(i) => (i, false),
+        _ => (0u64, false),
+    }
+}
+
+// The root DIE of unit `u`.
+fn head_of(d: [u8], sp: Spans, units: Units, u: u64) -> Head fails { DwarfError } {
+    let h = Units.header(units, d, sp, u)?
+    let info = part(d, sp.info)
+    let t = units.tabs[Units.table(units, h.abbrev_off)?].view_of()
+    let c = cur(info, h.die_off, h.end)?
+    let ai = abbrev_index(t, uleb(info, mut c)?)?
+    let tag = t[ai].tag
+    if tag != TAG_CU && tag != TAG_PARTIAL && tag != TAG_SKELETON { fail .Malformed { what: "unit does not start with a unit DIE" } }
+    let cx = Ctx { version: h.version, addr_size: h.addr_size, cu_off: h.off }
+    let start = c.at
+    // The bases come first: indexed forms of other attributes need them.
+    let b = default_bases(h.addr_size)
+    for a in t[ai].attrs {
+        if a.name == AT_STR_OFFSETS_BASE || a.name == AT_ADDR_BASE || a.name == AT_RNGLISTS_BASE {
+            let v = num_of(read_form(info, mut c, a.form, a.ic, cx)?)
+            if a.name == AT_STR_OFFSETS_BASE { b.str_base = v }
+            if a.name == AT_ADDR_BASE { b.addr_base = v }
+            if a.name == AT_RNGLISTS_BASE { b.rng_base = v }
+        } else {
+            skip_value(info, mut c, a.form, a.ic, cx)?
+        }
+    }
+    let out = Head { bases: b, low: 0u64, has_low: false, high: 0u64, has_high: false, ranges_num: 0u64, ranges_form: 0u64, stmt_list: NONE, language: NONE, comp_dir: 0u64, children: t[ai].children, next: c.at, hdr: h }
+    let high = 0u64
+    let high_is_addr = false
+    c.at = start
+    for a in t[ai].attrs {
+        if a.name == AT_COMP_DIR {
+            out.comp_dir = read_sref(d, sp, mut c, a.form, a.ic, cx, b)?
+        } else if a.name == AT_LOW_PC || a.name == AT_HIGH_PC || a.name == AT_STMT_LIST || a.name == AT_LANGUAGE || a.name == AT_RANGES {
+            let (v, is_addr) = value_of(d, sp, read_form(info, mut c, a.form, a.ic, cx)?, b)
+            if a.name == AT_LOW_PC {
+                out.low = v
+                out.has_low = true
+            }
+            if a.name == AT_HIGH_PC {
+                high = v
+                high_is_addr = is_addr
+                out.has_high = true
+            }
+            if a.name == AT_STMT_LIST { out.stmt_list = v }
+            if a.name == AT_LANGUAGE { out.language = v }
+            if a.name == AT_RANGES {
+                out.ranges_num = v
+                out.ranges_form = a.form
+            }
+        } else {
+            skip_value(info, mut c, a.form, a.ic, cx)?
+        }
+    }
+    out.high = if high_is_addr { high } else { out.low.wrapping_add(high) }
+    out
+}
+
+const FORM_RNGLISTX: u64 = 0x23u64
+
+// Code the linker dropped keeps its DWARF with address 0 (or a value near the top).
+fn live(lo: u64, hi: u64) -> bool {
+    lo != 0u64 && hi > lo && lo < 0xFFFF_FFFF_0000_0000u64
+}
+
+// The live pc ranges of a DIE given its range or low/high attributes.
+fn die_ranges(d: [u8], sp: Spans, b: Bases, version: u64, base: u64, form: u64, num: u64, has_low: bool, low: u64, high: u64) -> Vec<PcRange> {
+    let out = Vec.new<PcRange>()
+    if form != 0u64 {
+        let av: Av = if form == FORM_RNGLISTX { .RngIdx(num) } else { .Num(num) }
+        let all = ranges_in(part(d, sp.addr), part(d, sp.ranges), part(d, sp.rnglists), b, version, av, base) ?? Vec.new<PcRange>()
+        for r in all {
+            if live(r.lo, r.hi) { out.push(r) }
+        }
+    } else if has_low && live(low, high) {
+        out.push(PcRange { lo: low, hi: high, idx: 0u64 })
+    }
+    out
+}
+
+// The pc ranges of unit `u`: of its root DIE, else of its line program's sequences.
+pub fn unit_ranges(d: [u8], sp: Spans, units: Units, u: u64) -> Vec<PcRange> {
+    let head = try head_of(d, sp, units, u)
+    let h = match head {
+        .Ok(h) => h,
+        .Err(_) => return Vec.new<PcRange>(),
+    }
+    let base = if h.has_low { h.low } else { 0u64 }
+    let out = die_ranges(d, sp, h.bases, h.hdr.version, base, h.ranges_form, h.ranges_num, h.has_low && h.has_high, h.low, h.high)
+    if out.is_empty() && h.stmt_list != NONE {
+        let seqs = sequence_ranges(part(d, sp.line), h.stmt_list) ?? Vec.new<PcRange>()
+        for r in seqs {
+            if live(r.lo, r.hi) { out.push(r) }
+        }
+    }
+    out
+}
+
+// Reads the DIE at `c`, after its abbreviation code.
+fn read_die(d: [u8], sp: Spans, mut c: Cur, attrs: [AttrSpec], cx: Ctx, b: Bases) -> Die fails { DwarfError } {
+    let info = part(d, sp.info)
+    let x = no_die()
+    let high = 0u64
+    let high_is_addr = false
+    let has_high = false
+    for a in attrs {
+        let n = a.name
+        if n == AT_NAME {
+            x.name = read_sref(d, sp, mut c, a.form, a.ic, cx, b)?
+        } else if n == AT_LINKAGE_NAME || n == AT_MIPS_LINKAGE_NAME {
+            x.linkage = read_sref(d, sp, mut c, a.form, a.ic, cx, b)?
+        } else if n == AT_ABSTRACT_ORIGIN || n == AT_SPECIFICATION || n == AT_LOW_PC || n == AT_HIGH_PC || n == AT_RANGES || n == AT_DECL_FILE || n == AT_DECL_LINE || n == AT_CALL_FILE || n == AT_CALL_LINE {
+            let (v, is_addr) = value_of(d, sp, read_form(info, mut c, a.form, a.ic, cx)?, b)
+            if n == AT_ABSTRACT_ORIGIN { x.origin = v }
+            if n == AT_SPECIFICATION { x.spec = v }
+            if n == AT_LOW_PC {
+                x.low = v
+                x.has_low = true
+            }
+            if n == AT_HIGH_PC {
+                high = v
+                high_is_addr = is_addr
+                has_high = true
+            }
+            if n == AT_RANGES {
+                x.ranges_num = v
+                x.ranges_form = a.form
+            }
+            if n == AT_DECL_FILE { x.decl_file = v }
+            if n == AT_DECL_LINE { x.decl_line = v }
+            if n == AT_CALL_FILE { x.call_file = v }
+            if n == AT_CALL_LINE { x.call_line = v }
+        } else {
+            skip_value(info, mut c, a.form, a.ic, cx)?
+        }
+    }
+    if has_high { x.high = if high_is_addr { high } else { x.low.wrapping_add(high) } }
+    x.has_low = x.has_low && has_high
+    x
+}
+
+// What a function DIE is called and where it is declared, after following its origin and specification.
+@derive(Copy)
+struct Named { name: u64, linkage: u64, decl_file: u32, decl_line: u32 }
+
+// The state of one unit's reduction: its own line header and the files and DIEs of other units it borrows from.
+struct Work {
+    out: Vec<str>,
+    interned: Map<str, u32>,
+    foreign: Map<u64, Named>,
+    // Other units' roots and line headers, each read once.
+    heads: Map<u64, Head>,
+    lines: Map<u64, LineHeader>,
+}
+
+fn Work.new() -> Work {
+    Work { out: Vec.new<str>(), interned: Map.new<str, u32>(), foreign: Map.new<u64, Named>(), heads: Map.new<u64, Head>(), lines: Map.new<u64, LineHeader>() }
+}
+
+fn Work.head(mut w: Work, d: [u8], sp: Spans, units: Units, t: u64) -> Head fails { DwarfError } {
+    if w.heads.lookup(t) is .Some(h) { return h }
+    let h = head_of(d, sp, units, t)?
+    let _ = w.heads.insert(t, h)
+    h
+}
+
+// The file table index for file `i` of unit `t`'s line program.
+fn Work.foreign_file(mut w: Work, d: [u8], sp: Spans, units: Units, t: u64, i: u64) -> u32 {
+    let h = match try Work.head(mut w, d, sp, units, t) {
+        .Ok(h) => h,
+        .Err(_) => return NO_FILE,
+    }
+    if h.stmt_list == NONE { return NO_FILE }
+    if !w.lines.contains(t) {
+        let lh = match try line_header(part(d, sp.line), part(d, sp.str), part(d, sp.line_str), part(d, sp.str_offsets), h.stmt_list) {
+            .Ok(v) => v,
+            .Err(_) => return NO_FILE,
+        }
+        let _ = w.lines.insert(t, lh)
+    }
+    let path = match w.lines.get_view(t) {
+        .Some(lh) => LineHeader.path(lh, i, text_of(d, sp, h.comp_dir)),
+        .None => return NO_FILE,
+    }
+    if path.len() == 0u64 { return NO_FILE }
+    match w.interned.lookup(path.clone()) {
+        .Some(k) => k,
+        .None => {
+            let k = w.out.len().to_u32()
+            w.out.push(path.clone())
+            let _ = w.interned.insert(path, k)
+            k
+        },
+    }
+}
+
+fn text_of(d: [u8], sp: Spans, r: u64) -> str {
+    std.text.from_utf8_lossy(sref_text(d, sp, r))
+}
+
+const MAX_HOPS: u64 = 5u64
+
+// Completes `x` (a DIE of unit `t`) from the DIEs it refers to. `own` is the unit being reduced.
+fn Work.name(mut w: Work, d: [u8], sp: Spans, units: Units, own: u64, t: u64, x: Die, hops: u64) -> Named {
+    let file = if x.decl_line == 0u64 || x.decl_file == NONE {
+        NO_FILE
+    } else if t == own {
+        x.decl_file.to_u32()
+    } else {
+        Work.foreign_file(mut w, d, sp, units, t, x.decl_file)
+    }
+    let out = Named { name: x.name, linkage: x.linkage, decl_file: file, decl_line: x.decl_line.to_u32() }
+    if hops >= MAX_HOPS { return out }
+    for k in 0u64..2u64 {
+        let at = if k == 0u64 { x.origin } else { x.spec }
+        if at == NONE || (out.name != 0u64 && out.linkage != 0u64 && out.decl_line != 0u32) { continue }
+        let n = Work.named_at(mut w, d, sp, units, own, at, hops + 1u64)
+        if out.name == 0u64 { out.name = n.name }
+        if out.linkage == 0u64 { out.linkage = n.linkage }
+        if out.decl_line == 0u32 {
+            out.decl_file = n.decl_file
+            out.decl_line = n.decl_line
+        }
+    }
+    out
+}
+
+fn Work.named_at(mut w: Work, d: [u8], sp: Spans, units: Units, own: u64, at: u64, hops: u64) -> Named {
+    let none = Named { name: 0u64, linkage: 0u64, decl_file: NO_FILE, decl_line: 0u32 }
+    if w.foreign.lookup(at) is .Some(n) { return n }
+    let t = at_or_before(units.offs.view_of(), at)
+    if t == NONE { return none }
+    let x = match try die_at(mut w, d, sp, units, t, at) {
+        .Ok(x) => x,
+        .Err(_) => return none,
+    }
+    let n = Work.name(mut w, d, sp, units, own, t, x, hops)
+    let _ = w.foreign.insert(at, n)
+    n
+}
+
+fn die_at(mut w: Work, d: [u8], sp: Spans, units: Units, t: u64, at: u64) -> Die fails { DwarfError } {
+    let head = Work.head(mut w, d, sp, units, t)?
+    let h = head.hdr
+    let info = part(d, sp.info)
+    let tab = units.tabs[Units.table(units, h.abbrev_off)?].view_of()
+    let c = cur(info, at, h.end)?
+    let ai = abbrev_index(tab, uleb(info, mut c)?)?
+    read_die(d, sp, mut c, tab[ai].attrs, Ctx { version: h.version, addr_size: h.addr_size, cu_off: h.off }, head.bases)?
+}
+
+@derive(Copy)
+struct Range { lo: u64, hi: u64, depth: u64, node: u32 }
+
+// Flattens nested ranges into segments; a deeper range covers the ones around it.
+@overflow(wrap) fn segments(move rs: Vec<Range>) -> Vec<Seg> {
+    let v = move rs
+    v.sort_by({ (a: Range, b: Range) -> std.Ordering => a.lo.cmp(b.lo).then(a.depth.cmp(b.depth)).then(b.hi.cmp(a.hi)) })
+    let out = Vec.with_capacity<Seg>(v.len() * 2u64)
+    let open = Vec.new<Range>()
+    for r in v {
+        close_to(mut open, mut out, r.lo)
+        let x = r
+        if open.len() > 0u64 && x.hi > open[open.len() - 1u64].hi { x.hi = open[open.len() - 1u64].hi }
+        mark(mut out, x.lo, x.node)
+        open.push(x)
+    }
+    close_to(mut open, mut out, NONE)
+    out
+}
+
+fn close_to(mut open: Vec<Range>, mut out: Vec<Seg>, at: u64) {
+    while open.len() > 0u64 && open[open.len() - 1u64].hi <= at {
+        let end = open[open.len() - 1u64].hi
+        open.truncate(open.len() - 1u64)
+        let under = if open.len() == 0u64 { NO_NODE } else { open[open.len() - 1u64].node }
+        mark(mut out, end, under)
+    }
+}
+
+fn mark(mut out: Vec<Seg>, lo: u64, node: u32) {
+    let n = out.len()
+    if n > 0u64 && out[n - 1u64].lo == lo {
+        out[n - 1u64].node = node
+    } else if n == 0u64 || out[n - 1u64].node != node {
+        out.push(Seg { lo, node })
+    }
+}
+
+// The line rows of the program at `off`, sorted by address, without those of dropped code.
+@overflow(wrap) fn rows_of(d: [u8], sp: Spans, mut lh: LineHeader) -> Vec<Row> {
+    let raw = Vec.new<LineRow>()
+    let _ = try run_lines(part(d, sp.line), mut lh, mut raw)
+    let out = Vec.with_capacity<Row>(raw.len())
+    let sorted = true
+    let first: u64 = 0u64
+    while first < raw.len() {
+        let end = first
+        while end < raw.len() && !raw[end].end { end = end + 1u64 }
+        if raw[first].addr != 0u64 && raw[first].addr < 0xFFFF_FFFF_0000_0000u64 {
+            let stop = if end < raw.len() { end + 1u64 } else { end }
+            for i in first..stop {
+                let r = raw[i]
+                let file = if r.end { NO_FILE } else { r.file.to_u32() }
+                let row = Row { addr: r.addr, file, line: std.num.min(r.line, 4294967295u64).to_u32() }
+                if out.len() > 0u64 {
+                    let last = out[out.len() - 1u64]
+                    if row.addr < last.addr { sorted = false }
+                }
+                out.push(row)
+            }
+        }
+        first = end + 1u64
+    }
+    if !sorted {
+        // At one address an ending sequence comes before the rows that start there.
+        out.sort_by({ (a: Row, b: Row) -> std.Ordering => a.addr.cmp(b.addr).then(end_rank(a).cmp(end_rank(b))) })
+    }
+    compact_rows(move out)
+}
+
+fn end_rank(r: Row) -> u64 {
+    if r.file == NO_FILE { 0u64 } else { 1u64 }
+}
+
+// Keeps the last row at each address and drops rows that change nothing.
+fn compact_rows(move rows: Vec<Row>) -> Vec<Row> {
+    let out = Vec.with_capacity<Row>(rows.len())
+    let n = rows.len()
+    for i in 0u64..n {
+        let r = rows[i]
+        if i + 1u64 < n && rows[i + 1u64].addr == r.addr { continue }
+        if out.len() > 0u64 {
+            let last = out[out.len() - 1u64]
+            if last.file == r.file && last.line == r.line { continue }
+        }
+        out.push(r)
+    }
+    out
+}
+
+// Reduces unit `u`. A damaged unit keeps what was read before the damage.
+pub fn reduce_unit(d: [u8], sp: Spans, units: Units, u: u64) -> Unit {
+    let out = Unit.empty()
+    let head = match try head_of(d, sp, units, u) {
+        .Ok(h) => h,
+        .Err(_) => return out,
+    }
+    out.blood = head.language == LANG_BLOOD
+    let w = Work.new()
+    if head.stmt_list != NONE {
+        let lh = try line_header(part(d, sp.line), part(d, sp.str), part(d, sp.line_str), part(d, sp.str_offsets), head.stmt_list)
+        match lh {
+            .Ok(h) => {
+                let comp = text_of(d, sp, head.comp_dir)
+                for i in 0u64..h.names.len() { w.out.push(LineHeader.path(h, i, comp)) }
+                let lh2 = h.clone()
+                out.rows = rows_of(d, sp, mut lh2)
+            },
+            .Err(_) => {},
+        }
+    }
+    let ranges = Vec.new<Range>()
+    let _ = try walk(d, sp, units, u, head, mut w, mut out.nodes, mut ranges)
+    out.segs = segments(move ranges)
+    out.files = w.out.clone()
+    out
+}
+
+// One open DIE: the node its children were inlined into, and how deep their ranges lie.
+@derive(Copy)
+struct Open { node: u32, depth: u64 }
+
+fn walk(d: [u8], sp: Spans, units: Units, u: u64, head: Head, mut w: Work, mut nodes: Vec<Node>, mut ranges: Vec<Range>) fails { DwarfError } {
+    if !head.children { return }
+    let h = head.hdr
+    let info = part(d, sp.info)
+    let t = units.tabs[Units.table(units, h.abbrev_off)?].view_of()
+    let cx = Ctx { version: h.version, addr_size: h.addr_size, cu_off: h.off }
+    let base = if head.has_low { head.low } else { 0u64 }
+    let stack = Vec.new<Open>()
+    stack.push(Open { node: NO_NODE, depth: 0u64 })
+    let c = cur(info, head.next, h.end)?
+    while stack.len() > 0u64 && c.at < c.end {
+        let code = uleb(info, mut c)?
+        if code == 0u64 {
+            stack.truncate(stack.len() - 1u64)
+            continue
+        }
+        let ai = abbrev_index(t, code)?
+        let tag = t[ai].tag
+        let around = stack[stack.len() - 1u64]
+        if tag == TAG_SUBPROGRAM || tag == TAG_INLINED {
+            let x = read_die(d, sp, mut c, t[ai].attrs, cx, head.bases)?
+            let inside = if tag == TAG_INLINED { around } else { Open { node: NO_NODE, depth: around.depth } }
+            let rs = die_ranges(d, sp, head.bases, h.version, base, x.ranges_form, x.ranges_num, x.has_low, x.low, x.high)
+            if !rs.is_empty() {
+                let n = Work.name(mut w, d, sp, units, u, u, x, 0u64)
+                let k = nodes.len().to_u32()
+                let call_file = if x.call_file == NONE { NO_FILE } else { x.call_file.to_u32() }
+                nodes.push(Node { name: n.name, linkage: n.linkage, parent: inside.node, decl_file: n.decl_file, decl_line: n.decl_line, call_file, call_line: x.call_line.to_u32() })
+                for r in rs { ranges.push(Range { lo: r.lo, hi: r.hi, depth: around.depth, node: k }) }
+                if t[ai].children { stack.push(Open { node: k, depth: around.depth + 1u64 }) }
+            } else if t[ai].children {
+                stack.push(Open { node: inside.node, depth: around.depth })
+            }
+        } else {
+            for a in t[ai].attrs { skip_value(info, mut c, a.form, a.ic, cx)? }
+            if t[ai].children { stack.push(around) }
+        }
+    }
+}

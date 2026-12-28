@@ -1,0 +1,109 @@
+namespace bh_names
+
+// The cache directory: one directory per binary, holding `base`, chunks of reduced units (`*.u`) and `used`,
+// whose time says when the entry last answered.
+
+const USED: str = "used"
+const CHUNK_SUFFIX: str = ".u"
+// Past this many chunks an entry's chunks are dropped, and units are reduced again as they are asked for.
+const MAX_CHUNKS: u64 = 64u64
+
+pub fn chunk_names(entry: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let listed = try std.sys.Fs.list(entry)
+    match listed {
+        .Ok(es) => for e in es {
+            if e.name.ends_with(CHUNK_SUFFIX) { out.push(std.path.join(entry, e.name)) }
+        },
+        .Err(_) => {},
+    }
+    out.sort()
+    out
+}
+
+pub fn drop_file(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(path)
+}
+
+// Creates or empties the file at `path` and writes `bytes` to it, without waiting for the disk.
+fn create(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Truncate)?
+    let written = try std.sys.Fs.write_all(fd, bytes)
+    std.sys.Fs.close(move fd)?
+    if written is .Err(e) { fail e }
+}
+
+// Writes a file whole or not at all (a temporary file, then a rename). No fsync, which would cost more than
+// reading the cache saves: a file the machine loses part of fails its checksum and is built again. A cache that
+// cannot be written only costs time on the next run, so the failure is answered, not raised.
+pub fn put(entry: str, leaf: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let done = try {
+        std.sys.Fs.make_dir_all(entry)?
+        let part = std.path.join(entry, "${leaf}.${std.hash.xxh64(bytes, 0u64)}.part")
+        create(part, bytes)?
+        std.sys.Fs.rename(part, std.path.join(entry, leaf))?
+    }
+    done.is_ok()
+}
+
+pub fn put_chunk(entry: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let old = chunk_names(entry)
+    if old.len() >= MAX_CHUNKS {
+        for p in old { drop_file(p) }
+    }
+    let leaf = std.text.fmt_hex_u64(std.hash.xxh64(bytes, 0u64), 16u64)
+    leaf.push(CHUNK_SUFFIX)
+    put(entry, leaf, bytes)
+}
+
+pub fn touch(entry: str) needs { std.sys.Fs } {
+    let none = Vec.new<u8>()
+    let _ = try create(std.path.join(entry, USED), none.view_of())
+}
+
+@derive(Copy)
+struct Entry { used: i64, bytes: u64, at: u64 }
+
+// Removes the entries used longest ago until all of them take at most `cap` bytes; `keep` stays.
+pub fn evict(dir: str, cap: u64, keep: str) needs { std.sys.Fs } {
+    let listed = try std.sys.Fs.list(dir)
+    let names = match listed {
+        .Ok(es) => es,
+        .Err(_) => return,
+    }
+    let paths = Vec.new<str>()
+    let entries = Vec.new<Entry>()
+    let total: u64 = 0u64
+    for e in names {
+        if !(e.kind is .Dir) { continue }
+        let path = std.path.join(dir, e.name)
+        let bytes: u64 = 0u64
+        let used: i64 = 0i64
+        let files = try std.sys.Fs.list(path)
+        match files {
+            .Ok(fs) => for f in fs {
+                let st = try std.sys.Fs.stat(std.path.join(path, f.name))
+                match st {
+                    .Ok(s) => {
+                        bytes = bytes + s.len
+                        if f.name == USED { used = s.modified.ns }
+                    },
+                    .Err(_) => {},
+                }
+            },
+            .Err(_) => {},
+        }
+        total = total + bytes
+        if e.name != keep {
+            entries.push(Entry { used, bytes, at: paths.len() })
+            paths.push(path)
+        }
+    }
+    if total <= cap { return }
+    entries.sort_by({ (a: Entry, b: Entry) -> std.Ordering => a.used.cmp(b.used) })
+    for e in entries {
+        if total <= cap { break }
+        let _ = try std.sys.Fs.remove_tree(paths[e.at].clone())
+        total = total - e.bytes
+    }
+}

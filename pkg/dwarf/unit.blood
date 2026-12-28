@@ -50,7 +50,7 @@ pub struct Root {
         else if r.name == AT_LANGUAGE { rt.language = num_of(r.av.clone()) }
         else if r.name == AT_STMT_LIST { rt.stmt_list = num_of(r.av.clone()) }
         else if r.name == AT_LOW_PC {
-            let lo = addr_of(s, b, r.av.clone()) ?? NONE
+            let lo = addr_of(s.addr, b, r.av.clone()) ?? NONE
             if lo != NONE {
                 rt.low = lo
                 rt.has_low = true
@@ -60,7 +60,7 @@ pub struct Root {
         else if r.name == AT_RANGES { rt.ranges = r.av.clone() }
     }
     if rt.has_low {
-        let hv = high_abs(s, b, hi_av, rt.low) ?? NONE
+        let hv = high_abs(s.addr, b, hi_av, rt.low) ?? NONE
         if hv != NONE {
             rt.high = hv
             rt.has_high = true
@@ -102,7 +102,7 @@ pub struct FnDie {
         else if a.name == AT_ABSTRACT_ORIGIN { fd.origin = ref_of(av.clone()) }
         else if a.name == AT_SPECIFICATION { fd.spec = ref_of(av.clone()) }
         else if a.name == AT_LOW_PC {
-            let lo = addr_of(s, b, av.clone()) ?? NONE
+            let lo = addr_of(s.addr, b, av.clone()) ?? NONE
             if lo != NONE {
                 fd.low = lo
                 fd.has_low = true
@@ -125,7 +125,7 @@ pub struct FnDie {
     if rs.len() > 0u64 {
         for r in rs { pcs.push(PcRange { lo: r.lo, hi: r.hi, idx: idx }) }
     } else if fd.has_low {
-        let hi = high_abs(s, b, fd.high_av.clone(), fd.low) ?? NONE
+        let hi = high_abs(s.addr, b, fd.high_av.clone(), fd.low) ?? NONE
         if hi != NONE && hi > fd.low { pcs.push(PcRange { lo: fd.low, hi: hi, idx: idx }) }
     }
 }

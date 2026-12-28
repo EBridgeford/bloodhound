@@ -118,7 +118,7 @@ pub fn le_at(d: [u8], at: u64, n: u64) -> Option<u64> {
 }
 
 // `le_at` for offsets already checked by the caller.
-priv fn rd(d: [u8], at: u64, n: u64) -> u64 {
+fn rd(d: [u8], at: u64, n: u64) -> u64 {
     le_at(d, at, n) ?? 0u64
 }
 
@@ -137,7 +137,7 @@ pub fn cstr_at(d: [u8], at: u64) -> Option<str> {
 
 // The ELF identity and version, checked here so the typed refusals keep their names: binfmt answers
 // only Some or None. ELFCLASS64, little-endian, EI_VERSION 1 and e_version 1 are all required.
-priv fn check_ident(d: [u8]) fails { ElfError } {
+fn check_ident(d: [u8]) fails { ElfError } {
     let len = d.len()
     if len < 64u64 { fail .Truncated { what: "ELF header", offset: 0u64, size: 64u64, len } }
     if d[0u64] != 127u8 || d[1u64] != 69u8 || d[2u64] != 76u8 || d[3u64] != 70u8 { fail .NotElf }
@@ -149,7 +149,7 @@ priv fn check_ident(d: [u8]) fails { ElfError } {
 
 // binfmt refused the header tables (its parse answers only None). Names the table that does not fit,
 // so a truncated file is still Truncated and not a generic failure.
-priv fn table_error(d: [u8]) -> ElfError {
+fn table_error(d: [u8]) -> ElfError {
     let len = d.len()
     let shoff = rd(d, 40u64, 8u64)
     let shnum = rd(d, 60u64, 2u64)
@@ -169,7 +169,7 @@ priv fn table_error(d: [u8]) -> ElfError {
 }
 
 // The table sizes this reader accepts: 64-byte section headers and 56-byte program headers.
-priv fn check_sizes(f: binfmt.Elf64File) fails { ElfError } {
+fn check_sizes(f: binfmt.Elf64File) fails { ElfError } {
     if f.shdrs.len() != 0u64 && f.ehdr.e_shentsize != 64u16 {
         fail .Unsupported { what: "e_shentsize", value: f.ehdr.e_shentsize.to_u64() }
     }
@@ -181,15 +181,8 @@ priv fn check_sizes(f: binfmt.Elf64File) fails { ElfError } {
 // Reads and validates an ELF64 little-endian image. The bytes are kept; nothing is copied out of them
 // except names and the section and segment tables.
 pub fn Elf.parse(move bytes: Vec<u8>) -> Elf fails { ElfError } {
-    check_ident(bytes.view_of())?
-    let f = match binfmt.parse_elf64(bytes.view_of()) {
-        .Some(f) => f,
-        .None => fail table_error(bytes.view_of()),
-    }
-    check_sizes(f)?
-    let secs = read_sections(bytes.view_of(), f)?
-    let segs = read_segments(f)
-    Elf { bytes, etype: f.ehdr.e_type, machine: f.ehdr.e_machine, entry: f.ehdr.e_entry, secs, segs }
+    let l = Layout.parse(bytes.view_of())?
+    Elf { bytes, etype: l.etype, machine: l.machine, entry: l.entry, secs: l.secs.clone(), segs: l.segs.clone() }
 }
 
 // Reads a file and parses it.
@@ -199,7 +192,7 @@ pub fn Elf.open(path: str) -> Elf needs { std.sys.Fs } fails { ElfError, std.sys
 }
 
 // The program headers, as this reader's Segment (binfmt's Phdr also carries p_paddr, which is dropped).
-priv fn read_segments(f: binfmt.Elf64File) -> Vec<Segment> {
+fn read_segments(f: binfmt.Elf64File) -> Vec<Segment> {
     let out: Vec<Segment> = Vec.new()
     for i in 0u64..f.phdrs.len() {
         let p = f.phdrs[i]
@@ -218,7 +211,7 @@ priv fn read_segments(f: binfmt.Elf64File) -> Vec<Segment> {
 
 // The section headers, with names. Names are resolved here, not with binfmt.section_name: that accepts a
 // name that runs to the end of .shstrtab with no NUL (see FRICTION.md), so the NUL is required here.
-priv fn read_sections(d: [u8], f: binfmt.Elf64File) -> Vec<Section> fails { ElfError } {
+fn read_sections(d: [u8], f: binfmt.Elf64File) -> Vec<Section> fails { ElfError } {
     let out: Vec<Section> = Vec.new()
     let count = f.shdrs.len()
     if count == 0u64 { return out }
@@ -305,7 +298,7 @@ pub fn Elf.section_data(e: Elf, index: u64) -> Vec<u8> fails { ElfError } {
     decompress_section(raw)?
 }
 
-priv fn decompress_section(raw: [u8]) -> Vec<u8> fails { ElfError } {
+fn decompress_section(raw: [u8]) -> Vec<u8> fails { ElfError } {
     if raw.len() < 24u64 { fail .Corrupt { what: "compressed section header" } }
     let ch_type = rd(raw, 0u64, 4u64).to_u32()
     let ch_size = rd(raw, 8u64, 8u64)
@@ -344,7 +337,7 @@ priv fn name_matches(d: [u8], name_at: u64, namesz: u64, want: str) -> bool {
 }
 
 // The descriptor of the first note of type `want` and name `name` in a SHT_NOTE body.
-priv fn note_desc(d: [u8], want: u64, name: str) -> Option<Vec<u8>> {
+fn note_desc(d: [u8], want: u64, name: str) -> Option<Vec<u8>> {
     let len = d.len()
     let at: u64 = 0u64
     while at + 12u64 <= len {
