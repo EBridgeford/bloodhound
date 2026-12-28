@@ -24,11 +24,13 @@ highest number ever used there.
 |---|---|---|
 | `stacks` | Facts about the run, files seen, stack tables, totals, threads, processes, reductions, losses, the final record | Never |
 | `events.0000`, `events.0001`, ... | Ordered event blocks, 8 MB a file | Middle files, except blocks around the slowest waits |
+| `pending` | The block being filled, memory-mapped, 4 MB at most | Never |
 | `totals.db` | SQLite: the totals with names and lines | Can be rebuilt from `stacks` while the binaries exist |
 
 Both kinds of file are a sequence of sections: magic `BH`, kind, stored size, raw size, CRC-32C of the stored bytes, then zstd data. A
 reader stops at the first section that is cut short or fails its checksum and reports how much it left out. A block is written at least
-every half second, so if the profiler is killed the run lacks at most its last half second.
+every half second. Until then its events, and the files, nodes and sites it added, are in `pending`, a file mapped into the recorder's
+memory, so they survive the profiler being killed. The reader takes them from there. `pending` is removed when a run ends normally.
 
 `bh_runlog/types.blood` defines the types. The rules that matter:
 
