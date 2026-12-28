@@ -1,0 +1,205 @@
+namespace bh_store
+
+// One function's machine code with the samples on each instruction.
+
+/// `at` is the offset in the symbol. `operands` of a direct call name the target; a jump inside the function has
+/// `to`, its target's offset. `inner` names the inlined function the instruction belongs to, "" for the asked one.
+pub struct Instruction {
+    pub at: u64
+    pub samples: u64
+    pub mnemonic: str
+    pub operands: str
+    pub flow: str
+    pub to: Option<u64>
+    pub file: str
+    pub line: u32
+    pub inner: str
+}
+
+/// `within` names the function whose code holds the asked one, "" when the asked one has its own. `missing` says
+/// why there is no code.
+pub struct Code {
+    pub instructions: Vec<Instruction>
+    pub within: str
+    pub samples: u64
+    pub sampler: str
+    pub missing: str
+}
+
+priv fn no_code(sampler: str, why: str) -> Code {
+    Code { instructions: [], within: "", samples: 0, sampler: sampler.clone(), missing: why.clone() }
+}
+
+priv fn holds(frames: Frames, addr: u64, function: u32) -> bool {
+    let .Some(i) = frames.at.lookup(addr) else { return false }
+    for k in frames.start(i)..frames.ends[i.to_u64()].to_u64() {
+        if frames.func[k] == function { return true }
+    }
+    false
+}
+
+/// The addresses whose frames include `function`, and the samples taken at each (0 for one only on the way to
+/// another).
+priv fn addresses_of(frames: Frames, run: bh_runlog.Run, function: u32) -> (Vec<u64>, Map<u64, u64>) {
+    let order: Vec<u64> = []
+    let samples: Map<u64, u64> = Map.new()
+    for i in 0..run.sites.len() {
+        if run.sites[i].what != bh_runlog.SAMPLE || i >= run.counts.len() { continue }
+        let leaf = run.sites[i].leaf
+        if !holds(frames, leaf, function) { continue }
+        if samples.lookup(leaf) is .None { order.push(leaf) }
+        samples.insert(leaf, (samples.lookup(leaf) ?? 0) + run.counts[i].n)
+    }
+    for i in 1..run.nodes.len() {
+        let a = run.nodes[i].addr
+        if holds(frames, a, function) && samples.lookup(a) is .None {
+            order.push(a)
+            samples.insert(a, 0u64)
+        }
+    }
+    (order, samples)
+}
+
+/// What the loader fills each slot with, as far as the file says: a symbol's name, or "@address".
+priv fn slot_names(bytes: Vec<u8>) -> Map<u64, str> {
+    let out: Map<u64, str> = Map.new()
+    let elf = match try bh_elf.Elf.parse(bytes.clone()) {
+        .Ok(e) => e
+        .Err(_) => return out
+    }
+    let names: Vec<str> = []
+    let symbols = try bh_elf.Elf.dynamic_symbols(elf)
+    if symbols is .Ok(list) {
+        for sym in list { names.push(sym.name.clone()) }
+    }
+    for s in bh_elf.Elf.sections(elf) {
+        if s.kind != bh_elf.SHT_RELA { continue }
+        let relocs = try bh_elf.Elf.relocations(elf, s.index)
+        if relocs is .Ok(list) {
+            for r in list {
+                let n = r.sym.to_u64()
+                if n != 0 && n < names.len() { out.insert(r.offset, names[n].clone()) }
+                else if n == 0 && r.addend > 0i64 { out.insert(r.offset, "@${r.addend}") }
+            }
+        }
+    }
+    out
+}
+
+priv fn function_name(bin: Binary, vaddr: u64) -> Option<str> {
+    let k = symbol_holding(bin.funcs, vaddr)?
+    let raw = bh_elf.cstr_at(bin.bytes.view_of(), bin.funcs[k].name)?
+    let name = bh_names.display(raw, false)
+    let over = vaddr - bin.funcs[k].addr
+    if over == 0 { .Some(name) } else { .Some("$name+0x${std.text.fmt_hex_u64(over, 1u64)}") }
+}
+
+/// The name of what a loader slot holds.
+priv fn slot_name(bin: Binary, slots: Map<u64, str>, slot: u64) -> Option<str> {
+    let s = slots.lookup(slot)?
+    if s.starts_with("@") { return function_name(bin, std.num.parse_u64(s[1..s.len()].clone()) ?? 0u64) }
+    .Some(bh_names.display(s, false))
+}
+
+/// The name of a call or jump target outside the function: a symbol, or behind a stub that jumps through a slot.
+priv fn target_name(bin: Binary, slots: Map<u64, str>, target: u64) -> Option<str> {
+    if function_name(bin, target) is .Some(n) { return .Some(n) }
+    let off = offset_of(bin.layout, target)?
+    let end = std.num.min(off + 16u64, bin.bytes.len())
+    for i in bh_disasm.disassemble(bin.bytes.view_of()[off..end], target) {
+        if i.flow == "jmp" && i.target_kind == "rip" { return slot_name(bin, slots, i.target) }
+    }
+    .None
+}
+
+/// The code of function number `function` of `run`. For one that was inlined, its instructions within the
+/// function that got the most samples of it.
+pub fn Store.code(s: Store, run: str, function: u32) -> Code needs { std.sys.Fs, RunSource, Resolver } fails { Error } {
+    let path = s.totals(run)?
+    let db: bsqlite.Database = open_totals(path)?
+    defer bsqlite.Database.close(move db)
+    let stored = read_stored(path, mut db)?
+    let key = functions_of(path, mut db)?.lookup(function) ?? ""
+    let dir = "${s.home}/runs/$run"
+    let data = try { RunSource.run(dir)? } catch {
+        LoadError { message } => fail damaged(dir, message)
+    }
+    let sampler = data.meta.sampler.clone()
+    let (addrs, samples) = addresses_of(stored.frames, data, function)
+    if addrs.is_empty() { return no_code(sampler, "no samples") }
+
+    // the symbol with the most samples of it
+    let bins = Binaries { files: data.files.clone() }
+    let weight: Map<u64, u64> = Map.new()
+    let best: Option<u64> = .None
+    let most = 0u64
+    for a in addrs {
+        let .Some(j) = bins.body(a) else { continue }
+        let w = (weight.lookup(j) ?? 0) + (samples.lookup(a) ?? 0)
+        weight.insert(j, w)
+        if best is .None || w > most {
+            best = .Some(j)
+            most = w
+        }
+    }
+    let .Some(j) = best else {
+        return no_code(sampler, if bins.gone.is_empty() { "no function symbol covers it" } else { "the binary is gone or changed" })
+    }
+    let file = bins.bodies[j].file
+    let base = bins.bodies[j].addr
+    let end = base + bins.bodies[j].size
+    let size = bins.bodies[j].code.len()
+    let at: Vec<u64> = []
+    for i in 0..size {
+        let off = bins.bodies[j].code[i].offset
+        at.push(bins.run_addr(file, base + off))
+    }
+    let named = Resolver.frames(data.files.view_of(), at.view_of())
+    // an address counts for the instruction that holds it
+    let on: Vec<u64> = Vec.filled(size, 0u64)
+    for a in addrs {
+        if bins.body(a) != .Some(j) { continue }
+        let .Some(v) = bins.vaddr(a) else { continue }
+        let i = size
+        while i > 0 && bins.bodies[j].code[i - 1].offset > v - base { i -= 1 }
+        if i > 0 { on[i - 1] += samples.lookup(a) ?? 0 }
+    }
+    let b = bins.binary(file) ?? 0u64
+    let slots = slot_names(bins.open[b].bytes)
+    let out = no_code(sampler, "")
+    for i in 0..size {
+        if i < named.len() && !named[i].frames.is_empty() {
+            let outer = named[i].frames[named[i].frames.len() - 1].clone()
+            if out.within.is_empty() && id_key(base_name(outer.module), outer.function) != key { out.within = outer.function.clone() }
+        }
+    }
+    for i in 0..size {
+        let n = bins.bodies[j].code[i].clone()
+        let known = i < named.len() && !named[i].frames.is_empty()
+        if !out.within.is_empty() && !(known && has_function(named[i], key)) { continue }
+        let operands = n.operands.clone()
+        let to: Option<u64> = .None
+        if n.target_kind == "branch" {
+            if n.flow != "call" && n.target >= base && n.target < end {
+                to = .Some(n.target - base)
+                operands = "+0x${std.text.fmt_hex_u64(n.target - base, 1u64)}"
+            } else if target_name(bins.open[b], slots, n.target) is .Some(name) {
+                operands = name
+            }
+        } else if n.target_kind == "rip" && (n.flow == "call" || n.flow == "jmp") {
+            if slot_name(bins.open[b], slots, n.target) is .Some(name) { operands = name }
+        }
+        let inner = ""
+        let source = ""
+        let line = 0u32
+        if known {
+            let f = named[i].frames[0].clone()
+            source = f.file.clone()
+            line = f.line
+            if id_key(base_name(f.module), f.function) != key { inner = f.function.clone() }
+        }
+        out.samples += on[i]
+        out.instructions.push(Instruction { at: n.offset, samples: on[i], mnemonic: n.mnemonic.clone(), operands, flow: n.flow.clone(), to, file: source, line, inner })
+    }
+    out
+}

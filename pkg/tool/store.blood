@@ -17,6 +17,10 @@ pub service Store {
     fn query(runs: [str], from_ns: u64, to_ns: u64, sql: str, limit: u64) -> Table fails { QueryError };
     /// The names of the saved runs, oldest first.
     fn runs() -> Vec<str> fails { QueryError };
+    /// The calls samples passed through into and out of function number `function` of `run`.
+    fn call_sites(run: str, function: u32) -> bh_store.CallSites fails { QueryError };
+    /// The machine code of function number `function` of `run` with the samples on each instruction.
+    fn code(run: str, function: u32) -> bh_store.Code fails { QueryError };
 }
 
 pub fn Table.len(t: Table) -> u64 { t.rows.len() }
@@ -46,6 +50,12 @@ pub fn Table.str_at(t: Table, row: u64, col: u64) -> str {
         .Real(v) => "${v}",
         .Null => "",
     }
+}
+
+/// "f12" -> 12.
+pub fn id_number(id: str) -> u32 {
+    if id.len() < 2u64 { return 0u32 }
+    (std.num.parse_u64(id[1u64..id.len()].clone()) ?? 0u64).to_u32()
 }
 
 /// A SQL string literal.

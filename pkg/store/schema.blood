@@ -1,27 +1,83 @@
 namespace bh_store
 
+// What `query --schema` says: every table and its columns in short, and more about one of them when asked.
+
+priv const HEAD: str = r#"Times are ns. NULL: not recorded. Queries only read; several statements may be split by ";".
+f12 (function), w3 (wait): the same in every run. t1 (thread), p1 (process), s1 (stack): within one run.
+Every table but functions and waits starts with column run. `query --schema TABLE` says more.
+"#
+
+/// One line for a table: whether its numbers are exact or SAMPLED, and its columns after `run`.
+priv fn short(t: u64) -> str {
+    let (mark, note) = match t {
+        0 => ("exact", "program_ns, kernel_ns: split by clock tick; est_cost_ns: estimate")
+        2 => ("SAMPLED", "inlined frames are functions")
+        3 => ("SAMPLED", "innermost frame")
+        4 => ("", "place: up to 3 of the program's functions")
+        5 => ("exact", "stack_is: 'exact' or 'last sample before'")
+        6 => ("exact", "")
+        7 => ("", "counted: 'exact' or 'partial'")
+        8 => ("exact", "")
+        9 => ("exact", "")
+        11 => ("exact", "the 100 longest waits")
+        13 => ("", "total_ns of a 'sample' is SAMPLED; kind: 'sample', 'pushed off CPU', 'blocked', 'call'; path: outermost first, ' > '")
+        14 => ("exact", "kind also start, end, exec; over 1000000 rows needs --from, --to")
+        _ => ("", "")
+    }
+    let columns: Vec<str> = []
+    for column in table_columns(t).split(", ") {
+        let word = column.split(" ")[0].clone()
+        if word != "run" { columns.push(word) }
+    }
+    let line = table_name(t)
+    if !mark.is_empty() {
+        line.push("  ")
+        line.push(mark)
+    }
+    line.push(": ")
+    line.push(std.text.join(columns, ","))
+    if !note.is_empty() {
+        line.push("  -- ")
+        line.push(note)
+    }
+    line.push("\n")
+    line
+}
+
+priv fn long(t: u64) -> str {
+    match t {
+        0 => "One row for each run. Exact, except program_ns and kernel_ns: running_ns (the sum over threads) split in the ratio of the kernel clock tick's user and kernel time. futex_traced: the share of the run futex tracing was on. short_threads: ran under 10 ms. lost_records: of those, lost_call_records were only traced calls; the rest can hide stops. own_cpu_ns: the profiler's CPU time. est_cost_ns: own_cpu_ns and what the records cost the program, ESTIMATED. complete: 0 when the run was cut."
+        1 => "name has no compiler hash. file and line are where the function is declared; module is the binary's file name."
+        2 => "SAMPLED. Shares (0..1) and ns are of program code. self: the function innermost; total: anywhere on the stack. Inlined frames count as functions."
+        3 => "SAMPLED. The line of the innermost frame of each sample."
+        4 => "A wait place: a system call and up to 3 of the program's own functions, innermost first, joined with ' < '."
+        5 => "Times exact. stack_is: 'exact', or 'last sample before' when only the nearest known place is."
+        6 => "Exact. How many waits of a place lasted from from_ns to to_ns."
+        7 => "System calls by place. total_ns: time in the call; blocked_ns: the part spent blocked. counted: 'exact' or 'partial'."
+        8 => "Exact. running_ns + pushed_off_ns (ready, not running) + blocked_ns; samples: CPU samples taken in it."
+        9 => "Exact. parent is a process ID."
+        10 => "What was recorded less than whole, and when. 'cut': what could not be read back."
+        11 => "The 100 longest waits, exact. t_ns: when in the run it began."
+        13 => "Read from the run's files. id is within the run. total_ns of a sample is SAMPLED. path is outermost first, joined with ' > '."
+        _ => "Every event in order, read from the run's files. --from and --to limit it, and past 1000000 events a range is needed. kind: those of stacks, and start, end, exec. stack is a stacks.id."
+    }
+}
+
 /// The text of `query --schema`.
 pub fn schema() -> str {
-    r#"Every time is in ns. NULL means not recorded. Queries only read.
-f12 (function) and w3 (wait) are the same in every run; t1 (thread), p1 (process) and s1 (stack) count within one run.
+    let out = HEAD.clone()
+    for t in 0..TABLES {
+        if t != FRAMES { out.push(short(t)) }
+    }
+    out
+}
 
-runs  one row for each run. Exact, except program_ns and kernel_ns: running_ns (the sum over threads) split in the ratio of the kernel clock tick's user and kernel time.
-  run, command, wall_ns, exit_code, signal, processes, threads, running_ns, program_ns, kernel_ns, pushed_off_ns, blocked_ns, samples, sampler, instructions, cycles, cache_misses, branch_misses, page_faults, read_calls, read_bytes, write_calls, write_bytes, futex_traced (share of the run), short_threads (ran under 10 ms), short_threads_ns, short_threads_samples, lost_records, lost_call_records (of those, only traced calls; the rest can hide stops), own_cpu_ns (the profiler), est_cost_ns (own_cpu_ns and what the records cost the program, ESTIMATED), complete (0: cut)
-functions  id, name, file, line, module
-cpu  SAMPLED; shares (0..1) and ns are of program code. Inlined frames count as functions.
-  run, function, self_samples, total_samples, self_share, total_share, self_ns, total_ns
-lines  SAMPLED, innermost frame.  run, function, file, line, samples, share
-waits  id, call, place (up to 3 of the program's own functions, innermost first)
-wait_times  times exact.  run, wait, count, total_ns, max_ns, stack_is ('exact' or 'last sample before')
-wait_lengths  exact.  run, wait, from_ns, to_ns, count, total_ns
-calls  run, call, function, count, total_ns, blocked_ns, counted ('exact' or 'partial')
-threads  exact.  run, id, tid, process, name, start_ns, end_ns, running_ns, pushed_off_ns, blocked_ns, samples
-processes  exact.  run, id, pid, parent, name, command, start_ns, end_ns, threads, running_ns
-slowest  up to 100 longest waits, exact.  run, wait, t_ns, thread, dur_ns, stack_is
-reductions  run, from_ns, to_ns, what, detail ('cut': what could not be read back)
-stacks  read from the run's files.  run, id, function, wait, kind, call, count, total_ns, path (outermost first, ' > ')
-  kind: 'sample', 'pushed off CPU', 'blocked', 'call'. total_ns of a sample is SAMPLED.
-events  every event in order, read from the run's files; --from and --to limit it, and past 1000000 events a range is needed.
-  run, t_ns, thread, kind (those of stacks, and start, end, exec), dur_ns, function, wait, stack
-"#
+/// `schema` for "", else the columns of one table and what they are. .None for a name that is no table.
+pub fn schema_text(table: str) -> Option<str> {
+    if table.is_empty() { return .Some(schema()) }
+    for t in 0..TABLES {
+        if t == FRAMES || table_name(t) != table { continue }
+        return .Some("$table: ${table_columns(t)}\n${long(t)}\n")
+    }
+    .None
 }

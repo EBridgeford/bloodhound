@@ -52,6 +52,8 @@ pub struct DiffFacts {
     pub same: Vec<str>
     pub not_recorded: Vec<str>
     pub functions: Vec<FnDiff>, pub more_functions: u64
+    /// Functions on over 95 % of the samples on both sides with the same own time: main and its callers.
+    pub spanning: u64
     pub waits: Vec<WaitDiff>, pub more_waits: u64
     pub calls: Vec<CallDiff>, pub more_calls: u64
     pub notes: Vec<str>
@@ -185,12 +187,22 @@ fn compared(a: [RunData], b: [RunData], sql: str) -> Table needs { Store } fails
     Store.query(runs.view_of(), 0u64, 0u64, sql, ALL_ROWS)?
 }
 
-fn function_diffs(a: [RunData], b: [RunData], caps: DiffCaps) -> (Vec<FnDiff>, u64) needs { Store } fails { QueryError } {
+// Whether the function is on over 95 % of the samples of one side, by the median of its runs.
+fn everywhere(runs: [RunData], id: str) -> bool {
+    let v = Vec.new<Option<f64>>()
+    for r in runs {
+        if r.samples > 0u64 { v.push(Option.Some(r.with_share.get(id.clone()) ?? 0.0)) }
+    }
+    match side(Values { v, noise: 0.0 }) { .Some(s) => s.median > 0.95, .None => false }
+}
+
+fn function_diffs(a: [RunData], b: [RunData], caps: DiffCaps) -> (Vec<FnDiff>, u64, u64) needs { Store } fails { QueryError } {
     let ids = keys_of(a, b) { r => r.own.keys_view().to_vec() }
     let f = compared(a, b, "SELECT id,name,file,line,module FROM functions")?
     let row = Map.new<str, u64>()
     for i in 0u64..f.len() { row.insert(f.str_at(i, 0u64), i) }
     let ranked = Vec.new<Ranked>()
+    let spanning = 0u64
     for id in ids {
         let .Some(oa) = sampled(a, id, false) else { continue }
         let .Some(ob) = sampled(b, id, false) else { continue }
@@ -202,7 +214,12 @@ fn function_diffs(a: [RunData], b: [RunData], caps: DiffCaps) -> (Vec<FnDiff>, u
         let with = if lib || same(wa, wb) { 0.0 } else { gap(wa, wb) }
         // Own code counts first: a caller's time with callees repeats what a row below it shows.
         let weight = own * 2.0 + with
-        if weight > 0.0 { ranked.push(Ranked { weight, key: id.clone() }) }
+        if weight <= 0.0 { continue }
+        if same(oa, ob) && everywhere(a, id) && everywhere(b, id) {
+            spanning = spanning + 1u64
+            continue
+        }
+        ranked.push(Ranked { weight, key: id.clone() })
     }
     rank(mut ranked)
     let out = Vec.new<FnDiff>()
@@ -222,7 +239,7 @@ fn function_diffs(a: [RunData], b: [RunData], caps: DiffCaps) -> (Vec<FnDiff>, u
         })
     }
     let more = ranked.len() - out.len()
-    (out, more)
+    (out, more, spanning)
 }
 
 fn wait_diffs(a: [RunData], b: [RunData], caps: DiffCaps) -> (Vec<WaitDiff>, u64) needs { Store } fails { QueryError } {
@@ -357,7 +374,7 @@ fn diff_facts(a: [str], b: [str], left: [RunData], right: [RunData], caps: DiffC
             _ => whole.push(Metric { name: label, kind: kind_name(METRICS[i].2), a: x, b: y }),
         }
     }
-    let (functions, more_functions) = function_diffs(left, right, caps)?
+    let (functions, more_functions, spanning) = function_diffs(left, right, caps)?
     let (waits, more_waits) = wait_diffs(left, right, caps)?
     let (calls, more_calls) = call_diffs(left, right, caps)?
     let notes = notes_of(a, "A", left)?
@@ -373,7 +390,7 @@ fn diff_facts(a: [str], b: [str], left: [RunData], right: [RunData], caps: DiffC
     for r in b { b_runs.push(r.clone()) }
     DiffFacts {
         a_runs, b_runs, whole, same: alike, not_recorded: missing
-        functions, more_functions, waits, more_waits, calls, more_calls, notes
+        functions, more_functions, spanning, waits, more_waits, calls, more_calls, notes
     }
 }
 
@@ -387,8 +404,22 @@ fn kind_name(k: Kind) -> str {
     match k { .Time => "ns", .Count => "count", .Bytes => "bytes" }
 }
 
+// x with four significant digits, for 1 <= x < 10000.
+fn four(x: f64) -> str {
+    if x >= 999.95 { count((x + 0.5).to_u64()) }
+    else if x >= 99.995 { fixed(x, 1u64) }
+    else { fixed(x, 2u64) }
+}
+
+// Counts from a hundred million on are shortened: their last digits differ between any two runs.
+fn large(v: f64) -> str {
+    if v >= 1.0e9 { "${four(v / 1.0e9)} G" }
+    else if v >= 1.0e8 { "${four(v / 1.0e6)} M" }
+    else { count((v + 0.5).to_u64()) }
+}
+
 fn plain(v: f64, kind: str) -> str {
-    if kind == "ns" { dur_f(v) } else if kind == "bytes" { size((v + 0.5).to_u64()) } else { count((v + 0.5).to_u64()) }
+    if kind == "ns" { dur_f(v) } else if kind == "bytes" { size((v + 0.5).to_u64()) } else { large(v) }
 }
 
 // The range is worth its bytes when it is over 2 % of the median.
@@ -429,6 +460,14 @@ fn group_text(runs: [str]) -> str {
     "${middle(joined, 40u64)} (${runs.len()} runs)"
 }
 
+// Own time and time with callees, without what says nothing: no own time on either side, or both the same.
+fn function_change(f: FnDiff, na: u64, nb: u64) -> str {
+    let with = change(f.with_a, f.with_b, "ns", na, nb)
+    if f.own_a.median == 0.0 && f.own_b.median == 0.0 { return "with ${with}" }
+    let own = change(f.own_a, f.own_b, "ns", na, nb)
+    if own == with { "own = with ${own}" } else { "own ${own}; with ${with}" }
+}
+
 pub fn diff_text(d: DiffFacts) -> str {
     let na = d.a_runs.len()
     let nb = d.b_runs.len()
@@ -449,9 +488,12 @@ pub fn diff_text(d: DiffFacts) -> str {
         out.push("functions, sampled: own code; with callees")
         for f in d.functions {
             out.push("  ${f.id} ${f.name}  ${f.at}")
-            out.push("    own ${change(f.own_a, f.own_b, "ns", na, nb)}; with ${change(f.with_a, f.with_b, "ns", na, nb)}")
+            out.push("    ${function_change(f, na, nb)}")
         }
         if d.more_functions > 0u64 { out.push("  ${count(d.more_functions)} more functions differ") }
+    }
+    if d.spanning > 0u64 {
+        out.push("left out: ${count(d.spanning)} functions on over 95 % of samples on both sides, own time the same")
     }
     if !d.waits.is_empty() || d.more_waits > 0u64 {
         out.push("blocked by place, exact:")

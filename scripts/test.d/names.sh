@@ -66,6 +66,12 @@ compare() {
 compare rfx "$OUT/rfx" 3000 100
 compare rust-inline "$OUT/rust-inline" 3000 100
 compare rust-lto "$OUT/rust-lto" 3000 100
+# The Rust comparisons above hold only for Rust's library code if they met it: file and line of inlined std.
+for t in rfx rust-inline; do
+    std=$(awk -F '\t' '$5 ~ /\/library\// && $6 > 0' "$OUT/$t.tsv" | wc -l)
+    [ "$std" -ge 50 ] || fail "$t: only $std frames with a file and line in Rust's library"
+    echo "names: $t: $std frames with a file and line in Rust's library, compared above"
+done
 compare c-dwarf4 "$OUT/c-dwarf4" 500 100
 compare c-dwarf5 "$OUT/c-dwarf5" 500 100
 compare c-gcc-zlib "$OUT/c-gcc-zlib" 500 100

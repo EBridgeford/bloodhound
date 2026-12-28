@@ -1,0 +1,159 @@
+namespace bh_store
+
+// The calls that samples passed through on their way into and out of one function, with where each call is.
+
+/// `other` is the ID number of the function on the far side, 0 when nothing is above. `file` and `line` say where
+/// the call is in the calling function; `inlined` that the callee's code was put into the caller's.
+pub struct CallSite {
+    pub other: u32
+    pub file: str
+    pub line: u32
+    pub in_loop: bool
+    pub inlined: bool
+    pub samples: u64
+}
+
+/// `gone` names the modules whose binary is no longer the recorded one, so nothing is said about their loops.
+pub struct CallSites { pub callers: Vec<CallSite>, pub callees: Vec<CallSite>, pub gone: Vec<str> }
+
+/// A frame of one sample's stack. Frames of one address share `entry`: all but the last are inlined.
+@derive(Copy)
+priv struct Step { pos: u32, addr: u64, entry: u64 }
+
+priv fn steps(frames: Frames, run: bh_runlog.Run, site: bh_runlog.Site, mut out: Vec<Step>) {
+    out.clear()
+    let addr = site.leaf
+    let n = site.node.to_u64()
+    let entry = 0u64
+    while entry <= MAX_DEPTH {
+        if frames.at.lookup(addr) is .Some(i) {
+            for k in frames.start(i)..frames.ends[i.to_u64()].to_u64() { out.push(Step { pos: k.to_u32(), addr, entry }) }
+        }
+        if n == 0 || n >= run.nodes.len() { break }
+        addr = run.nodes[n].addr
+        n = run.nodes[n].parent.to_u64()
+        entry += 1
+    }
+}
+
+/// One call in the code, before it is placed. `pos` is the caller's frame.
+@derive(Copy)
+priv struct Edge { up: bool, other: u32, callee: u32, pos: u32, addr: u64, inlined: bool, top: bool, samples: u64 }
+
+priv struct Edges { list: Vec<Edge> = [], at: Map<str, u64> = Map.new() }
+
+priv fn Edges.add(mut es: Edges, e: Edge) {
+    let key = "${e.up} ${e.other} ${e.addr} ${e.inlined}"
+    if es.at.lookup(key.clone()) is .Some(k) {
+        es.list[k].samples += e.samples
+        return
+    }
+    es.at.insert(key, es.list.len())
+    es.list.push(e)
+}
+
+priv fn edges(frames: Frames, run: bh_runlog.Run, function: u32) -> Edges {
+    let out = Edges {}
+    let stack: Vec<Step> = []
+    for i in 0..run.sites.len() {
+        if run.sites[i].what != bh_runlog.SAMPLE || i >= run.counts.len() { continue }
+        steps(frames, run, run.sites[i], mut stack)
+        let j = 0u64
+        while j < stack.len() && frames.func[stack[j].pos.to_u64()] != function { j += 1 }
+        if j == stack.len() { continue }
+        let n = run.counts[i].n
+        if j + 1 < stack.len() {
+            let c = stack[j + 1]
+            out.add(Edge { up: true, other: frames.func[c.pos.to_u64()], callee: function, pos: c.pos, addr: c.addr, inlined: c.entry == stack[j].entry, top: false, samples: n })
+        } else {
+            out.add(Edge { up: true, other: 0u32, callee: function, pos: stack[j].pos, addr: 0, inlined: false, top: true, samples: n })
+        }
+        if j > 0 {
+            let c = stack[j - 1]
+            let callee = frames.func[c.pos.to_u64()]
+            out.add(Edge { up: false, other: callee, callee, pos: stack[j].pos, addr: stack[j].addr, inlined: c.entry == stack[j].entry, top: false, samples: n })
+        }
+    }
+    out
+}
+
+/// The functions by number as (module, name), which is what a resolved frame is matched on.
+priv fn functions_of(path: str, mut db: bsqlite.Database) -> Map<u32, str> needs { std.sys.Fs } fails { Error } {
+    let out: Map<u32, str> = Map.new()
+    let set = read_table(path, mut db, FUNCTIONS)?
+    for row in set.rows {
+        if row.vals.len() >= 5 { out.insert(value_number(row.vals[0]), id_key(value_text(row.vals[4]), value_text(row.vals[1]))) }
+    }
+    out
+}
+
+priv fn has_function(named: Named, key: str) -> bool {
+    for f in named.frames {
+        if id_key(base_name(f.module), f.function) == key { return true }
+    }
+    false
+}
+
+/// Whether the call at `addr` is in a loop of its function. For a callee put into the caller's code, the jump
+/// back must not be the callee's own.
+priv fn looped(mut bins: Binaries, addr: u64, inlined_callee: str) -> bool needs { std.sys.Fs, Resolver } {
+    let .Some(j) = bins.body(addr) else { return false }
+    let .Some(at) = bins.vaddr(addr) else { return false }
+    let file = bins.bodies[j].file
+    let base = bins.bodies[j].addr
+    let around = bh_disasm.jumps_around(bins.bodies[j].code.view_of(), base, at)
+    if around.is_empty() { return false }
+    let theirs: Vec<Named> = []
+    if !inlined_callee.is_empty() {
+        let addrs: Vec<u64> = []
+        for back in around { addrs.push(bins.run_addr(file, back.from)) }
+        theirs = Resolver.frames(bins.files.view_of(), addrs.view_of())
+    }
+    for i in 0..around.len() {
+        if i < theirs.len() && has_function(theirs[i], inlined_callee) { continue }
+        if bh_disasm.comes_back(bins.bodies[j].code.view_of(), base, at, around[i].to, around[i].from) { return true }
+    }
+    false
+}
+
+priv fn add_site(mut list: Vec<CallSite>, move s: CallSite) {
+    for i in 0..list.len() {
+        if list[i].other == s.other && list[i].line == s.line && list[i].file == s.file && list[i].in_loop == s.in_loop && list[i].inlined == s.inlined {
+            list[i].samples += s.samples
+            return
+        }
+    }
+    list.push(s)
+}
+
+priv fn by_samples(mut list: Vec<CallSite>) {
+    list.sort_by { (a: CallSite, b: CallSite) -> std.Ordering =>
+        b.samples.cmp(a.samples).then(a.other.cmp(b.other)).then(a.line.cmp(b.line))
+    }
+}
+
+/// Where function number `function` of `run` was called from and what it called, in the samples.
+pub fn Store.call_sites(s: Store, run: str, function: u32) -> CallSites needs { std.sys.Fs, RunSource, Resolver } fails { Error } {
+    let path = s.totals(run)?
+    let db: bsqlite.Database = open_totals(path)?
+    defer bsqlite.Database.close(move db)
+    let stored = read_stored(path, mut db)?
+    let keys = functions_of(path, mut db)?
+    let dir = "${s.home}/runs/$run"
+    let data = try { RunSource.run(dir)? } catch {
+        LoadError { message } => fail damaged(dir, message)
+    }
+    let bins = Binaries { files: data.files.clone() }
+    let out = CallSites { callers: [], callees: [], gone: [] }
+    for e in edges(stored.frames, data, function).list {
+        let in_loop = !e.top && looped(mut bins, e.addr, if e.inlined { keys.lookup(e.callee) ?? "" } else { "" })
+        let file = if e.top { "" } else { stored.frames.files[stored.frames.file[e.pos.to_u64()].to_u64()].clone() }
+        let line = if e.top { 0u32 } else { stored.frames.line[e.pos.to_u64()] }
+        let site = CallSite { other: e.other, file, line, in_loop, inlined: e.inlined, samples: e.samples }
+        if e.up { add_site(mut out.callers, site) } else { add_site(mut out.callees, site) }
+    }
+    by_samples(mut out.callers)
+    by_samples(mut out.callees)
+    out.gone = bins.gone.clone()
+    out
+}

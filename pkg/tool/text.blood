@@ -130,6 +130,21 @@ pub fn location(file: str, line: Option<u64>, module: str, max: u64) -> str {
     }
 }
 
+/// The source place of a frame: the last three parts of the path, or for the Rust library the path under
+/// library/, then the line. "" when the file is not known.
+pub fn source(file: str, line: u64) -> str {
+    if file.is_empty() { return "" }
+    let under = file.split("/library/")
+    let parts = under[under.len() - 1u64].split("/")
+    let first = if under.len() == 1u64 && parts.len() > 3u64 { parts.len() - 3u64 } else { 0u64 }
+    let tail = ""
+    for i in first..parts.len() {
+        if i > first { tail.push("/") }
+        tail.push(parts[i])
+    }
+    if line == 0u64 { name(tail, 60u64) } else { "${name(tail, 60u64)}:${line}" }
+}
+
 pub fn lines_text(lines: [str]) -> str {
     let out = std.bytes.Bytes.new()
     for l in lines {

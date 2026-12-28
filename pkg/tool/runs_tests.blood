@@ -88,7 +88,10 @@ fn said(home: str, argv: [str]) -> str needs { std.sys.Fs, std.test.Asserts } {
     }
     provide { bh_store.RunSource.Disk, bh_store.Resolver.Made } {
         provide { Store.Home(home.clone()) } {
-            try { answer(move line)? } catch {
+            try {
+                let r = answer(move line)?
+                if r.refused.is_empty() { r.out.clone() } else { "${r.out}error: ${r.refused}" }
+            } catch {
                 QueryError { msg } => "error: ${msg}",
                 UsageError { msg } => "usage: ${msg}",
             }

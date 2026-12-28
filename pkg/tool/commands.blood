@@ -17,10 +17,19 @@ fn chosen(wanted: [str]) -> Vec<str> needs { Store } fails { QueryError } {
     out
 }
 
-fn show_one(run: str, id: str, json: bool) -> str needs { Store } fails { QueryError } {
+/// What a command writes on stdout, and why it also failed: "" when all of it was answered.
+pub struct Reply { pub out: str, pub refused: str }
+
+// The text of one ID, and the modules whose binary it found gone.
+fn show_one(run: str, id: str, json: bool, code: bool, mut gone: Vec<str>) -> str needs { Store } fails { QueryError } {
     let kind = id.byte(0u64)
     if kind == 102u8 {
+        if code { return code_output(run, id, json)? }
         let f = function_facts(run, id)?
+        for g in f.binary_gone {
+            let known = g.clone()
+            if !gone.any({ x => x == known }) { gone.push(g.clone()) }
+        }
         if json { std.json.encode(f) } else { function_text(f) }
     } else if kind == 119u8 {
         let w = wait_facts(run, id)?
@@ -34,8 +43,49 @@ fn show_one(run: str, id: str, json: bool) -> str needs { Store } fails { QueryE
     }
 }
 
-fn show(runs: [str], ids: [str], json: bool) -> str needs { Store } fails { QueryError } {
+// Whether `run` holds anything of `id`.
+fn known(run: str, id: str) -> bool needs { Store } fails { QueryError } {
+    let kind = id.byte(0u64)
+    let key = quote(id)
+    let sql = if kind == 102u8 {
+        "SELECT 1 FROM functions WHERE id=${key}"
+    } else if kind == 119u8 {
+        "SELECT 1 FROM waits WHERE id=${key}"
+    } else if kind == 116u8 {
+        "SELECT 1 FROM threads WHERE run=${quote(run)} AND id=${key}"
+    } else {
+        "SELECT 1 FROM processes WHERE run=${quote(run)} AND id=${key}"
+    }
+    ask(run, sql)?.len() > 0u64
+}
+
+// Function and wait IDs are the same in every run, so one that another saved run holds is not a wrong one.
+fn known_elsewhere(picked: [str], id: str) -> bool needs { Store } fails { QueryError } {
+    if id.byte(0u64) != 102u8 && id.byte(0u64) != 119u8 { return false }
+    let saved = Store.runs()?
+    let i = saved.len()
+    while i > 0u64 {
+        i = i - 1u64
+        let at = saved[i].clone()
+        if picked.any({ p => p == at }) { continue }
+        // a run that cannot be read does not decide anything
+        if try { known(saved[i], id)? } catch { QueryError { .. } => false } { return true }
+    }
+    false
+}
+
+@derive(std.Json)
+pub struct Absent { pub id: str, pub run: str, pub missing: str }
+
+fn absent(run: str, id: str, json: bool) -> str {
+    let missing = if id.byte(0u64) == 102u8 { "no samples" } else { "not in this run" }
+    if json { std.json.encode(Absent { id: id.clone(), run: run.clone(), missing }) } else { "${id} in ${run}: ${missing}\n" }
+}
+
+fn show(runs: [str], ids: [str], json: bool, code: bool) -> Reply needs { Store } fails { QueryError } {
     let parts = Vec.new<str>()
+    let unknown = Vec.new<str>()
+    let gone = Vec.new<str>()
     let picked = chosen(runs)?
     if ids.is_empty() {
         for r in picked {
@@ -44,40 +94,71 @@ fn show(runs: [str], ids: [str], json: bool) -> str needs { Store } fails { Quer
         }
     } else {
         for id in ids {
-            for r in picked { parts.push(show_one(r, id, json)?) }
+            let held = Vec.new<bool>()
+            for r in picked { held.push(known(r, id)?) }
+            if !held.contains(true) && !known_elsewhere(picked.view_of(), id)? {
+                unknown.push(id.clone())
+                continue
+            }
+            for i in 0u64..picked.len() {
+                parts.push(if held[i] { show_one(picked[i], id, json, code, mut gone)? } else { absent(picked[i], id, json) })
+            }
         }
     }
-    if json {
-        if parts.len() == 1u64 { "${parts[0u64]}\n" } else { "[${std.text.join(parts, ",")}]\n" }
+    let refused = if unknown.is_empty() { "" } else { "no such id in ${std.text.join(picked, ", ")}: ${std.text.join(unknown, ", ")}" }
+    if parts.is_empty() && !refused.is_empty() { fail QueryError { msg: refused } }
+    let out = if json {
+        if parts.len() == 1u64 && refused.is_empty() { "${parts[0u64]}\n" } else { "[${std.text.join(parts, ",")}]\n" }
     } else {
-        std.text.join(parts, "\n")
+        let text = std.text.join(parts, "\n")
+        if gone.is_empty() { text } else { "${text}loops not looked for: the binary is gone or changed (${std.text.join(gone, ", ")})\n" }
     }
+    Reply { out, refused }
 }
 
+// Several statements give several tables, one after another.
+fn query(runs: [str], from_ns: u64, to_ns: u64, sql: str, json: bool) -> str needs { Store } fails { QueryError } {
+    let statements = bh_store.statements(sql)
+    let picked = chosen(runs)?
+    let tables = Vec.new<str>()
+    for i in 0u64..statements.len() {
+        let got = try { Store.query(picked.view_of(), from_ns, to_ns, statements[i], rows_shown(statements[i]))? }
+        match move got {
+            .Ok(t) => tables.push(if json { table_json(t) } else { table_text(t) }),
+            .Err(e) => fail QueryError { msg: if statements.len() == 1u64 { e.msg.clone() } else { "statement ${i + 1u64}: ${e.msg}" } },
+        }
+    }
+    if !json { return std.text.join(tables, "\n") }
+    if tables.len() == 1u64 { return tables[0u64].clone() }
+    let each = [t.trim().clone() for t in tables]
+    "[${std.text.join(each, ",")}]\n"
+}
+
+fn reply(out: str) -> Reply { Reply { out: out.clone(), refused: "" } }
+
 /// What a command other than run writes on stdout.
-pub fn answer(move line: Line) -> str needs { Store } fails { QueryError, UsageError } {
+pub fn answer(move line: Line) -> Reply needs { Store } fails { QueryError, UsageError } {
     let json = line.json
     match move line.command {
-        .Show { runs, ids } => show(runs.view_of(), ids.view_of(), json)?,
+        .Show { runs, ids, code } => show(runs.view_of(), ids.view_of(), json, code)?,
         .Around { id, run } => {
             let wanted = Vec.new<str>()
             if run is .Some(r) { wanted.push(r.clone()) }
             let picked = chosen(wanted.view_of())?
             let a = around_facts(picked[0u64], id)?
-            if json { "${std.json.encode(a)}\n" } else { around_text(a) }
+            reply(if json { "${std.json.encode(a)}\n" } else { around_text(a) })
         },
         .Diff { a, b } => {
             let left = chosen(a.view_of())?
             let right = chosen(b.view_of())?
-            diff_output(left.view_of(), right.view_of(), json)?
+            reply(diff_output(left.view_of(), right.view_of(), json)?)
         },
-        .Query { runs, from_ns, to_ns, sql } => {
-            let picked = chosen(runs.view_of())?
-            let t = Store.query(picked.view_of(), from_ns, to_ns, sql, rows_shown(sql))?
-            if json { table_json(t) } else { table_text(t) }
+        .Query { runs, from_ns, to_ns, sql } => reply(query(runs.view_of(), from_ns, to_ns, sql, json)?),
+        .Schema { table } => {
+            let .Some(text) = bh_store.schema_text(table) else { fail UsageError { msg: "no such table: ${name(table, 40u64)}" } }
+            reply(if json { "${std.json.encode(text)}\n" } else { text })
         },
-        .Schema => if json { "${std.json.encode(bh_store.schema())}\n" } else { bh_store.schema() },
-        .Help => "${USAGE}\n",
+        .Help => reply("${USAGE}\n"),
         .Run { .. } => fail UsageError { msg: "run is not a query" },
     }
 }

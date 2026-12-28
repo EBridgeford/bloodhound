@@ -6,22 +6,22 @@ pub struct UsageError { pub msg: str }
 
 pub enum Command {
     Run { options: RecordOptions, args: Vec<str> },
-    Show { runs: Vec<str>, ids: Vec<str> },
+    Show { runs: Vec<str>, ids: Vec<str>, code: bool },
     Around { id: str, run: Option<str> },
     Diff { a: Vec<str>, b: Vec<str> },
     Query { runs: Vec<str>, from_ns: u64, to_ns: u64, sql: str },
-    Schema,
+    Schema { table: str },
     Help,
 }
 
 pub struct Line { pub json: bool, pub command: Command }
 
 pub const USAGE: str = r#"usage: bloodhound run [--calls] PROGRAM ARGS...
-       bloodhound show [RUN...] [ID...]
+       bloodhound show [RUN...] [ID...] [--code]
        bloodhound around ID [RUN]
        bloodhound diff A B            A and B are r1, r1..r5 or r1,r3
        bloodhound query [RUN...] [--from S] [--to S] "SQL"
-       bloodhound query --schema
+       bloodhound query --schema [TABLE]
 --json gives the same facts as JSON."#
 
 pub const MOST_RUNS: u64 = 1000u64
@@ -114,6 +114,7 @@ pub fn parse(argv: [str]) -> Line fails { UsageError } {
 
     let rest = Vec.new<str>()
     let schema = false
+    let code = false
     let from_ns = 0u64
     let to_ns = 0u64
     let options = true
@@ -123,6 +124,7 @@ pub fn parse(argv: [str]) -> Line fails { UsageError } {
         if options && a == "--json" { json = true }
         else if options && a == "--" { options = false }
         else if options && verb == "query" && a == "--schema" { schema = true }
+        else if options && verb == "show" && a == "--code" { code = true }
         else if options && verb == "query" && (a == "--from" || a == "--to") {
             if i >= argv.len() { fail UsageError { msg: "${a} needs a time in seconds" } }
             let t = parse_seconds(argv[i])?
@@ -132,7 +134,7 @@ pub fn parse(argv: [str]) -> Line fails { UsageError } {
         else if options && a.starts_with("--") && verb != "query" { fail UsageError { msg: "unknown option: ${name(a, 40u64)}" } }
         else { rest.push(a) }
     }
-    let command = if verb == "show" { show_command(rest.view_of())? }
+    let command = if verb == "show" { show_command(rest.view_of(), code)? }
         else if verb == "around" { around_command(rest.view_of())? }
         else if verb == "diff" {
             if rest.len() != 2u64 { fail UsageError { msg: "diff needs two run lists, A and B" } }
@@ -140,7 +142,8 @@ pub fn parse(argv: [str]) -> Line fails { UsageError } {
         }
         else if verb == "query" {
             if schema {
-                Command.Schema
+                if rest.len() > 1u64 { fail UsageError { msg: "query --schema takes at most one table" } }
+                Command.Schema { table: if rest.is_empty() { "" } else { rest[0u64].clone() } }
             } else {
                 let runs = Vec.new<str>()
                 let sql = Vec.new<str>()
@@ -160,7 +163,7 @@ pub fn parse(argv: [str]) -> Line fails { UsageError } {
     Line { json, command }
 }
 
-fn show_command(rest: [str]) -> Command fails { UsageError } {
+fn show_command(rest: [str], code: bool) -> Command fails { UsageError } {
     let runs = Vec.new<str>()
     let ids = Vec.new<str>()
     for a in rest {
@@ -174,7 +177,8 @@ fn show_command(rest: [str]) -> Command fails { UsageError } {
             ids.push(part.clone())
         }
     }
-    Command.Show { runs, ids }
+    if code && !ids.any({ id => id.starts_with("f") }) { fail UsageError { msg: "--code needs a function ID (f1)" } }
+    Command.Show { runs, ids, code }
 }
 
 fn around_command(rest: [str]) -> Command fails { UsageError } {

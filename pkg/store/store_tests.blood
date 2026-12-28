@@ -285,9 +285,26 @@ test "IDs: a cut last line is ignored" {
     }
 }
 
-test "the schema text names every table and column, in at most 3000 bytes" {
+test "statements are cut outside quotes and comments" {
+    let cut = statements("select ';' -- ;\n; select 2 ; ;")
+    assert cut.len() == 2 && cut[0] == "select ';' -- ;" && cut[1] == "select 2"
+    assert statements("select 1").len() == 1
+    assert statements(";").len() == 1
+}
+
+test "sqlite_master lists every table a query can name" {
+    provide { std.sys.MemFs } {
+        let _ = store_small("/h", "r1", small_run())?
+        let got = ask("/h", ["r1"], "select count(*) from sqlite_master where type = 'table'")?
+        expect(got, "14\n")
+        expect(ask("/h", ["r1"], "select name from sqlite_master where name in ('events','stacks','_frames') order by name")?, "events\nstacks\n")
+    }
+}
+
+test "the schema text names every table and column, in at most 2048 bytes" {
     let s = schema()
-    assert s.len() <= 3000
+    if s.len() > 2048 { let _ = dbg(s.len()) }
+    assert s.len() <= 2048
     for t in 0..TABLES {
         if t == FRAMES { continue }
         assert s.contains(table_name(t))

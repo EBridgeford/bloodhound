@@ -88,3 +88,39 @@ done
 code "$BH" run /nonexistent/program
 [ "$rc" = 127 ] || fail "run: a missing program exited $rc, not 127"
 ok "run passes streams, exit code and signals"
+
+# show on a recorded C program: the call site in a loop is said to be in one and the other is not; --code shows
+# the call; a changed binary gets no loop fact and is named once.
+L=$PWD/$T/loop
+mkdir -p "$L/home"
+cat > "$L/loopy.c" <<'C'
+#include <stdio.h>
+__attribute__((noinline)) unsigned long work(unsigned long x, long n) {
+    for (long i = 0; i < n; i++) { x = x * 1103515245 + 12345; __asm__ volatile("" : "+r"(x)); }
+    return x;
+}
+int main(void) {
+    unsigned long x = work(1, 200000000);
+    for (int i = 0; i < 20000; i++) x += work(x, 10000);
+    printf("%lu\n", x);
+    return 0;
+}
+C
+clang -g -O2 -fno-omit-frame-pointer -fno-unroll-loops -o "$L/loopy" "$L/loopy.c"
+BLOODHOUND_HOME=$L/home "$BH" run "$L/loopy" >/dev/null 2>"$L/run.err" || fail "cannot record: $(cat "$L/run.err")"
+id_of() { BLOODHOUND_HOME=$L/home "$BH" query "SELECT id FROM functions WHERE name='$1'" | sed -n 2p; }
+w=$(id_of work)
+m=$(id_of main)
+s=$(BLOODHOUND_HOME=$L/home "$BH" show "$w")
+grep -Eq '^  [0-9,]+  main  .*loopy\.c:7$' <<<"$s" || fail "the call outside the loop: $s"
+grep -Eq '^  [0-9,]+  main  .*loopy\.c:8, in a loop$' <<<"$s" || fail "the call in the loop: $s"
+c=$(BLOODHOUND_HOME=$L/home "$BH" show "$m" --code)
+has "$c" "call work" "--code of main"
+[ "$(wc -c <<<"$c")" -le 3000 ] || fail "--code over 3,000 bytes"
+has "$(BLOODHOUND_HOME=$L/home "$BH" show "$w" --code)" "samples on its instructions" "--code of work"
+clang -g -O1 -o "$L/loopy" "$L/loopy.c"
+s=$(BLOODHOUND_HOME=$L/home "$BH" show "$w" "$m")
+if grep -q 'in a loop' <<<"$s"; then fail "loops of a changed binary: $s"; fi
+[ "$(grep -c 'the binary is gone or changed (loopy)' <<<"$s")" = 1 ] || fail "a changed binary is not named once: $s"
+has "$(BLOODHOUND_HOME=$L/home "$BH" show "$w" --code)" "code not shown: the binary is gone or changed" "--code of a changed binary"
+ok "call sites, loops and --code of a recorded program"

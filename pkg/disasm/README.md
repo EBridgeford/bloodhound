@@ -1,12 +1,13 @@
 # bh_disasm
 
-The x86-64 text of instructions. No command of `bloodhound` uses it yet. Pure Blood, no capabilities. It reads no file:
+The x86-64 text of instructions, and loops. `bh_store` uses it for `show --code` and to say whether a call is in a loop. Pure Blood, no capabilities. It reads no file:
 the caller hands it the function's bytes, and `source_of` reads the DWARF of an ELF it is given.
 
 - `x86.blood`: `decode_text(code, at, base) -> Insn` decodes one instruction; `disassemble(code, base) -> Vec<Insn>` walks a
   whole symbol. `Insn` has `offset`, `len`, `decoded`, `bad`, `len_mismatch`, `mnemonic`, `operands`, `flow`
   (`call`, `jmp`, `jcc`, `ret`), `target_kind` (`branch` for a direct call or jump, `rip` for a rip-relative operand)
   and `target` (the absolute address).
+- `loops.blood`: `jumps_around` gives the backward jumps an address lies between, `comes_back` whether execution can return to it.
 - `source.blood`: `source_of(e, addrs)`: the innermost DWARF file and line of each address (the first location
   `bh_dwarf.Dwarf.lookup_many` gives), `("", 0)` where DWARF has none. A separate debug file is not followed.
 - `x86_tests.blood`: encodings with their mnemonic, operands, length and target.

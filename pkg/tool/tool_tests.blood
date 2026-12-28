@@ -27,6 +27,47 @@ layer Store.File(move path: str): Store needs { std.sys.Fs } {
         for i in 0u64..t.len() { out.push(t.str_at(i, 0u64)) }
         out
     }
+    fn call_sites(run: str, function: u32) -> bh_store.CallSites fails { QueryError } { made_sites(function) }
+    fn code(run: str, function: u32) -> bh_store.Code fails { QueryError } { made_code(run) }
+}
+
+fn made_site(other: u32, line: u32, in_loop: bool, inlined: bool, samples: u64) -> bh_store.CallSite {
+    bh_store.CallSite { other, file: "/x/jobq/src/pool.rs", line, in_loop, inlined, samples }
+}
+
+// The calls of the fixture's stacks: f6 worker calls f1 and, inlined, f4.
+fn made_sites(function: u32) -> bh_store.CallSites {
+    let callers = Vec.new<bh_store.CallSite>()
+    let callees = Vec.new<bh_store.CallSite>()
+    if function == 1u32 { callers.push(made_site(6u32, 40u32, true, false, 900u64)) }
+    if function == 6u32 {
+        callees.push(made_site(1u32, 40u32, true, false, 900u64))
+        callees.push(made_site(2u32, 44u32, false, true, 450u64))
+    }
+    // f2 stands for a function whose caller's binary is no longer there
+    let gone = Vec.new<str>()
+    if function == 2u32 { gone.push("jobq") }
+    bh_store.CallSites { callers, callees, gone }
+}
+
+fn step(at: u64, samples: u64, mnemonic: str, operands: str, flow: str, to: Option<u64>, line: u32) -> bh_store.Instruction {
+    bh_store.Instruction { at, samples, mnemonic: mnemonic.clone(), operands: operands.clone(), flow: flow.clone(), to, file: "/x/jobq/src/csv.rs", line, inner: "" }
+}
+
+// A loop of 2,000 instructions for r3, a small one else.
+fn made_code(run: str) -> bh_store.Code {
+    let all = Vec.new<bh_store.Instruction>()
+    all.push(step(0u64, 0u64, "push", "rbp", "", Option.None, 210u32))
+    all.push(step(1u64, 0u64, "xor", "eax, eax", "", Option.None, 210u32))
+    all.push(step(3u64, 0u64, "mov", "rdx, rsi", "", Option.None, 210u32))
+    all.push(step(6u64, 700u64, "add", "rax, qword ptr [rdi]", "", Option.None, 212u32))
+    all.push(step(9u64, 0u64, "call", "jobq::hash_key", "call", Option.None, 213u32))
+    all.push(step(14u64, 200u64, "jne", "+0x6", "jcc", Option.Some(6u64), 212u32))
+    all.push(step(16u64, 0u64, "ret", "", "ret", Option.None, 214u32))
+    if run == "r3" {
+        for i in 0u64..2000u64 { all.push(step(20u64 + i * 4u64, i % 7u64 + 1u64, "add", "rax, 0x1", "", Option.None, 215u32)) }
+    }
+    bh_store.Code { instructions: all, within: "", samples: 900u64, sampler: "made", missing: "" }
 }
 
 fn query_file(path: str, sql: str, limit: u64) -> Table needs { std.sys.Fs } fails { QueryError } {
@@ -64,7 +105,10 @@ fn ran(path: str, argv: [str]) -> str needs { std.sys.Fs, std.test.Asserts } {
         .Err(e) => return "usage: ${e.msg}",
     }
     provide { Store.File(path.clone()) } {
-        try { answer(move line)? } catch {
+        try {
+            let r = answer(move line)?
+            if r.refused.is_empty() { r.out.clone() } else { "${r.out}error: ${r.refused}" }
+        } catch {
             QueryError { msg } => "error: ${msg}",
             UsageError { msg } => "usage: ${msg}",
         }
@@ -248,10 +292,10 @@ test "show a function, a wait, a thread and a process" {
             assert_has(f, "f1 in r1: jobq::parse_row  jobq/src/csv.rs:210")
             assert_has(f, "own code 60.0% ±2.5 = 900.0 ms; with callees 60.0% ±2.5 = 900.0 ms")
             assert_has(f, "600  66.7%  jobq/src/csv.rs:212")
-            assert_has(f, "called from, samples:\n  900  jobq::worker")
+            assert_has(f, "called from, samples:\n  900  jobq::worker  jobq/src/pool.rs:40, in a loop\n")
             assert_lacks(f, "parse_row_helper")
             let w6 = ran(path, ["show", "r1", "f6"])
-            assert_has(w6, "calls, samples:\n  900  jobq::parse_row\n  450  jobq::parse_row_helper")
+            assert_has(w6, "calls, samples:\n  900  jobq::parse_row  jobq/src/pool.rs:40, in a loop\n  450  jobq::hash_key  jobq/src/pool.rs:44, inlined\n")
             assert_has(w6, "blocked inside it (with callees), exact times:\n  w1  800.0 ms  300 times  futex")
             let p = ran(path, ["show", "r1", "f5"])
             assert_has(p, "system calls made in it, exact")
@@ -279,6 +323,57 @@ test "show a function, a wait, a thread and a process" {
             for id in ["f1", "w1", "t2", "p1"] { assert_json(ran(path, ["show", "r1", id.clone(), "--json"])) }
             assert_json(ran(path, ["show", "r1,r3", "f1", "--json"]))
             assert_json(ran(path, ["show", "r1,r3", "--json"]))
+    }
+}
+
+test "IDs that a run holds nothing of" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = made(dir.path(), "DELETE FROM threads WHERE run='r3' AND id='t2'")?
+        let t = ran(path, ["show", "r1", "r3", "t2", "f1"])
+        assert_has(t, "t2 in r1: thread 101")
+        assert_has(t, "t2 in r3: not in this run\n")
+        assert_has(t, "f1 in r3: ")
+        let some = ran(path, ["show", "r1", "f99", "f1", "t77"])
+        assert_has(some, "f1 in r1: jobq::parse_row")
+        assert_has(some, "error: no such id in r1: f99, t77")
+        let j = ran(path, ["show", "r1", "r3", "t2", "f1", "--json"])
+        assert_has(j, "{\"id\":\"t2\",\"run\":\"r3\",\"missing\":\"not in this run\"}")
+        assert_json(j)
+    }
+}
+
+test "the code of a function, within its limit" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = made(dir.path(), "")?
+        let small = ran(path, ["show", "r1", "f1", "--code"])
+        assert_has(small, "f1 in r1: jobq::parse_row  900 samples on its instructions (sampler: made)")
+        assert_has(small, "  700  +0x6  add rax, qword ptr [rdi]  ; jobq/src/csv.rs:212\n")
+        assert_has(small, "+0x9  call jobq::hash_key  ; jobq/src/csv.rs:213\n")
+        assert_has(small, ".. 3 instructions\n")
+        assert_has(small, "+0xe  jne +0x6")
+        assert_no_judging(small)
+        let big = ran(path, ["show", "r3", "f1", "--code"])
+        assert big.len() <= CODE_LIMIT
+        assert_has(big, "instructions with ")
+        assert_has(big, "call jobq::hash_key")
+        let j = ran(path, ["show", "r3", "f1", "--code", "--json"])
+        assert j.len() <= CODE_LIMIT + 1u64
+        assert_json(j)
+        assert_has(ran(path, ["show", "r1", "w1", "--code"]), "usage: --code needs a function ID")
+    }
+}
+
+test "a binary that is gone is said once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = made(dir.path(), "")?
+        let t = ran(path, ["show", "r1", "r2", "f2"])
+        assert t.split("loops not looked for: the binary is gone or changed (jobq)").len() == 2u64
     }
 }
 
@@ -354,9 +449,22 @@ test "query and schema" {
             assert_json(j)
             assert_has(j, "[\"r1\",null,1.5]")
             let s = ran(path, ["query", "--schema"])
-            for t in ["runs", "functions", "cpu", "lines", "waits", "wait_times", "wait_lengths", "calls", "threads", "processes", "slowest", "stacks", "events", "reductions"] { assert_has(s, "\n${t}  ") }
+            assert s.len() <= 2048u64
+            for t in ["runs", "functions", "cpu", "lines", "waits", "wait_times", "wait_lengths", "calls", "threads", "processes", "slowest", "stacks", "events", "reductions"] {
+                assert s.contains("\n${t}:") || s.contains("\n${t}  ")
+                let long = ran(path, ["query", "--schema", t.clone()])
+                assert_has(long, "${t}: ")
+                assert_no_judging(long.replace("slowest", ""))
+            }
+            assert_has(ran(path, ["query", "--schema", "nothing"]), "usage: no such table: nothing")
             // `slowest` is a table's name, not a verdict
-            assert_no_judging(s.replace("slowest  up", ""))
+            assert_no_judging(s.replace("slowest", ""))
+            let two = ran(path, ["query", "r1", "SELECT run FROM runs WHERE run='r1'; SELECT count(*) AS n FROM runs;"])
+            assert two == "run\nr1\n\nn\n4\n"
+            let both = ran(path, ["query", "--json", "SELECT 1 AS a; SELECT ';' AS b"])
+            assert_json(both)
+            assert_has(both, "[{\"columns\":[\"a\"]")
+            assert_has(ran(path, ["query", "SELECT 1; DELETE FROM runs"]), "error: statement 2: ")
             assert_no_judging(USAGE)
     }
 }
@@ -403,6 +511,20 @@ test "arguments" {
 
 fn parsed(argv: [str]) -> Line fails { UsageError } {
     parse(argv)?
+}
+
+test "diff leaves out what every sample passes through and says nothing twice" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = made(dir.path(), "")?
+        let d = ran(path, ["diff", "r1", "r3"])
+        assert_lacks(d, "jobq::main")
+        assert_has(d, "left out: 1 functions on over 95 % of samples on both sides, own time the same")
+        assert_lacks(d, "own 0 ns -> 0 ns")
+        assert_has(d, "own = with ")
+        assert_has(d, "cycles: ")
+    }
 }
 
 test "text is escaped, shortened on character boundaries and formatted" {

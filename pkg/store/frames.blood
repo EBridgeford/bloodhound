@@ -7,6 +7,10 @@ struct Frames {
     addrs: Vec<u64> = []
     func: Vec<u32> = []             // innermost first
     own: Vec<bool> = []             // part of the program itself
+    file: Vec<u32> = []             // source file of each frame, in `files`
+    line: Vec<u32> = []             // 0 when unknown
+    files: Vec<str> = [""]
+    file_at: Map<str, u32> = Map.new()
 }
 
 pub fn Frames.add(mut f: Frames, addr: u64) -> u32 {
@@ -17,7 +21,19 @@ pub fn Frames.add(mut f: Frames, addr: u64) -> u32 {
     i
 }
 
-pub fn Frames.push(mut f: Frames, func: u32, own: bool) {
+pub fn Frames.push(mut f: Frames, func: u32, own: bool, file: str, line: u32) {
+    let at = if file.is_empty() {
+        0u32
+    } else if f.file_at.lookup(file.clone()) is .Some(i) {
+        i
+    } else {
+        let i = f.files.len().to_u32()
+        f.files.push(file.clone())
+        f.file_at.insert(file.clone(), i)
+        i
+    }
+    f.file.push(at)
+    f.line.push(line)
     f.func.push(func)
     f.own.push(own)
     let last = f.ends.len() - 1
@@ -98,6 +114,41 @@ pub fn Frames.encode(f: Frames) -> Vec<u8> {
     b.into_vec()
 }
 
+// _frames.data, second row: u32 files, each u32 length and bytes; then for each frame u32 file, u32 line.
+pub fn Frames.encode_lines(f: Frames) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(f.func.len() * 8)
+    b.push_u32_le(f.files.len().to_u32())
+    for name in f.files {
+        b.push_u32_le(name.len().to_u32())
+        b.push_str(name)
+    }
+    for i in 0..f.func.len() {
+        b.push_u32_le(f.file[i])
+        b.push_u32_le(f.line[i])
+    }
+    b.into_vec()
+}
+
+/// Puts the lines of `data` into frames decoded without them.
+fn Frames.decode_lines(mut f: Frames, data: [u8]) fails { std.Malformed } {
+    let r = std.bytes.Reader.new(data)
+    let .Some(n) = r.u32_le() else { fail std.Malformed { at: r.pos() } }
+    let files: Vec<str> = []
+    for i in 0..n.to_u64() {
+        let .Some(len) = r.u32_le() else { fail std.Malformed { at: r.pos() } }
+        let .Some(name) = r.take(len.to_u64()) else { fail std.Malformed { at: r.pos() } }
+        files.push(std.text.from_utf8_lossy(name))
+    }
+    for i in 0..f.func.len() {
+        let .Some(file) = r.u32_le() else { fail std.Malformed { at: r.pos() } }
+        let .Some(line) = r.u32_le() else { fail std.Malformed { at: r.pos() } }
+        if file.to_u64() >= files.len() { fail std.Malformed { at: r.pos() } }
+        f.file[i] = file
+        f.line[i] = line
+    }
+    f.files = files
+}
+
 priv fn decode_frames(data: [u8]) -> Frames fails { std.Malformed } {
     let f = Frames {}
     let r = std.bytes.Reader.new(data)
@@ -108,7 +159,7 @@ priv fn decode_frames(data: [u8]) -> Frames fails { std.Malformed } {
         for k in 0..n.to_u64() {
             let .Some(g) = r.u32_le() else { fail std.Malformed { at: r.pos() } }
             let .Some(own) = r.u8() else { fail std.Malformed { at: r.pos() } }
-            f.push(g, own != 0u8)
+            f.push(g, own != 0u8, "", 0u32)
         }
     }
     f

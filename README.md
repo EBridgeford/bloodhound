@@ -55,11 +55,12 @@ The summary goes to stderr; the program's own streams, exit code and signals pas
 
 ```text
 bloodhound show w1            # the stack of a wait, its lengths, the threads
-bloodhound show f1            # a function's lines, callers, callees
+bloodhound show f1            # a function's lines and call sites: file, line, whether in a loop
+bloodhound show r1 r2 f1 --code   # its instructions with the samples on each
 bloodhound around w1 r1       # what every thread did around the longest wait
 bloodhound diff r1,r3 r2,r4   # several runs a side: medians and spread
 bloodhound query "SELECT * FROM threads"       # read-only SQL
-bloodhound query --schema
+bloodhound query --schema     # or --schema TABLE for one table
 ```
 
 `--json` gives the same facts as JSON. The agent skill is [skill/bloodhound/SKILL.md](skill/bloodhound/SKILL.md). Runs are

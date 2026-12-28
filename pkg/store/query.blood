@@ -43,7 +43,7 @@ priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { Error } {
 }
 
 /// The path of a run's totals.db, which must be there.
-priv fn Store.totals(s: Store, run: str) -> str needs { std.sys.Fs, RunSource, Resolver } fails { Error } {
+fn Store.totals(s: Store, run: str) -> str needs { std.sys.Fs, RunSource, Resolver } fails { Error } {
     if run_number(run).is_none() { fail Error.NoRun { run: run.clone() } }
     let dir = "${s.home}/runs/$run"
     let path = "$dir/totals.db"
@@ -68,24 +68,24 @@ pub fn Store.build(s: Store, run: str) needs { std.sys.Fs, RunSource, Resolver }
 
 priv fn damaged(path: str, message: str) -> Error { .Damaged { path: path.clone(), message: message.clone() } }
 
-priv fn open_totals(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { Error } {
+fn open_totals(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { Error } {
     try { bsqlite.Database.open(path)? } catch {
         e => fail damaged(path, bsqlite.error_text(e))
     }
 }
 
-priv fn read_table(path: str, mut db: bsqlite.Database, t: u64) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
+fn read_table(path: str, mut db: bsqlite.Database, t: u64) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
     let name = table_name(t)
     try { db.query("SELECT * FROM $name")? } catch {
         e => fail damaged(path, bsqlite.error_text(e))
     }
 }
 
-priv fn value_text(v: bsqlite.OwnedVal) -> str {
+fn value_text(v: bsqlite.OwnedVal) -> str {
     if v is .Text(t) { std.text.from_utf8_lossy(t.view_of()) } else { "" }
 }
 
-priv fn value_number(v: bsqlite.OwnedVal) -> u32 {
+fn value_number(v: bsqlite.OwnedVal) -> u32 {
     let s = value_text(v)
     if s.len() < 2 { return NONE }
     (std.num.parse_u64(s[1..s.len()].clone()) ?? NONE.to_u64()).to_u32()
@@ -103,7 +103,7 @@ priv fn copy_table(path: str, mut db: bsqlite.Database, t: u64, mut seen: Set<st
     }
 }
 
-priv fn read_stored(path: str, mut db: bsqlite.Database) -> Stored needs { std.sys.Fs } fails { Error } {
+fn read_stored(path: str, mut db: bsqlite.Database) -> Stored needs { std.sys.Fs } fails { Error } {
     let names: Map<u32, str> = Map.new()
     let functions = read_table(path, mut db, FUNCTIONS)?
     for row in functions.rows {
@@ -127,6 +127,10 @@ priv fn read_stored(path: str, mut db: bsqlite.Database) -> Stored needs { std.s
         try { decode_frames(b.view_of())? } catch { _ => fail damaged(path, "address names cut short") }
     } else {
         fail damaged(path, "no address names")
+    }
+    // a totals.db of an older build has no second row, and so no lines
+    if data.rows.len() > 1 && !data.rows[1].vals.is_empty() && data.rows[1].vals[0] is .Blob(b) {
+        try { frames.decode_lines(b.view_of())? } catch { _ => fail damaged(path, "address lines cut short") }
     }
     Stored { frames, names, waits, program_ns }
 }
@@ -210,7 +214,9 @@ pub fn Store.query(
         chosen.push(all[all.len() - 1].clone())
     }
     let derived = named[STACKS] || named[EVENTS]
-    if chosen.len() == 1 && !derived {
+    // what tables there are is answered for all a query can name, whether or not this one reads them
+    let listing = words.any { w => (w.kind == .Word || w.kind == .Name) && (w.text == "sqlite_master" || w.text == "sqlite_schema") }
+    if chosen.len() == 1 && !derived && !listing {
         let db: bsqlite.Database = open_totals(s.totals(chosen[0])?)?
         defer bsqlite.Database.close(move db)
         return run_select(mut db, sql, limit)?
@@ -236,7 +242,8 @@ pub fn Store.query(
             derive("${s.home}/runs/$run", run, stored, named, Window { from_ns, to_ns }, plan, mut texts, mut rows, mut missing)?
         }
     }
-    let table = query_rows(rows, named, sql, limit)?
+    let held = if listing { [t != FRAMES for t in 0..TABLES] } else { named }
+    let table = query_rows(rows, held, sql, limit)?
     if plan.lazy_path { write_paths(mut table, texts) }
     table.missing = std.text.join(missing, "; ")
     table

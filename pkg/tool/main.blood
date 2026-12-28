@@ -32,8 +32,9 @@ fn dispatch(argv: [str]) -> u8
             match line.command {
                 .Run { options, args } => pass_on(run_program(options, args.view_of(), line.json)),
                 _ => try {
-                    say(answer(move line)?)
-                    0u8
+                    let r = answer(move line)?
+                    say(r.out.clone())
+                    if r.refused.is_empty() { 0u8 } else { refuse(name(r.refused, 400u64)) }
                 } catch {
                     QueryError { msg } => refuse(name(msg, 400u64)),
                     UsageError { msg } => refuse(msg),

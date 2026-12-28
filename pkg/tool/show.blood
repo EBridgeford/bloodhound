@@ -5,8 +5,10 @@ namespace bloodhound
 @derive(std.Json)
 pub struct LineRow { pub file: str, pub line: Option<u64>, pub samples: u64, pub share_of_own: f64 }
 
+/// One place in the code where calls were made: `name` is the function on the far side, `at` the file and line
+/// of the call in the calling function.
 @derive(std.Json)
-pub struct PathRow { pub samples: u64, pub name: str }
+pub struct SiteRow { pub samples: u64, pub name: str, pub at: str, pub in_loop: bool, pub inlined: bool }
 
 @derive(std.Json)
 pub struct InsideWait { pub id: str, pub call: str, pub place: str, pub total_ns: u64, pub count: u64 }
@@ -18,8 +20,10 @@ pub struct FunctionFacts {
     pub own_share: f64, pub own_range: f64, pub own_ns: Option<u64>, pub own_samples: u64
     pub with_callees_share: f64, pub with_callees_range: f64, pub with_callees_ns: Option<u64>
     pub lines: Vec<LineRow>, pub more_lines: u64
-    pub callers: Vec<PathRow>, pub more_callers: u64
-    pub callees: Vec<PathRow>, pub more_callees: u64
+    pub callers: Vec<SiteRow>, pub more_callers: u64
+    pub callees: Vec<SiteRow>, pub more_callees: u64
+    /// Modules whose binary is no longer the recorded one, so their calls are not said to be in loops.
+    pub binary_gone: Vec<str>
     pub waits_inside: Vec<InsideWait>, pub more_waits_inside: u64
     pub calls: Vec<CallRow>, pub more_calls: u64, pub calls_counted: str
 }
@@ -30,27 +34,29 @@ pub fn events_kept_note(run: str) -> str needs { Store } fails { QueryError } {
     if (t.num(0u64, 0u64) ?? 0u64) > 0u64 { "from the events kept only; some were dropped" } else { "" }
 }
 
-// The heaviest `keep` entries of a name -> samples map, and how many were left.
-fn heaviest(m: Map<str, u64>, keep: u64) -> (Vec<PathRow>, u64) {
-    let rows = Vec.new<PathRow>()
-    for e in m.entries() { rows.push(PathRow { samples: e.1, name: e.0.clone() }) }
-    rows.sort_by { a, b => match b.samples.cmp(a.samples) { .Equal => a.name.cmp(b.name), o => o } }
-    let out = Vec.new<PathRow>()
-    for i in 0u64..std.num.min(keep, rows.len()) {
-        out.push(PathRow { samples: rows[i].samples, name: name(rows[i].name, 80u64) })
+pub const SITE_ROWS: u64 = 8u64
+
+fn site_rows(sites: Vec<bh_store.CallSite>, names: Table, row: Map<str, u64>) -> (Vec<SiteRow>, u64) {
+    let out = Vec.new<SiteRow>()
+    for i in 0u64..std.num.min(SITE_ROWS, sites.len()) {
+        let c = sites[i].clone()
+        let k = row.get("f${c.other}") ?? names.len()
+        out.push(SiteRow {
+            samples: c.samples
+            name: if c.other == 0u32 { "(top)" } else if k < names.len() { name(names.str_at(k, 1u64), 80u64) } else { "f${c.other}" }
+            at: source(c.file, c.line.to_u64())
+            in_loop: c.in_loop, inlined: c.inlined
+        })
     }
-    let left = rows.len() - out.len()
+    let left = sites.len() - out.len()
     (out, left)
 }
 
-// Where the last occurrence of `f` is in a path's frames.
-fn last_at(frames: [str], f: str) -> Option<u64> {
-    let i = frames.len()
-    while i > 0u64 {
-        i = i - 1u64
-        if frames[i] == f { return .Some(i) }
-    }
-    .None
+fn site_text(c: SiteRow) -> str {
+    let at = if c.at.is_empty() { "" } else { "  ${c.at}" }
+    let inlined = if c.inlined { ", inlined" } else { "" }
+    let looped = if c.in_loop { ", in a loop" } else { "" }
+    "  ${count(c.samples)}  ${c.name}${at}${inlined}${looped}"
 }
 
 pub fn function_facts(run: str, id: str) -> FunctionFacts needs { Store } fails { QueryError } {
@@ -72,37 +78,28 @@ pub fn function_facts(run: str, id: str) -> FunctionFacts needs { Store } fails 
     let lines = Vec.new<LineRow>()
     for i in 0u64..std.num.min(10u64, l.len()) {
         lines.push(LineRow {
-            file: location(l.str_at(i, 0u64), Option.None, "", 60u64)
+            file: source(l.str_at(i, 0u64), 0u64)
             line: l.num(i, 1u64), samples: l.num(i, 2u64) ?? 0u64
             share_of_own: if weight > 0.0 { (l.real(i, 3u64) ?? 0.0) / weight } else { 0.0 }
         })
     }
 
-    let s = ask(run, "SELECT wait,kind,count,total_ns,path FROM stacks WHERE run=${at} AND kind IN ('sample','blocked') AND instr(path,${quote(raw)})>0")?
-    let up = Map.new<str, u64>()
-    let down = Map.new<str, u64>()
+    let s = ask(run, "SELECT wait,count,total_ns,path FROM stacks WHERE run=${at} AND kind='blocked' AND instr(path,${quote(raw)})>0")?
     let blocked = Map.new<str, (u64, u64)>()
     for i in 0u64..s.len() {
-        let frames = s.str_at(i, 4u64).split(" > ")
-        let .Some(j) = last_at(frames.view_of(), raw) else { continue }
-        let hits = s.num(i, 2u64) ?? 0u64
-        if s.str_at(i, 1u64) == "blocked" {
-            let wait = s.str_at(i, 0u64)
-            let had = blocked.get(wait.clone()) ?? (0u64, 0u64)
-            blocked.insert(wait, (had.0 + hits, had.1 + (s.num(i, 3u64) ?? 0u64)))
-            continue
-        }
-        let caller = if j == 0u64 { "(top)" } else { frames[j - 1u64].clone() }
-        let before = up.get(caller.clone()) ?? 0u64
-        up.insert(caller, before + hits)
-        if j + 1u64 < frames.len() {
-            let callee = frames[j + 1u64].clone()
-            let had = down.get(callee.clone()) ?? 0u64
-            down.insert(callee, had + hits)
-        }
+        if !s.str_at(i, 3u64).split(" > ").contains(raw.clone()) { continue }
+        let wait = s.str_at(i, 0u64)
+        let had = blocked.get(wait.clone()) ?? (0u64, 0u64)
+        blocked.insert(wait, (had.0 + (s.num(i, 1u64) ?? 0u64), had.1 + (s.num(i, 2u64) ?? 0u64)))
     }
-    let (callers, more_callers) = heaviest(up, 6u64)
-    let (callees, more_callees) = heaviest(down, 6u64)
+    let sites = Store.call_sites(run, id_number(id))?
+    let names = ask(run, "SELECT id,name FROM functions")?
+    let row = Map.new<str, u64>()
+    for i in 0u64..names.len() { row.insert(names.str_at(i, 0u64), i) }
+    let (callers, more_callers) = site_rows(sites.callers, names, row)
+    let (callees, more_callees) = site_rows(sites.callees, names, row)
+    let gone = Vec.new<str>()
+    for g in sites.gone { gone.push(name(g, 60u64)) }
     let inside = waits_inside(run, blocked)?
     let more_inside = inside.len() - std.num.min(6u64, inside.len())
     inside.truncate(6u64)
@@ -127,7 +124,7 @@ pub fn function_facts(run: str, id: str) -> FunctionFacts needs { Store } fails 
         with_callees_share: total, with_callees_range: spread_of(total, n)
         with_callees_ns: if hit { c.num(0u64, 3u64) } else { Option.Some(0u64) }
         lines, more_lines: l.len() - std.num.min(10u64, l.len())
-        callers, more_callers, callees, more_callees
+        callers, more_callers, callees, more_callees, binary_gone: gone
         waits_inside: inside, more_waits_inside: more_inside
         more_calls: k.len() - calls.len(), calls
         calls_counted: if partial { "partial" } else { "exact" }
@@ -166,19 +163,22 @@ pub fn function_text(f: FunctionFacts) -> str {
     if !f.lines.is_empty() {
         out.push("own samples by line: samples, share of own code")
         for l in f.lines {
-            let where_ = match l.line { .Some(n) => "${l.file}:${n}", .None => "${l.file}: line not recorded" }
+            let where_ = match l.line {
+                .Some(n) => "${l.file}:${n}",
+                .None => if l.file.is_empty() { "line not recorded" } else { "${l.file}: line not recorded" },
+            }
             out.push("  ${count(l.samples)}  ${pct(l.share_of_own)}  ${where_}")
         }
         if f.more_lines > 0u64 { out.push("  ${count(f.more_lines)} more lines") }
     }
     if !f.callers.is_empty() {
         out.push("called from, samples:")
-        for c in f.callers { out.push("  ${count(c.samples)}  ${c.name}") }
+        for c in f.callers { out.push(site_text(c)) }
         if f.more_callers > 0u64 { out.push("  ${count(f.more_callers)} more") }
     }
     if !f.callees.is_empty() {
         out.push("calls, samples:")
-        for c in f.callees { out.push("  ${count(c.samples)}  ${c.name}") }
+        for c in f.callees { out.push(site_text(c)) }
         if f.more_callees > 0u64 { out.push("  ${count(f.more_callees)} more") }
     }
     if !f.waits_inside.is_empty() {

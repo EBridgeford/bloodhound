@@ -1,0 +1,94 @@
+namespace bh_store
+
+// The recorded binaries, read again for what only their code says. A file that is not the one the run saw is
+// not used.
+
+struct Binary {
+    bytes: Vec<u8>
+    layout: bh_elf.Layout
+    funcs: Vec<bh_elf.FuncAt>
+}
+
+/// A function of a binary: its symbol's place and its decoded instructions.
+struct Body { file: u64, addr: u64, size: u64, code: Vec<bh_disasm.Insn> }
+
+struct Binaries {
+    files: Vec<bh_runlog.File>
+    at: Map<u64, u64> = Map.new()          // run file number -> index in `open`
+    open: Vec<Binary> = []
+    gone: Vec<str> = []                    // modules asked for that could not be read
+    bodies: Vec<Body> = []
+    body_at: Map<str, u64> = Map.new()
+}
+
+fn Binaries.binary(mut b: Binaries, n: u64) -> Option<u64> needs { std.sys.Fs } {
+    if b.at.lookup(n) is .Some(i) { return .Some(i) }
+    if n == 0 || n > b.files.len() { return .None }
+    let f = b.files[n - 1].clone()
+    let module = base_name(f.path)
+    if f.path.starts_with("[") || b.gone.contains(module.clone()) { return .None }
+    let .Some(bytes) = bh_names.recorded_bytes(f.path, f.build_id, f.size, f.mtime_ns) else {
+        b.gone.push(module)
+        return .None
+    }
+    let layout = match try bh_elf.Layout.parse(bytes.view_of()) {
+        .Ok(l) => l
+        .Err(_) => return .None
+    }
+    let funcs = bh_elf.func_index(bytes.view_of(), layout) ?? []
+    let i = b.open.len()
+    b.open.push(Binary { bytes, layout, funcs })
+    b.at.insert(n, i)
+    .Some(i)
+}
+
+/// The virtual address of a run address, when its binary can be read.
+fn Binaries.vaddr(mut b: Binaries, addr: u64) -> Option<u64> needs { std.sys.Fs } {
+    let i = b.binary(bh_runlog.addr_file(addr))?
+    b.open[i].layout.offset_to_vaddr(bh_runlog.addr_offset(addr))
+}
+
+fn offset_of(layout: bh_elf.Layout, vaddr: u64) -> Option<u64> {
+    for p in layout.segs {
+        if p.kind == bh_elf.PT_LOAD && vaddr >= p.vaddr && vaddr - p.vaddr < p.filesz {
+            return .Some(p.offset + (vaddr - p.vaddr))
+        }
+    }
+    .None
+}
+
+/// The index of the function symbol that holds `vaddr`.
+fn symbol_holding(funcs: Vec<bh_elf.FuncAt>, vaddr: u64) -> Option<u64> {
+    let lo = 0u64
+    let hi = funcs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if funcs[mid].addr <= vaddr { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 || vaddr - funcs[lo - 1].addr >= funcs[lo - 1].size { .None } else { .Some(lo - 1) }
+}
+
+/// The function that holds the run address `addr`, decoded once: its index in `bodies`.
+fn Binaries.body(mut b: Binaries, addr: u64) -> Option<u64> needs { std.sys.Fs } {
+    let v = b.vaddr(addr)?
+    let file = bh_runlog.addr_file(addr)
+    let i = b.binary(file)?
+    let k = symbol_holding(b.open[i].funcs, v)?
+    let f = b.open[i].funcs[k]
+    let key = "$file:${f.addr}"
+    if b.body_at.lookup(key.clone()) is .Some(j) { return .Some(j) }
+    let off = offset_of(b.open[i].layout, f.addr)?
+    if f.size > b.open[i].bytes.len() || off > b.open[i].bytes.len() - f.size { return .None }
+    let code = bh_disasm.disassemble(b.open[i].bytes.view_of()[off..off + f.size], f.addr)
+    let j = b.bodies.len()
+    b.bodies.push(Body { file, addr: f.addr, size: f.size, code })
+    b.body_at.insert(key, j)
+    .Some(j)
+}
+
+/// The run address of the virtual address `vaddr` of file `file`.
+fn Binaries.run_addr(mut b: Binaries, file: u64, vaddr: u64) -> u64 needs { std.sys.Fs } {
+    let .Some(i) = b.binary(file) else { return 0u64 }
+    let .Some(off) = offset_of(b.open[i].layout, vaddr) else { return 0u64 }
+    bh_runlog.addr_of(file, off)
+}

@@ -69,13 +69,13 @@ priv fn resolve(run: bh_runlog.Run, mut frames: Frames, mut funcs: Funcs, mut li
         let _ = frames.add(wanted[i])
         if i >= named.len() || named[i].frames.is_empty() {
             let missing = if i < named.len() { named[i].missing.clone() } else { "" }
-            frames.push(funcs.intern(unnamed(run, wanted[i], missing)), false)
+            frames.push(funcs.intern(unnamed(run, wanted[i], missing)), false, "", 0u32)
             lines.add("", 0u32)
             continue
         }
         for fr in named[i].frames {
             let own = !is_system_module(fr.module, main) && !is_std_source(fr.file)
-            frames.push(funcs.intern(fr), own)
+            frames.push(funcs.intern(fr), own, fr.file, fr.line)
         }
         lines.add(named[i].frames[0].file, named[i].frames[0].line)
     }
@@ -250,6 +250,7 @@ priv fn build_rows(home: str, name: str, run: bh_runlog.Run) -> Rows needs { std
     }
     for k in 0..frames.func.len() { frames.func[k] = fid[frames.func[k].to_u64()] }
     rows.add(FRAMES, [bsqlite.OwnedVal.Blob(frames.encode())])
+    rows.add(FRAMES, [bsqlite.OwnedVal.Blob(frames.encode_lines())])
     rows
 }
 
