@@ -7,7 +7,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define NACCOUNTS 6000
+#define NACCOUNTS 8400
 #define PARALLEL 4
 #ifdef ALT
 #define BATCH_MAX 1

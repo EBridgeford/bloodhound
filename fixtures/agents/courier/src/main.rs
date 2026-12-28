@@ -163,6 +163,45 @@ impl Roster {
     }
 }
 
+/// Where the parcels go, by quarter of the grid.
+#[derive(Default)]
+struct Districts {
+    parcels: [u32; 4],
+    farthest: [u32; 4],
+}
+
+fn district(cell: usize) -> usize {
+    let east = usize::from(cell % SIDE >= SIDE / 2);
+    let south = usize::from(cell / SIDE >= SIDE / 2);
+    south * 2 + east
+}
+
+impl Districts {
+    fn add(&mut self, to: usize, cost: u32) {
+        let at = district(to);
+        self.parcels[at] += 1;
+        self.farthest[at] = self.farthest[at].max(cost);
+    }
+
+    fn print(&self) {
+        let names = ["north-west", "north-east", "south-west", "south-east"];
+        for (at, name) in names.iter().enumerate() {
+            println!("{name:>10}: parcels={} farthest={}", self.parcels[at], self.farthest[at]);
+        }
+    }
+}
+
+/// A grid that cannot be planned on is refused before the day starts.
+fn check_grid(grid: &Grid) -> Result<(), &'static str> {
+    if grid.cost.len() != SIDE * SIDE {
+        return Err("wrong size");
+    }
+    if grid.cost.contains(&0) {
+        return Err("free cell");
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Summary {
     cost: u64,
@@ -184,6 +223,11 @@ impl Summary {
 
 fn main() {
     let grid = Grid::new();
+    if let Err(reason) = check_grid(&grid) {
+        eprintln!("bad grid: {reason}");
+        return;
+    }
+    let mut districts = Districts::default();
     let (parcel_tx, parcel_rx) = mpsc::channel();
     let (route_tx, route_rx) = mpsc::channel();
     let worker = thread::spawn(move || planner(grid, parcel_rx, route_tx));
@@ -193,6 +237,7 @@ fn main() {
     for id in 0..PARCELS {
         let next = parcel(id, position);
         position = next.to;
+        let destination = next.to;
         if parcel_tx.send(next).is_err() {
             break;
         }
@@ -200,6 +245,7 @@ fn main() {
             Some(route) => {
                 summary.add(&route);
                 roster.add(&route);
+                districts.add(destination, route.cost);
             }
             None => break,
         }
@@ -207,6 +253,7 @@ fn main() {
     drop(parcel_tx);
     roster.close();
     roster.print();
+    districts.print();
     worker.join().expect("planner panicked");
     println!(
         "parcels={PARCELS} cost={} visited={} longest={} (parcel {}) seal={:016x}",

@@ -187,9 +187,41 @@ fn print_shape(shape: &Shape) {
     }
 }
 
+/// Words that share their first letters with a prefix, the most used first.
+fn suggest(index: &Postings, prefix: &str, keep: usize) -> Vec<(String, usize)> {
+    let mut found: Vec<(String, usize)> = index
+        .iter()
+        .filter(|(token, _)| token.starts_with(prefix))
+        .map(|(token, list)| (token.clone(), list.len()))
+        .collect();
+    found.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    found.truncate(keep);
+    found
+}
+
+/// Every list must be in document order, without repeats.
+fn check_order(index: &Postings) -> usize {
+    index
+        .values()
+        .filter(|list| list.windows(2).any(|pair| pair[0].0 >= pair[1].0))
+        .count()
+}
+
+fn print_suggestions(index: &Postings) {
+    for prefix in ["ka", "lomi", "ru", "vian"] {
+        let words: Vec<String> = suggest(index, prefix, 5)
+            .into_iter()
+            .map(|(token, documents)| format!("{token}({documents})"))
+            .collect();
+        println!("{prefix}*: {}", words.join(" "));
+    }
+}
+
 fn main() {
     let (index, bytes) = build();
     print_shape(&shape_of(&index, 8));
+    print_suggestions(&index);
+    println!("unordered lists: {}", check_order(&index));
     let mut matched = 0usize;
     let mut checksum = 0u64;
     for q in 0..QUERIES {
@@ -204,4 +236,20 @@ fn main() {
     let postings: usize = index.values().map(Vec::len).sum();
     println!("words={} postings={postings} bytes={bytes}", index.len());
     println!("queries={QUERIES} matched={matched} checksum={checksum:016x}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokens_split_on_punctuation() {
+        let found: Vec<&str> = tokens("ka lo.mi  ne").collect();
+        assert_eq!(found, ["ka", "lo", "mi", "ne"]);
+    }
+
+    #[test]
+    fn length_classes_grow_by_four() {
+        assert_eq!([3, 4, 16].map(length_class), [0, 1, 2]);
+    }
 }

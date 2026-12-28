@@ -193,6 +193,34 @@ priv fn audit_line(mut out: str, audit: Audit, faults: u64) {
     out.push("card_faults=$faults\n")
 }
 
+priv fn zone_name(zone: u64) -> str {
+    let quarter = zone / 10
+    let slot = zone % 10
+    let area = if quarter == 0 {
+        "north"
+    } else if quarter == 1 {
+        "east"
+    } else if quarter == 2 {
+        "south"
+    } else {
+        "west"
+    }
+    "$area-$slot"
+}
+
+// The rates a customer sees: the lightest and the heaviest band of each zone.
+priv fn price_list(card: Card, mut out: str) {
+    for zone in 0..zone_count() {
+        let name = zone_name(zone)
+        let first = card.bands[zone * bands_per_zone()]
+        let last = card.bands[zone * bands_per_zone() + bands_per_zone() - 1]
+        let from = first.base
+        let until = last.base
+        let limit = last.limit
+        out.push("$name from=$from to=$until up_to=$limit\n")
+    }
+}
+
 pub fn main() fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let card = load_card()
@@ -212,6 +240,7 @@ pub fn main() fails { std.sys.IoError } {
         for zone in 0..zone_count() {
             zone_line(mut out, book, zone)
         }
+        price_list(card, mut out)
         let best = top_zone(book.revenue)
         audit_line(mut out, audit_sample(card, total), check_card(card))
         let heavy = book.heavy

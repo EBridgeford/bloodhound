@@ -5,7 +5,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 
 const WAREHOUSES: u32 = 8;
 const PER_WAREHOUSE: u32 = 1500;
-const MOVEMENTS: u32 = 900_000;
+const MOVEMENTS: u32 = 1_050_000;
 const REPORT_EVERY: u32 = 175_000;
 
 #[derive(Default)]
@@ -217,6 +217,26 @@ fn print_sheet(index: &Index) {
     println!("positions near reorder level: {low}");
 }
 
+/// Checks that the books and the stock still agree with each other.
+fn audit(index: &Index, books: &Books) -> Vec<String> {
+    let mut notes = Vec::new();
+    for warehouse in 0..WAREHOUSES {
+        for number in (0..PER_WAREHOUSE).step_by(250) {
+            let code = code_for(warehouse, number);
+            match index.get(&code) {
+                Some(item) if item.on_hand < 0 => notes.push(format!("{code}: negative stock")),
+                Some(item) if item.price_cents == 0 => notes.push(format!("{code}: no price")),
+                Some(_) => {}
+                None => notes.push(format!("{code}: missing")),
+            }
+        }
+    }
+    if books.revenue_cents == 0 {
+        notes.push("no revenue recorded".to_owned());
+    }
+    notes
+}
+
 fn main() {
     let mut index = load_index();
     let mut books = Books::default();
@@ -239,6 +259,9 @@ fn main() {
         books.checksum
     );
     print_sheet(&index);
+    for note in audit(&index, &books) {
+        println!("audit: {note}");
+    }
     if let Some((code, moved)) = busiest(&index) {
         println!("busiest={code} moved={moved}");
     }

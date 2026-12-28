@@ -187,6 +187,27 @@ priv fn weekday_lines(mut out: str, totals: Vec<u64>) {
     }
 }
 
+// How waits of one sample day are spread, in steps of five minutes.
+priv fn spread_day(day: u64, mut desks: Vec<Desk>, mut waits: Vec<u64>, mut steps: Vec<u64>) {
+    let d = simulate_day(day, mut desks, mut waits)
+    if d.customers == 0 {
+        return
+    }
+    for i in 0..waits.len() {
+        let step = waits[i] / 300
+        let slot = if step < steps.len() { step } else { steps.len() - 1 }
+        steps[slot] += 1
+    }
+}
+
+priv fn step_lines(mut out: str, steps: Vec<u64>) {
+    for step in 0..steps.len() {
+        let minutes = step * 5
+        let customers = steps[step]
+        out.push("from_minute=$minutes customers=$customers\n")
+    }
+}
+
 pub fn main() fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let desks: Vec<Desk> = []
@@ -208,6 +229,9 @@ pub fn main() fails { std.sys.IoError } {
                 month = Day { customers: 0, waited: 0, longest: 0, busy: 0, left: 0, mark: 0 }
             }
         }
+        let steps: Vec<u64> = Vec.filled<u64>(4, 0)
+        spread_day(days / 2, mut desks, mut waits, mut steps)
+        step_lines(mut out, steps)
         let customers = year.customers
         let busy = year.busy
         let mark = year.mark
@@ -216,4 +240,11 @@ pub fn main() fails { std.sys.IoError } {
         out.push("days=$days customers=$customers busy=$busy mark=$mark\n")
         std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
     }
+}
+
+test "the desk that frees first is picked" {
+    let desks: Vec<Desk> = [Desk { free_at: 9, served: 0, busy: 0 }, Desk { free_at: 3, served: 0, busy: 0 }]
+    assert earliest(desks) == 1
+    assert serve(mut desks, 1, 10) == 2
+    assert desks[1].free_at == 13
 }

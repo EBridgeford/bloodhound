@@ -20,7 +20,7 @@ priv fn stops_per_route() -> u64 {
 }
 
 priv fn route_count() -> u64 {
-    12000
+    14000
 }
 
 priv fn make_route(route: u64, mut stops: Vec<Stop>) {
@@ -177,6 +177,36 @@ priv fn hour_lines(mut out: str, hours: Vec<u64>) {
     }
 }
 
+@derive(Copy)
+priv struct Vehicle { capacity: u64, routes: u64, spare: u64 }
+
+priv fn vehicle_for(parcels: u64) -> u64 {
+    if parcels <= 1800 {
+        0
+    } else if parcels <= 2100 {
+        1
+    } else {
+        2
+    }
+}
+
+priv fn assign(mut vehicles: Vec<Vehicle>, parcels: u64) {
+    let pick = vehicle_for(parcels)
+    let v = vehicles[pick]
+    let spare = if v.capacity > parcels { v.capacity - parcels } else { 0u64 }
+    vehicles[pick] = Vehicle { capacity: v.capacity, routes: v.routes + 1, spare: v.spare + spare }
+}
+
+priv fn vehicle_lines(mut out: str, vehicles: Vec<Vehicle>) {
+    for i in 0..vehicles.len() {
+        let v = vehicles[i]
+        let capacity = v.capacity
+        let routes = v.routes
+        let spare = v.spare
+        out.push("vehicle=$capacity routes=$routes spare=$spare\n")
+    }
+}
+
 pub fn main() fails { std.sys.IoError } {
     provide { std.sys.Host } {
         let stops: Vec<Stop> = []
@@ -184,6 +214,7 @@ pub fn main() fails { std.sys.IoError } {
         let fleet = Fleet { distance: 0, late: 0, shares: 0, worst: 0, worst_route: 0 }
         let seal: u64 = 1
         let out: str = ""
+        let vehicles: Vec<Vehicle> = [Vehicle { capacity: 1800, routes: 0, spare: 0 }, Vehicle { capacity: 2100, routes: 0, spare: 0 }, Vehicle { capacity: 2600, routes: 0, spare: 0 }]
         let hours: Vec<u64> = Vec.filled<u64>(48, 0)
         for route in 0..route_count() {
             make_route(route, mut stops)
@@ -191,6 +222,7 @@ pub fn main() fails { std.sys.IoError } {
             let distance = walk_route(stops, mut loads)
             tally(loads, mut fleet, route, distance)
             seal = seal_sheet(loads, seal)
+            assign(mut vehicles, parcels_on(stops))
             if route % 2000 == 1999 {
                 route_header(mut out, route, stops)
                 hour_histogram(loads, mut hours)
@@ -200,6 +232,7 @@ pub fn main() fails { std.sys.IoError } {
             }
         }
         hour_lines(mut out, hours)
+        vehicle_lines(mut out, vehicles)
         let routes = route_count()
         let distance = fleet.distance
         let late = fleet.late
@@ -208,4 +241,11 @@ pub fn main() fails { std.sys.IoError } {
         out.push("routes=$routes distance=$distance late=$late shares=$shares worst=$worst seal=$seal\n")
         std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
     }
+}
+
+test "a leg counts both directions" {
+    let a = Stop { x: 10, y: 40, parcels: 1, opens: 0, closes: 1 }
+    let b = Stop { x: 4, y: 90, parcels: 2, opens: 0, closes: 1 }
+    assert leg(a, b) == 56
+    assert leg(b, a) == 56
 }
