@@ -35,6 +35,7 @@ pub struct Limit {
     level: u64             // sampling runs 1 in 2^level of the time
     tracing: bool
     closed: bool
+    off: bool              // nothing is limited: the cost itself is being measured
     asked: bool            // the calls were asked for, so tracing stays on whatever it costs
     copies: bool           // records carry copies of the stack, which cost more
     over_off: u64
@@ -43,7 +44,7 @@ pub struct Limit {
 }
 
 pub fn Limit.new() -> Limit {
-    Limit { level: 0u64, tracing: true, closed: false, asked: false, copies: false, over_off: 0u64, mark_cpu: 0u64, mark_samples: 0u64 }
+    Limit { level: 0u64, tracing: true, closed: false, off: false, asked: false, copies: false, over_off: 0u64, mark_cpu: 0u64, mark_samples: 0u64 }
 }
 
 fn Limit.sample_price(l: Limit) -> u64 { if l.copies { PRICE_SAMPLE_COPY } else { PRICE_SAMPLE } }
@@ -58,6 +59,7 @@ pub fn allowed(cpu_ns: u64, share: u64) -> u64 { cpu_ns / 1000u64 * share + ALLO
 
 /// samples are over their share: halve their rate, if the current rate is what keeps them over it
 pub fn Limit.check(mut l: Limit, cpu_ns: u64, own_ns: u64, seen: Seen) {
+    if l.off { return }
     let cost = seen.samples * l.sample_price()
     let since_cpu = cpu_ns.saturating_sub(l.mark_cpu)
     let since_cost = (seen.samples - l.mark_samples) * l.sample_price()

@@ -9,7 +9,7 @@ const CHECK_EVERY: u64 = 50000000u64
 const BLOCK_NS: u64 = 500000000u64
 const CHECK_AFTER_NS: u64 = 100000u64
 /// the longest sleep: a stop is seen this late at most, so that its stack is read in time
-const TICK_NS: u64 = 3000000u64
+const TICK_NS: u64 = 5000000u64
 const LISTS_EVERY: u64 = 10000000000u64
 const READS_EACH_ROUND: u64 = 64u64
 const MEMORY_OF_WRITER: u64 = 4194304u64
@@ -18,7 +18,6 @@ const PROCESS_CPU_CLOCK: i32 = 2i32
 const SIGXFSZ: i32 = 25i32
 const REALTIME_CLOCK: i32 = 0i32
 const POLL_IN: u64 = 1u64
-const POLL_GONE: u64 = 56u64
 
 /// Run `args` and record it under `o.home`. Fails only when the program could not be started: when it cannot be
 /// recorded it runs all the same, and the outcome says why.
@@ -49,11 +48,11 @@ fn start(o: Options, exe: str, args: Vec<str>, signals: i32) -> Outcome
         .Err(e) => { fail NotStarted { program: exe.clone(), reason: "cannot be started (error ${e.errno})" } },
     }
     ignore_file_limit()
-    let wanted: Vec<str> = if o.calls { bh_traceid.call_names() } else { ["futex"] }
+    let wanted: Vec<str> = if !o.stops { [] } else if o.calls { bh_traceid.call_names() } else { ["futex"] }
     let ids = bh_traceid.find(o.home.clone(), wanted.view_of())
     let search = std.sys.Env.var("LD_LIBRARY_PATH") ?? ""
     let deep = !keeps_frame_pointers(exe.clone(), search)
-    let session = Session.open(held.pid, ids.found.clone(), o.calls, deep)
+    let session = Session.open(held.pid, ids.found.clone(), o.calls, deep, o.stops)
     for m in ids.missing { session.missing.push("${m.name} is not traced: ${m.reason}") }
     if !o.calls { session.missing.push("System calls other than futex are not recorded.") }
     session.missing.push("Kernel code and which thread woke which are not recorded.")
@@ -332,15 +331,16 @@ priv fn watch(
     let told = Told.new()
     let g = Governor.new(start_ns)
     g.limit.asked = o.calls
+    g.limit.off = !o.stops
     g.limit.copies = s.deep
     let heads: Vec<u64> = Vec.with_capacity(s.rings.len())
     let exit_fd = pidfd(pid)
 
-    let polls = std.bytes.Bytes.new()
-    put_poll(mut polls, exit_fd)
-    put_poll(mut polls, signals)
-    for r in s.rings { put_poll(mut polls, r.fd) }
-    for r in s.execs { put_poll(mut polls, r.fd) }
+    let ready = Ready.open()
+    ready.add(exit_fd)
+    ready.add(signals)
+    for r in s.rings { ready.add(r.fd) }
+    for r in s.execs { ready.add(r.fd) }
 
     let cpu0 = bh_sys.Sys.clock_ns(PROCESS_CPU_CLOCK).to_u64()
     let released = try held.release()
@@ -359,14 +359,10 @@ priv fn watch(
     // when the two ways are being compared, short waits are read too
     let age = if o.check { CHECK_AFTER_NS } else { OUTSIDE_AFTER_NS }
     loop {
-        wait_fds(mut polls, timeout)
-        let gone = revents(polls, 0u64) != 0u64 || exit_fd < 0i32
-        if revents(polls, 1u64) != 0u64 { let _ = bh_sys.forward_pending(signals, pid) }
-        // an event that has nothing more to say stays ready for ever
-        for i in 2u64..polls.len() / 8u64 {
-            let dropped = i - 2u64 < s.rings.len() && s.rings[i - 2u64].fd < 0i32
-            if dropped || (revents(polls, i) & POLL_GONE) != 0u64 { polls.put_u32_le(i * 8u64, 4294967295u32) }
-        }
+        ready.wait(timeout)
+        let gone = ready.has(exit_fd) || exit_fd < 0i32
+        if ready.has(signals) { let _ = bh_sys.forward_pending(signals, pid) }
+        ready.drop_gone(exit_fd, signals)
         let now = bh_sys.mono_ns()
         let t = now - start_ns
         for i in 0u64..s.execs.len() { names.ring(mut core, mut s.execs[i], start_ns) }
@@ -428,6 +424,7 @@ priv fn watch(
     merge(mut s, mut heads, std.u64.MAX, mut d, mut core, mut w, mut told, mut g)
     let ended = reap(pid)
     g.unframed(ended_at, mut d.unframed)
+    ready.close()
     if exit_fd >= 0i32 { let _ = bh_sys.Sys.close(exit_fd) }
     let left = core.finish(ended_at)
     hand_on(mut w, mut told, mut g, mut core, ended_at)

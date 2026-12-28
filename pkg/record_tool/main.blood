@@ -2,7 +2,7 @@ namespace bh_record_tool
 
 // For the checks: records a program and prints what the run directory then holds, as JSON.
 //
-//     bh_record_tool HOME OUT.json [--calls] [--check] -- PROGRAM ARGS...
+//     bh_record_tool HOME OUT.json [--calls] [--check] [--samples-only] -- PROGRAM ARGS...
 //
 // Exits as the program did (128 + signal when one killed it).
 
@@ -135,7 +135,7 @@ fn report(o: bh_record.Outcome) -> Report needs { std.sys.Fs } {
 }
 
 fn usage() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("usage: bh_record_tool HOME OUT.json [--calls] [--check] -- PROGRAM ARGS...")
+    std.sys.Stdio.eprintln("usage: bh_record_tool HOME OUT.json [--calls] [--check] [--samples-only] -- PROGRAM ARGS...")
     2u8
 }
 
@@ -148,7 +148,7 @@ pub fn main() -> u8 {
         let options = bh_record.Options { home: args[0u64].clone() }
         let i = 2u64
         while i < args.len() && args[i] != "--" {
-            if args[i] == "--calls" { options.calls = true } else if args[i] == "--check" { options.check = true } else { return usage() }
+            if args[i] == "--calls" { options.calls = true } else if args[i] == "--check" { options.check = true } else if args[i] == "--samples-only" { options.stops = false } else { return usage() }
             i += 1u64
         }
         let program: Vec<str> = []
