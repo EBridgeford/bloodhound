@@ -7,7 +7,7 @@ bloodhound reports with what each program says about itself.
     export BLOODHOUND=path/to/bloodhound
     scripts/known/check.py all                         # or names: scripts/known/check.py --list
     scripts/known/check.py --truth all                 # the programs' own numbers against perf, strace and time
-    scripts/known/check.py --self-test                 # the checker against a hand-made stand-in
+    scripts/known/check.py --self-test                 # the checker against a hand-made stand-in and made-up tables
 
 Run them in the devshell. `--truth` gets `perf` and GNU `time` with `nix shell` when they are not on PATH.
 The tables are read with `bloodhound query --json`, in `parse_rows` and `query`: a JSON list of objects,
@@ -34,5 +34,32 @@ and lifetimes, the thread or process CPU clock for work.
 | `tree` | 7 processes: parent and CPU time of each | The clock, up to the truth line; a process's exit is not in it |
 | `calls-base`, `-often`, `-slow` | CPU time of `target` and `other`, calls made | The clock. No table holds a call count |
 | `deaths` | Output and exit status without the profiler | Exact |
+
+## Who ended a wait
+
+`wakers` (cases also `wakers-rs`, `wakers-blood`) and `contend` check the tables `wakes` and `locks` and the columns `how`,
+`woken_by`, `woken_at`, `waker_function` and `lock` of `events` (docs/profiler-design.md, "Who ended a wait"). They wait for
+that feature: `WAKES = False` in `check.py` keeps them out of `gate` and `all` (the gate says "not checked"); naming them
+runs them. Set it to `True` when the recorder has it. `--truth wakers contend` needs no profiler.
+
+| Program | Truth: for each wait, who ended it, how, from which function, on which word | Why it is right |
+|---|---|---|
+| `wakers` | Three mutexes (static, in a static struct, heap), condition variable signal and broadcast, barrier, semaphore ring, join, timeouts, process-shared semaphores, `wait4(pid)` and `wait4(-1)`, EINTR | One thread can end each wait, and acts only after the kernel shows the waiter asleep in it (`/proc/PID/task/TID`: state S, `futex` or `wait4`; the word is its first argument) |
+| `wakers-rs` | `Mutex`, `Condvar`, `mpsc`, join of a scoped thread, the end of a scope | The same |
+| `wakers-blood` | A `Mutex`, a `Channel`, a task joined | The same |
+| `contend` | 8 threads, about 12,000 sleeps each on a lock with one place and with three | Each sleeper has its own bit of one futex word: only the call that returns 1 for that bit can have ended its sleep |
+
+A lock taken back after a condition variable is not in the truth: its holder before is not sure.
+
+`--truth` runs each program twice: once to check that the times and wakers can be (and the counts by phase), once under
+`strace -f`, where the kernel's side must agree: each wait is one call of that thread with that return value, and the only
+wake calls on the word that woke anyone while it slept (with its bit) are the waker's.
+
+The checks match each wait to its thread's first `futex` or `wait4` event inside the wait's two clock reads, after finding the
+one offset between the two clocks. A wrong thread fails wherever it appears. "not traced", "one of several" and "not seen"
+are unanswered: none are allowed with one waker in flight; in `contend`'s hot phases the share answered is printed. Margins:
+`woken_at` within 0.1 ms of the waker's call. Read into the contract, and checked: a timeout or an interrupted call has no
+`woken_by`; a child's wait has no `lock`; `locks.waits` and `total_ns` are those of the events that refer to the lock. Not
+checked: the lock of a join, and `waker_function` where a thread's or process's end woke.
 
 The full disk is `ulimit -f` (RLIMIT_FSIZE) on the profiler: an ordinary user cannot make a small filesystem.
