@@ -1,0 +1,99 @@
+namespace bh_record_tool
+
+// A long recording made up: many short threads and processes, and stacks enough to fill the table again and again,
+// fed to the recorder's state machine and writer. No kernel events. Prints how memory and the files grow.
+
+priv const APP: u32 = 100u32
+priv const MS: u64 = 1000000u64
+priv const DEPTH: u64 = 24u64
+
+/// the process's memory that is its own, in bytes
+priv fn own_memory() -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/status") catch { _ => "" }
+    for l in text.lines() {
+        if !l.starts_with("RssAnon:") { continue }
+        let words = l.split(" ")
+        if words.len() >= 2u64 { return (std.num.parse_u64(words[words.len() - 2u64].clone()) ?? 0u64) * 1024u64 }
+    }
+    0u64
+}
+
+priv fn file_size(path: str) -> u64 needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0u64 }
+}
+
+@overflow(wrap)
+priv fn scramble(x: u64) -> u64 {
+    let y = (x ^ (x >> 31u64)) * 0x7FB5_D329_728E_A185u64
+    y ^ (y >> 29u64)
+}
+
+/// a stack of `DEPTH` return addresses: a shared bottom, then one of many ways up
+priv fn stack(seed: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for d in 0u64..DEPTH {
+        let level = DEPTH - 1u64 - d
+        let pick = if level < 8u64 { level } else { level * 64u64 + scramble(seed >> (DEPTH - level)) % 8u64 }
+        out.push(4096u64 + pick * 16u64)
+    }
+    out
+}
+
+/// one thread of a new or the same process: it starts, is sampled, waits and ends
+priv fn thread_life(mut core: bh_record.Core, i: u64) {
+    let t = i * MS
+    let tid = (1000u64 + i).to_u32()
+    // every fourth thread is a program of its own
+    let pid = if i % 4u64 == 0u64 { tid } else { APP }
+    core.fork(t, pid, APP, tid, APP)
+    if pid != APP {
+        core.comm(t + 1u64, pid, tid, "tool", true)
+        core.describe(pid, t + 1u64, "/usr/bin/tool", ["tool", "--input", "src/a_rather_long_file_name_${i}.rs", "-o", "out/${i}.o"])
+    }
+    core.switch(t + 2u64, tid, pid, false, false)
+    for k in 0u64..4u64 {
+        let ips = stack(i * 4u64 + k)
+        core.sample(t + 3u64 + k, tid, pid, ips.view_of(), 1000u64)
+    }
+    core.switch(t + 10u64, tid, pid, true, false)
+    core.switch(t + 20u64, tid, pid, false, false)
+    core.exit(t + 30u64, tid)
+}
+
+/// record `threads` made-up threads into `dir`
+fn load(dir: str, threads: u64) needs { std.sys.Fs, std.sys.Stdio, bh_sys.Sys, bh_sys.Raw } fails { std.sys.IoError } {
+    let w = bh_runlog.Writer.create(dir, bh_runlog.Meta {
+        args: ["load"], cwd: "/", started_unix_ns: 0u64, sampler: "timer", period: MS, outside_after_ns: 0u64,
+        traced: [], missing: []
+    })?
+    let done = try feed(mut w, threads, dir)
+    w.close()
+    done?
+}
+
+priv fn feed(mut w: bh_runlog.Writer, threads: u64, dir: str)
+    needs { std.sys.Fs, std.sys.Stdio, bh_sys.Sys, bh_sys.Raw } fails { std.sys.IoError }
+{
+    let core = bh_record.Core.new(APP, "app", "/bin/app", ["app"], false, false)
+    let _ = core.mmap(0u64, APP, 4096u64, 1048576u64, 0u64, "/bin/app", "aa")
+    let told = bh_record.Told.new()
+    std.sys.Stdio.write_out(std.bytes.of_str("threads memory_bytes epochs stacks_bytes\n").view_of())?
+    for i in 0u64..threads {
+        if i % 1000u64 == 0u64 {
+            let line = "$i ${own_memory()} ${core.stacks.epoch} ${file_size("$dir/stacks")}\n"
+            std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+        }
+        thread_life(mut core, i)
+        core.ended.clear()
+        if core.stacks.full() { bh_record.next_epoch(mut w, mut told, mut core)? }
+        if core.out.len() >= 1024u64 { bh_record.pass(mut w, mut told, mut core)? }
+        if i % 500u64 == 499u64 { let _ = w.flush((i - 499u64) * MS, i * MS)? }
+        if i % 10000u64 == 9999u64 { bh_record.save_ended(mut w, mut core)? }
+    }
+    let _ = core.finish(threads * MS)
+    bh_record.pass(mut w, mut told, mut core)?
+    w.totals(core.stacks.epoch, core.stacks.counts.view_of(), core.stacks.buckets.view_of())?
+    bh_record.save_ended(mut w, mut core)?
+    let line = "$threads ${own_memory()} ${core.stacks.epoch} ${file_size("$dir/stacks")}\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+}

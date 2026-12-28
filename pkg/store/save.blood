@@ -6,9 +6,28 @@ pub struct Db { rows: Rows }
 
 /// Builds the tables of `run` under the name `run_name`. New IDs are added to `home`.
 pub fn save(home: str, run_name: str, run: bh_runlog.Run) -> Db needs { std.sys.Fs, Resolver } fails { Error } {
-    try { Db { rows: build_rows(home, run_name, run)? } } catch {
+    let b = Builder {}
+    b.add(whole(run))
+    try { Db { rows: build_rows(home, run_name, run, move b)? } } catch {
         e => fail io_error(e)
     }
+}
+
+/// a run already joined, as one epoch
+priv fn whole(run: bh_runlog.Run) -> bh_runlog.Epoch {
+    let files: Vec<bh_runlog.File> = [bh_runlog.File { path: f.path.clone(), build_id: f.build_id.clone(), size: f.size, mtime_ns: f.mtime_ns } for f in run.files]
+    bh_runlog.Epoch {
+        number: 0u32, files, main: main_program(run), nodes: run.nodes.clone()
+        node_addr_ids: Vec.filled(run.nodes.len(), 0u32), sites: run.sites.clone(), counts: run.counts.clone()
+        buckets: run.buckets.clone(), waits: run.slowest.clone()
+    }
+}
+
+/// Builds the tables of the run in `dir` one epoch at a time, so that a long run is never held whole.
+fn save_dir(home: str, run_name: str, dir: str) -> Db needs { std.sys.Fs, Resolver } fails { std.sys.IoError } {
+    let b = Builder {}
+    let run = bh_runlog.scan(dir) { move e => b.add(move e) }?
+    Db { rows: build_rows(home, run_name, run, move b)? }
 }
 
 /// One read-only statement over the stored tables. `stacks` and `events` are read

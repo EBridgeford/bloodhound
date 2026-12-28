@@ -248,9 +248,17 @@ priv const PER: u64 = 250
 
 /// A SQLite file holding the tables `which`.
 priv fn sqlite_image(rows: Rows, which: Vec<u64>) -> Vec<u8> {
-    let count = 0u64
-    for t in which { count += rows.tables[t].len() }
-    let im = Image { bytes: std.bytes.Bytes.with_capacity(count * 96 + which.len() * PAGE * 2) }
+    // room for the whole file at once: growing it would hold two copies of it
+    let room = which.len() * PAGE * 2
+    for t in which {
+        for row in rows.tables[t] {
+            room += 112u64
+            for v in row {
+                if v is .Blob(b) { room += b.len() + b.len() / 64 }
+            }
+        }
+    }
+    let im = Image { bytes: std.bytes.Bytes.with_capacity(room) }
     let _ = im.add_page()
     let schema: Vec<Vec<bsqlite.OwnedVal>> = []
     for t in which {

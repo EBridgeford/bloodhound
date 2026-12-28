@@ -61,8 +61,7 @@ pub fn Core.new(main_pid: u32, name: str, exe: str, args: Vec<str>, outside_on: 
         enters: 0u64, leaves: 0u64, lost: 0u64, lost_calls: 0u64, unmatched: 0u64, same: 0u64, differ: 0u64
     }
     let p = c.procs.add(main_pid, 0u32, 0u64)
-    let u = c.procs.slots[p.to_u64()].uid.to_u64()
-    c.procs.list[u].name = name.clone()
+    c.procs.recs[p.to_u64()].name = name.clone()
     c.procs.describe(p, exe, args.clone())
     let slot = c.new_thread(main_pid, main_pid, p, name, 0u64, false)
     c.emit(slot, bh_runlog.START, 0u64, 0u64, bh_runlog.NO_SITE)
@@ -78,7 +77,7 @@ fn Core.new_thread(mut c: Core, tid: u32, pid: u32, proc: u32, name: str, t: u64
 fn Core.thread(mut c: Core, tid: u32, pid: u32, t: u64) -> u32 {
     if c.threads.find(tid) is .Some(s) { return s }
     let proc = if c.procs.find(pid) is .Some(p) { p } else { c.procs.add(pid, 0u32, t) }
-    let name = c.procs.list[c.procs.slots[proc.to_u64()].uid.to_u64()].name.clone()
+    let name = c.procs.recs[proc.to_u64()].name.clone()
     c.new_thread(tid, pid, proc, name, t, false)
 }
 
@@ -164,7 +163,7 @@ pub fn Core.sample(mut c: Core, t: u64, tid: u32, pid: u32, ips: [u64], weight: 
     let s = slot.to_u64()
     let st = c.intern(c.threads.live[s].proc, ips)
     c.threads.live[s].last = st
-    c.threads.list[c.threads.live[s].id.to_u64()].samples += 1u64
+    c.threads.recs[s].samples += 1u64
     let site = c.stacks.site(st, bh_runlog.SAMPLE, bh_runlog.NO_CALL)
     c.stacks.count(site, weight, 0u64)
     c.emit(slot, bh_runlog.SAMPLE, t, weight, site)
@@ -177,16 +176,15 @@ fn Core.end_stop(mut c: Core, slot: u32, t: u64) {
     if !th.off { return }
     let dur = t.saturating_sub(th.since)
     c.threads.go_on(slot, t)
-    let id = th.id.to_u64()
-    c.threads.list[id].stops += 1u64
+    c.threads.recs[s].stops += 1u64
     if th.preempted {
-        c.threads.list[id].pushed_ns += dur
+        c.threads.recs[s].pushed_ns += dur
         let site = c.stacks.site(th.last, bh_runlog.PUSHED, bh_runlog.NO_CALL)
         c.stacks.count(site, dur, 0u64)
         c.emit(slot, bh_runlog.PUSHED, th.since, dur, site)
         return
     }
-    c.threads.list[id].blocked_ns += dur
+    c.threads.recs[s].blocked_ns += dur
     let inside = th.call != bh_runlog.NO_CALL && !c.gaps.spans(th.call_t, th.since)
     let traced = inside && th.call_ok
     let outside = th.out_off == th.since && th.out_ok && t > th.out_end
@@ -273,9 +271,9 @@ pub fn Core.fork(mut c: Core, t: u64, pid: u32, ppid: u32, tid: u32, ptid: u32) 
     } else {
         proc = if c.procs.find(pid) is .Some(p) { p } else { c.procs.add(pid, 0u32, t) }
     }
-    let name = c.procs.list[c.procs.slots[proc.to_u64()].uid.to_u64()].name.clone()
+    let name = c.procs.recs[proc.to_u64()].name.clone()
     if c.threads.find(ptid) is .Some(parent) {
-        name = c.threads.list[c.threads.live[parent.to_u64()].id.to_u64()].name.clone()
+        name = c.threads.recs[parent.to_u64()].name.clone()
     }
     // it waits for a CPU until its first switch in
     let slot = c.new_thread(tid, pid, proc, name, t, true)
@@ -285,8 +283,7 @@ pub fn Core.fork(mut c: Core, t: u64, pid: u32, ppid: u32, tid: u32, ptid: u32) 
 /// a name record: a program was exec'd, or a thread renamed itself
 pub fn Core.comm(mut c: Core, t: u64, pid: u32, tid: u32, name: str, exec: bool) {
     let slot = c.thread(tid, pid, t)
-    let id = c.threads.live[slot.to_u64()].id.to_u64()
-    c.threads.list[id].name = name.clone()
+    c.threads.recs[slot.to_u64()].name = name.clone()
     if !exec { return }
     let proc = c.threads.live[slot.to_u64()].proc
     // exec ends every other thread of the process, and one that was not the first takes its number
@@ -304,7 +301,7 @@ pub fn Core.comm(mut c: Core, t: u64, pid: u32, tid: u32, name: str, exec: bool)
         c.main_exec_seen = true
         c.procs.slots[proc.to_u64()].ranges.clear()
         c.procs.slots[proc.to_u64()].gen += 1u32
-        c.procs.list[c.procs.slots[proc.to_u64()].uid.to_u64()].name = name.clone()
+        c.procs.recs[proc.to_u64()].name = name.clone()
     } else {
         c.procs.exec(proc, name)
     }
@@ -434,11 +431,9 @@ pub fn Core.finish(mut c: Core, at: u64) -> u64 {
         if th.pid != c.main_pid { let _ = left.insert(th.pid) }
         c.end_stop(i.to_u32(), t)
         c.end_call(i.to_u32(), t, false)
-        let id = th.id.to_u64()
         c.threads.go_off(i.to_u32(), t, false)
-        c.threads.list[id].end_ns = t
-        let u = c.procs.slots[th.proc.to_u64()].uid.to_u64()
-        c.procs.list[u].end_ns = t
+        c.threads.recs[i].end_ns = t
+        c.procs.recs[th.proc.to_u64()].end_ns = t
     }
     left.len()
 }
@@ -446,7 +441,8 @@ pub fn Core.finish(mut c: Core, at: u64) -> u64 {
 /// memory held for what will be stored, added up from capacities
 pub fn Core.bytes(c: Core) -> u64 {
     let n = c.stacks.bytes() + c.out.len() * 48u64 + c.cache.bytes() + c.threads.bytes()
-    n += c.wants.len() * 24u64 + c.procs.list.len() * 120u64 + c.procs.args_bytes + c.procs.files.len() * 120u64
+    n += c.wants.len() * 24u64 + (c.procs.recs.len() + c.procs.ended.len()) * 120u64 + c.procs.args_bytes + c.procs.files.len() * 120u64
+    n += c.losses.len() * 16u64
     for p in c.procs.slots { n += p.ranges.len() * 24u64 }
     n
 }

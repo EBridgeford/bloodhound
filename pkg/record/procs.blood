@@ -1,9 +1,9 @@
 namespace bh_record
 
-// Processes: their mapped files, to turn an address into a file and an offset, and the facts kept for the run. The
-// maps of a process are freed when its last thread ends.
+// Processes: their mapped files, to turn an address into a file and an offset, and the facts kept for the run. When
+// a process's last thread ends its maps are freed, and its record too once it is written.
 
-/// argument text kept for one process, and for all of them
+/// argument text kept for one process, and held for all of them at once
 pub const ARGS_EACH: u64 = 1024u64
 pub const ARGS_ALL: u64 = 2097152u64
 
@@ -17,20 +17,31 @@ pub struct Proc {
     ranges: Vec<Range>
     threads: u32
     exec_t: u64        // when it last exec'd, 0 for never
+    charged: u64       // what its arguments count against ARGS_ALL
 }
+
+/// a slot with no process
+const NO_PROC: u32 = 4294967295u32
 
 pub struct Procs {
     slots: Vec<Proc>
     free: Vec<u32>
     by_pid: Map<u32, u32>
-    list: Vec<bh_runlog.Process>
+    recs: Vec<bh_runlog.Process>   // of the process in each slot
+    count: u32                     // processes so far: the next one's index
+    ended: Vec<bh_runlog.Process>  // records not yet written, their indexes, and what their arguments count
+    ended_ids: Vec<u32>
+    ended_charged: u64
     files: Vec<bh_runlog.File>
     file_ids: Map<str, u32>
     args_bytes: u64
 }
 
 pub fn Procs.new() -> Procs {
-    Procs { slots: [], free: [], by_pid: Map.new(), list: [], files: [], file_ids: Map.new(), args_bytes: 0u64 }
+    Procs {
+        slots: [], free: [], by_pid: Map.new(), recs: [], count: 0u32, ended: [], ended_ids: [], ended_charged: 0u64,
+        files: [], file_ids: Map.new(), args_bytes: 0u64
+    }
 }
 
 pub fn Procs.find(p: Procs, pid: u32) -> Option<u32> { p.by_pid.lookup(pid) }
@@ -43,22 +54,25 @@ pub fn Procs.add(mut p: Procs, pid: u32, ppid: u32, t: u64) -> u32 {
     let args: Vec<str> = []
     if p.by_pid.lookup(ppid) is .Some(from) {
         ranges = p.slots[from.to_u64()].ranges.clone()
-        let u = p.slots[from.to_u64()].uid.to_u64()
-        name = p.list[u].name.clone()
-        exe = p.list[u].exe.clone()
-        args = p.list[u].args.clone()
+        let f = from.to_u64()
+        name = p.recs[f].name.clone()
+        exe = p.recs[f].exe.clone()
+        args = p.recs[f].args.clone()
     }
-    let uid = p.list.len().to_u32()
-    p.list.push(bh_runlog.Process { pid, ppid, name, exe, args, start_ns: t, end_ns: 0u64 })
-    let proc = Proc { pid, uid, gen: 0u32, ranges, threads: 0u32, exec_t: 0u64 }
+    let uid = p.count
+    p.count += 1u32
+    let rec = bh_runlog.Process { pid, ppid, name, exe, args, start_ns: t, end_ns: 0u64 }
+    let proc = Proc { pid, uid, gen: 0u32, ranges, threads: 0u32, exec_t: 0u64, charged: 0u64 }
     let slot: u32 = 0u32
     if p.free.len() > 0u64 {
         slot = p.free[p.free.len() - 1u64]
         p.free.truncate(p.free.len() - 1u64)
         p.slots[slot.to_u64()] = proc
+        p.recs[slot.to_u64()] = rec
     } else {
         slot = p.slots.len().to_u32()
         p.slots.push(proc)
+        p.recs.push(rec)
     }
     p.by_pid.insert(pid, slot)
     slot
@@ -69,8 +83,15 @@ pub fn Procs.leave(mut p: Procs, slot: u32, t: u64) -> bool {
     let s = slot.to_u64()
     if p.slots[s].threads > 0u32 { p.slots[s].threads -= 1u32 }
     if p.slots[s].threads > 0u32 { return false }
-    let u = p.slots[s].uid.to_u64()
-    p.list[u].end_ns = t
+    p.recs[s].end_ns = t
+    p.ended.push(p.recs[s].clone())
+    p.ended_ids.push(p.slots[s].uid)
+    p.ended_charged += p.slots[s].charged
+    p.recs[s].name = ""
+    p.recs[s].exe = ""
+    p.recs[s].args = []
+    p.slots[s].uid = NO_PROC
+    p.slots[s].charged = 0u64
     p.slots[s].ranges = []
     let _ = p.by_pid.remove(p.slots[s].pid)
     p.free.push(slot)
@@ -82,25 +103,56 @@ pub fn Procs.exec(mut p: Procs, slot: u32, name: str) {
     let s = slot.to_u64()
     p.slots[s].ranges.clear()
     p.slots[s].gen += 1u32
-    let u = p.slots[s].uid.to_u64()
-    p.list[u].name = name.clone()
-    p.list[u].exe = ""
-    p.list[u].args = []
+    p.recs[s].name = name.clone()
+    p.recs[s].exe = ""
+    p.recs[s].args = []
+    p.uncharge(s)
+}
+
+fn Procs.uncharge(mut p: Procs, s: u64) {
+    p.args_bytes -= p.slots[s].charged
+    p.slots[s].charged = 0u64
 }
 
 /// what was read of an exec'd program from /proc
 pub fn Procs.describe(mut p: Procs, slot: u32, exe: str, args: Vec<str>) {
-    let u = p.slots[slot.to_u64()].uid.to_u64()
-    p.list[u].exe = exe.clone()
+    let s = slot.to_u64()
+    p.recs[s].exe = exe.clone()
+    p.uncharge(s)
     let kept: Vec<str> = []
     let n = 0u64
+    let charged = 0u64
     for a in args {
-        if n + a.len() > ARGS_EACH || p.args_bytes + a.len() > ARGS_ALL { break }
+        if n + a.len() > ARGS_EACH || p.args_bytes + charged + a.len() > ARGS_ALL { break }
         n += a.len()
-        p.args_bytes += a.len() + 24u64
+        charged += a.len() + 24u64
         kept.push(a.clone())
     }
-    p.list[u].args = kept
+    p.slots[s].charged = charged
+    p.args_bytes += charged
+    p.recs[s].args = kept
+}
+
+/// the records of the live processes as of `now`, and their indexes
+pub fn Procs.snapshot(p: Procs, now: u64) -> (Vec<u32>, Vec<bh_runlog.Process>) {
+    let ids: Vec<u32> = []
+    let out: Vec<bh_runlog.Process> = []
+    for s in 0u64..p.slots.len() {
+        if p.slots[s].uid == NO_PROC { continue }
+        let rec = p.recs[s].clone()
+        if rec.end_ns == 0u64 { rec.end_ns = std.num.max(now, rec.start_ns) }
+        ids.push(p.slots[s].uid)
+        out.push(rec)
+    }
+    (ids, out)
+}
+
+/// the records of the processes that ended have been written
+pub fn Procs.written(mut p: Procs) {
+    p.args_bytes -= p.ended_charged
+    p.ended_charged = 0u64
+    p.ended.clear()
+    p.ended_ids.clear()
 }
 
 /// the number of `path`, a new one the first time. Numbers start at 1.

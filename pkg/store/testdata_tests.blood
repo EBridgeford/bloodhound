@@ -89,6 +89,7 @@ fn small_run() -> bh_runlog.Run {
 /// A RunSource that answers from memory.
 layer RunSource.Fake(run: bh_runlog.Run, events: Vec<bh_runlog.Event>): RunSource {
     fn run(dir: str) -> bh_runlog.Run fails { LoadError } { run.clone() }
+    fn on_disk() -> bool { false }
     fn events(_run: bh_runlog.Run, from_ns: u64, to_ns: u64) -> bh_runlog.Events fails { LoadError } {
         bh_runlog.Events { list: [e for e in events if e.t_ns <= to_ns && bh_runlog.end_of(e) >= from_ns], cut: "" }
     }

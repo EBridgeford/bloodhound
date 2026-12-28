@@ -3,6 +3,7 @@ namespace bh_record_tool
 // For the checks: records a program and prints what the run directory then holds, as JSON.
 //
 //     bh_record_tool HOME OUT.json [--calls] [--check] [--samples-only] -- PROGRAM ARGS...
+//     bh_record_tool load DIR THREADS     how memory and files grow in a long recording (no kernel events)
 //
 // Exits as the program did (128 + signal when one killed it).
 
@@ -144,6 +145,15 @@ pub fn main() -> u8 {
         bh_traceid.Probe.Live, bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child, std.sys.Host, bh_remote.Files
     } {
         let args = std.os.args()
+        if args.len() == 3u64 && args[0u64] == "load" {
+            let threads = std.num.parse_u64(args[2u64].clone()) ?? 0u64
+            let done: Result<(), std.sys.IoError> = try load(args[1u64].clone(), threads)
+            if done is .Err(e) {
+                std.sys.Stdio.eprintln("bh_record_tool: $e")
+                return 1u8
+            }
+            return 0u8
+        }
         if args.len() < 4u64 { return usage() }
         let options = bh_record.Options { home: args[0u64].clone() }
         let i = 2u64

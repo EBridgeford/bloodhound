@@ -689,3 +689,138 @@ test "buckets are powers of two" {
     assert bucket_of(0u64) == 0u8 && bucket_of(1u64) == 0u8 && bucket_of(2u64) == 1u8 && bucket_of(3u64) == 1u8
     assert bucket_of(1024u64) == 10u8 && bucket_of(MAX) == 63u8
 }
+
+priv fn thread_named(name: str, end_ns: u64) -> Thread {
+    Thread { tid: 9u32, pid: 9u32, name: name.clone(), start_ns: 0u64, end_ns, run_ns: 1u64, blocked_ns: 0u64, pushed_ns: 0u64, samples: 0u64, stops: 0u64 }
+}
+
+priv fn process_named(pid: u32, name: str) -> Process {
+    Process { pid, ppid: 1u32, name: name.clone(), exe: "", args: [], start_ns: 0u64, end_ns: 5u64 }
+}
+
+test "threads, processes and losses come in pieces, and a cut run has those written" {
+    provide { std.sys.Host, bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child } {
+        let tmp = scratch()?
+        let dir = "$tmp/r"
+        with_writer(dir) { mut w =>
+        // index 1 ends first; 0 and 2 are live, and 2 is said again when it has ended
+        w.threads_at([1u32][..], [thread_named("b", 3u64)][..])?
+        w.threads_at([0u32, 2u32][..], [thread_named("a", 4u64), thread_named("c", 4u64)][..])?
+        w.processes_at([1u32][..], [process_named(2u32, "second")][..])?
+        w.losses([Loss { t_ns: 1u64, records: 2u64 }][..])?
+        w.threads_at([2u32, 4u32][..], [thread_named("c", 9u64), thread_named("e", 9u64)][..])?
+        w.processes_at([0u32][..], [process_named(1u32, "first")][..])?
+        w.losses([Loss { t_ns: 5u64, records: 3u64 }][..])?
+        }?
+        let run = read(dir)?
+        assert run.cut == "" && run.end.is_none()
+        assert run.threads.len() == 5u64
+        assert run.threads[0u64].name == "a" && run.threads[1u64].name == "b" && run.threads[2u64].end_ns == 9u64
+        // index 3 was never written: it keeps its place
+        assert run.threads[3u64].tid == 0u32 && run.threads[4u64].name == "e"
+        assert run.processes[0u64].name == "first" && run.processes[1u64].name == "second"
+        assert run.losses.len() == 2u64 && run.losses[1u64].records == 3u64
+        // cut inside the last piece: the pieces before it stand
+        let path = "$dir/stacks"
+        let whole = file_bytes(path)?
+        std.sys.Fs.write(path, whole.view_of()[0u64..whole.len() - 1u64].to_vec())?
+        let cut = read(dir)?
+        assert cut.cut.contains("cut or damaged") && cut.losses.len() == 1u64 && cut.threads.len() == 5u64
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+priv struct Summed { epochs: Vec<u32> = [], n: u64 = 0u64, ns: u64 = 0u64, waits: u64 = 0u64, nodes: u64 = 0u64 }
+
+priv fn Summed.add(mut s: Summed, e: Epoch) {
+    s.epochs.push(e.number)
+    for i in 0u64..e.sites.len() {
+        s.n += e.counts[i].n
+        s.ns += e.counts[i].ns
+    }
+    for b in e.buckets { s.waits += b.n }
+    for i in 1u64..e.nodes.len() {
+        assert e.nodes[i].parent.to_u64() < i
+        s.nodes += 1u64
+    }
+}
+
+test "the epochs one at a time add up to the run joined" {
+    provide { std.sys.Host, bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child } {
+        let tmp = scratch()?
+        for (ending, name) in [(Ending.Whole, "whole"), (Ending.NoTotals, "none"), (Ending.HalfTotals, "half")] {
+            let dir = "$tmp/$name"
+            let m = write_random(dir, 12u64, ending, 2000u64, 200u64)?
+            let got = Summed {}
+            let bare = scan(dir) { move e => got.add(e) }?
+            let run = read(dir)?
+            assert bare.sites.is_empty() && bare.blocks.len() == run.blocks.len() && bare.cut == run.cut
+            assert got.epochs == [0u32, 1u32, 2u32]
+            let n = 0u64
+            let ns = 0u64
+            for c in run.counts {
+                n += c.n
+                ns += c.ns
+            }
+            let waits = 0u64
+            for b in run.buckets { waits += b.n }
+            assert got.n == n && got.ns == ns && got.waits == waits && got.nodes >= run.nodes.len() - 1u64
+            check_counts(run, m)
+        }
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+test "after a table that could not be written the addresses start over" {
+    provide { std.sys.Host, bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child } {
+        let tmp = scratch()?
+        let dir = "$tmp/r"
+        let m = model()
+        with_writer(dir) { mut w =>
+        let t = Table { epoch: 0u32 }
+        let r = Rng { s: 15u64 }
+        t.grow(mut r, 20u64)
+        t.write(mut w)?
+        t.block(mut w, mut m, mut r, 0u64, 50u64)?
+        t.grow(mut r, 20u64)
+        t.write(mut w)?
+        // `stacks` cannot be written for one flush: a descriptor that refuses
+        let kept = std.mem.replace(mut w.stacks, std.sys.Fs.open("$dir/stacks", .Read)?)
+        let failed = try t.block(mut w, mut m, mut r, 1000000u64, 50u64)
+        assert failed.is_err()
+        std.sys.Fs.close_quiet(std.mem.replace(mut w.stacks, move kept))
+        t.grow(mut r, 20u64)
+        t.write(mut w)?
+        t.block(mut w, mut m, mut r, 2000000u64, 50u64)?
+        t.totals(mut w)?
+        finish_record(mut w)?
+        }?
+        let run = read(dir)?
+        assert run.cut == ""
+        assert run.sites.len() == run.counts.len()
+        let n = 0u64
+        for c in run.counts { n += c.n }
+        assert n >= 150u64
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+test "a run of another format is refused in words" {
+    provide { std.sys.Host, bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child } {
+        let tmp = scratch()?
+        let dir = "$tmp/r"
+        std.sys.Fs.make_dir_all(dir)?
+        let pack = Packer.new()
+        pack.begin()
+        put_int(mut pack.raw, 2u64)
+        pack.seal(META)
+        std.sys.Fs.write("$dir/stacks", pack.out.clone())?
+        let got = try read(dir)
+        if got is .Err(e) {
+            assert "$e".contains("format 2, this one reads 3")
+        } else {
+            assert false
+        }
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}

@@ -47,7 +47,9 @@ pub linear struct Writer {
     priv first_node: u32
     priv first_site: u32
     priv cols: Columns
-    priv threads: Vec<Who>
+    priv threads: Map<u32, Who>       // those that may still have events
+    priv gone: Vec<u32>               // ended: forgotten once their events are written
+    priv coder: Coder
     priv filling: u64
     priv pending: Pending
     priv pack: Packer
@@ -89,8 +91,8 @@ pub fn Writer.create(dir: str, meta: Meta) -> Writer needs { std.sys.Fs, bh_sys.
     let w = Writer {
         dir: dir.clone(), stacks, stacks_len, events: .None, segments: [], next_number: 0u64
         segment_bytes: SEGMENT, seq: 0u32, epoch: 0u32, files: [], nodes: [], sites: [], first_file: 1u64
-        first_node: 1u32, first_site: 0u32, cols, threads: [], filling: 1u64, pending: Pending.open(dir)
-        pack, order: Vec.with_capacity(EVENTS_MAX)
+        first_node: 1u32, first_site: 0u32, cols, threads: Map.new(), gone: [], coder: Coder.new(), filling: 1u64
+        pending: Pending.open(dir), pack, order: Vec.with_capacity(EVENTS_MAX)
     }
     w.restart_pending()
     w
@@ -159,9 +161,11 @@ pub fn Writer.add_site(mut w: Writer, site: Site) -> u32 needs { std.sys.Fs, bh_
 /// a reader has its numbers even when the run ends before `threads` lists it.
 pub fn Writer.add_thread(mut w: Writer, index: u32, tid: u32, pid: u32) {
     if index.to_u64() >= THREAD_MAX { return }
-    while w.threads.len() <= index.to_u64() { w.threads.push(Who { tid: 0u32, pid: 0u32, named: 0u64 }) }
-    w.threads[index.to_u64()] = Who { tid, pid, named: 0u64 }
+    w.threads.insert(index, Who { tid, pid, named: 0u64 })
 }
+
+/// the thread with this index has had its last event
+pub fn Writer.end_thread(mut w: Writer, index: u32) { w.gone.push(index) }
 
 /// an event of the current epoch. `thread` is the thread's index in the list given to `threads`, `site` a
 /// site of the epoch or NO_SITE; `dur_ns` of a sample is its weight. Calls are added with `add_call`.
@@ -183,10 +187,11 @@ priv fn Writer.put_event(mut w: Writer, e: Event, blocked_ns: u64) needs { std.s
     if w.cols.thread.len() >= EVENTS_MAX || (w.pending.at != 0u64 && !w.pending.fits(EVENT_LEN + SMALL_LEN)) {
         made = try { let _ = w.flush_held()? }
     }
-    let t = e.thread.to_u64()
-    if t < w.threads.len() && w.threads[t].named != w.filling {
-        w.pending.thread(e.thread, w.threads[t].tid, w.threads[t].pid)
-        w.threads[t].named = w.filling
+    if w.threads.lookup(e.thread) is .Some(who) {
+        if who.named != w.filling {
+            w.pending.thread(e.thread, who.tid, who.pid)
+            w.threads.insert(e.thread, Who { named: w.filling, ..who })
+        }
     }
     let end = end_of(e)
     if w.cols.thread.is_empty() {
@@ -212,6 +217,7 @@ pub fn Writer.begin_epoch(mut w: Writer, epoch: u32) needs { std.sys.Fs, bh_sys.
     if epoch == w.epoch { return }
     let _ = w.flush_held()?
     w.epoch = epoch
+    w.coder.next_epoch()
     w.first_node = 1u32
     w.first_site = 0u32
     w.restart_pending()
@@ -227,7 +233,10 @@ priv fn Writer.flush_held(mut w: Writer) -> u64 needs { std.sys.Fs, bh_sys.Sys }
 /// dropped and the table entries are kept for the next flush.
 pub fn Writer.flush(mut w: Writer, from_ns: u64, to_ns: u64) -> u64 needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError } {
     let n = w.cols.thread.len()
-    if n == 0u64 && w.files.is_empty() && w.nodes.is_empty() && w.sites.is_empty() { return 0u64 }
+    if n == 0u64 && w.files.is_empty() && w.nodes.is_empty() && w.sites.is_empty() {
+        w.forget_gone()
+        return 0u64
+    }
     let done = try w.write_held(from_ns, to_ns)
     w.cols.thread.clear()
     w.cols.kind.clear()
@@ -237,9 +246,15 @@ pub fn Writer.flush(mut w: Writer, from_ns: u64, to_ns: u64) -> u64 needs { std.
     w.cols.blocked.clear()
     w.cols.lo = 0u64
     w.cols.hi = 0u64
+    w.forget_gone()
     // only now is it on disk; a kill before this line is told apart by the block's number
     w.restart_pending()
     done?
+}
+
+priv fn Writer.forget_gone(mut w: Writer) {
+    for index in w.gone { let _ = w.threads.remove(index) }
+    w.gone.clear()
 }
 
 priv fn Writer.write_held(mut w: Writer, from_ns: u64, to_ns: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -259,34 +274,15 @@ priv fn Writer.write_held(mut w: Writer, from_ns: u64, to_ns: u64) -> u64 needs 
 
 priv fn Writer.write_table(mut w: Writer) needs { std.sys.Fs } fails { std.sys.IoError } {
     w.pack.begin()
-    put_int(mut w.pack.raw, w.epoch.to_u64())
-    put_int(mut w.pack.raw, w.files.len())
-    for i in 0u64..w.files.len() {
-        put_text(mut w.pack.raw, w.files[i].path)
-        put_text(mut w.pack.raw, w.files[i].build_id)
-        put_int(mut w.pack.raw, w.files[i].size)
-        put_int(mut w.pack.raw, w.files[i].mtime_ns)
+    w.coder.encode(
+        mut w.pack.raw, w.epoch, w.files.view_of(), w.first_node.to_u64(), w.nodes.view_of(), w.first_site.to_u64(),
+        w.sites.view_of(),
+    )
+    let written = try w.keep(TABLE)
+    if written is .Err(e) {
+        w.coder.lost(w.first_node.to_u64())
+        fail e
     }
-    let first_node = w.first_node.to_u64()
-    put_int(mut w.pack.raw, first_node)
-    put_int(mut w.pack.raw, w.nodes.len())
-    for i in 0u64..w.nodes.len() { put_int(mut w.pack.raw, delta(first_node + i, w.nodes[i].parent.to_u64())) }
-    let last = 0u64
-    for i in 0u64..w.nodes.len() {
-        put_int(mut w.pack.raw, delta(last, w.nodes[i].addr))
-        last = w.nodes[i].addr
-    }
-    put_int(mut w.pack.raw, w.first_site.to_u64())
-    put_int(mut w.pack.raw, w.sites.len())
-    for i in 0u64..w.sites.len() { put_int(mut w.pack.raw, w.sites[i].node.to_u64()) }
-    last = 0u64
-    for i in 0u64..w.sites.len() {
-        put_int(mut w.pack.raw, delta(last, w.sites[i].leaf))
-        last = w.sites[i].leaf
-    }
-    for i in 0u64..w.sites.len() { w.pack.raw.push_byte(w.sites[i].what) }
-    for i in 0u64..w.sites.len() { put_int(mut w.pack.raw, w.sites[i].call.to_u64()) }
-    w.keep(TABLE)?
     w.first_file += w.files.len()
     w.first_node += w.nodes.len().to_u32()
     w.first_site += w.sites.len().to_u32()
@@ -322,7 +318,7 @@ priv fn Writer.encode_block(mut w: Writer, from_ns: u64, to_ns: u64) {
             put_int(mut w.pack.raw, thread)
             put_int(mut w.pack.raw, k + 1u64 - start)
             start = k + 1u64
-            let who = if thread < w.threads.len() { w.threads[thread] } else { Who { tid: 0u32, pid: 0u32, named: 0u64 } }
+            let who = w.threads.lookup(thread.to_u32()) ?? Who { tid: 0u32, pid: 0u32, named: 0u64 }
             put_int(mut w.pack.head, thread)
             put_int(mut w.pack.head, who.tid.to_u64())
             put_int(mut w.pack.head, who.pid.to_u64())
@@ -369,61 +365,56 @@ pub fn Writer.totals(mut w: Writer, epoch: u32, counts: [Counts], buckets: [Buck
     // the totals are written even when the block cannot be
     let flushed = try { let _ = w.flush_held()? }
     w.pack.begin()
-    put_int(mut w.pack.raw, epoch.to_u64())
-    put_int(mut w.pack.raw, w.seq.to_u64())
-    let used = 0u64
-    for i in 0u64..counts.len() {
-        if has_count(counts[i]) { used += 1u64 }
-    }
-    put_int(mut w.pack.raw, used)
-    let next = 0u64
-    for i in 0u64..counts.len() {
-        let c = counts[i]
-        if !has_count(c) { continue }
-        put_int(mut w.pack.raw, i - next)
-        next = i + 1u64
-        put_int(mut w.pack.raw, c.n)
-        put_int(mut w.pack.raw, c.ns)
-        put_int(mut w.pack.raw, c.max_ns)
-        put_int(mut w.pack.raw, c.blocked_ns)
-    }
-    put_int(mut w.pack.raw, buckets.len())
-    for i in 0u64..buckets.len() {
-        put_int(mut w.pack.raw, buckets[i].site.to_u64())
-        put_int(mut w.pack.raw, buckets[i].bucket.to_u64())
-        put_int(mut w.pack.raw, buckets[i].n)
-        put_int(mut w.pack.raw, buckets[i].ns)
-    }
+    put_totals(mut w.pack.raw, epoch, w.seq, counts, buckets)
     w.keep(TOTALS)?
     flushed?
 }
 
-priv fn has_count(c: Counts) -> bool { c.n != 0u64 || c.ns != 0u64 || c.max_ns != 0u64 || c.blocked_ns != 0u64 }
+// Each of these adds to what was written before. A thread or process is named by its index, and what was
+// written last for an index stands.
 
-// Each of these holds the whole list as it is now; the last one written is the one a reader takes.
-
+/// a whole list, each at the index of its place
 pub fn Writer.threads(mut w: Writer, list: [Thread]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    w.pack.begin()
-    put_threads(mut w.pack.raw, list)
-    w.keep(THREADS)?
+    let index = [i.to_u32() for i in 0u64..list.len()]
+    w.threads_at(index.view_of(), list)?
 }
 
 pub fn Writer.processes(mut w: Writer, list: [Process]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let index = [i.to_u32() for i in 0u64..list.len()]
+    w.processes_at(index.view_of(), list)?
+}
+
+pub fn Writer.threads_at(mut w: Writer, index: [u32], list: [Thread])
+    needs { std.sys.Fs } fails { std.sys.IoError }
+    requires index.len() == list.len()
+{
     w.pack.begin()
-    put_processes(mut w.pack.raw, list)
+    put_threads(mut w.pack.raw, index, list)
+    w.keep(THREADS)?
+}
+
+pub fn Writer.processes_at(mut w: Writer, index: [u32], list: [Process])
+    needs { std.sys.Fs } fails { std.sys.IoError }
+    requires index.len() == list.len()
+{
+    w.pack.begin()
+    put_processes(mut w.pack.raw, index, list)
     w.keep(PROCESSES)?
 }
+
+/// the losses since the last call
+pub fn Writer.losses(mut w: Writer, list: [Loss]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.pack.begin()
+    put_losses(mut w.pack.raw, list)
+    w.keep(LOSSES)?
+}
+
+// Each of these holds the whole list as it is now; the last one written is the one a reader takes.
 
 pub fn Writer.reductions(mut w: Writer, list: [Reduction]) needs { std.sys.Fs } fails { std.sys.IoError } {
     w.pack.begin()
     put_reductions(mut w.pack.raw, list)
     w.keep(REDUCTIONS)?
-}
-
-pub fn Writer.losses(mut w: Writer, list: [Loss]) needs { std.sys.Fs } fails { std.sys.IoError } {
-    w.pack.begin()
-    put_losses(mut w.pack.raw, list)
-    w.keep(LOSSES)?
 }
 
 pub fn Writer.slowest(mut w: Writer, list: [SlowWait]) needs { std.sys.Fs } fails { std.sys.IoError } {

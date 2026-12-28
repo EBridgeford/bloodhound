@@ -18,7 +18,7 @@ priv const LOSSES: u8 = 8u8
 priv const SLOWEST: u8 = 9u8
 priv const FINAL: u8 = 10u8
 
-priv const VERSION: u64 = 2u64
+priv const VERSION: u64 = 3u64
 
 /// buffers reused for every section written, so that writing does not allocate once they have grown
 struct Packer {

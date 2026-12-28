@@ -272,11 +272,14 @@ priv fn forget_gone(mut o: Outside, mut d: Decoder, mut core: Core) needs { bh_r
     core.ended.clear()
 }
 
-priv fn save_lists(mut w: bh_runlog.Writer, core: Core, g: Governor, t: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    w.threads(core.threads.list.view_of())?
-    w.processes(core.procs.list.view_of())?
+/// what ended since the last time, then the threads and processes there are, so that a run cut short has them
+priv fn save_lists(mut w: bh_runlog.Writer, mut core: Core, g: Governor, t: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    save_ended(mut w, mut core)?
+    let (tids, threads) = core.threads.snapshot(t)
+    w.threads_at(tids.view_of(), threads.view_of())?
+    let (pids, procs) = core.procs.snapshot(t)
+    w.processes_at(pids.view_of(), procs.view_of())?
     w.reductions(g.reductions(t).view_of())?
-    w.losses(core.losses.view_of())?
     w.slowest(core.slow.list.view_of())?
 }
 
@@ -404,7 +407,7 @@ priv fn watch(
             most_stored = std.num.max(most_stored, core.bytes() + MEMORY_OF_WRITER)
         }
         if t >= next_lists {
-            let done: Result<(), std.sys.IoError> = try { save_lists(mut w, core, g, t)? }
+            let done: Result<(), std.sys.IoError> = try { save_lists(mut w, mut core, g, t)? }
             if done is .Err(e) { note_failure(mut told, mut g, mut core, t, e) }
             lists_after = std.num.min(lists_after * 2u64, LISTS_EVERY)
             next_lists = t + lists_after
@@ -467,7 +470,7 @@ priv fn watch(
     }
     let finished: Result<(), std.sys.IoError> = try {
         w.totals(core.stacks.epoch, core.stacks.counts.view_of(), core.stacks.buckets.view_of())?
-        save_lists(mut w, core, g, ended_at)?
+        save_lists(mut w, mut core, g, ended_at)?
     }
     if finished is .Err(e) { note_failure(mut told, mut g, mut core, ended_at, e) }
     let closed: Result<(), std.sys.IoError> = try { bh_runlog.Writer.finish(move w, last)? }

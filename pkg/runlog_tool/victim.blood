@@ -39,6 +39,7 @@ priv fn feed(mut w: bh_runlog.Writer, counter: u64, seed: u64) needs { std.sys.F
     let bucket_at: Map<u64, u64> = Map.new()
     let nodes = 0u32
     let threads = 0u64
+    let named = 0u64
     let added = std.bytes.Bytes.zeroed(8u64)
     for i in 0u64..EVENTS {
         if i % 20000u64 == 0u64 && i > 0u64 {
@@ -96,11 +97,15 @@ priv fn feed(mut w: bh_runlog.Writer, counter: u64, seed: u64) needs { std.sys.F
         if i % 701u64 == 700u64 { let _ = w.flush(i - 700u64, i)? }
         if i % 6007u64 == 6006u64 { w.totals(epoch, counts.view_of(), buckets.view_of())? }
         if i % 9001u64 == 9000u64 {
+            // those not written before, and the last few of those that were, as a recorder's live threads
+            let from = named.saturating_sub(2u64)
+            let index = [t.to_u32() for t in from..threads]
             let list = [
                 bh_runlog.Thread { tid: tid_of(t), pid: pid_of(t), name: "t$t", start_ns: 0u64, end_ns: i, run_ns: 1u64, blocked_ns: 1u64, pushed_ns: 1u64, samples: 1u64, stops: 1u64 }
-                for t in 0u64..threads
+                for t in from..threads
             ]
-            w.threads(list.view_of())?
+            w.threads_at(index.view_of(), list.view_of())?
+            named = threads
         }
     }
 }

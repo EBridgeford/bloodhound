@@ -26,6 +26,8 @@ pub struct LoadError { pub message: str }
 pub service RunSource {
     /// The stacks of the run directory `dir`.
     fn run(dir: str) -> bh_runlog.Run fails { LoadError };
+    /// whether the run is in files that the build can read an epoch at a time, rather than all of it from `run`
+    fn on_disk() -> bool;
     /// The events going on between from_ns and to_ns (both included), in order of start.
     /// `cut` says what could not be read.
     /// `Event.site` indexes `run.sites` and `Event.thread` `run.threads`.
@@ -39,6 +41,7 @@ pub layer RunSource.Disk: RunSource needs { std.sys.Fs } {
             e => fail LoadError { message: "$e" }
         }
     }
+    fn on_disk() -> bool { true }
     fn events(run: bh_runlog.Run, from_ns: u64, to_ns: u64) -> bh_runlog.Events fails { LoadError } {
         try { bh_runlog.events(run, from_ns, to_ns)? } catch {
             e => fail LoadError { message: "$e" }

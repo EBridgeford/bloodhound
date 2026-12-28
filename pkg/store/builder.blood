@@ -1,0 +1,376 @@
+namespace bh_store
+
+// The sums behind totals.db, gathered one epoch of the stack table at a time: by function, by line, by wait
+// place and by caller. An epoch's table is let go once it is counted, so memory follows what is distinct in the
+// run and not its length. Addresses are named in batches: epochs with names still to be asked for wait in
+// `held`.
+
+priv const HELD_MAX: u64 = 16u64
+priv const NOBODY: u32 = 4294967295u32
+
+/// up to three distinct functions, innermost first
+@derive(Copy)
+priv struct Three { a: u32, b: u32, c: u32 }
+
+priv fn no_three() -> Three { Three { a: NOBODY, b: NOBODY, c: NOBODY } }
+
+priv fn Three.add(mut t: Three, f: u32) {
+    if t.a == f || t.b == f || t.c == f { return }
+    if t.a == NOBODY { t.a = f } else if t.b == NOBODY { t.b = f } else if t.c == NOBODY { t.c = f }
+}
+
+/// the functions of `inner`, then those of `outer`
+priv fn Three.then(inner: Three, outer: Three) -> Three {
+    let t = inner
+    if outer.a != NOBODY { t.add(outer.a) }
+    if outer.b != NOBODY { t.add(outer.b) }
+    if outer.c != NOBODY { t.add(outer.c) }
+    t
+}
+
+/// what the stack from some address outwards says
+@derive(Copy)
+priv struct Above {
+    own: Three           // the program's own functions
+    any: Three
+    first_own: u32
+    first: u32
+}
+
+priv fn no_above() -> Above { Above { own: no_three(), any: no_three(), first_own: NOBODY, first: NOBODY } }
+
+priv fn Above.then(inner: Above, outer: Above) -> Above {
+    Above {
+        own: inner.own.then(outer.own), any: inner.any.then(outer.any)
+        first_own: if inner.first_own != NOBODY { inner.first_own } else { outer.first_own }
+        first: if inner.first != NOBODY { inner.first } else { outer.first }
+    }
+}
+
+@derive(Copy)
+priv struct WaitSum { place: u32, last: bool, n: u64, ns: u64, max_ns: u64 }
+@derive(Copy)
+priv struct LengthSum { place: u32, bucket: u8, n: u64, ns: u64 }
+@derive(Copy)
+priv struct CallSum { call: u16, func: u32, n: u64, ns: u64, blocked_ns: u64 }
+@derive(Copy)
+priv struct Line { func: u32, file: u32, line: u32, n: u64, weight: u64 }
+
+/// a wait that may be among the slowest, with its place
+@derive(Copy)
+priv struct Slow { t_ns: u64, dur_ns: u64, thread: u32, kind: u8, place: u32 }
+
+/// a system call and the functions there
+@derive(Copy)
+priv struct PlaceKey { call: u16, funcs: Three }
+
+/// Sampled weight by function and by line.
+priv struct Cpu {
+    self_n: Vec<u64> = [], self_w: Vec<u64> = [], total_n: Vec<u64> = [], total_w: Vec<u64> = []
+    line_keys: PairIds = PairIds {}
+    lines: Vec<Line> = []
+    samples: u64 = 0, weight: u64 = 0
+}
+
+struct Builder {
+    main: str = ""
+    files: Vec<bh_runlog.File> = []
+    frames: Frames = Frames {}
+    funcs: Funcs = Funcs {}
+    lines: Lines = Lines {}
+    addrs: PairIds = PairIds {}            // address -> number
+    frame_of: Vec<u32> = []          // by that number: its index in `frames`, NOBODY until it is named
+    by_id: Vec<u32> = []             // a recorder's address number -> index in `frames` plus one
+    above_of: Vec<Above> = []         // by index in `frames`: what that address says alone
+    unnamed: Vec<u64> = []
+    held: Vec<bh_runlog.Epoch> = []
+    held_leaves: Vec<Vec<u32>> = []   // for each held epoch, the address number of each site's leaf
+    on: Vec<u32> = []                 // by function: times on the way down, all 0 between epochs
+    credited: Vec<u64> = []           // by function: the last site that counted it, by `sites`
+    sites: u64 = 0                    // sites counted so far, to number them across epochs
+    cpu: Cpu = Cpu {}
+    place_keys: PairIds = PairIds {}
+    places: Vec<PlaceKey> = []
+    wait_at: Vec<u32> = []            // place * 2 + last -> index in `waits` plus one
+    waits: Vec<WaitSum> = []
+    length_at: Vec<u32> = []          // place * 64 + bucket -> index in `lengths` plus one
+    lengths: Vec<LengthSum> = []
+    call_keys: PairIds = PairIds {}
+    calls: Vec<CallSum> = []
+    slow: Vec<Slow> = []
+}
+
+fn Builder.add(mut b: Builder, move e: bh_runlog.Epoch) needs { Resolver } {
+    if b.main.is_empty() { b.main = e.main.clone() }
+    if e.files.len() > b.files.len() { b.files = e.files.clone() }
+    for i in 1u64..e.nodes.len() {
+        let id = e.node_addr_ids[i].to_u64()
+        if id != 0u64 && id < b.by_id.len() && b.by_id[id] != 0u32 { continue }
+        let _ = b.want(e.nodes[i].addr)
+    }
+    let leaves: Vec<u32> = Vec.with_capacity(e.sites.len())
+    for i in 0u64..e.sites.len() { leaves.push(b.want(e.sites[i].leaf)) }
+    b.held_leaves.push(leaves)
+    b.held.push(move e)
+    if b.unnamed.is_empty() || b.held.len() >= HELD_MAX { b.count_held() }
+}
+
+/// the number of `addr`, to be named if it is new
+priv fn Builder.want(mut b: Builder, addr: u64) -> u32 {
+    let n = b.addrs.number(0u64, addr)
+    if n == b.frame_of.len() {
+        b.frame_of.push(NOBODY)
+        b.unnamed.push(addr)
+    }
+    n.to_u32()
+}
+
+fn Builder.count_held(mut b: Builder) needs { Resolver } {
+    b.name_addresses()
+    let held = std.mem.replace(mut b.held, [])
+    let leaves = std.mem.replace(mut b.held_leaves, [])
+    let i = 0u64
+    for e in move held {
+        b.count(move e, leaves[i])
+        i += 1u64
+    }
+}
+
+/// ask for the names of the addresses not seen before, all at once
+priv fn Builder.name_addresses(mut b: Builder) needs { Resolver } {
+    if b.unnamed.is_empty() { return }
+    let wanted = std.mem.replace(mut b.unnamed, [])
+    let named = Resolver.frames(b.files.view_of(), wanted.view_of())
+    for i in 0u64..wanted.len() {
+        let at = b.frames.add(wanted[i])
+        let n = b.addrs.number(0u64, wanted[i])
+        b.frame_of[n] = at
+        if i >= named.len() || named[i].frames.is_empty() {
+            let missing = if i < named.len() { named[i].missing.clone() } else { "" }
+            b.frames.push(b.funcs.intern(unnamed(b.files, wanted[i], missing)), false, "", 0u32)
+            b.lines.add("", 0u32)
+            let alone = b.above(at)
+            b.above_of.push(alone)
+            continue
+        }
+        for fr in named[i].frames {
+            let own = !is_system_module(fr.module, b.main) && !is_std_source(fr.file)
+            b.frames.push(b.funcs.intern(fr), own, fr.file, fr.line)
+        }
+        b.lines.add(named[i].frames[0].file, named[i].frames[0].line)
+        let alone = b.above(at)
+        b.above_of.push(alone)
+    }
+    while b.cpu.self_n.len() < b.funcs.name.len() {
+        b.cpu.self_n.push(0u64)
+        b.cpu.self_w.push(0u64)
+        b.cpu.total_n.push(0u64)
+        b.cpu.total_w.push(0u64)
+        b.on.push(0u32)
+        b.credited.push(0u64)
+    }
+}
+
+/// the frames of address number `at` alone
+priv fn Builder.above(b: Builder, at: u32) -> Above {
+    let a = no_above()
+    for k in b.frames.start(at)..b.frames.ends[at.to_u64()].to_u64() {
+        let g = b.frames.func[k]
+        if a.first == NOBODY { a.first = g }
+        a.any.add(g)
+        if b.frames.own[k] {
+            if a.first_own == NOBODY { a.first_own = g }
+            a.own.add(g)
+        }
+    }
+    a
+}
+
+priv fn Builder.count(mut b: Builder, move e: bh_runlog.Epoch, leaves: Vec<u32>) {
+    // each node's address, and what its stack says: a parent comes before its nodes
+    let node_at: Vec<u32> = Vec.filled(e.nodes.len(), NOBODY)
+    let above: Vec<Above> = Vec.filled(e.nodes.len(), no_above())
+    for i in 1u64..e.nodes.len() {
+        let id = e.node_addr_ids[i].to_u64()
+        let at = if id != 0u64 && id < b.by_id.len() && b.by_id[id] != 0u32 {
+            b.by_id[id] - 1u32
+        } else {
+            let n = b.addrs.number(0u64, e.nodes[i].addr)
+            let found = b.frame_of[n]
+            if id != 0u64 {
+                while b.by_id.len() <= id { b.by_id.push(0u32) }
+                b.by_id[id] = found + 1u32
+            }
+            found
+        }
+        node_at[i] = at
+        above[i] = b.above_of[at.to_u64()].then(above[e.nodes[i].parent.to_u64()])
+    }
+    let site_at: Vec<u32> = Vec.filled(e.sites.len(), NOBODY)
+    let site_place: Vec<u32> = Vec.filled(e.sites.len(), NOBODY)
+    for i in 0u64..e.sites.len() {
+        let s = e.sites[i]
+        let at = b.frame_of[leaves[i].to_u64()]
+        site_at[i] = at
+        if i >= e.counts.len() { continue }
+        let c = e.counts[i]
+        if bh_runlog.is_wait(s.what) {
+            let stack = b.above_of[at.to_u64()].then(above[s.node.to_u64()])
+            let place = b.place(s.call, if stack.own.a != NOBODY { stack.own } else { stack.any })
+            site_place[i] = place
+            b.count_wait(place, s.what == bh_runlog.WAIT_LAST, c)
+        } else if s.what == bh_runlog.CALL {
+            let stack = b.above_of[at.to_u64()].then(above[s.node.to_u64()])
+            let func = if stack.first_own != NOBODY { stack.first_own } else { stack.first }
+            if func != NOBODY { b.count_call(s.call, func, c) }
+        }
+    }
+    for x in e.buckets {
+        if x.site.to_u64() >= site_place.len() || x.bucket >= 63u8 { continue }
+        let place = site_place[x.site.to_u64()]
+        if place != NOBODY { b.count_length(place, x.bucket, x.n, x.ns) }
+    }
+    for w in e.waits {
+        let i = w.site.to_u64()
+        let place = if w.site != bh_runlog.NO_SITE && i < site_place.len() { site_place[i] } else { NOBODY }
+        b.slow.push(Slow { t_ns: w.t_ns, dur_ns: w.dur_ns, thread: w.thread, kind: w.kind, place })
+    }
+    if b.slow.len() > 8192u64 { b.keep_slow() }
+    b.count_cpu(e, node_at, site_at)
+}
+
+priv fn Builder.place(mut b: Builder, call: u16, funcs: Three) -> u32 {
+    let n = b.place_keys.number((call.to_u64() << 32u64) | funcs.c.to_u64(), (funcs.a.to_u64() << 32u64) | funcs.b.to_u64())
+    if n == b.places.len() { b.places.push(PlaceKey { call, funcs }) }
+    n.to_u32()
+}
+
+priv fn Builder.count_wait(mut b: Builder, place: u32, last: bool, c: bh_runlog.Counts) {
+    let at = place.to_u64() * 2u64 + if last { 1u64 } else { 0u64 }
+    while b.wait_at.len() <= at { b.wait_at.push(0u32) }
+    if b.wait_at[at] == 0u32 {
+        b.waits.push(WaitSum { place, last, n: 0, ns: 0, max_ns: 0 })
+        b.wait_at[at] = b.waits.len().to_u32()
+    }
+    let k = b.wait_at[at].to_u64() - 1u64
+    b.waits[k].n += c.n
+    b.waits[k].ns += c.ns
+    b.waits[k].max_ns = std.num.max(b.waits[k].max_ns, c.max_ns)
+}
+
+priv fn Builder.count_length(mut b: Builder, place: u32, bucket: u8, n: u64, ns: u64) {
+    let at = place.to_u64() * 64u64 + bucket.to_u64()
+    while b.length_at.len() <= at { b.length_at.push(0u32) }
+    if b.length_at[at] == 0u32 {
+        b.lengths.push(LengthSum { place, bucket, n: 0, ns: 0 })
+        b.length_at[at] = b.lengths.len().to_u32()
+    }
+    let k = b.length_at[at].to_u64() - 1u64
+    b.lengths[k].n += n
+    b.lengths[k].ns += ns
+}
+
+priv fn Builder.count_call(mut b: Builder, call: u16, func: u32, c: bh_runlog.Counts) {
+    let k = b.call_keys.number(0u64, (func.to_u64() << 16u64) | call.to_u64())
+    if k == b.calls.len() { b.calls.push(CallSum { call, func, n: 0, ns: 0, blocked_ns: 0 }) }
+    b.calls[k].n += c.n
+    b.calls[k].ns += c.ns
+    b.calls[k].blocked_ns += c.blocked_ns
+}
+
+/// the longest hundred, and those as long as the last of them
+priv fn Builder.keep_slow(mut b: Builder) {
+    b.slow.sort_by { (x: Slow, y: Slow) -> std.Ordering => y.dur_ns.cmp(x.dur_ns) }
+    let least = b.slow[99u64].dur_ns
+    let n = 100u64
+    while n < b.slow.len() && b.slow[n].dur_ns == least { n += 1u64 }
+    b.slow.truncate(n)
+}
+
+/// Self weight by function and line; total weight once for each function on a stack, by walking the tree from
+/// the root and crediting a node's whole subtree to the functions not yet on the way down.
+priv fn Builder.count_cpu(mut b: Builder, e: bh_runlog.Epoch, node_at: Vec<u32>, site_at: Vec<u32>) {
+    let nodes = e.nodes.len()
+    let site_head: Vec<u32> = Vec.filled(nodes, 0u32)     // site plus one, chained
+    let site_next: Vec<u32> = Vec.filled(e.sites.len(), 0u32)
+    let under_n: Vec<u64> = Vec.filled(nodes, 0u64)
+    let under_w: Vec<u64> = Vec.filled(nodes, 0u64)
+    let any = false
+    for i in 0u64..e.sites.len() {
+        let s = e.sites[i]
+        if s.what != bh_runlog.SAMPLE || i >= e.counts.len() || e.counts[i].n == 0u64 { continue }
+        any = true
+        let n = e.counts[i].n
+        let w = e.counts[i].ns
+        let node = s.node.to_u64()
+        site_next[i] = site_head[node]
+        site_head[node] = (i + 1u64).to_u32()
+        under_n[node] += n
+        under_w[node] += w
+        b.cpu.samples += n
+        b.cpu.weight += w
+        let at = site_at[i]
+        let leaf = b.frames.func[b.frames.start(at)]
+        b.cpu.self_n[leaf.to_u64()] += n
+        b.cpu.self_w[leaf.to_u64()] += w
+        let file = b.lines.file[at.to_u64()]
+        let line = b.lines.line[at.to_u64()]
+        let k = b.cpu.line_keys.number(0u64, (leaf.to_u64() << 44u64) | (file.to_u64() << 24u64) | (line.to_u64() & 0xFF_FFFFu64))
+        if k == b.cpu.lines.len() { b.cpu.lines.push(Line { func: leaf, file, line, n: 0, weight: 0 }) }
+        b.cpu.lines[k].n += n
+        b.cpu.lines[k].weight += w
+    }
+    if !any { return }
+
+    let child: Vec<u32> = Vec.filled(nodes, 0u32)         // first child; 0, the root, is nobody's
+    let sibling: Vec<u32> = Vec.filled(nodes, 0u32)
+    for k in 1u64..nodes {
+        let i = nodes - k
+        let p = e.nodes[i].parent.to_u64()
+        under_n[p] += under_n[i]
+        under_w[p] += under_w[i]
+        sibling[i] = child[p]
+        child[p] = i.to_u32()
+    }
+    let todo: Vec<u64> = [0u64]                                   // node times two, plus one to leave it
+    while !todo.is_empty() {
+        let next = todo.pop() ?? 0u64
+        let i = next >> 1u64
+        let at = node_at[i]
+        let from = if at == NOBODY { 0u64 } else { b.frames.start(at) }
+        let to = if at == NOBODY { 0u64 } else { b.frames.ends[at.to_u64()].to_u64() }
+        if next & 1u64 != 0u64 {
+            for k in from..to { b.on[b.frames.func[k].to_u64()] -= 1u32 }
+            continue
+        }
+        for k in from..to {
+            let g = b.frames.func[k].to_u64()
+            if b.on[g] == 0u32 {
+                b.cpu.total_n[g] += under_n[i]
+                b.cpu.total_w[g] += under_w[i]
+            }
+            b.on[g] += 1u32
+        }
+        let s = site_head[i].to_u64()
+        while s != 0u64 {
+            let site = s - 1u64
+            let leaf = site_at[site]
+            for k in b.frames.start(leaf)..b.frames.ends[leaf.to_u64()].to_u64() {
+                let g = b.frames.func[k].to_u64()
+                let stamp = b.sites + s
+                if b.on[g] != 0u32 || b.credited[g] == stamp { continue }
+                b.credited[g] = stamp
+                b.cpu.total_n[g] += e.counts[site].n
+                b.cpu.total_w[g] += e.counts[site].ns
+            }
+            s = site_next[site].to_u64()
+        }
+        todo.push((i << 1u64) | 1u64)
+        let c = child[i].to_u64()
+        while c != 0u64 {
+            if under_n[c] != 0u64 { todo.push(c << 1u64) }
+            c = sibling[c].to_u64()
+        }
+    }
+    b.sites += e.sites.len()
+}

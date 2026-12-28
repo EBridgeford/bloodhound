@@ -1,0 +1,204 @@
+namespace bh_runlog
+
+// A table section. The address of a call site is written once; later nodes name it by its number in a
+// dictionary both sides build as they go, or say that it is the one that last followed the same parent address.
+// A leaf is written against the address of its node.
+
+/// addresses the dictionary takes; later new ones are written out each time
+priv const DICT_MAX: u64 = 131072u64
+priv const CODE_NEW: u64 = 0u64
+priv const CODE_EXPECTED: u64 = 1u64
+priv const CODE_OTHER: u64 = 2u64
+
+/// Dictionary numbers count from 1; 0 stands for no address (the root, or one the full dictionary left out).
+struct Book {
+    addrs: Vec<u64> = [0u64]
+    expected: Vec<u32> = [0u32]   // parent's number -> number of the address last seen under it
+    nodes: Vec<u32> = [0u32]      // of the epoch: each node's number
+}
+
+fn Book.clear(mut b: Book) {
+    b.addrs.truncate(1u64)
+    b.expected.truncate(1u64)
+    b.expected[0u64] = 0u32
+}
+
+/// forget the addresses, keeping count of the nodes there are
+fn Book.restart(mut b: Book, nodes: u64) {
+    b.clear()
+    b.nodes.truncate(nodes)
+    for i in 0u64..b.nodes.len() { b.nodes[i] = 0u32 }
+}
+
+fn Book.next_epoch(mut b: Book) { b.nodes.truncate(1u64) }
+
+/// the number a new address gets
+fn Book.add(mut b: Book, addr: u64) -> u32 {
+    if b.addrs.len() > DICT_MAX { return 0u32 }
+    b.addrs.push(addr)
+    b.expected.push(0u32)
+    (b.addrs.len() - 1u64).to_u32()
+}
+
+fn Book.note(mut b: Book, parent: u32, number: u32) {
+    if number != 0u32 { b.expected[parent.to_u64()] = number }
+    b.nodes.push(number)
+}
+
+/// The writer's side of the dictionary. After a section that could not be written it starts over, and says so.
+struct Coder {
+    book: Book = Book {}
+    ids: Map<u64, u32>
+    fresh: Vec<u64> = []
+    codes: std.bytes.Bytes = std.bytes.Bytes.new()
+    restart: bool = false
+}
+
+fn Coder.new() -> Coder { Coder { ids: Map.new() } }
+
+fn Coder.next_epoch(mut c: Coder) { c.book.next_epoch() }
+
+/// the section just put together was not written; `nodes` are those written before it
+fn Coder.lost(mut c: Coder, nodes: u64) {
+    c.book.restart(nodes)
+    c.ids.clear()
+    c.restart = true
+}
+
+fn Coder.encode(
+    mut c: Coder, mut b: std.bytes.Bytes, epoch: u32, files: [File], first_node: u64, nodes: [Node], first_site: u64, sites: [Site]
+) {
+    put_int(mut b, epoch.to_u64())
+    b.push_byte(if c.restart { 1u8 } else { 0u8 })
+    c.restart = false
+    put_int(mut b, files.len())
+    for i in 0u64..files.len() {
+        put_text(mut b, files[i].path)
+        put_text(mut b, files[i].build_id)
+        put_int(mut b, files[i].size)
+        put_int(mut b, files[i].mtime_ns)
+    }
+    put_int(mut b, first_node)
+    put_int(mut b, nodes.len())
+    for i in 0u64..nodes.len() { put_int(mut b, delta(first_node + i, nodes[i].parent.to_u64())) }
+    c.fresh.clear()
+    c.codes.clear()
+    for i in 0u64..nodes.len() {
+        let addr = nodes[i].addr
+        let parent = c.book.nodes[nodes[i].parent.to_u64()]
+        let number = 0u32
+        if c.ids.lookup(addr) is .Some(known) {
+            number = known
+            if c.book.expected[parent.to_u64()] == known {
+                put_int(mut c.codes, CODE_EXPECTED)
+            } else {
+                put_int(mut c.codes, CODE_OTHER + delta(parent.to_u64(), known.to_u64()))
+            }
+        } else {
+            put_int(mut c.codes, CODE_NEW)
+            c.fresh.push(addr)
+            number = c.book.add(addr)
+            if number != 0u32 { c.ids.insert(addr, number) }
+        }
+        c.book.note(parent, number)
+    }
+    // the new addresses first, so that a reader has each when a code asks for it
+    put_int(mut b, c.fresh.len())
+    let last = 0u64
+    for addr in c.fresh {
+        put_int(mut b, delta(last, addr))
+        last = addr
+    }
+    b.push_bytes(c.codes.view_of())
+    put_int(mut b, first_site)
+    put_int(mut b, sites.len())
+    last = 0u64
+    for i in 0u64..sites.len() {
+        put_int(mut b, delta(last, sites[i].node.to_u64()))
+        last = sites[i].node.to_u64()
+    }
+    last = 0u64
+    for i in 0u64..sites.len() {
+        let node = sites[i].node.to_u64()
+        let base = if node >= first_node && node < first_node + nodes.len() { nodes[node - first_node].addr } else { last }
+        put_int(mut b, delta(base, sites[i].leaf))
+        last = sites[i].leaf
+    }
+    for i in 0u64..sites.len() { b.push_byte(sites[i].what) }
+    // no call is the usual case, and one byte this way
+    for i in 0u64..sites.len() { put_int(mut b, (sites[i].call.to_u64() + 1u64) & 0xFFFFu64) }
+}
+
+/// The rest of a table section, after its epoch: new files, and nodes and sites added to `nodes` and `sites`.
+/// A section is checked as it is read; after a failure the reader takes nothing further.
+priv fn get_table(mut c: Cur, mut book: Book, mut files: Vec<File>, mut nodes: Vec<Node>, mut sites: Vec<Site>) fails { Bad } {
+    let restart = c.byte()?
+    if restart > 1u8 { fail Bad {} }
+    if restart == 1u8 { book.restart(nodes.len()) }
+    let new_files: Vec<File> = []
+    for _ in 0u64..c.count()? {
+        let path = c.text()?
+        let build_id = c.text()?
+        let size = c.int()?
+        let mtime_ns = c.int()?
+        new_files.push(File { path, build_id, size, mtime_ns })
+    }
+    let first_node = c.int()?
+    if first_node != nodes.len() || first_node != book.nodes.len() { fail Bad {} }
+    let n = c.count()?
+    for i in 0u64..n {
+        let own = first_node + i
+        let parent = undelta(own, c.int()?)
+        if parent >= own { fail Bad {} }
+        nodes.push(Node { parent: parent.to_u32(), addr: 0u64 })
+    }
+    let fresh: Vec<u64> = []
+    let last = 0u64
+    for _ in 0u64..c.count()? {
+        last = undelta(last, c.int()?)
+        fresh.push(last)
+    }
+    let taken = 0u64
+    for i in 0u64..n {
+        let code = c.int()?
+        let parent = book.nodes[nodes[first_node + i].parent.to_u64()]
+        let number = 0u32
+        if code == CODE_NEW {
+            if taken >= fresh.len() { fail Bad {} }
+            nodes[first_node + i].addr = fresh[taken]
+            number = book.add(fresh[taken])
+            taken += 1u64
+        } else {
+            let k = if code == CODE_EXPECTED {
+                book.expected[parent.to_u64()].to_u64()
+            } else {
+                undelta(parent.to_u64(), code - CODE_OTHER)
+            }
+            if k == 0u64 || k >= book.addrs.len() { fail Bad {} }
+            number = k.to_u32()
+            nodes[first_node + i].addr = book.addrs[k]
+        }
+        book.note(parent, number)
+    }
+    if taken != fresh.len() { fail Bad {} }
+    let first_site = c.int()?
+    if first_site != sites.len() { fail Bad {} }
+    let m = c.count()?
+    let node = 0u64
+    for _ in 0u64..m {
+        node = undelta(node, c.int()?)
+        if node >= first_node + n { fail Bad {} }
+        sites.push(Site { node: node.to_u32(), leaf: 0u64, what: 0u8, call: 0u16 })
+    }
+    let leaf = 0u64
+    for i in 0u64..m {
+        let at = sites[first_site + i].node.to_u64()
+        let base = if at >= first_node { nodes[at].addr } else { leaf }
+        leaf = undelta(base, c.int()?)
+        sites[first_site + i].leaf = leaf
+    }
+    for i in 0u64..m { sites[first_site + i].what = c.byte()? }
+    for i in 0u64..m { sites[first_site + i].call = ((c.int16()?.to_u64() + 0xFFFFu64) & 0xFFFFu64).to_u16() }
+    c.done()?
+    for f in move new_files { files.push(f) }
+}

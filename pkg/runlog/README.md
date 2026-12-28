@@ -8,11 +8,15 @@ Writes and reads a run directory (docs/profiler-design.md). The data types are i
     w.add_event(thread, kind, t_ns, dur_ns, site)?  w.add_call(thread, t_ns, dur_ns, blocked_ns, site)?
     w.flush(from_ns, to_ns)?                        // at least every half second
     w.begin_epoch(epoch)?                           // the tables filled up: start the next, empty
-    w.totals(epoch, counts, buckets)?               // cumulative for the epoch
-    w.threads(..)? w.processes(..)? w.reductions(..)? w.losses(..)? w.slowest(..)?
+    w.totals(epoch, counts, buckets)?               // cumulative for the current epoch
+    w.threads_at(index, list)? w.processes_at(index, list)? w.losses(since)?     // pieces, added up by a reader
+    w.threads(list)? w.processes(list)?             // a whole list, each at the index of its place
+    w.reductions(..)? w.slowest(..)?                // whole lists
+    w.end_thread(index)                             // after its last event
     w.finish(last)?                                 // or w.close()
 
-    let run = read(dir)?
+    let run = scan(dir) { epoch => .. }?            // one epoch's table and counts at a time
+    let run = read(dir)?                            // the epochs joined into one tree
     let found = events(run, from_ns, to_ns)?        // found.list, found.cut
 
 Writing needs `std.sys.Fs` and `bh_sys.Sys`; reading only `std.sys.Fs`. A package that depends on this one and
@@ -27,7 +31,10 @@ writes runs says `allow_ffi: true` on its `Dep`s for `bh_runlog` and `bh_sys` an
 - **Totals.** Add every event counted before calling `totals`. It flushes first, so a reader that finds a run cut short
   adds the events of later blocks and of `pending` to the last totals.
 - **Histograms.** Only waits (kinds 2 to 4) have buckets; use `bucket_of`.
-- **Lists.** Each of `threads`, `processes`, `reductions`, `losses`, `slowest` writes the whole list; the last one wins.
+- **Lists.** `threads` and `processes` write pieces: each entry names its index, and what was written last for an
+  index stands, so what has ended is written once and what is live is written again now and then. `losses` writes those
+  since the last call. `reductions` and `slowest` write the whole list; the last one wins.
+- **Epochs.** Nothing may be added to an epoch once the next has begun.
 - **Adding** costs no system call and, once the buffers have grown, no allocation. It writes to disk only when
   `pending` is full (1 MiB, about 25,000 events).
 
@@ -36,6 +43,10 @@ block failed) stay readable. A failed `flush` drops the events it held and keeps
 An `add_*` call that fails has still added its item.
 
 ## What a reader gets
+
+- `scan` reads `stacks` a section at a time and hands on each epoch (its table, counts and histograms, numbered as
+  written, and the waits that may be among the slowest) when the next begins, so that memory does not grow with the
+  length of the run. It returns the run without the joined tree. `read` joins the epochs.
 
 - Epochs are joined: nodes with the same parent and address are one node; sites with the same node, leaf, what and call
   are one site. Counts add (`max_ns` is the largest).
@@ -91,14 +102,24 @@ fit, or content that does not parse to exactly its end.
 
 ## Kinds
 
-**1 meta** (first section of `stacks`): `int` version (2); list of `text` args; `text` cwd; `int` started_unix_ns;
+**1 meta** (first section of `stacks`): `int` version (3; a run of another version is refused); list of `text` args; `text` cwd; `int` started_unix_ns;
 `text` sampler; `int` period; `int` outside_after_ns; list of `int` traced; list of `text` missing.
 
-**2 table**: `int` epoch; list of files (`text` path, `text` build_id, `int` size, `int` mtime_ns);
-then nodes: `int` number of the first, `int` count n, n times `diff(own number, parent)`, n times address as
-`diff(previous address, address)` starting from 0;
-then sites: `int` number of the first, `int` count m, m times `int` node, m times leaf as `diff(previous leaf, leaf)`
-starting from 0, m `byte` what, m times `int` call. The columns follow one another.
+**2 table**: `int` epoch; `byte` restart; list of files (`text` path, `text` build_id, `int` size, `int` mtime_ns);
+then nodes: `int` number of the first, `int` count n, n times `diff(own number, parent)`, list of new addresses, each as
+`diff(previous new address, address)` starting from 0, then n times `int` code;
+then sites: `int` number of the first, `int` count m, m times node as `diff(previous node, node)` starting from 0, m times
+leaf as `diff(base, leaf)`, where the base is the address of the site's node when that node is in this section and the
+previous leaf (from 0) otherwise, m `byte` what, m times `int` (call + 1) mod 2^16. The columns follow one another.
+
+Node addresses come from a **dictionary** that both sides build over all table sections, numbered from 1 in the order
+added, at most 131,072 long. Each node has an address number (0 for the root and for an address the full dictionary
+left out), and each number remembers the number last seen under it (`expected`, at first 0). For each node in order,
+with p the number of its parent's address: code 0 takes the next new address, which gets the next number if there is
+room; code 1 is the address numbered `expected[p]`; any other code c is the number `k` with c - 2 = the zig-zag of
+`k - p`. Then, unless the node's number is 0, `expected[p]` becomes it. restart 1 empties the dictionary and `expected`
+and sets the numbers of the nodes before to 0 (a writer does this after a table section it could not write). The numbers
+of nodes are per epoch; the dictionary is not.
 
 **3 event block**: the stored bytes are: the head's length (4 bytes, little-endian), the head, the CRC-32C of the
 head (4 bytes, little-endian), then the zstd frame.
@@ -110,18 +131,22 @@ column: n `byte` kind; n `int` dur_ns; n start times as `diff(end of the group's
 of a group from `from_ns` (end as for `events` above, capped at 2^64-1); n `site`; then for each event of kind
 CALL only, in the same order, `int` blocked_ns.
 
-**4 totals**: `int` epoch; `int` seq of the last block counted; list of sites with a count: `int` gap (site number
-minus one more than the previous entry's, the first from 0), `int` n, ns, max_ns, blocked_ns; then list of buckets:
-`int` site, bucket, n, ns.
+**4 totals**: `int` epoch; `int` seq of the last block counted; `int` count u of sites with a count, then by column:
+u times gap (site number minus one more than the previous one's, the first from 0), u times n, u times ns, u times
+`diff(ns, max_ns)`, u times blocked_ns; then `int` count b of histogram entries, then by column: b times site as
+`diff(previous site, site)` starting from 0, b `byte` bucket, b times n, b times ns.
 
-**5 threads**: list of `int` tid, `int` pid, `text` name, `int` start_ns, end_ns, run_ns, blocked_ns, pushed_ns,
+**5 threads**: list of `int` index, `int` tid, `int` pid, `text` name, `int` start_ns, end_ns, run_ns, blocked_ns, pushed_ns,
 samples, stops.
 
-**6 processes**: list of `int` pid, `int` ppid, `text` name, `text` exe, list of `text` args, `int` start_ns, end_ns.
+**6 processes**: list of `int` index, `int` pid, `int` ppid, `text` name, `text` exe, list of `text` args, `int` start_ns, end_ns.
+
+A reader adds these up: the last entry for an index stands. Thread indexes are those of the events; an index no
+entry names (a thread the writer never listed) is made up from the events. Processes are listed in index order.
 
 **7 reductions**: list of `int` t_ns, `int` end_ns, `text` what, `text` detail.
 
-**8 losses**: list of `int` t_ns, `int` records.
+**8 losses**: list of `int` t_ns, `int` records; the sections' lists follow one another.
 
 **9 slowest**: list of `int` epoch, `int` thread, `int` kind, `int` t_ns, `int` dur_ns, `site`.
 
@@ -148,7 +173,7 @@ whose low byte is its type:
 
 A thread record precedes the thread's first event. To empty `pending`, `used` is set to 0 first, then the rest.
 
-A reader takes the table entries whose numbers `stacks` does not already have. It takes the events only when no block
+A reader takes the table entries whose numbers `stacks` does not already have (addresses there are written out, not numbered). It takes the events only when no block
 on disk has a number above seq (the kill fell before the block was written); they then count as block seq + 1.
 
 ## Dropping

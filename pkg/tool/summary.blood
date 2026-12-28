@@ -63,72 +63,157 @@ pub fn Caps.smaller(c: Caps) -> Option<Caps> {
     if c.processes > 1u64 { return .Some(Caps { processes: c.processes - 1u64, ..c }) }
     if c.width > 24u64 { return .Some(Caps { width: c.width - 8u64, ..c }) }
     if c.callers > 0u64 { return .Some(Caps { callers: c.callers - 1u64, ..c }) }
-    if c.functions > 0u64 { return .Some(Caps { functions: c.functions - 1u64, ..c }) }
-    if c.waits > 0u64 { return .Some(Caps { waits: c.waits - 1u64, ..c }) }
-    if c.calls > 0u64 { return .Some(Caps { calls: c.calls - 1u64, ..c }) }
-    if c.processes > 0u64 { return .Some(Caps { processes: 0u64, ..c }) }
+    // narrower names before any list is emptied
+    if c.functions > 1u64 { return .Some(Caps { functions: c.functions - 1u64, ..c }) }
+    if c.waits > 1u64 { return .Some(Caps { waits: c.waits - 1u64, ..c }) }
+    if c.calls > 1u64 { return .Some(Caps { calls: c.calls - 1u64, ..c }) }
     if c.width > 12u64 { return .Some(Caps { width: c.width - 4u64, ..c }) }
+    if c.functions > 0u64 { return .Some(Caps { functions: 0u64, ..c }) }
+    if c.waits > 0u64 { return .Some(Caps { waits: 0u64, ..c }) }
+    if c.calls > 0u64 { return .Some(Caps { calls: 0u64, ..c }) }
+    if c.processes > 0u64 { return .Some(Caps { processes: 0u64, ..c }) }
     .None
 }
 
 priv const RUN_COLUMNS: str = "command,wall_ns,threads,processes,exit_code,signal,running_ns,pushed_off_ns,blocked_ns,program_ns,kernel_ns,instructions,cycles,cache_misses,branch_misses,page_faults,read_calls,read_bytes,write_calls,write_bytes,samples,sampler,futex_traced,short_threads,short_threads_ns,short_threads_samples,lost_records,complete,lost_call_records,own_cpu_ns,est_cost_ns"
 
-/// The summary of `run`, trimmed to `caps`.
-pub fn summary_of(run: str, caps: Caps) -> Summary needs { Store } fails { QueryError } {
+/// What a summary is made of: the store's answers for the largest caps. Every smaller summary is cut from them.
+priv struct Facts {
+    r: Table                                             // the run's row
+    big: u64, own: Table, above: Table, cpu: Table       // functions with their names, and all of `cpu` added up
+    waits: Table, waits_all: Table                       // the longest places, and all of them added up
+    calls: Table
+    busiest: Table
+    reduced: Vec<str>, cut: str
+}
+
+/// `t` with the columns after the first of `found` put in behind column `key`, matched on `found`'s first column.
+priv fn with_columns(t: Table, key: u64, found: Table) -> Table {
+    let rows: Vec<Vec<Value>> = []
+    let added = found.columns.len() - 1u64
+    for i in 0u64..t.len() {
+        let id = t.str_at(i, key)
+        let at = found.len()
+        for k in 0u64..found.len() {
+            if found.str_at(k, 0u64) == id {
+                at = k
+                break
+            }
+        }
+        let row: Vec<Value> = []
+        for c in 0u64..t.columns.len() {
+            row.push(t.rows[i][c].clone())
+            if c == key {
+                for d in 0u64..added {
+                    row.push(if at < found.len() { found.rows[at][d + 1u64].clone() } else { Value.Null })
+                }
+            }
+        }
+        rows.push(row)
+    }
+    let columns: Vec<str> = []
+    for c in 0u64..t.columns.len() {
+        columns.push(t.columns[c].clone())
+        if c == key {
+            for d in 0u64..added { columns.push(found.columns[d + 1u64].clone()) }
+        }
+    }
+    Table { columns, rows, left_out: t.left_out, missing: t.missing.clone() }
+}
+
+/// The rows of `table` whose id is in column `column` of the first `limit` rows of one of `from`. A join of the
+/// whole tables would be many times slower on a long run.
+priv fn looked_up(run: str, select: str, table: str, from: [(Table, u64)], limit: u64) -> Table
+    needs { Store } fails { QueryError }
+{
+    let ids = Vec.new<str>()
+    for part in from {
+        let (t, column) = part
+        for i in 0u64..std.num.min(t.len(), limit) { ids.push(quote(t.str_at(i, column))) }
+    }
+    if ids.is_empty() { ids.push("''") }
+    ask(run, "SELECT ${select} FROM ${table} WHERE id IN (${std.text.join(ids, ",")})")?
+}
+
+priv fn gather(run: str) -> Facts needs { Store } fails { QueryError } {
     let at = quote(run)
     let r = ask(run, "SELECT ${RUN_COLUMNS} FROM runs WHERE run=${at}")?
     if r.len() == 0u64 { fail QueryError { msg: "no such run: ${run}" } }
+    let most = SUMMARY_CAPS
+    let big = ask(run, "SELECT count(*) FROM cpu WHERE run=${at} AND self_share>=0.005")?.num(0u64, 0u64) ?? 0u64
+    let columns = "SELECT function,self_share,total_share FROM cpu WHERE run=${at}"
+    let own = ask(run, "${columns} ORDER BY self_share DESC,total_share DESC,function LIMIT ${most.functions}")?
+    let above = ask(run, "${columns} AND total_share>=0.05 AND total_share<0.95 ORDER BY total_share DESC,function LIMIT ${most.callers + most.functions}")?
+    let cpu = ask(run, "SELECT count(*),sum(self_share) FROM cpu WHERE run=${at}")?
+    let names = looked_up(run, "id,name,file,line,module", "functions", [(own.clone(), 0u64), (above.clone(), 0u64)][..], ALL_ROWS)?
+
+    let waits = ask(run, "SELECT t.wait,sum(t.count),sum(t.total_ns),max(t.max_ns),${STACK_IS} FROM wait_times t WHERE t.run=${at} GROUP BY t.wait ORDER BY sum(t.total_ns) DESC,t.wait LIMIT ${most.waits}")?
+    let waits_all = ask(run, "SELECT count(DISTINCT wait),sum(total_ns) FROM wait_times WHERE run=${at}")?
+    let places = looked_up(run, "id,call,place", "waits", [(waits.clone(), 0u64)][..], most.waits)?
+
+    let calls = ask(run, "SELECT c.call,c.function,sum(c.count),sum(c.total_ns),sum(c.blocked_ns),sum(c.counted!='exact') FROM calls c WHERE c.run=${at} GROUP BY c.call,c.function ORDER BY sum(c.total_ns) DESC,sum(c.count) DESC,c.function")?
+    let callers = looked_up(run, "id,name", "functions", [(calls.clone(), 1u64)][..], most.calls)?
+
+    let busiest = ask(run, "SELECT id,name,threads,running_ns,command FROM processes WHERE run=${at} ORDER BY running_ns DESC,id LIMIT ${most.processes}")?
+    Facts {
+        r, big, own: with_columns(own, 0u64, names.clone()), above: with_columns(above, 0u64, names), cpu
+        waits: with_columns(waits, 0u64, places), waits_all
+        calls: with_columns(calls, 1u64, callers), busiest
+        reduced: reductions_of(run)?, cut: cut_of(run)?
+    }
+}
+
+/// The summary of `run`, trimmed to `caps`.
+pub fn summary_of(run: str, caps: Caps) -> Summary needs { Store } fails { QueryError } {
+    shape(run, gather(run)?, caps)
+}
+
+priv fn shape(run: str, facts: Facts, caps: Caps) -> Summary {
+    let r = facts.r.clone()
     let w = caps.width
     let samples = r.num(0u64, 20u64)
     let n = samples ?? 0u64
     let sampler = r.str_at(0u64, 21u64)
     let traced = r.real(0u64, 22u64)
 
-    let shown: u64 = 0u64
     let functions = Vec.new<FnRow>()
     let callers = Vec.new<FnRow>()
     let more_functions = 0u64
     let more_share = 0.0
     if n > 0u64 {
-        let big = ask(run, "SELECT count(*) FROM cpu WHERE run=${at} AND self_share>=0.005")?
-        let floor = std.num.max(1u64, big.num(0u64, 0u64) ?? 0u64)
-        shown = std.num.min(floor, caps.functions)
-        let columns = "SELECT c.function,f.name,f.file,f.line,f.module,c.self_share,c.total_share FROM cpu c LEFT JOIN functions f ON f.id=c.function WHERE c.run=${at}"
-        let f = ask(run, "${columns} ORDER BY c.self_share DESC,c.total_share DESC,c.function LIMIT ${shown}")?
+        let shown = std.num.min(std.num.min(std.num.max(1u64, facts.big), caps.functions), facts.own.len())
         let kept = 0.0
-        for i in 0u64..f.len() {
-            let own = f.real(i, 5u64) ?? 0.0
-            kept = kept + own
-            functions.push(fn_row(f, i, w, n))
+        for i in 0u64..shown {
+            kept = kept + (facts.own.real(i, 5u64) ?? 0.0)
+            functions.push(fn_row(facts.own, i, w, n))
         }
-        if caps.callers > 0u64 {
-            let above = ask(run, "${columns} AND c.total_share>=0.05 AND c.total_share<0.95 ORDER BY c.total_share DESC,c.function LIMIT ${caps.callers + functions.len()}")?
-            for i in 0u64..above.len() {
-                let row = fn_row(above, i, w, n)
-                if callers.len() < caps.callers && !functions.any({ x => x.id == row.id }) { callers.push(row) }
-            }
+        for i in 0u64..facts.above.len() {
+            if callers.len() >= caps.callers { break }
+            let row = fn_row(facts.above, i, w, n)
+            if !functions.any({ x => x.id == row.id }) { callers.push(row) }
         }
-        let all = ask(run, "SELECT count(*),sum(self_share) FROM cpu WHERE run=${at}")?
-        more_functions = (all.num(0u64, 0u64) ?? 0u64) - f.len()
-        let total = all.real(0u64, 1u64) ?? 0.0
+        more_functions = (facts.cpu.num(0u64, 0u64) ?? 0u64) - shown
+        let total = facts.cpu.real(0u64, 1u64) ?? 0.0
         more_share = if total > kept { total - kept } else { 0.0 }
     }
 
-    let t = ask(run, "SELECT t.wait,w.call,w.place,sum(t.count),sum(t.total_ns),max(t.max_ns),${STACK_IS} FROM wait_times t LEFT JOIN waits w ON w.id=t.wait WHERE t.run=${at} GROUP BY t.wait,w.call,w.place ORDER BY sum(t.total_ns) DESC,t.wait")?
-    let blocked_sum = 0u64
-    for i in 0u64..t.len() { blocked_sum = blocked_sum + (t.num(i, 4u64) ?? 0u64) }
+    // places under 0.5% of the blocked time are left in the rest, but one is always shown
+    let t = facts.waits.clone()
+    let places = facts.waits_all.num(0u64, 0u64) ?? 0u64
+    let blocked_sum = facts.waits_all.num(0u64, 1u64) ?? 0u64
     let big = 0u64
     for i in 0u64..t.len() {
         if (t.num(i, 4u64) ?? 0u64) * 200u64 >= blocked_sum { big = big + 1u64 }
     }
     let keep = std.num.min(std.num.min(std.num.max(1u64, big), caps.waits), t.len())
     let waits = Vec.new<WaitRow>()
-    let rest_ns = 0u64
-    for i in 0u64..t.len() {
-        if i < keep { waits.push(wait_row(t, i, w)) } else { rest_ns = rest_ns + (t.num(i, 4u64) ?? 0u64) }
+    let rest_ns = blocked_sum
+    for i in 0u64..keep {
+        waits.push(wait_row(t, i, w))
+        rest_ns = rest_ns - (t.num(i, 4u64) ?? 0u64)
     }
 
-    let c = ask(run, "SELECT c.call,c.function,f.name,sum(c.count),sum(c.total_ns),sum(c.blocked_ns),sum(c.counted!='exact') FROM calls c LEFT JOIN functions f ON f.id=c.function WHERE c.run=${at} GROUP BY c.call,c.function,f.name ORDER BY sum(c.total_ns) DESC,sum(c.count) DESC,c.function")?
+    let c = facts.calls.clone()
     let calls = Vec.new<CallRow>()
     let others = false
     let partial = false
@@ -143,14 +228,14 @@ pub fn summary_of(run: str, caps: Caps) -> Summary needs { Store } fails { Query
     let busiest = Vec.new<ProcRow>()
     let more_processes = 0u64
     if (processes ?? 0u64) > 1u64 {
-        let p = ask(run, "SELECT id,name,threads,running_ns,command FROM processes WHERE run=${at} ORDER BY running_ns DESC,id LIMIT ${caps.processes}")?
-        for i in 0u64..p.len() {
+        let p = facts.busiest.clone()
+        for i in 0u64..std.num.min(p.len(), caps.processes) {
             busiest.push(ProcRow {
                 id: name(p.str_at(i, 0u64), 12u64), name: name(short_command(p.str_at(i, 4u64), p.str_at(i, 1u64)), w)
                 threads: p.num(i, 2u64), running_ns: p.num(i, 3u64)
             })
         }
-        more_processes = (processes ?? 0u64) - std.num.min(processes ?? 0u64, p.len())
+        more_processes = (processes ?? 0u64) - std.num.min(processes ?? 0u64, busiest.len())
     }
 
     let missing = Vec.new<str>()
@@ -183,17 +268,17 @@ pub fn summary_of(run: str, caps: Caps) -> Summary needs { Store } fails { Query
         write_calls: r.num(0u64, 18u64), write_bytes: r.num(0u64, 19u64)
         samples, sampler: if sampler.is_empty() { Option.None } else { Option.Some(name(sampler, 32u64)) }
         functions, callers, more_functions, more_functions_share: more_share
-        waits, more_waits: t.len() - keep, more_waits_ns: rest_ns
+        waits, more_waits: places - keep, more_waits_ns: rest_ns
         calls_are: if others { "system" } else { "futex" }
         calls_partial: partial
         calls, more_calls, futex_traced: traced
         busiest, more_processes
         short_threads: r.num(0u64, 23u64), short_threads_ns: r.num(0u64, 24u64), short_threads_samples: r.num(0u64, 25u64)
-        reduced: reductions_of(run)?
+        reduced: facts.reduced.clone()
         lost_records: r.num(0u64, 26u64), lost_call_records: r.num(0u64, 28u64)
         profiler_ns: r.num(0u64, 29u64), est_cost_ns: r.num(0u64, 30u64)
         unfinished: (r.num(0u64, 27u64) ?? 1u64) == 0u64
-        cut: name(cut_of(run)?, w + 40u64)
+        cut: name(facts.cut.clone(), w + 40u64)
         not_recorded: missing
     }
 }
@@ -280,6 +365,14 @@ pub fn partial_note(traced: Option<f64>) -> str {
     "counted for ${percent} % of the run"
 }
 
+/// What a heading over counts of traced calls adds when some of their records were lost.
+pub fn lost_calls_note(lost: Option<u64>) -> str {
+    match lost {
+        .Some(n) if n > 0u64 => ", ${count(n)} records lost",
+        _ => "",
+    }
+}
+
 pub fn exit_text(code: Option<i64>, signal: Option<i64>) -> str {
     match (signal, code) {
         (.Some(s), _) if s > 0i64 => "killed by signal ${s}",
@@ -357,11 +450,11 @@ pub fn summary_text(s: Summary) -> str {
     if !s.calls.is_empty() || s.more_calls > 0u64 {
         let part = partial_note(s.futex_traced)
         let how = if !part.is_empty() { part } else if s.calls_partial { "partial" } else { "exact" }
-        out.push("${s.calls_are} calls by place, ${how}:")
+        out.push("${s.calls_are} calls by place, ${how}${lost_calls_note(s.lost_call_records)}:")
         for c in s.calls { out.push(call_line(c)) }
         if s.more_calls > 0u64 { out.push("  ${count(s.more_calls)} more") }
     } else if !partial_note(s.futex_traced).is_empty() {
-        out.push("futex calls: none seen, ${partial_note(s.futex_traced)}")
+        out.push("futex calls: none seen, ${partial_note(s.futex_traced)}${lost_calls_note(s.lost_call_records)}")
     }
     if !s.busiest.is_empty() || s.more_processes > 0u64 {
         out.push("processes with the most running time:")
@@ -390,9 +483,10 @@ pub fn summary_text(s: Summary) -> str {
 
 /// The summary of `run` as text or JSON, within SUMMARY_LIMIT bytes.
 pub fn summary_output(run: str, json: bool) -> str needs { Store } fails { QueryError } {
+    let facts = gather(run)?
     let caps = SUMMARY_CAPS
     loop {
-        let s = summary_of(run, caps)?
+        let s = shape(run, facts, caps)
         let out = if json { "${std.json.encode(s)}\n" } else { summary_text(s) }
         if out.len() <= SUMMARY_LIMIT { break out }
         match caps.smaller() {

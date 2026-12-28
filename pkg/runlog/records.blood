@@ -41,9 +41,17 @@ priv fn get_meta(mut c: Cur) -> Meta fails { Bad } {
     Meta { args, cwd, started_unix_ns, sampler, period, outside_after_ns, traced, missing }
 }
 
-priv fn put_threads(mut b: std.bytes.Bytes, list: [Thread]) {
+/// the index of a thread or a process
+priv fn Cur.index(mut c: Cur) -> u32 fails { Bad } {
+    let v = c.int()?
+    if v >= THREAD_MAX { fail Bad {} }
+    v.to_u32()
+}
+
+priv fn put_threads(mut b: std.bytes.Bytes, index: [u32], list: [Thread]) {
     put_int(mut b, list.len())
     for i in 0u64..list.len() {
+        put_int(mut b, index[i].to_u64())
         put_int(mut b, list[i].tid.to_u64())
         put_int(mut b, list[i].pid.to_u64())
         put_text(mut b, list[i].name)
@@ -57,9 +65,9 @@ priv fn put_threads(mut b: std.bytes.Bytes, list: [Thread]) {
     }
 }
 
-priv fn get_threads(mut c: Cur) -> Vec<Thread> fails { Bad } {
-    let v: Vec<Thread> = []
+priv fn get_threads(mut c: Cur, mut into: Map<u32, Thread>) fails { Bad } {
     for _ in 0u64..c.count()? {
+        let index = c.index()?
         let tid = c.int32()?
         let pid = c.int32()?
         let name = c.text()?
@@ -70,14 +78,14 @@ priv fn get_threads(mut c: Cur) -> Vec<Thread> fails { Bad } {
         let pushed_ns = c.int()?
         let samples = c.int()?
         let stops = c.int()?
-        v.push(Thread { tid, pid, name, start_ns, end_ns, run_ns, blocked_ns, pushed_ns, samples, stops })
+        into.insert(index, Thread { tid, pid, name, start_ns, end_ns, run_ns, blocked_ns, pushed_ns, samples, stops })
     }
-    v
 }
 
-priv fn put_processes(mut b: std.bytes.Bytes, list: [Process]) {
+priv fn put_processes(mut b: std.bytes.Bytes, index: [u32], list: [Process]) {
     put_int(mut b, list.len())
     for i in 0u64..list.len() {
+        put_int(mut b, index[i].to_u64())
         put_int(mut b, list[i].pid.to_u64())
         put_int(mut b, list[i].ppid.to_u64())
         put_text(mut b, list[i].name)
@@ -89,9 +97,9 @@ priv fn put_processes(mut b: std.bytes.Bytes, list: [Process]) {
     }
 }
 
-priv fn get_processes(mut c: Cur) -> Vec<Process> fails { Bad } {
-    let v: Vec<Process> = []
+priv fn get_processes(mut c: Cur, mut into: Map<u32, Process>) fails { Bad } {
     for _ in 0u64..c.count()? {
+        let index = c.index()?
         let pid = c.int32()?
         let ppid = c.int32()?
         let name = c.text()?
@@ -99,9 +107,70 @@ priv fn get_processes(mut c: Cur) -> Vec<Process> fails { Bad } {
         let args = c.texts()?
         let start_ns = c.int()?
         let end_ns = c.int()?
-        v.push(Process { pid, ppid, name, exe, args, start_ns, end_ns })
+        into.insert(index, Process { pid, ppid, name, exe, args, start_ns, end_ns })
     }
-    v
+}
+
+// Totals by column: the sites with a count as gaps, then each number of all of them, then the histograms.
+
+priv fn has_count(c: Counts) -> bool { c.n != 0u64 || c.ns != 0u64 || c.max_ns != 0u64 || c.blocked_ns != 0u64 }
+
+priv fn put_totals(mut b: std.bytes.Bytes, epoch: u32, upto: u32, counts: [Counts], buckets: [Bucket]) {
+    put_int(mut b, epoch.to_u64())
+    put_int(mut b, upto.to_u64())
+    let used: Vec<u64> = []
+    for i in 0u64..counts.len() {
+        if has_count(counts[i]) { used.push(i) }
+    }
+    put_int(mut b, used.len())
+    let next = 0u64
+    for i in used {
+        put_int(mut b, i - next)
+        next = i + 1u64
+    }
+    for i in used { put_int(mut b, counts[i].n) }
+    for i in used { put_int(mut b, counts[i].ns) }
+    // one of one is the usual case, and then the two are equal
+    for i in used { put_int(mut b, delta(counts[i].ns, counts[i].max_ns)) }
+    for i in used { put_int(mut b, counts[i].blocked_ns) }
+    put_int(mut b, buckets.len())
+    let last = 0u64
+    for i in 0u64..buckets.len() {
+        put_int(mut b, delta(last, buckets[i].site.to_u64()))
+        last = buckets[i].site.to_u64()
+    }
+    for i in 0u64..buckets.len() { b.push_byte(buckets[i].bucket) }
+    for i in 0u64..buckets.len() { put_int(mut b, buckets[i].n) }
+    for i in 0u64..buckets.len() { put_int(mut b, buckets[i].ns) }
+}
+
+/// The rest of a totals section, after the epoch and the block number, for a table of `sites` sites.
+priv fn get_totals(mut c: Cur, sites: u64) -> (Vec<Counts>, Vec<Bucket>) fails { Bad } {
+    let counts: Vec<Counts> = Vec.filled(sites, Counts { n: 0u64, ns: 0u64, max_ns: 0u64, blocked_ns: 0u64 })
+    let used: Vec<u64> = []
+    let next = 0u64
+    for _ in 0u64..c.count()? {
+        let i = next.saturating_add(c.int()?)
+        if i >= sites { fail Bad {} }
+        next = i + 1u64
+        used.push(i)
+    }
+    for i in used { counts[i].n = c.int()? }
+    for i in used { counts[i].ns = c.int()? }
+    for i in used { counts[i].max_ns = undelta(counts[i].ns, c.int()?) }
+    for i in used { counts[i].blocked_ns = c.int()? }
+    let buckets: Vec<Bucket> = []
+    let site = 0u64
+    for _ in 0u64..c.count()? {
+        site = undelta(site, c.int()?)
+        if site >= sites { fail Bad {} }
+        buckets.push(Bucket { site: site.to_u32(), bucket: 0u8, n: 0u64, ns: 0u64 })
+    }
+    for i in 0u64..buckets.len() { buckets[i].bucket = c.byte()? }
+    for i in 0u64..buckets.len() { buckets[i].n = c.int()? }
+    for i in 0u64..buckets.len() { buckets[i].ns = c.int()? }
+    c.done()?
+    (counts, buckets)
 }
 
 priv fn put_reductions(mut b: std.bytes.Bytes, list: [Reduction]) {
@@ -134,14 +203,12 @@ priv fn put_losses(mut b: std.bytes.Bytes, list: [Loss]) {
     }
 }
 
-priv fn get_losses(mut c: Cur) -> Vec<Loss> fails { Bad } {
-    let v: Vec<Loss> = []
+priv fn get_losses(mut c: Cur, mut into: Vec<Loss>) fails { Bad } {
     for _ in 0u64..c.count()? {
         let t_ns = c.int()?
         let records = c.int()?
-        v.push(Loss { t_ns, records })
+        into.push(Loss { t_ns, records })
     }
-    v
 }
 
 /// sites are stored plus one, wrapping, so that "no site" takes one byte
