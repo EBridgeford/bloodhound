@@ -11,7 +11,7 @@ pub fn main() fails { std.sys.IoError } {
         let i: u64 = 0u64
         while i < lines.len() {
             let d = bh_demangle.demangle(lines[i])
-            out.push_str(bh_model.Lang.name(d.lang))
+            out.push_str(bh_demangle.Lang.name(d.lang))
             out.push_str("\t")
             out.push_str(d.hash)
             out.push_str("\t")

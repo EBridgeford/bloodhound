@@ -87,21 +87,3 @@ single-byte corruption of the sample sections.
   llvm line agrees with ours, and every llvm line 0 is either approximate here or 0 here too.
 - `def_file`/`def_line` are the function's `DW_AT_decl_file`/`DW_AT_decl_line`, followed through
   `DW_AT_abstract_origin` and `DW_AT_specification` (a few levels). A helper with no declaration in DWARF has `""` and 0.
-
-## Scale: the Blood compiler (piece `scale`)
-
-Measured on the self-built Blood compiler (v0.0.23, 149 MB unstripped, 63,928 compilation units, 20.97 MB `.debug_info`),
-host load about 2 of 16 CPUs. `Dwarf.load` now parses each abbreviation table once: the 256 tables serve all units, and
-before this the load re-parsed a unit's table for each of its units. Output is unchanged: seal's functions, frames, stacks,
-samples, threads, spans, counters and events tables are byte-identical to the previous code (`cmp`), and `scripts/test.d/scale.sh`
-checks eager (warm) against lazy symbolization on bloodhound's own binary.
-
-| seal of a capture | before (1c209b7) | after |
-|---|---|---|
-| bfx check, 1.0 s run, 457 samples (wall, RSS) | 0.66 s, 251 MB | 0.36 s, 256 MB |
-| 1.9 s run of `check .`, 7,101 samples | 1.37 s, 262 MB | 1.04 s, 266 MB |
-
-The 69 s run (30 fresh checks, 106 MB capture) seals in 12.0 s and 1.02 GB RSS with the new code. The pinned profile of that seal
-puts 73 % of samples under `write_run` and 62 % under `bh_analyze.summarize` (39 % `finding_rows`, with `std.text.find`/`contains`
-under `is_user_file`); `bh_symbolize` is 14 % and the DWARF index is not in the top rows. So at this size the DWARF walk is no longer
-the cost; the analysis and write are. Units parsed on demand were not counted: the package does not expose the count.

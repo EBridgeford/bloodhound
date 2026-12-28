@@ -1,7 +1,7 @@
 # bh_disasm
 
-The x86-64 text behind `bloodhound disasm` (docs/tables.md, "### disasm"). Pure Blood, no capabilities. It reads no file:
-the CLI hands it the function's bytes, and `source_of` reads the DWARF of an ELF it is given.
+The x86-64 text of instructions. No command of `bloodhound` uses it yet. Pure Blood, no capabilities. It reads no file:
+the caller hands it the function's bytes, and `source_of` reads the DWARF of an ELF it is given.
 
 - `x86.blood`: `decode_text(code, at, base) -> Insn` decodes one instruction; `disassemble(code, base) -> Vec<Insn>` walks a
   whole symbol. `Insn` has `offset`, `len`, `decoded`, `bad`, `len_mismatch`, `mnemonic`, `operands`, `flow`
@@ -47,6 +47,5 @@ opcode is not decoded either.
 
 ## Tests
 
-`blood test -k disasm` (the decoder: `x86_tests.blood`; the command's argument parser: `pkg/cli/disasm_tests.blood`).
-`scripts/test.d/disasm.sh` runs the oracle over bfx, over bloodhound's own functions and over a release build of bfx
-profiled under bloodhound; `scripts/test.d/disasm_oracle.py` is the comparison.
+`blood test -k disasm` (the decoder: `x86_tests.blood`). `scripts/test.d/disasm.sh` compares every function of three
+binaries with `llvm-objdump` through `bh_disasm_tool`.

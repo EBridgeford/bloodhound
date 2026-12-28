@@ -1,0 +1,48 @@
+namespace bh_disasm_tool
+
+// bh_disasm_tool FILE: every function of FILE's .text, instruction by instruction, one line each:
+// address (hex), mnemonic ("(unknown)" or "(bad)" where the decoder has no text), source line (0 where DWARF
+// has none), tab-separated. The oracle script (scripts/test.d/disasm.sh) compares it with llvm-objdump.
+
+fn dump(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { bh_elf.ElfError, std.sys.IoError } {
+    let e = bh_elf.Elf.open(path)?
+    let out = std.bytes.Bytes.new()
+    let .Some(text) = e.section_by_name(".text") else { return out }
+    let base = text.addr
+    let code = e.section_data(text.index)?
+    let insns = Vec.new<bh_disasm.Insn>()
+    let addrs = Vec.new<u64>()
+    for f in bh_elf.SymbolTable.functions(e)?.funcs() {
+        if f.size == 0u64 || f.addr < base || f.addr - base + f.size > code.len() { continue }
+        let start = f.addr - base
+        for i in bh_disasm.disassemble(code.view_of()[start..start + f.size], f.addr) {
+            addrs.push(f.addr + i.offset)
+            insns.push(i.clone())
+        }
+    }
+    let lines = bh_disasm.source_of(e, addrs.view_of())
+    for k in 0u64..insns.len() {
+        out.push_str("${bh_disasm.hx(addrs[k])}\t${insns[k].mnemonic}\t${lines[k].1}\n")
+    }
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1u64 {
+            std.sys.Stdio.eprintln("usage: bh_disasm_tool FILE")
+            return 2u8
+        }
+        try {
+            let out = dump(args[0u64].clone())?
+            std.sys.Stdio.write_out(out)?
+            0u8
+        } catch {
+            _ => {
+                std.sys.Stdio.eprintln("bh_disasm_tool: cannot read ${args[0u64]}")
+                1u8
+            },
+        }
+    }
+}

@@ -1,7 +1,0 @@
-#!/usr/bin/env bash
-# W4 stage table: the output of analyze-w3-stages (one JSON line per trace span, with the on-CPU top of its window), grouped
-# by stage name: spans, total span time (ms, from the trace's whole-ms windows: G36), and the top on-CPU function of the
-# first span. Reads the JSON lines only.
-#   scripts/bloodc/analyze-w4-stages STAGES.jsonl
-set -euo pipefail
-jq -s -r 'group_by(.stage) | map({s: .[0].stage, n: length, span_ms: ((map(.to_ms - .from_ms) | add)), top1: (.[0].top[0].name // "-")}) | sort_by(-.span_ms) | .[] | [.s, .n, .span_ms, .top1] | @tsv' "${1:?usage: analyze-w4-stages STAGES.jsonl}"

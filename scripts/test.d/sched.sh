@@ -19,7 +19,6 @@ fi
 
 mkdir -p out
 blood build bh_bpf_tool.main --release -o out/bh_bpf_tool
-blood build bloodhound.main --release --symbols -o out/bin/bloodhound
 
 job=out/sched-proof-job.sh
 cat > "$job" <<'JOB'
@@ -29,7 +28,6 @@ set -u
 D=out/sched
 rm -rf "$D"; mkdir -p "$D/work"
 T=out/bh_bpf_tool
-B=out/bin/bloodhound
 fails=0
 row() { # NAME OURS STRACE RESULT
     printf '  %-30s ours %-26s strace %-26s %s\n' "$1" "$2" "$3" "$4"
@@ -85,56 +83,6 @@ run_case futex "futex" interruptible perl -Mthreads -MThread::Semaphore -e 'my $
 echo "== 4. fsync: a write flushed to the shared directory (uninterruptible I/O if it blocks)"
 run_case fsync "fsync|fdatasync" uninterruptible dd if=/dev/zero of="$D/work/fs.bin" bs=4096 count=64 conv=fsync status=none
 
-
-# sealed_case NAME SYSCALLS CMD...: three sealed runs of CMD (bloodhound run, the eBPF tier, events on) and three strace -f -T runs
-# of the same command, in the same VM. Their off-CPU rows are summed by blocking syscall (top --kind off_cpu --by syscall) and
-# set beside the strace seconds of SYSCALLS (strace's names, "|"-separated). Agreement per syscall: the sealed blocked ms within
-# 10 % of strace's seconds or within SEAL_TOL_MS (default 3 ms, summed over the 3 runs). The 3 ms is the run-to-run spread of the
-# same call (one fsync in the VM took 4.4 to 5.8 ms in four sealed runs, and 5.7 to 5.9 ms by strace), since the two sides of each
-# pair are separate runs. Flushes are device-bound: on a loaded host one fsync took 4 to 20 ms across separate runs (the strace
-# side read 19.5 ms per call in one run and 11 ms in the next, the sealed side 4.8 and 14.5), so fsync sets SEAL_TOL_MS=60 (3 calls
-# at 20 ms each). It still fails on a missing row or a missing call, which the row and call conditions cover.
-sealed_case() {
-    local name=$1 sys=$2; shift 2
-    local tol_ms=${SEAL_TOL_MS:-3}
-    local sd="$D/sealed-$name"
-    rm -rf "$sd"; mkdir -p "$sd"
-    local rep
-    for rep in 1 2 3; do
-        "$B" run --out "$sd/runs/$rep" --hz 999 --quiet -- "$@" > "$sd/run.out.$rep" 2>&1 || true
-        local run; run=$(ls -td "$sd"/runs/$rep/*/ 2>/dev/null | head -1)
-        echo "$run" >> "$sd/run.paths"
-        "$B" top "$run" --kind off_cpu --by syscall -n 100000 > "$sd/top.$rep.json" 2> "$sd/top.$rep.err" || true
-        if [ "$rep" = 1 ]; then "$B" top "$run" --kind off_cpu -n 100000 > "$sd/self.json" 2> "$sd/self.err" || true; fi
-        strace -f -T -e trace=futex,wait4,read,pread64,fsync,fdatasync,nanosleep,clock_nanosleep,epoll_wait,poll -o "$sd/strace.$rep.txt" "$@" > /dev/null 2>&1 || true
-    done
-    local s
-    for s in ${sys//|/ }; do
-        local ours_ms=0 ours_rows=0 secs=0 calls=0 rep
-        for rep in 1 2 3; do
-            local m n sums
-            m=$(jq -r --arg s "$s" '[.rows[] | select(.syscall == $s) | .blocked_ms] | add // 0' "$sd/top.$rep.json" 2>/dev/null || echo 0)
-            n=$(jq -r --arg s "$s" '[.rows[] | select(.syscall == $s) | .samples] | add // 0' "$sd/top.$rep.json" 2>/dev/null || echo 0)
-            sums=$(st_sum "$sd/strace.$rep.txt" "$s")
-            ours_ms=$(awk -v a="$ours_ms" -v b="$m" 'BEGIN { print a + b }')
-            ours_rows=$(( ours_rows + n ))
-            secs=$(awk -v a="$secs" -v b="$(echo "$sums" | cut -d' ' -f1)" 'BEGIN { print a + b }')
-            calls=$(( calls + $(echo "$sums" | cut -d' ' -f2) ))
-        done
-        local ok states
-        ok=$(awk -v a="$ours_ms" -v b="$secs" -v c="$calls" -v d="$ours_rows" -v tol="$tol_ms" 'BEGIN { ms = b * 1000; diff = a - ms; if (diff < 0) diff = -diff; print ((c == 0 && d == 0) || (c > 0 && d > 0 && (diff <= tol || diff <= 0.1 * ms))) ? 1 : 0 }')
-        # the wait states of this syscall's blocked samples in the first run (the self rows' waits), in ms
-        states=$(jq -r --arg s "$s" '[.rows[].waits[] | select(.syscall == $s) | {state, ns}] | group_by(.state) | map("\(.[0].state)=\([.[].ns] | add / 1000000)") | join(" ")' "$sd/self.json" 2>/dev/null || echo "?")
-        row "$name: $s blocked (3 runs)" "$ours_rows rows ${ours_ms} ms" "$calls calls ${secs} s" "$(verdict "$ok")"
-        echo "      states of $s, run 1 (ms): ${states:-none}"
-    done
-}
-
-echo "== 5. sealed runs: off-CPU rows by blocking syscall, against strace -f -T (the wait facts reach the run's tables)"
-sealed_case sleep "nanosleep|clock_nanosleep" sleep 0.3
-sealed_case pipe "read" sh -c 'sleep 0.3 | dd bs=64 of=/dev/null status=none'
-sealed_case futex "futex" perl -Mthreads -MThread::Semaphore -e 'my $s = Thread::Semaphore->new(0); threads->create(sub { select(undef, undef, undef, 0.3); $s->up })->detach; $s->down'
-SEAL_TOL_MS=60 sealed_case fsync "fsync|fdatasync" dd if=/dev/zero of="$D/work/fs.bin" bs=4096 count=64 conv=fsync status=none
 
 echo "== done: $([ "$fails" = 0 ] && echo ALL PASS || echo FAILURES)"
 exit "$fails"

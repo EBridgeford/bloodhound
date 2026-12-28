@@ -1,4 +1,4 @@
-namespace bh_main
+namespace bloodhound
 
 // The commands against runs written by bh_runlog and read back through bh_store.
 

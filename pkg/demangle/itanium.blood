@@ -237,6 +237,29 @@ pub fn Printer.itn_name(mut p: Printer) -> str fails { Fault } {
     name
 }
 
+// Vendor qualifiers (U name [args]) then r, V, K, then the type they qualify. The whole of it is one
+// substitution candidate, so the parts push none. Printed type first, then const, volatile, restrict, then the
+// vendor qualifiers from the inside out. An Objective-C protocol qualifier prints differently and is not decoded.
+pub fn Printer.qualified_type(mut p: Printer) -> str fails { Fault } {
+    if p.eat(85u32) {
+        p.push_depth()?
+        let name = p.source_name()?
+        if name.starts_with("objcproto") { fail .Invalid }
+        if p.peek() == 73u32 { name = "${name}${angle(p.template_args()?)}" }
+        let inner = p.qualified_type()?
+        p.pop_depth()
+        return "${inner} ${name}"
+    }
+    let restricted = p.eat(114u32)
+    let volatile = p.eat(86u32)
+    let constant = p.eat(75u32)
+    let t = p.itn_type()?
+    if constant { t = "${t} const" }
+    if volatile { t = "${t} volatile" }
+    if restricted { t = "${t} restrict" }
+    t
+}
+
 // A type. Non-builtin types are substitution candidates.
 pub fn Printer.itn_type(mut p: Printer) -> str fails { Fault } {
     p.push_depth()?
@@ -246,14 +269,15 @@ pub fn Printer.itn_type(mut p: Printer) -> str fails { Fault } {
     if builtin.len() > 0u64 {
         let _ = p.next()?
         t = builtin
-    } else if c == 80u32 || c == 82u32 || c == 79u32 || c == 75u32 || c == 86u32 {
+    } else if c == 80u32 || c == 82u32 || c == 79u32 {
         let _ = p.next()?
         let inner = p.itn_type()?
         if c == 80u32 { t = "${inner}*" }
         else if c == 82u32 { t = "${inner}&" }
-        else if c == 79u32 { t = "${inner}&&" }
-        else if c == 75u32 { t = "${inner} const" }
-        else { t = "${inner} volatile" }
+        else { t = "${inner}&&" }
+        p.subs.push(t.clone())
+    } else if c == 85u32 || c == 114u32 || c == 86u32 || c == 75u32 {
+        t = p.qualified_type()?
         p.subs.push(t.clone())
     } else if c == 65u32 {
         let _ = p.next()?

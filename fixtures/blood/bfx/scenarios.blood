@@ -52,7 +52,7 @@ fn read_len(b: std.bytes.Bytes) -> u64 {
     b.len()
 }
 
-// Item 21 (docs/self-optimization.md): a costly .clone() passed to a read parameter. Each iteration copies
+// A costly .clone() passed to a read parameter. Each iteration copies
 // CLONE_BYTES into a temporary that read_len only reads, so the cost is the clone glue's copy. The clone's
 // call site is this line, and bloodhound's explain of the clone glue must name it.
 @inline(never)

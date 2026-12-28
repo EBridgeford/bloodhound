@@ -1,0 +1,38 @@
+namespace bh_model
+
+// What the eBPF session (bh_bpf) hands back: which programs ran, and the syscall totals the kernel kept.
+
+// One observation source and whether it ran. `detail` says why not (for example
+// "needs CAP_BPF and CAP_PERFMON"), so a reader knows which numbers are missing.
+@derive(Show, Eq)
+pub struct Collector {
+    name: str
+    active: bool
+    detail: str
+}
+
+pub const HIST_BUCKETS: u64 = 64u64
+
+// One syscall number's totals. hist[i] counts calls whose duration d has floor(log2(d ns)) == i
+// (d == 0 counts in bucket 0). `bytes` sums positive returns of the read/write family.
+pub struct SyscallAgg {
+    nr: u64
+    calls: u64 = 0
+    errors: u64 = 0
+    total_ns: u64 = 0
+    max_ns: u64 = 0
+    min_ns: u64 = std.u64.MAX
+    bytes: u64 = 0
+    hist: Vec<u64> = []
+}
+
+pub fn hist_bucket(d_ns: u64) -> u64 {
+    if d_ns == 0u64 { return 0u64 }
+    63u64 - d_ns.leading_zeros()
+}
+
+// True for syscalls whose positive return is a byte count (read/write family, sendto, recvfrom...).
+pub fn syscall_counts_bytes(nr: u64) -> bool {
+    let n = syscall_name(nr)
+    n == "read" || n == "write" || n == "pread64" || n == "pwrite64" || n == "readv" || n == "writev" || n == "preadv" || n == "pwritev" || n == "preadv2" || n == "pwritev2" || n == "sendto" || n == "recvfrom" || n == "sendmsg" || n == "recvmsg" || n == "sendfile" || n == "splice" || n == "copy_file_range" || n == "getdents64"
+}

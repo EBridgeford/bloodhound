@@ -52,7 +52,7 @@ flags as immediates. The verifier checks the result at load.
   above bit 32) and the blocking syscall (the thread's in-flight record, when its state is 1; else -1) go in
   `bh_offcpu_start`. At switch-in the blocked time is added to (tgid, tid, stack, raw state, blocking syscall) in
   `offcpu`. The next task's pid and tgid are read at the BTF offsets. A preempted switch (still runnable) is
-  reported as `off_cpu_preempted`, a blocked one as `off_cpu`.
+  reported as preempted, a blocked one as `off_cpu`.
 - **Exec argv** (events on; execs.blood): a second raw sys_enter program, for a target's `execve` (59) and `execveat`
   (322). At the call (before the kernel replaces the image) it copies the argv: the pointer from pt_regs (rsi, or rdx for
   execveat), then the first 32 strings, each read with `probe_read_user_str` into a 256-byte slot. A string of 255 bytes or
@@ -139,9 +139,8 @@ The raw state packs the kernel's preempt flag (bit 32) and prev_state (the low 3
 | `other` | anything else | `off_cpu` | stopped, traced, dead, parked |
 
 `blocking_syscall` is the number the thread was in when it switched out (`bh_inflight`, state 1), named by
-`bh_model.syscall_name`; `null` when none (the switch-out was not in a syscall). The sealed tables carry the state and
-the syscall (samples: `wait_state`, `blocking_nr`, `blocking_syscall`, `blocking_args`, docs/tables.md); `bh_bpf_tool --offcpu` prints
-them per key in `offcpu_detail`, with the two arguments (`arg0`, `arg1`: futex's uaddr and op, an fd). scripts/test.d/sched.sh
+`bh_model.syscall_name`; `null` when none (the switch-out was not in a syscall). `bh_bpf_tool --offcpu` prints
+both per key in `offcpu_detail`, with the two arguments (`arg0`, `arg1`: futex's uaddr and op, an fd). scripts/test.d/sched.sh
 checks each wait kind in the VM (nanosleep, a pipe read, a futex, fsync) and sets the blocked time beside
 `strace -f -T` of the same command.
 

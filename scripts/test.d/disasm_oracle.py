@@ -1,77 +1,46 @@
 #!/usr/bin/env python3
-# The mnemonic oracle for bloodhound disasm (scripts/test.d/disasm.sh). Reads llvm-objdump's text of a symbol's range
-# (-d -M intel --no-show-raw-insn) and the JSON of bloodhound disasm for the same symbol, and compares the mnemonic at
-# each address both list. Facts only: it prints the counts and every disagreement, and exits 0.
-#   usage: disasm_oracle.py OBJDUMP_TXT DISASM_JSON
-import json
+# The mnemonic oracle for bh_disasm (scripts/test.d/disasm.sh): llvm-objdump's text of a file's .text
+# (-d -M intel --no-show-raw-insn) against bh_disasm_tool's lines, at each address the tool lists (function
+# ranges only). Prints the counts and some disagreements; exits 1 on a decoded mnemonic that differs from
+# llvm's or an address llvm does not list. "(unknown)" (no text here) is counted, not failed.
+#   usage: disasm_oracle.py OBJDUMP_TXT TOOL_OUT
 import re
 import sys
 
-# llvm prints a prefix as the first token; it is part of the mnemonic here (bloodhound prints "lock or").
+# llvm prints a prefix as the first token; it is part of the mnemonic here ("lock or").
 PREFIXES = {"lock", "rep", "repe", "repz", "repne", "repnz", "data16", "addr32", "notrack", "bnd", "xacquire", "xrelease"}
 pat = re.compile(r"^\s*([0-9a-f]+):\s+(.*)$")
 oracle = {}
 with open(sys.argv[1]) as f:
     for ln in f:
         m = pat.match(ln.rstrip("\n"))
-        if not m:
-            continue
-        text = m.group(2).strip()
-        toks = text.split()
-        mn = toks[0] if toks else ""
-        if mn in PREFIXES and len(toks) > 1:
-            mn = mn + " " + toks[1]
-        oracle[int(m.group(1), 16)] = (mn, text)
-
-# llvm prints a prefix that is not followed by its instruction on the same line (lock, rep) as a line of its own, with the
-# instruction at the next address: join the two, as the one instruction bloodhound prints.
+        if m:
+            toks = m.group(2).split()
+            mn = toks[0] if toks else ""
+            if mn in PREFIXES and len(toks) > 1:
+                mn = mn + " " + toks[1]
+            oracle[int(m.group(1), 16)] = (mn, len(toks))
+# A prefix printed on a line of its own, its instruction at the next address: one instruction here.
 keys = sorted(oracle)
-consumed = set()
-for idx, a in enumerate(keys):
-    mn, text = oracle[a]
-    if mn in PREFIXES and len(text.split()) == 1 and idx + 1 < len(keys):
-        nxt = keys[idx + 1]
-        nmn, ntext = oracle[nxt]
-        oracle[a] = (mn + " " + nmn, text + " ; " + ntext)
-        consumed.add(nxt)
-for a in consumed:
-    del oracle[a]
+for i, a in enumerate(keys[:-1]):
+    mn, n = oracle.get(a, ("", 0))
+    if mn in PREFIXES and n == 1:
+        oracle[a] = (mn + " " + oracle.pop(keys[i + 1])[0], 2)
 
-with open(sys.argv[2]) as f:
-    d = json.load(f)
-
-lo, hi = d["addr"], d["end"]
-llvm_in_range = [a for a in oracle if lo <= a < hi]
-ours = d["insns"]
-matched = 0
-agree = 0
-only_ours = []
-disagree = []
-for i in ours:
-    a = i["addr"]
+total = unknown = lined = 0
+bad = []
+for ln in open(sys.argv[2]):
+    addr, mine, line = ln.rstrip("\n").split("\t")
+    a = int(addr, 16)
+    total += 1
+    lined += line != "0"
     if a not in oracle:
-        only_ours.append(hex(a))
-        continue
-    matched += 1
-    om, otext = oracle[a]
-    mine = i["mnemonic"] if i["decoded"] else "(unknown)"
-    if mine == om:
-        agree += 1
-    else:
-        disagree.append({"addr": hex(a), "bytes": i["bytes"], "ours": mine, "llvm": om, "llvm_text": otext})
-only_llvm = [hex(a) for a in sorted(llvm_in_range) if a not in set(i["addr"] for i in ours)]
-out = {
-    "function": d["function"],
-    "symbol": d["symbol"],
-    "range": [hex(lo), hex(hi)],
-    "our_instructions": len(ours),
-    "llvm_instructions": len(llvm_in_range),
-    "matched_addresses": matched,
-    "mnemonic_agree": agree,
-    "agreement_pct": (100.0 * agree / matched) if matched else 0.0,
-    "agreement_base": "addresses both list (matched_addresses)",
-    "only_ours": only_ours[:20],
-    "only_llvm": only_llvm[:20],
-    "disagreements": disagree,
-}
-print(json.dumps(out, indent=1))
+        bad.append(f"{addr}: {mine}: llvm has no instruction here")
+    elif mine == "(unknown)":
+        unknown += 1
+    elif mine != oracle[a][0]:
+        bad.append(f"{addr}: ours {mine}, llvm {oracle[a][0]}")
+print(f"instructions {total}, no text {unknown}, with a source line {lined}, disagreements {len(bad)}")
+for b in bad[:10]:
+    print("  " + b)
+sys.exit(1 if bad or total == 0 or lined == 0 else 0)

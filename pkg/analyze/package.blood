@@ -1,7 +1,0 @@
-Package {
-    name: "bh_analyze"
-    version: "0.1.0"
-    caps: []
-    test_caps: []
-    deps: [Dep { name: "bh_model", source: .Path { path: "../model" } }]
-}

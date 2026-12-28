@@ -1,4 +1,4 @@
-namespace bh_main
+namespace bloodhound
 
 // The output rules, against the made database of testdata/fixture.sql, and one run written by bh_runlog.
 

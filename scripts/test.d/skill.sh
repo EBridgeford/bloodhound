@@ -1,106 +1,58 @@
 #!/usr/bin/env bash
-# Runs the runnable blocks of the agent skill and the docs as written (the convention is in skill/bloodhound/SKILL.md,
-# "Conventions"). Blocks are extracted from the fenced code blocks of the documents listed below:
-#   ```sh          host, perf tier: runs in out/skill/work (out -> this repo's out/), bloodhound on PATH
-#   ```sh vm       inside the KVM test VM as root (scripts/vm-run -- bash -e FILE); skipped without /dev/kvm
-#   ```sh kvm      on the host, for blocks that call scripts/vm-run themselves; skipped without /dev/kvm
-#   ```python      a recipe: uv run --quiet FILE RUN FUNCTION, RUN the host perf run of rfx hot
-#   ```python vm  the same, on the eBPF run that this script makes in the VM
-#   other tags (text, json, console, ...) are illustrative and not run.
-# A line "# expect: TEXT" in a block must appear (fixed string) in its output. Every block must exit 0.
-# Artefacts: out/skill/ (blocks, logs, the work directory). Exits non-zero on the first failure.
+# The agent skill (skill/bloodhound/SKILL.md): at most 2,048 bytes, and every command it shows runs. Commands
+# are its inline code spans that start with `bloodhound` or with a command's name; the placeholders in them
+# are filled in here, and the command is run on ten recordings of a fixture. A span this script does not know
+# how to run fails it, so the skill cannot gain an unchecked example.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-ROOT=$(pwd -P)
-W="$ROOT/out/skill"
-WARN="$HOME/.local/state/btrfs-space-warning"
-if [ -e "$WARN" ]; then
-    echo "skill: $WARN is set; not compiling. Its text:" >&2
-    cat "$WARN" >&2
+
+if [ -e "$HOME/.local/state/btrfs-space-warning" ]; then
+    echo "skill: btrfs-space-warning is set; not compiling:"
+    cat "$HOME/.local/state/btrfs-space-warning"
     exit 1
 fi
+
 fail() { echo "skill: FAIL: $*" >&2; exit 1; }
+ok() { echo "skill: ok: $*"; }
 
-rm -rf "$W"
-mkdir -p "$W/blocks" "$W/logs" "$W/work" out/bin
-blood build bloodhound.main --release --symbols -o out/bin/bloodhound
+S=skill/bloodhound/SKILL.md
+[ "$(wc -c < "$S")" -le 2048 ] || fail "$S is $(wc -c < "$S") bytes, over 2,048"
+ok "$(wc -c < "$S") bytes"
+
+T=$PWD/out/skill
+rm -rf "$T"
+mkdir -p "$T/home" out/bin
+blood build bloodhound.main --release --symbols -o out/bin/bloodhound >/dev/null
 scripts/build-fixtures >/dev/null
-ln -s "$ROOT/out" "$W/work/out"
-ln -s "$ROOT/scripts" "$W/work/scripts"
-ln -s "$ROOT/flake.nix" "$ROOT/flake.lock" "$ROOT/nix" "$W/work/"
-export PATH="$ROOT/out/bin:$PATH"
-has_kvm() { [ -r /dev/kvm ] && [ -w /dev/kvm ]; }
+BH=$PWD/out/bin/bloodhound
+RFX=$PWD/out/fixtures/rfx
+export BLOODHOUND_HOME=$T/home
 
-DOCS="README.md docs/vm.md docs/tables.md skill/bloodhound/SKILL.md"
-# Split each document's runnable blocks into out/skill/blocks/<doc>-NNN.<sh|py>.<host|vm|kvm>.
-for doc in $DOCS; do
-    base=$(echo "$doc" | tr '/' '_')
-    awk -v dir="$W/blocks" -v base="$base" '
-        BEGIN { inb = 0; out = ""; n = 0 }
-        /^```/ {
-            if (inb) { inb = 0; out = ""; next }
-            tag = substr($0, 4); sub(/[ \t]+$/, "", tag)
-            inb = 1
-            if (tag == "sh" || tag == "sh vm" || tag == "sh kvm" || tag == "python" || tag == "python vm") {
-                n++
-                kind = (tag ~ /^python/) ? "py" : "sh"
-                where = (tag ~ / vm$/) ? "vm" : ((tag ~ / kvm$/) ? "kvm" : "host")
-                out = sprintf("%s/%s-%03d.%s.%s%s", dir, base, n, kind, where, (kind == "py") ? ".py" : "")
-                printf "" > out
-            }
-            next
-        }
-        inb && out != "" { print > out }
-    ' "$doc"
-done
+# Ten recordings, r1 to r10, of a program with functions, waits and threads.
+for _ in $(seq 10); do "$BH" run "$RFX" mixed >/dev/null 2>"$T/run.err" || { cat "$T/run.err"; fail "cannot record"; }; done
 
-# The recipes' inputs: a host perf run of rfx hot, and (on a KVM host) an eBPF run made in the VM.
-(cd "$W/work" && bloodhound run --quiet --label recipe-hot -- out/fixtures/rfx hot 300) > "$W/logs/recipe-hot.log" 2>&1 \
-    || fail "recipe input (host run) failed: see $W/logs/recipe-hot.log"
-HOT="$W/work/runs/$(cat "$W/work/runs/last")"
-EBPF=""
-if has_kvm; then
-    (cd "$W/work" && "$ROOT/scripts/vm-run" --timeout 600 -- bloodhound run --quiet --label recipe-ebpf -- out/fixtures/rfx small-writes 200000) \
-        > "$W/logs/recipe-ebpf.log" 2>&1 || fail "recipe input (eBPF run in the VM) failed: see $W/logs/recipe-ebpf.log"
-    EBPF="$W/work/runs/$(cat "$W/work/runs/last")"
-fi
-
-ran=0; skipped=0
-for f in $(ls "$W/blocks" | sort); do
-    p="$W/blocks/$f"
-    log="$W/logs/$f.log"
-    case "$f" in
-        *.sh.host) (cd "$W/work" && bash -e "$p") > "$log" 2>&1 || { tail -40 "$log" >&2; fail "$f (log: $log)"; } ;;
-        *.sh.kvm)
-            if ! has_kvm; then echo "skill: skip $f (no /dev/kvm)"; skipped=$((skipped + 1)); continue; fi
-            (cd "$W/work" && bash -e "$p") > "$log" 2>&1 || { tail -40 "$log" >&2; fail "$f (log: $log)"; } ;;
-        *.sh.vm)
-            if ! has_kvm; then echo "skill: skip $f (no /dev/kvm)"; skipped=$((skipped + 1)); continue; fi
-            (cd "$W/work" && "$ROOT/scripts/vm-run" --timeout 900 -- bash -e "$p") > "$log" 2>&1 \
-                || { tail -40 "$log" >&2; fail "$f (log: $log)"; } ;;
-        *.py.host.py)
-            (cd "$W/work" && uv run --quiet "$p" "$HOT" rfx::hot_spin) > "$log" 2>&1 || { tail -40 "$log" >&2; fail "$f (log: $log)"; } ;;
-        *.py.vm.py)
-            if [ -z "$EBPF" ]; then echo "skill: skip $f (no eBPF run)"; skipped=$((skipped + 1)); continue; fi
-            (cd "$W/work" && uv run --quiet "$p" "$EBPF" rfx::hot_spin) > "$log" 2>&1 || { tail -40 "$log" >&2; fail "$f (log: $log)"; } ;;
-        *) fail "unknown block kind: $f" ;;
+grep -o '`[^`]*`' "$S" | tr -d '`' > "$T/spans"
+ran=0
+while IFS= read -r span; do
+    case "$span" in
+        "bloodhound run PROGRAM ARGS...") args=(run "$RFX" noop) ;;
+        "--calls") args=(run --calls "$RFX" noop) ;;
+        "bloodhound show [RUN...] [ID...]") args=(show) ;;
+        "show r1 r2 f1 w1") args=(show r1 r2 f1 w1) ;;
+        "bloodhound diff A B" | "diff") args=(diff r1 r2) ;;
+        "diff r1,r3,r5 r2,r4,r6") args=(diff r1,r3,r5 r2,r4,r6) ;;
+        "r1..r5") args=(diff r1..r5 r6..r10) ;;
+        "bloodhound around w1 [RUN]" | "around") args=(around w1 r1) ;;
+        'bloodhound query [RUN...] "SQL"') args=(query r1 r2 "SELECT run, wall_ns FROM runs") ;;
+        "bloodhound query --schema") args=(query --schema) ;;
+        "--json") args=(show r1 t1 --json) ;;
+        "<") continue ;;
+        *) fail "a code span this check does not run: $span" ;;
     esac
-    # "# expect: TEXT" lines: each must appear in the block's output.
-    while IFS= read -r want; do
-        want=${want#*# expect: }
-        grep -qF -- "$want" "$log" || { tail -20 "$log" >&2; fail "$f: expected '$want' in its output (log: $log)"; }
-    done < <(grep '^# expect: ' "$p" || true)
-    echo "skill: ok $f"
+    "$BH" "${args[@]}" > "$T/out" 2> "$T/err" || fail "'$span' (bloodhound ${args[*]}): $(head -c 300 "$T/err")"
+    [ -s "$T/out" ] || [ -s "$T/err" ] || fail "'$span' printed nothing"
     ran=$((ran + 1))
-done
-# The fields named in the skill's facts tables (rows that start with a field in backticks) must be fields the code can give: a
-# rename fails here, not in a reader's head.
-names=0
-for field in $(grep -o '^| `[a-z_][a-z_.]*` |' "$ROOT/skill/bloodhound/SKILL.md" | tr -d '|` '); do
-    names=$((names + 1))
-    grep -rqF -- "$field" "$ROOT/pkg/analyze" "$ROOT/pkg/cli" --include='*.blood' || fail "SKILL.md names the field '$field', which no code under pkg/analyze or pkg/cli has"
-done
-[ "$names" -ge 10 ] || fail "the skill's facts tables name $names fields; expected at least 10"
-echo "skill: ok $names fields named in the skill's facts tables exist in the code"
-[ "$ran" -gt 0 ] || fail "no blocks were found"
-echo "skill: $ran blocks ran, $skipped skipped"
+done < "$T/spans"
+[ "$ran" -ge 9 ] || fail "only $ran commands found"
+"$BH" show r1 t1 p1 >/dev/null || fail "show of a thread and a process"
+ok "$ran commands of the skill run"
