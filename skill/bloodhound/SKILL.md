@@ -2,7 +2,7 @@
 name: bloodhound
 description: Where a Linux program's time went. Use to measure, inspect or compare runs of a program.
 ---
-`bloodhound run PROGRAM ARGS...` runs it, saves the profile as r1, r2, ... and prints a summary on stderr: times, counts, functions (f1), waits (w1), processes (p1), what was not recorded. `--calls`, before PROGRAM, records every system call.
+`bloodhound run PROGRAM ARGS...` runs it, saves the profile as r1, r2, ... and prints a summary on stderr: times, counts, functions (f1), waits (w1), processes (p1), what was not recorded. `--calls`, before PROGRAM, counts many system calls by place, at a cost it states.
 
 | Command | Gives |
 |---|---|

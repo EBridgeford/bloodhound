@@ -459,7 +459,9 @@ def check_crowd(res):
     for x in t["threads"]:
         r = rows[x["tid"]]
         # the program's life starts before the thread does, so it includes the wait for a first CPU
-        queued.append((abs(r["pushed_off_ns"] - (x["life_ns"] - x["cpu_ns"])) / x["life_ns"], x, r))
+        # not judged when its creator lost the CPU while creating it: that time is in the truth and not the thread's
+        if not x.get("unsure"):
+            queued.append((abs(r["pushed_off_ns"] - (x["life_ns"] - x["cpu_ns"])) / x["life_ns"], x, r))
         blocked.append((r["blocked_ns"] / x["life_ns"], x, r))
     _, x, r = max(queued, key=lambda q: q[0])
     near("crowd: worst thread waiting for a CPU vs life - CPU (P1)", x["life_ns"] - x["cpu_ns"],
