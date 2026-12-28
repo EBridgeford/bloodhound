@@ -143,7 +143,7 @@ pub fn Store.code(s: Store, run: str, function: u32) -> Code needs { std.sys.Fs,
         }
     }
     let .Some(j) = best else {
-        return no_code(sampler, if bins.gone.is_empty() { "no function symbol covers it" } else { "the binary is gone" })
+        return no_code(sampler, if bins.gone.is_empty() { "no function symbol covers it" } else { "the binary is gone or changed" })
     }
     let file = bins.bodies[j].file
     let base = bins.bodies[j].addr

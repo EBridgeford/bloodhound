@@ -20,11 +20,16 @@ fn chosen(wanted: [str]) -> Vec<str> needs { Store } fails { QueryError } {
 /// What a command writes on stdout, and why it also failed: "" when all of it was answered.
 pub struct Reply { pub out: str, pub refused: str }
 
-fn show_one(run: str, id: str, json: bool, code: bool) -> str needs { Store } fails { QueryError } {
+// The text of one ID, and the modules whose binary it found gone.
+fn show_one(run: str, id: str, json: bool, code: bool, mut gone: Vec<str>) -> str needs { Store } fails { QueryError } {
     let kind = id.byte(0u64)
     if kind == 102u8 {
         if code { return code_output(run, id, json)? }
         let f = function_facts(run, id)?
+        for g in f.binary_gone {
+            let known = g.clone()
+            if !gone.any({ x => x == known }) { gone.push(g.clone()) }
+        }
         if json { std.json.encode(f) } else { function_text(f) }
     } else if kind == 119u8 {
         let w = wait_facts(run, id)?
@@ -80,6 +85,7 @@ fn absent(run: str, id: str, json: bool) -> str {
 fn show(runs: [str], ids: [str], json: bool, code: bool) -> Reply needs { Store } fails { QueryError } {
     let parts = Vec.new<str>()
     let unknown = Vec.new<str>()
+    let gone = Vec.new<str>()
     let picked = chosen(runs)?
     if ids.is_empty() {
         for r in picked {
@@ -95,7 +101,7 @@ fn show(runs: [str], ids: [str], json: bool, code: bool) -> Reply needs { Store 
                 continue
             }
             for i in 0u64..picked.len() {
-                parts.push(if held[i] { show_one(picked[i], id, json, code)? } else { absent(picked[i], id, json) })
+                parts.push(if held[i] { show_one(picked[i], id, json, code, mut gone)? } else { absent(picked[i], id, json) })
             }
         }
     }
@@ -104,7 +110,8 @@ fn show(runs: [str], ids: [str], json: bool, code: bool) -> Reply needs { Store 
     let out = if json {
         if parts.len() == 1u64 && refused.is_empty() { "${parts[0u64]}\n" } else { "[${std.text.join(parts, ",")}]\n" }
     } else {
-        std.text.join(parts, "\n")
+        let text = std.text.join(parts, "\n")
+        if gone.is_empty() { text } else { "${text}loops not looked for: the binary is gone or changed (${std.text.join(gone, ", ")})\n" }
     }
     Reply { out, refused }
 }

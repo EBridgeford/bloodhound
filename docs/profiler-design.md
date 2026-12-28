@@ -12,7 +12,8 @@ How the new `bloodhound` is built. What it must do is in [profiler-spec.md](prof
 | `bh_traceid` | Finds and verifies the kernel's trace IDs for system calls as an ordinary user | `bh_sys` |
 | `bh_record` | Starts the target held, opens the kernel events, merges the rings, builds the stack table, limits its own cost, writes through `bh_runlog` | the four above |
 | `bh_names` | Addresses to functions, lines and inlined frames, with a cache for each build | `bh_elf`, `bh_dwarf`, `bh_demangle` |
-| `bh_store` | `totals.db`: tables, IDs that stay the same across runs, read-only SQL | `bh_runlog`, `bh_names`, `bsqlite` |
+| `bh_disasm` | x86-64 instructions as text, and whether one is in a loop | `binfmt`, `bh_elf`, `bh_dwarf` |
+| `bh_store` | `totals.db`: tables, IDs that stay the same across runs, read-only SQL; call sites and annotated code | `bh_runlog`, `bh_names`, `bh_disasm`, `bsqlite` |
 | `bloodhound` | The five commands and their output | all |
 
 ## The run directory
@@ -113,6 +114,9 @@ Without a run the latest is used. Times are ns. Columns are exact unless marked.
 IDs are text in every table (`f12`, `w3`, `t1`, `p1`, `s1`). Shares are fractions from 0 to 1. Kinds of events and stacks: `sample`, `pushed off CPU`, `blocked`, `call`,
 and for events `start`, `end`, `exec`. `--from` and `--to` keep events that overlap the range.
 
+`select ... from sqlite_master` lists every table above, `stacks` and `events` included. Several statements split by `;` are run in order and
+give one table each; all must be reads.
+
 `stacks` and `events` are not stored in `totals.db`. They are read from the run's own files when a query names them. `--from` and `--to` limit
 `events` to part of the run; past 1,000,000 events a range is required.
 
@@ -123,10 +127,10 @@ CPU time, so important ones stay short. `t1` (thread) and `p1` (process) count w
 ## Commands
 
     bloodhound run [--calls] PROGRAM ARGS...
-    bloodhound show [RUN...] [ID...]
+    bloodhound show [RUN...] [ID...] [--code]
     bloodhound around ID [RUN]
     bloodhound diff A B            A and B are r1, r1..r5 or r1,r3
-    bloodhound query [RUN...] [--from S] [--to S] "SQL"      or query --schema
+    bloodhound query [RUN...] [--from S] [--to S] "SQL"      or query --schema [TABLE]
 
 - Everything after PROGRAM belongs to it. Options of `run` come before it. `--` is accepted and not needed.
 - `run` prints the summary on stderr. The program's stdin, stdout, stderr, exit code and death by signal pass through. SIGINT, SIGTERM and
@@ -134,6 +138,30 @@ CPU time, so important ones stay short. `t1` (thread) and `p1` (process) count w
 - If the profiler cannot work, the program still runs, and one line on stderr says what is missing.
 - `--json` before or after any command's arguments (but before PROGRAM for `run`) gives the same facts as JSON.
 - Exit codes: `run` gives the program's; the others 0, or 2 for a wrong request.
-- The summary is at most 2,048 bytes and `diff` at most 3,000. Rows left out are counted.
+- The summary is at most 2,048 bytes, `diff` at most 3,000, one `--code` listing at most 3,000 and `query --schema` at most 2,048. Rows
+  left out are counted.
+- `show` prints what there is for each ID and run, and one line where there is nothing: `f12 in r1: no samples` (threads, processes and
+  waits: `not in this run`). An ID that no run knows is named on stderr with exit code 2, after the others are printed.
+- `diff` leaves out a function on over 95 % of the samples on both sides with the same own time (`main` and what calls it), and counts
+  these in one line. Counts of 100 million and more are printed with four digits; `--json` has them whole.
+
+### Call sites
+
+`show fN` lists where samples passed into and out of the function, one row for each call site: samples, the function on the far side,
+the file and line of the call in the calling function, `inlined` when the callee's code was put into the caller's, and `in a loop`.
+The lines are kept in `totals.db`. `in a loop` is read from the binary when `show` runs, only if the file is still the recorded one (size,
+time and build ID); otherwise nothing is said about loops and one line says the binary is gone or changed. It means: in the calling
+function, the call lies between the target of a backward jump and that jump, and execution can come from the call back to it (so
+out-of-line code that jumps back does not count; an indirect jump in between counts as able to). For an inlined callee, the callee's own
+backward jumps do not count.
+
+### Code
+
+`show fN --code` lists the function's instructions with the samples on each, call targets named, jumps with their target as an offset,
+and the source line where it changes. With a precise sampler the address is the sampled instruction itself; the sampler is named.
+Samples include those in code inlined into the function. For an inlined function, only its instructions within the function that got
+the most samples of it are shown, and the listing says so. Instructions without samples that are not calls, jumps or jump targets are
+left out and counted; when that is still too long, those with the most samples are kept, with the calls and the backward jumps of loops
+that hold a tenth of the samples or more.
 - No output names a cause, judges a number or suggests a command.
 - Names, paths and text from the target are printed with control characters escaped.

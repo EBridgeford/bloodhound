@@ -44,7 +44,10 @@ fn made_sites(function: u32) -> bh_store.CallSites {
         callees.push(made_site(1u32, 40u32, true, false, 900u64))
         callees.push(made_site(2u32, 44u32, false, true, 450u64))
     }
-    bh_store.CallSites { callers, callees, gone: Vec.new() }
+    // f2 stands for a function whose caller's binary is no longer there
+    let gone = Vec.new<str>()
+    if function == 2u32 { gone.push("jobq") }
+    bh_store.CallSites { callers, callees, gone }
 }
 
 fn step(at: u64, samples: u64, mnemonic: str, operands: str, flow: str, to: Option<u64>, line: u32) -> bh_store.Instruction {
@@ -361,6 +364,16 @@ test "the code of a function, within its limit" {
         assert j.len() <= CODE_LIMIT + 1u64
         assert_json(j)
         assert_has(ran(path, ["show", "r1", "w1", "--code"]), "usage: --code needs a function ID")
+    }
+}
+
+test "a binary that is gone is said once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = made(dir.path(), "")?
+        let t = ran(path, ["show", "r1", "r2", "f2"])
+        assert t.split("loops not looked for: the binary is gone or changed (jobq)").len() == 2u64
     }
 }
 

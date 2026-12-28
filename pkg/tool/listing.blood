@@ -25,45 +25,71 @@ pub struct CodeFacts {
 
 fn jumps(i: bh_store.Instruction) -> bool { i.flow == "jmp" || i.flow == "jcc" }
 
-// Which instructions are shown. Level 0 shows those with samples, calls, jumps and jump targets; each higher
-// level leaves out more, those with the fewest samples last.
-fn chosen_at(code: bh_store.Code, level: u64) -> Vec<bool> {
+// What is shown when everything fits: the instructions with samples, calls, jumps and jump targets.
+fn whole(code: bh_store.Code) -> Vec<bool> {
     let targets = Set.new<u64>()
     for i in code.instructions {
-        if i.to is .Some(t) && (level == 0u64 || t <= i.at) { targets.insert(t) }
+        if i.to is .Some(t) { targets.insert(t) }
     }
-    let least = if level < 3u64 { 1u64 } else { 1u64 << std.num.min(level - 2u64, 62u64) }
     let out = Vec.new<bool>()
-    for i in code.instructions {
-        let back = i.to is .Some(t) && t <= i.at
-        // calls outlast jump targets and the lesser samples
-        let structure = if level == 0u64 {
-            jumps(i) || i.flow == "call" || targets.contains(i.at)
-        } else if level == 1u64 {
-            back || i.flow == "call" || targets.contains(i.at)
-        } else {
-            back || (i.flow == "call" && level < 8u64)
-        }
-        out.push(i.samples >= least || structure)
-    }
+    for i in code.instructions { out.push(i.samples > 0u64 || jumps(i) || i.flow == "call" || targets.contains(i.at)) }
     // a line saying one instruction is left out is as long as the instruction
-    if level == 0u64 {
-        for k in 1u64..std.num.max(out.len(), 1u64) - 1u64 {
-            if !out[k] && out[k - 1u64] && out[k + 1u64] { out[k] = true }
-        }
+    for k in 1u64..std.num.max(out.len(), 1u64) - 1u64 {
+        if !out[k] && out[k - 1u64] && out[k + 1u64] { out[k] = true }
     }
     out
 }
 
-fn rows_at(code: bh_store.Code, level: u64, most: u64) -> (Vec<CodeRow>, u64, u64) {
-    let keep = chosen_at(code, level)
+@derive(Copy)
+struct Keeper { weight: u64, at: u64 }
+
+// What to keep first when it does not all fit: the instructions with the most samples, together with the calls
+// and the backward jumps of loops that hold a tenth of the samples or more; then the other calls.
+fn by_weight(code: bh_store.Code) -> Vec<Keeper> {
+    let n = code.instructions.len()
+    let upto = Vec.new<u64>()
+    let sum = 0u64
+    let most = 0u64
+    for i in code.instructions {
+        sum = sum + i.samples
+        upto.push(sum)
+        most = std.num.max(most, i.samples)
+    }
+    // as much as an instruction with half the most samples
+    let top = std.num.max(most, 2u64)
+    let hot: Vec<bool> = Vec.filled(n, false)
+    let weight: Vec<u64> = Vec.filled(n, 0u64)
+    for k in 0u64..n {
+        let i = code.instructions[k].clone()
+        let .Some(t) = i.to else { continue }
+        if t > i.at { continue }
+        let first = k
+        while first > 0u64 && code.instructions[first - 1u64].at >= t { first = first - 1u64 }
+        let inside = upto[k] - upto[first] + code.instructions[first].samples
+        if inside == 0u64 || inside * 10u64 < sum { continue }
+        weight[k] = top
+        for j in first..k { hot[j] = true }
+    }
+    let out = Vec.new<Keeper>()
+    for k in 0u64..n {
+        let i = code.instructions[k].clone()
+        let w = if weight[k] != 0u64 { weight[k] }
+            else if i.flow == "call" { if hot[k] { top } else { i.samples * 2u64 + 1u64 } }
+            else { i.samples * 2u64 }
+        if w > 0u64 { out.push(Keeper { weight: w, at: k }) }
+    }
+    out.sort_by { a, b => b.weight.cmp(a.weight).then(a.at.cmp(b.at)) }
+    out
+}
+
+fn rows_of(code: bh_store.Code, keep: Vec<bool>) -> (Vec<CodeRow>, u64, u64) {
     let rows = Vec.new<CodeRow>()
     let skipped = 0u64
     let skipped_samples = 0u64
     let said = ""
     for k in 0u64..code.instructions.len() {
         let i = code.instructions[k].clone()
-        if !keep[k] || rows.len() >= most {
+        if !keep[k] {
             skipped = skipped + 1u64
             skipped_samples = skipped_samples + i.samples
             continue
@@ -85,7 +111,7 @@ fn rows_at(code: bh_store.Code, level: u64, most: u64) -> (Vec<CodeRow>, u64, u6
 }
 
 fn skipped_text(n: u64, samples: u64) -> str {
-    let had = if samples == 0u64 { "" } else { " with ${count(samples)} samples" }
+    let had = if samples == 0u64 { "" } else if samples == 1u64 { " with 1 sample" } else { " with ${count(samples)} samples" }
     let many = if n == 1u64 { "instruction" } else { "instructions" }
     "        .. ${count(n)} ${many}${had}"
 }
@@ -111,23 +137,39 @@ pub fn listing_text(c: CodeFacts) -> str {
     lines_text(out)
 }
 
+fn rendered(run: str, id: str, title: str, code: bh_store.Code, keep: Vec<bool>, json: bool) -> str {
+    let (rows, left_out, left_out_samples) = rows_of(code, keep)
+    let facts = CodeFacts {
+        id: id.clone(), run: run.clone(), name: title.clone()
+        inlined_into: name(code.within, 80u64), sampler: name(code.sampler, 40u64), samples: code.samples
+        instructions: rows, left_out, left_out_samples, missing: code.missing.clone()
+    }
+    if json { std.json.encode(facts) } else { listing_text(facts) }
+}
+
 /// The listing of function `id` of `run` as text or JSON.
 pub fn code_output(run: str, id: str, json: bool) -> str needs { Store } fails { QueryError } {
     let f = ask(run, "SELECT name FROM functions WHERE id=${quote(id)}")?
+    let title = if f.len() > 0u64 { name(f.str_at(0u64, 0u64), 100u64) } else { "" }
     let code = Store.code(run, id_number(id))?
-    let level = 0u64
-    let most = code.instructions.len()
-    loop {
-        let (rows, left_out, left_out_samples) = rows_at(code, level, most)
-        let shown = rows.len()
-        let facts = CodeFacts {
-            id: id.clone(), run: run.clone(), name: if f.len() > 0u64 { name(f.str_at(0u64, 0u64), 100u64) } else { "" }
-            inlined_into: name(code.within, 80u64), sampler: name(code.sampler, 40u64), samples: code.samples
-            instructions: rows, left_out, left_out_samples, missing: code.missing.clone()
+    let all = rendered(run, id, title, code, whole(code), json)
+    if all.len() <= CODE_LIMIT { return all }
+    let ranked = by_weight(code)
+    // the most of the ranked instructions that fit
+    let fits = 0u64
+    let over = ranked.len() + 1u64
+    let best = rendered(run, id, title, code, Vec.filled(code.instructions.len(), false), json)
+    while fits + 1u64 < over {
+        let mid = fits + (over - fits) / 2u64
+        let keep: Vec<bool> = Vec.filled(code.instructions.len(), false)
+        for k in 0u64..mid { keep[ranked[k].at] = true }
+        let out = rendered(run, id, title, code, keep, json)
+        if out.len() <= CODE_LIMIT {
+            fits = mid
+            best = out
+        } else {
+            over = mid
         }
-        let out = if json { std.json.encode(facts) } else { listing_text(facts) }
-        if out.len() <= CODE_LIMIT || shown == 0u64 { break out }
-        if level < 16u64 { level = level + 1u64 } else { most = shown * 9u64 / 10u64 }
-        continue()
     }
+    best
 }
