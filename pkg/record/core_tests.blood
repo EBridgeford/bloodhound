@@ -306,8 +306,8 @@ test "samples over their share halve the rate, down to one in eight" {
 
 test "tracing over the budget runs part of the time, then not at all" {
     let l = Limit.new()
-    // 100 ms of CPU allows 24.5 ms: a burst of 10,000 calls fits
-    l.check(100u64 * MS, 0u64, Seen { samples: 0u64, switches: 0u64, enters: 10000u64, exits: 10000u64 })
+    // 100 ms of CPU allows 13.5 ms: a burst of 7,000 calls fits
+    l.check(100u64 * MS, 0u64, Seen { samples: 0u64, switches: 0u64, enters: 7000u64, exits: 7000u64 })
     assert l.tracing
     l.check(200u64 * MS, 0u64, Seen { samples: 0u64, switches: 0u64, enters: 40000u64, exits: 40000u64 })
     assert !l.tracing
@@ -316,15 +316,20 @@ test "tracing over the budget runs part of the time, then not at all" {
     l.check(3000u64 * MS, 0u64, Seen { samples: 0u64, switches: 0u64, enters: 40000u64, exits: 40000u64 })
     assert l.tracing
     // switches alone are over the budget: turning tracing off is not enough
-    for i in 0u64..40u64 {
-        l.check(3000u64 * MS + i, 0u64, Seen { samples: 0u64, switches: 2000000u64, enters: 40000u64, exits: 40000u64 })
-    }
+    let seen = Seen { samples: 0u64, switches: 2000000u64, enters: 40000u64, exits: 40000u64 }
+    l.check(3001u64 * MS, 0u64, seen)
+    // a burst that is over: still over the budget, but it will be made up for
+    seen.switches = 2000100u64
+    l.check(8100u64 * MS, 0u64, seen)
+    assert !l.tracing && !l.closed
+    seen.switches = 4000000u64
+    l.check(8200u64 * MS, 0u64, seen)
     assert l.closed
 }
 
 test "the recorder's own time counts" {
     assert Limit.new().estimate(Seen { samples: 1u64, switches: 2u64, enters: 3u64, exits: 4u64 }, START_NS + 100u64)
-        == 100u64 + PRICE_SAMPLE + 2u64 * PRICE_SWITCH + 3u64 * PRICE_ENTER + 4u64 * PRICE_EXIT
+        == 100u64 + PRICE_SAMPLE_HIGH + 2u64 * PRICE_SWITCH + 3u64 * PRICE_ENTER + 4u64 * PRICE_EXIT
 }
 
 test "disk: the rate first, then blocks, and nothing when little is free" {

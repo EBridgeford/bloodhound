@@ -7,8 +7,8 @@ How the new `bloodhound` is built. What it must do is in [profiler-spec.md](prof
 
 | Package | Does | Depends on |
 |---|---|---|
-| `bh_runlog` | The run directory: data types, writing blocks, reading a run back, recovery of an unfinished run, dropping old event blocks | nothing of ours |
-| `bh_remote` | Reads a stopped thread's stack from outside (`/proc/PID/mem` and unwind tables), without stopping it | `bh_elf`, `bh_unwind` |
+| `bh_runlog` | The run directory: data types, writing blocks, reading a run back, recovery of an unfinished run, dropping old event blocks | `bh_sys` |
+| `bh_remote` | Reads a stopped thread's stack from outside (`/proc/PID/mem` and unwind tables), without stopping it | `bh_elf`, `bh_unwind`, `binfmt` |
 | `bh_traceid` | Finds and verifies the kernel's trace IDs for system calls as an ordinary user | `bh_sys` |
 | `bh_record` | Starts the target held, opens the kernel events, merges the rings, builds the stack table, limits its own cost, writes through `bh_runlog` | the four above |
 | `bh_names` | Addresses to functions, lines and inlined frames, with a cache for each build | `bh_elf`, `bh_dwarf`, `bh_demangle` |
@@ -24,7 +24,7 @@ highest number ever used there.
 |---|---|---|
 | `stacks` | Facts about the run, files seen, stack tables, totals, threads, processes, reductions, losses, the final record | Never |
 | `events.0000`, `events.0001`, ... | Ordered event blocks, 8 MB a file | Middle files, except blocks around the slowest waits |
-| `pending` | The block being filled, memory-mapped, 4 MB at most | Never |
+| `pending` | The block being filled, memory-mapped, 1 MB at most | Never |
 | `totals.db` | SQLite: the totals with names and lines | Can be rebuilt from `stacks` while the binaries exist |
 
 Both kinds of file are a sequence of sections: magic `BH`, kind, stored size, raw size, CRC-32C of the stored bytes, then zstd data. A
@@ -60,21 +60,26 @@ memory, so they survive the profiler being killed. The reader takes them from th
 | Read and write calls and bytes | Exact, whole process tree | `/proc/PID/io` at exit, before the target is reaped |
 | Other system calls | Not recorded, and listed as such | With `--calls`: exact count, time and place |
 | Instructions, cycles, cache and branch misses, page faults | Exact | Counters inherited by all threads |
+| Callers in a program without frame pointers | Sampled, or exact for a traced call read whole | A copy of the stack (8 KB a sample, 1 KB a call) and unwind tables. One cut short is joined to the thread's last whole stack (`joined_stacks`), or counted in `cut_stacks`. A joined one is never called exact |
 | Threads too short to sample | Exact CPU time, too few samples | Threads that ran under 10 ms: how many, their CPU time, and the samples they got |
 
 A number that was reduced, lost or partial is never printed as if it were whole.
 
 ## Cost limit
 
-The recorder keeps an estimate of what it costs the target: its own CPU time, plus a measured price for each kernel record by kind. Every
-50 ms it compares the total with the target's CPU time, after an allowance for start-up.
+The recorder keeps an estimate of what it costs the target: its own CPU time, plus a measured price for each kernel record by kind. It
+compares the total with the target's CPU time as it goes, after 10 ms of allowance. The first 30 ms of its own CPU time are not held against the target.
+It wakes at least every 5 ms, on `epoll`. Each CPU has two rings of 64 pages, one for traced calls alone, so that a storm of calls can
+lose only calls and never a stop or a sample; with `--calls`, or without frame pointers, the second has 128 pages.
 
 1. Samples may use 0.9%. Above that the rate halves, down to 125 a second. Weights keep shares right.
-2. Everything together may use 4.5%. Above that, `futex` tracing runs for part of the time only. Waits in the gaps get the last sample
+2. Everything together may use 3.5%, by prices that are too low for some programs. Above that, `futex` tracing runs for part of the time only. Waits in the gaps get the last sample
    before them or an outside read, and `futex` counts become partial.
-3. If that is not enough the trace events are closed.
+3. If the program costs more than that even with tracing off, for 5 s of its CPU time, the trace events are closed for good. With `--calls`
+   tracing stays on whatever it costs, and the summary says what that is.
 
-Every change is a reduction record: when, what, and why. Stops and starts of threads are never reduced.
+Every change is a reduction record: when, what, and why. Other kinds of reduction: `counters_multiplexed`, `calls_partial` (the kernel held
+traced calls back), `cut` (an unfinished run: what could not be read back). Stops and starts of threads are never reduced.
 
 ## Disk limit
 

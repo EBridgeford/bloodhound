@@ -208,7 +208,7 @@ fn Session.open_counters(mut s: Session, pid: i32) needs { bh_sys.Sys } {
 
 /// open everything for the held child `pid`. `calls` are traced; `wake` bytes of a ring wake the reader.
 /// Returns .None when not even switches can be recorded, with the reason in `missing`.
-pub fn Session.open(pid: i32, move calls: Vec<bh_traceid.Found>, asked: bool, deep: bool) -> Session
+pub fn Session.open(pid: i32, move calls: Vec<bh_traceid.Found>, asked: bool, deep: bool, stops: bool) -> Session
     needs { bh_sys.Sys, bh_sys.Raw, std.sys.Fs } {
     let s = Session {
         rings: [], execs: [], samplers: [], traces: [], kinds: Map.new(), counters: [], fds: [], sampler: "", period: 0u64,
@@ -227,7 +227,7 @@ pub fn Session.open(pid: i32, move calls: Vec<bh_traceid.Found>, asked: bool, de
     let refused: Set<str> = Set.new()
     let led = 0u64
     for cpu in cpus {
-        let lead = open_event(side_attr(RING_PAGES * PAGE / 4u64), pid, cpu)
+        let lead = open_event(side_attr(RING_PAGES * PAGE / 4u64, stops), pid, cpu)
         if lead < 0i64 { continue }
         let l = lead.to_i32()
         if map_ring(l, RING_PAGES) is .Some(r) {
@@ -348,6 +348,14 @@ pub fn Session.counts(s: Session, mut out: Vec<bh_runlog.Counter>, mut multiplex
 }
 
 pub fn Session.close(mut s: Session) needs { bh_sys.Sys } {
+    // Trace events are opened one after another, above everything the caller gave us, so the child holds no other file.
+    let first = std.i32.MAX
+    let last = -1i32
+    for fd in s.traces {
+        first = std.num.min(first, fd)
+        last = std.num.max(last, fd)
+    }
+    if first > 2i32 && last >= first { let _ = bh_sys.Sys.hold_in_child(first, last) }
     for r in s.rings {
         if r.base != 0u64 { let _ = bh_sys.Sys.munmap(r.base, r.size + PAGE) }
     }

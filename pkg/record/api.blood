@@ -6,6 +6,8 @@ pub struct Options {
     calls: bool = false
     /// read the stacks of traced waits from outside too, and count whether both ways agree
     check: bool = false
+    /// for measuring cost: false records samples and counters alone, with no thread stops and no limit
+    stops: bool = true
 }
 
 pub struct Outcome {

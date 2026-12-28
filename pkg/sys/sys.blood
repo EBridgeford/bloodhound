@@ -19,6 +19,7 @@ pub shareable service Sys default Sys.Live {
     fn peek(addr: u64, mut out: [u8]) -> i64
     fn poke(addr: u64, src: [u8]) -> i64
     fn fork_held(rfd: i32, wfd: i32, path: u64, argv: u64, envp: u64) -> i64
+    fn hold_in_child(first: i32, last: i32) -> i64
     fn perf_ring_drain(base: u64, mut out: std.bytes.Bytes) -> i64
     fn bpf_ring_drain(cons: u64, prod: u64, data_size: u64, mut out: std.bytes.Bytes) -> i64
     fn wait(pid: i32, options: i32, mut out: std.bytes.Bytes) -> i64
@@ -244,6 +245,23 @@ pub layer Sys.Live: Sys needs { Raw, Child } {
                 },
                 .Err(e) => neg_errno(e),
             }
+        }
+    }
+    /// A child that holds only the descriptors first..=last and ends at once. The last close of a trace event waits
+    /// about 30 ms for every CPU; with the child made before our own close, that wait is the child's.
+    fn hold_in_child(first: i32, last: i32) -> i64 {
+        let below = first.to_u32() - 1u32
+        let above = last.to_u32() + 1u32
+        match try Raw.c_fork() {
+            .Ok(p) => {
+                if p == 0i32 {
+                    let _ = Child.close_range_raw(0u32, below, 0i32)
+                    let _ = Child.close_range_raw(above, 4294967295u32, 0i32)
+                    let _ = Child.exit_raw(0i32)
+                }
+                p.to_i64()
+            },
+            .Err(e) => neg_errno(e),
         }
     }
     fn perf_ring_drain(base: u64, mut out: std.bytes.Bytes) -> i64 {

@@ -60,8 +60,8 @@ priv fn attr(kind: u64, config: u64, period: u64, sample_type: u64, flags: u64) 
 }
 
 /// the event that owns a ring and carries switches, forks, exits, maps and names; wakes at `wake` bytes
-fn side_attr(wake: u64) -> std.bytes.Bytes {
-    let flags = F_MMAP | F_MMAP2 | F_BUILD_ID | F_COMM | F_COMM_EXEC | F_TASK | F_SWITCH | F_WATERMARK
+fn side_attr(wake: u64, stops: bool) -> std.bytes.Bytes {
+    let flags = F_MMAP | F_MMAP2 | F_BUILD_ID | F_COMM | F_COMM_EXEC | F_TASK | F_WATERMARK | (if stops { F_SWITCH } else { 0u64 })
     let a = attr(TYPE_SOFTWARE, SW_DUMMY, 0u64, ST_SIDE, flags)
     a.put_u32_le(48u64, wake.to_u32())
     a

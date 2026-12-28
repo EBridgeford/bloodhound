@@ -1,0 +1,77 @@
+namespace bh_record
+
+// Waiting on many descriptors. epoll, because poll asks every one of them each time: with a ring for each CPU that
+// was half of the recorder's CPU time.
+
+const SYS_EPOLL_WAIT: i64 = 232i64
+const SYS_EPOLL_CTL: i64 = 233i64
+const SYS_EPOLL_CREATE1: i64 = 291i64
+const EPOLL_CLOEXEC: i64 = 524288i64
+const CTL_ADD: i64 = 1i64
+const CTL_DEL: i64 = 2i64
+const EPOLL_IN: u32 = 1u32
+/// error or hang-up: an event that has nothing more to say stays so for ever
+const EPOLL_GONE: u32 = 24u32
+/// struct epoll_event on x86-64: u32 events, then u64 data, packed
+const EVENT_SIZE: u64 = 12u64
+const MOST: u64 = 128u64
+const ROOM: u64 = 4096u64
+
+pub struct Ready {
+    fd: i32
+    at: u64             // memory the kernel reads and writes events in
+    events: std.bytes.Bytes
+    n: u64
+}
+
+priv fn call(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64) -> i64 needs { bh_sys.Raw } {
+    match try bh_sys.Raw.c_syscall6(nr, a1, a2, a3, a4, 0i64) { .Ok(r) => r, .Err(_) => -1i64 }
+}
+
+/// Without memory or a descriptor `fd` is -1 and `wait` only sleeps.
+pub fn Ready.open() -> Ready needs { bh_sys.Sys, bh_sys.Raw } {
+    let at = bh_sys.Sys.map_anon(ROOM)
+    let fd = if at <= 0i64 { -1i64 } else { call(SYS_EPOLL_CREATE1, EPOLL_CLOEXEC, 0i64, 0i64, 0i64) }
+    Ready { fd: fd.to_i32(), at: if at <= 0i64 { 0u64 } else { at.to_u64() }, events: std.bytes.Bytes.zeroed(MOST * EVENT_SIZE), n: 0u64 }
+}
+
+pub fn Ready.add(mut r: Ready, fd: i32) needs { bh_sys.Sys, bh_sys.Raw } {
+    if r.fd < 0i32 || fd < 0i32 { return }
+    let e = std.bytes.Bytes.zeroed(EVENT_SIZE)
+    e.put_u32_le(0u64, EPOLL_IN)
+    e.put_u64_le(4u64, fd.to_i64().to_u64())
+    let _ = bh_sys.Sys.poke(r.at, e.view_of())
+    let _ = call(SYS_EPOLL_CTL, r.fd.to_i64(), CTL_ADD, fd.to_i64(), r.at.to_i64())
+}
+
+/// sleep until something is ready or `timeout_ms` have passed
+pub fn Ready.wait(mut r: Ready, timeout_ms: i32) needs { bh_sys.Sys, bh_sys.Raw } {
+    let got = call(SYS_EPOLL_WAIT, r.fd.to_i64(), r.at.to_i64(), MOST.to_i64(), timeout_ms.to_i64())
+    r.n = if got > 0i64 { std.num.min(got.to_u64(), MOST) } else { 0u64 }
+    if r.n > 0u64 { let _ = bh_sys.Sys.peek(r.at, mut r.events.slice_mut(0u64, r.n * EVENT_SIZE)) }
+}
+
+pub fn Ready.has(r: Ready, fd: i32) -> bool {
+    if fd < 0i32 { return false }
+    for i in 0u64..r.n {
+        if std.bytes.load_u64_le(r.events.view_of(), i * EVENT_SIZE + 4u64) == fd.to_i64().to_u64() { return true }
+    }
+    false
+}
+
+/// stop waiting for the events that ended; `keep` and `too` are not events
+pub fn Ready.drop_gone(mut r: Ready, keep: i32, too: i32) needs { bh_sys.Raw } {
+    for i in 0u64..r.n {
+        let fd = std.bytes.load_u64_le(r.events.view_of(), i * EVENT_SIZE + 4u64).to_i64()
+        if (std.bytes.load_u32_le(r.events.view_of(), i * EVENT_SIZE) & EPOLL_GONE) == 0u32 { continue }
+        if fd == keep.to_i64() || fd == too.to_i64() { continue }
+        let _ = call(SYS_EPOLL_CTL, r.fd.to_i64(), CTL_DEL, fd, r.at.to_i64())
+    }
+}
+
+pub fn Ready.close(mut r: Ready) needs { bh_sys.Sys } {
+    if r.fd >= 0i32 { let _ = bh_sys.Sys.close(r.fd) }
+    if r.at != 0u64 { let _ = bh_sys.Sys.munmap(r.at, ROOM) }
+    r.fd = -1i32
+    r.at = 0u64
+}
