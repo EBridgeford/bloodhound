@@ -15,6 +15,8 @@ const CALL_PAGES: u64 = 64u64
 /// together with the others this still leaves room under the usual limit on locked memory
 const BIG_CALL_PAGES: u64 = 128u64
 const EXEC_PAGES: u64 = 2u64
+/// the smallest ring worth having
+const LEAST_PAGES: u64 = 8u64
 
 /// what a sample record stands for: 1 a CPU sample, 2 + 2k entry of traced call k, 3 + 2k its exit
 pub const IS_SAMPLE: u32 = 1u32
@@ -82,20 +84,15 @@ priv fn raise_fd_limit() needs { bh_sys.Sys, bh_sys.Raw } {
     let _ = bh_sys.Sys.munmap(at, PAGE)
 }
 
-/// a ring of `pages` for the event `fd`, or fewer when the kernel's limit on locked memory says so
+/// a ring of `pages` for the event `fd`; .None when the kernel's limit on locked memory has no room for it
 priv fn map_ring(fd: i32, pages: u64) -> Option<Ring> needs { bh_sys.Sys } {
-    let n = pages
-    while n >= 1u64 {
-        let got = bh_sys.Sys.mmap(fd, (n + 1u64) * PAGE, bh_sys.PROT_READ + bh_sys.PROT_WRITE, bh_sys.MAP_SHARED, 0u64)
-        if got >= 0i64 {
-            return .Some(Ring {
-                fd, base: got.to_u64(), size: n * PAGE, stage: std.bytes.Bytes.zeroed(n * PAGE * 2u64), lo: 0u64, hi: 0u64,
-                tail: 0u64, calls: false, last: 0u64
-            })
-        }
-        n = n / 2u64
-    }
-    .None
+    let size = pages * PAGE
+    let got = bh_sys.Sys.mmap(fd, size + PAGE, bh_sys.PROT_READ + bh_sys.PROT_WRITE, bh_sys.MAP_SHARED, 0u64)
+    if got < 0i64 { return .None }
+    .Some(Ring {
+        fd, base: got.to_u64(), size, stage: std.bytes.Bytes.zeroed(size * 2u64), lo: 0u64, hi: 0u64,
+        tail: 0u64, calls: false, last: 0u64
+    })
 }
 
 /// read the number in a sysfs file
@@ -224,43 +221,76 @@ pub fn Session.open(pid: i32, move calls: Vec<bh_traceid.Found>, asked: bool, de
     }
     let chosen = s.choose_sampler(pid, cpus[0u64])
     if chosen.is_none() { s.missing.push("CPU samples cannot be opened here.") }
-    let refused: Set<str> = Set.new()
-    let led = 0u64
+    // Every CPU has a ring of the same size, or there is no recording: with a CPU left out, what ran there would count
+    // as time off a CPU. The rings that nothing works without come first, for all CPUs.
+    let pages = RING_PAGES
+    while !s.lead_rings(pid, cpus, pages, stops) {
+        s.unmap()
+        if pages == LEAST_PAGES { break }
+        pages = pages / 2u64
+    }
+    if s.rings.len() == 0u64 {
+        let _ = bh_sys.Sys.munmap(at, PAGE)
+        s.missing.push("Kernel events cannot be opened on every CPU here (kernel.perf_event_paranoid, or the limit on locked memory, which recordings at the same time share).")
+        return s
+    }
+    let room = pages
+    if chosen is .Some(k) {
+        for i in 0u64..cpus.len() {
+            let fd = open_event(s.sampler_attr(k), pid, cpus[i])
+            if s.redirect(fd, s.rings[i].fd, at, IS_SAMPLE) { s.samplers.push(fd.to_i32()) }
+        }
+        if s.samplers.len() < cpus.len() { s.missing.push("CPU samples cannot be opened on every CPU.") }
+    }
+    let most = call_pages
+    while s.calls.len() > 0u64 && !s.call_rings(pid, cpus, call_pages, at) {
+        if call_pages == LEAST_PAGES {
+            s.missing.push("System calls are not traced: the limit on locked memory leaves no room.")
+            break
+        }
+        call_pages = call_pages / 2u64
+    }
+    if room < RING_PAGES || (call_pages < most && s.traces.len() > 0u64) {
+        s.missing.push("The limit on locked memory left room for smaller buffers only (${room * 4u64} KiB and ${call_pages * 4u64} KiB for each CPU), so more records can be lost.")
+    }
+    let _ = bh_sys.Sys.munmap(at, PAGE)
+    s.open_counters(pid)
+    s
+}
+
+/// the event of switches, mappings and thread starts on every CPU, with its ring, and the one of names
+fn Session.lead_rings(mut s: Session, pid: i32, cpus: Vec<i32>, pages: u64, stops: bool) -> bool needs { bh_sys.Sys } {
     for cpu in cpus {
-        let lead = open_event(side_attr(RING_PAGES * PAGE / 4u64, stops), pid, cpu)
-        if lead < 0i64 { continue }
-        let l = lead.to_i32()
-        if map_ring(l, RING_PAGES) is .Some(r) {
-            s.rings.push(r)
-            s.fds.push(l)
-            led += 1u64
-        } else {
-            close_fd(l)
-            continue
-        }
+        let lead = open_event(side_attr(pages * PAGE / 4u64, stops), pid, cpu)
+        if lead < 0i64 { return false }
+        s.fds.push(lead.to_i32())
+        let ring = map_ring(lead.to_i32(), pages)
+        if ring is .Some(r) { s.rings.push(r) } else { return false }
         let names = open_event(exec_attr(), pid, cpu)
-        if names >= 0i64 {
-            if map_ring(names.to_i32(), EXEC_PAGES) is .Some(r) {
-                s.execs.push(r)
-                s.fds.push(names.to_i32())
-            } else {
-                close_fd(names.to_i32())
-            }
-        }
-        if chosen is .Some(k) {
-            let fd = open_event(s.sampler_attr(k), pid, cpu)
-            if s.redirect(fd, l, at, IS_SAMPLE) { s.samplers.push(fd.to_i32()) }
-        }
-        // the first call that opens owns the ring of calls
+        if names < 0i64 { continue }
+        s.fds.push(names.to_i32())
+        if map_ring(names.to_i32(), EXEC_PAGES) is .Some(r) { s.execs.push(r) } else { return false }
+    }
+    true
+}
+
+/// The traced calls on every CPU, the first of them with the ring for all. A call that cannot be opened is left out
+/// everywhere. False when a ring found no room; nothing is left open then.
+fn Session.call_rings(mut s: Session, pid: i32, cpus: Vec<i32>, pages: u64, at: u64) -> bool needs { bh_sys.Sys } {
+    let refused: Set<str> = Set.new()
+    let events = s.fds.len()
+    let rings = s.rings.len()
+    let room = true
+    for cpu in cpus {
         let owner = -1i32
         for i in 0u64..s.calls.len() {
             let name = s.calls[i].name.clone()
             if refused.contains(name.clone()) { continue }
-            let enter = open_event(enter_attr(s.calls[i].enter, call_pages * PAGE / 4u64, deep), pid, cpu)
+            let enter = open_event(enter_attr(s.calls[i].enter, pages * PAGE / 4u64, s.deep), pid, cpu)
             let exit = open_event(exit_attr(s.calls[i].exit), pid, cpu)
             let ok_enter = false
             if owner < 0i32 && enter >= 0i64 {
-                if map_ring(enter.to_i32(), call_pages) is .Some(r) {
+                if map_ring(enter.to_i32(), pages) is .Some(r) {
                     r.calls = true
                     s.rings.push(r)
                     owner = enter.to_i32()
@@ -268,12 +298,17 @@ pub fn Session.open(pid: i32, move calls: Vec<bh_traceid.Found>, asked: bool, de
                     s.id_of(owner, at, (2u64 + 2u64 * i).to_u32())
                     ok_enter = true
                 } else {
+                    room = false
                     close_fd(enter.to_i32())
                 }
             } else {
                 ok_enter = s.redirect(enter, owner, at, (2u64 + 2u64 * i).to_u32())
             }
-            let ok_exit = s.redirect(exit, owner, at, (3u64 + 2u64 * i).to_u32())
+            let ok_exit = room && s.redirect(exit, owner, at, (3u64 + 2u64 * i).to_u32())
+            if !room {
+                if exit >= 0i64 { close_fd(exit.to_i32()) }
+                break
+            }
             if ok_enter { s.traces.push(enter.to_i32()) }
             if ok_exit { s.traces.push(exit.to_i32()) }
             if !ok_enter || !ok_exit {
@@ -281,15 +316,30 @@ pub fn Session.open(pid: i32, move calls: Vec<bh_traceid.Found>, asked: bool, de
                 s.missing.push("The $name system call cannot be traced here.")
             }
         }
+        if !room { break }
     }
-    let _ = bh_sys.Sys.munmap(at, PAGE)
-    if s.rings.len() == 0u64 {
-        s.missing.push("Kernel events cannot be opened here (kernel.perf_event_paranoid, or a limit on locked memory).")
-    } else {
-        if led < cpus.len() { s.missing.push("Events cannot be opened on every CPU.") }
-        s.open_counters(pid)
+    if room { return true }
+    while s.rings.len() > rings {
+        let last = s.rings.len() - 1u64
+        let _ = bh_sys.Sys.munmap(s.rings[last].base, s.rings[last].size + PAGE)
+        s.rings.truncate(last)
     }
-    s
+    for i in events..s.fds.len() { close_fd(s.fds[i]) }
+    s.fds.truncate(events)
+    s.traces.clear()
+    false
+}
+
+/// close every event and ring
+fn Session.unmap(mut s: Session) needs { bh_sys.Sys } {
+    for r in s.rings {
+        if r.base != 0u64 { let _ = bh_sys.Sys.munmap(r.base, r.size + PAGE) }
+    }
+    for r in s.execs { let _ = bh_sys.Sys.munmap(r.base, r.size + PAGE) }
+    for fd in s.fds { if fd >= 0i32 { close_fd(fd) } }
+    s.rings.clear()
+    s.execs.clear()
+    s.fds.clear()
 }
 
 pub fn Session.usable(s: Session) -> bool { s.rings.len() > 0u64 }
@@ -356,12 +406,5 @@ pub fn Session.close(mut s: Session) needs { bh_sys.Sys } {
         last = std.num.max(last, fd)
     }
     if first > 2i32 && last >= first { let _ = bh_sys.Sys.hold_in_child(first, last) }
-    for r in s.rings {
-        if r.base != 0u64 { let _ = bh_sys.Sys.munmap(r.base, r.size + PAGE) }
-    }
-    for r in s.execs { let _ = bh_sys.Sys.munmap(r.base, r.size + PAGE) }
-    for fd in s.fds { if fd >= 0i32 { close_fd(fd) } }
-    s.rings.clear()
-    s.execs.clear()
-    s.fds.clear()
+    s.unmap()
 }

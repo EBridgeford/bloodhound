@@ -44,7 +44,7 @@ fn thread_cpu() -> u64 {
 #[inline(never)]
 fn grand(ns: &mut [u64; 2]) -> u64 {
     let mut x = 1;
-    for _ in 0..4000 {
+    for _ in 0..12000 {
         let start = thread_cpu();
         x = caller_a(x, black_box(70000));
         let middle = thread_cpu();

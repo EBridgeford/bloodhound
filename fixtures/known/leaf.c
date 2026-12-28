@@ -22,7 +22,7 @@ NOINLINE uint64_t caller_b(uint64_t x, long n) {
 }
 NOINLINE uint64_t grand(uint64_t *ns) {
     uint64_t x = 1;
-    for (int r = 0; r < 4000; r++) {
+    for (int r = 0; r < 12000; r++) {
         TIMED(ns[0], x = caller_a(x, 70000));
         TIMED(ns[1], x = caller_b(x, 30000));
     }

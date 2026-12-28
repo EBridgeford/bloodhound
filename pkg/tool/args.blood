@@ -78,10 +78,20 @@ pub fn parse_runs(s: str) -> Vec<str> fails { UsageError } {
     out
 }
 
-/// Seconds, such as "1.5", as nanoseconds.
+/// Seconds, such as "1.5", as nanoseconds. A time may also carry its unit, as the output does: "1.5s", "20ms", "300us", "7ns".
 pub fn parse_seconds(s: str) -> u64 fails { UsageError } {
-    let v = std.num.parse_f64(s) ?? (0.0 - 1.0)
-    if v >= 0.0 && v <= 1.0e9 { (v * 1.0e9 + 0.5).to_u64() } else { fail UsageError { msg: "not a time in seconds: ${name(s, 30u64)}" } }
+    let number = s.clone()
+    let unit = 1.0e9
+    let units: [(str, f64); 4] = [("ms", 1.0e6), ("us", 1.0e3), ("ns", 1.0), ("s", 1.0e9)]
+    for (suffix, ns) in units {
+        if s.ends_with(suffix) {
+            number = s.replace(suffix, "")
+            unit = ns
+            break
+        }
+    }
+    let v = std.num.parse_f64(number) ?? (0.0 - 1.0)
+    if v >= 0.0 && v * unit <= 1.0e18 { (v * unit + 0.5).to_u64() } else { fail UsageError { msg: "not a time in seconds: ${name(s, 30u64)}" } }
 }
 
 pub fn parse(argv: [str]) -> Line fails { UsageError } {
