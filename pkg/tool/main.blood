@@ -34,6 +34,7 @@ fn dispatch(argv: [str]) -> u8
                 _ => try {
                     let r = answer(move line)?
                     say(r.out.clone())
+                    if !r.note.is_empty() { std.sys.Stdio.eprintln("bloodhound: ${r.note}") }
                     if r.refused.is_empty() { 0u8 } else { refuse(name(r.refused, 400u64)) }
                 } catch {
                     QueryError { msg } => refuse(name(msg, 400u64)),

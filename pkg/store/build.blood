@@ -169,6 +169,7 @@ priv fn build_rows(home: str, name: str, run: bh_runlog.Run, move b: Builder) ->
     for k in 0..b.frames.func.len() { b.frames.func[k] = fid[b.frames.func[k].to_u64()] }
     rows.add(FRAMES, [bsqlite.OwnedVal.Blob(b.frames.encode())])
     rows.add(FRAMES, [bsqlite.OwnedVal.Blob(b.frames.encode_lines())])
+    rows.add(FRAMES, [bsqlite.OwnedVal.Blob(b.tree.encode(fid))])
     rows
 }
 

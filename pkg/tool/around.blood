@@ -19,7 +19,7 @@ pub struct AroundFacts {
 }
 
 // One thing a thread did in the window.
-priv struct Part { thread: str, time: u64, events: u64, text: str }
+priv struct Did { thread: str, time: u64, events: u64, text: str }
 
 // The longest recorded time of a wait: from `slowest`, else from the events when the run is small
 // enough to read them all.
@@ -63,7 +63,7 @@ pub fn around_facts(run: str, id: str) -> AroundFacts needs { Store } fails { Qu
     let f = ask(run, "SELECT id,name FROM functions")?
     for i in 0u64..f.len() { names.insert(f.str_at(i, 0u64), f.str_at(i, 1u64)) }
 
-    let parts = Vec.new<Part>()
+    let parts = Vec.new<Did>()
     for i in 0u64..s.len() {
         let kind = s.str_at(i, 1u64)
         let events = s.num(i, 4u64) ?? 0u64
@@ -82,7 +82,7 @@ pub fn around_facts(run: str, id: str) -> AroundFacts needs { Store } fails { Qu
         } else {
             name(kind, 16u64)
         }
-        parts.push(Part { thread: s.str_at(i, 0u64), time, events, text })
+        parts.push(Did { thread: s.str_at(i, 0u64), time, events, text })
     }
     parts.sort_by { a, b => match b.time.cmp(a.time) {
         .Equal => match b.events.cmp(a.events) { .Equal => a.text.cmp(b.text), o => o },

@@ -6,7 +6,7 @@ pub struct UsageError { pub msg: str }
 
 pub enum Command {
     Run { options: RecordOptions, args: Vec<str> },
-    Show { runs: Vec<str>, ids: Vec<str>, code: bool },
+    Show { runs: Vec<str>, ids: Vec<str>, code: bool, span: Span },
     Around { id: str, run: Option<str> },
     Diff { a: Vec<str>, b: Vec<str> },
     Query { runs: Vec<str>, from_ns: u64, to_ns: u64, sql: str },
@@ -18,6 +18,7 @@ pub struct Line { pub json: bool, pub command: Command }
 
 pub const USAGE: str = r#"usage: bloodhound run [--calls] PROGRAM ARGS...
        bloodhound show [RUN...] [ID...] [--code]
+       bloodhound show [RUN] t1 [--from S] [--to S] [--slices N]
        bloodhound around ID [RUN]
        bloodhound diff A B            A and B are r1, r1..r5 or r1,r3
        bloodhound query [RUN...] [--from S] [--to S] "SQL"
@@ -127,6 +128,7 @@ pub fn parse(argv: [str]) -> Line fails { UsageError } {
     let code = false
     let from_ns = 0u64
     let to_ns = 0u64
+    let slices = 0u64
     let options = true
     while i < argv.len() {
         let a = argv[i].clone()
@@ -135,7 +137,13 @@ pub fn parse(argv: [str]) -> Line fails { UsageError } {
         else if options && a == "--" { options = false }
         else if options && verb == "query" && a == "--schema" { schema = true }
         else if options && verb == "show" && a == "--code" { code = true }
-        else if options && verb == "query" && (a == "--from" || a == "--to") {
+        else if options && verb == "show" && a == "--slices" {
+            let n = if i < argv.len() { digits(argv[i]) ?? 0u64 } else { 0u64 }
+            if n == 0u64 || n > MOST_SLICES { fail UsageError { msg: "--slices needs a number from 1 to ${MOST_SLICES}" } }
+            i = i + 1u64
+            slices = n
+        }
+        else if options && (verb == "query" || verb == "show") && (a == "--from" || a == "--to") {
             if i >= argv.len() { fail UsageError { msg: "${a} needs a time in seconds" } }
             let t = parse_seconds(argv[i])?
             i = i + 1u64
@@ -144,7 +152,7 @@ pub fn parse(argv: [str]) -> Line fails { UsageError } {
         else if options && a.starts_with("--") && verb != "query" { fail UsageError { msg: "unknown option: ${name(a, 40u64)}" } }
         else { rest.push(a) }
     }
-    let command = if verb == "show" { show_command(rest.view_of(), code)? }
+    let command = if verb == "show" { show_command(rest.view_of(), code, Span { from_ns, to_ns, slices })? }
         else if verb == "around" { around_command(rest.view_of())? }
         else if verb == "diff" {
             if rest.len() != 2u64 { fail UsageError { msg: "diff needs two run lists, A and B" } }
@@ -173,7 +181,7 @@ pub fn parse(argv: [str]) -> Line fails { UsageError } {
     Line { json, command }
 }
 
-fn show_command(rest: [str], code: bool) -> Command fails { UsageError } {
+fn show_command(rest: [str], code: bool, span: Span) -> Command fails { UsageError } {
     let runs = Vec.new<str>()
     let ids = Vec.new<str>()
     for a in rest {
@@ -188,7 +196,13 @@ fn show_command(rest: [str], code: bool) -> Command fails { UsageError } {
         }
     }
     if code && !ids.any({ id => id.starts_with("f") }) { fail UsageError { msg: "--code needs a function ID (f1)" } }
-    Command.Show { runs, ids, code }
+    if !span.whole() {
+        if span.from_ns >= span.to_ns && span.to_ns != 0u64 { fail UsageError { msg: "--from is not before --to" } }
+        // the main thread of the run
+        if ids.is_empty() { ids.push("t1") }
+        if ids.any({ id => !id.starts_with("t") }) { fail UsageError { msg: "--from, --to and --slices are for a thread (t1)" } }
+    }
+    Command.Show { runs, ids, code, span }
 }
 
 fn around_command(rest: [str]) -> Command fails { UsageError } {

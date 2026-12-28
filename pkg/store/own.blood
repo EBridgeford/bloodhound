@@ -18,11 +18,20 @@ priv fn is_system_module(path: str, main: str) -> bool {
     path.starts_with("/nix/store/") && base_name(path).contains(".so")
 }
 
-priv fn is_std_source(file: str) -> bool {
+/// Whether a source file is of a language's standard library or the C library's wrappers.
+pub fn is_std_source(file: str) -> bool {
     if file.contains("rust/library/") || file.starts_with("rustc/") || file.contains("/rustc/") { return true }
     // glibc's checked wrappers, inlined into the program
     if file.contains("/include/bits/") { return true }
     file.ends_with(".blood") && (file.starts_with("std/") || file.contains("/std/"))
+}
+
+/// Whether `name` was made up by a compiler, so that it tells a reader nothing: thunks, drop and retain code.
+pub fn made_name(name: str) -> bool {
+    if name.starts_with("qfnthunk_") { return true }
+    if name.starts_with("__blood_") && name.contains("_t_") { return true }
+    if name.starts_with("core::ptr::drop_in_place") || name.starts_with("core::ops::function::Fn") { return true }
+    name.starts_with("non-virtual thunk to ") || name.starts_with("virtual thunk to ")
 }
 
 /// The path of the first process's program.

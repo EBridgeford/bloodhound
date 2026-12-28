@@ -315,3 +315,75 @@ test "the schema text names every table and column, in at most 2048 bytes" {
         }
     }
 }
+
+fn tree_text(home: str, run: bh_runlog.Run) -> str needs { std.sys.Fs } fails { Error } {
+    provide { RunSource.Fake(run, small_events()), Resolver.Small } {
+        let t = Store.open(home).tree("r1")?
+        let names = Map.new<u32, str>()
+        for row in Store.open(home).query([], .None, .None, "SELECT CAST(substr(id, 2) AS INTEGER), name FROM functions", 100)?.rows {
+            if row[0] is .Int(id) && row[1] is .Text(s) { names.insert(id.to_u64().to_u32(), s.clone()) }
+        }
+        let out = Vec.new<str>()
+        for i in 1u64..t.parent.len() {
+            if t.n[i] == 0u64 { continue }
+            let path = ""
+            let k = i
+            while k != 0u64 {
+                path = "${names.lookup(t.func[k]) ?? "?"} ${path}"
+                k = t.parent[k].to_u64()
+            }
+            out.push("${path}${t.n[i]} ${(t.ns[i] / 1000000.0 + 0.5).to_u64()}")
+        }
+        out.sort()
+        std.text.join(out, "; ")
+    }
+}
+
+test "the call tree holds every sample, also for totals saved without one" {
+    provide { std.sys.MemFs } {
+        let db = store_small("/h", "r1", small_run())?
+        let want = "main work 60 450; main work hash 30 225; main work work deep 10 75"
+        expect(tree_text("/h", small_run())?, want)
+        // as an older version saved it: names and lines only
+        db.rows.tables[FRAMES].truncate(2)
+        db.write("/h/runs/r1/totals.db")?
+        expect(tree_text("/h", small_run())?, want)
+    }
+}
+
+test "a thread over time: exact states, sampled places, and what ran beside it" {
+    provide { std.sys.MemFs } {
+        let run = small_run()
+        run.threads.push(thread(101u32, 101u32, 900u64, 50u64, 0u64))
+        let _ = store_small("/h", "r1", run)?
+        let events = small_events()
+        events.push(bh_runlog.Event { thread: 1u32, kind: bh_runlog.WAIT_TRACED, t_ns: 400u64, dur_ns: 200u64, site: 2u32 })
+        events.push(bh_runlog.Event { thread: 1u32, kind: bh_runlog.PUSHED, t_ns: 700u64, dur_ns: 50u64, site: bh_runlog.NO_SITE })
+        events.push(bh_runlog.Event { thread: 1u32, kind: bh_runlog.SAMPLE, t_ns: 1000u64, dur_ns: 100u64, site: 0u32 })
+        provide { RunSource.Fake(run, events), Resolver.Small } {
+            let .Some(t) = Store.open("/h").timeline("r1", 1u32, 0u64, 1000u64, 2u64)? else { return std.test.fail_msg("no t1") }
+            assert t.slices.len() == 2u64
+            let a = t.slices[0]
+            let b = t.slices[1]
+            assert a.from_ns == 0u64 && a.to_ns == 500u64 && b.to_ns == 1000u64
+            assert a.blocked_ns == 100u64 && a.running_ns == 400u64 && a.pushed_ns == 0u64 && a.samples == 1u64
+            // the sample at the end of the range is outside of it
+            assert b.blocked_ns == 100u64 && b.pushed_ns == 50u64 && b.running_ns == 350u64 && b.samples == 0u64
+            assert b.at.len() == 1u64 && b.at[0].ns == 100u64 && b.at[0].wait == 1u32
+            // t2 runs from 500 and is blocked from 600; p2 runs from 900
+            assert a.mates_ns == 0u64 && b.mates_ns == 100u64
+            assert b.others.len() == 1u64 && b.others[0].process == 2u32 && b.others[0].ns == 100u64
+            assert Store.open("/h").timeline("r1", 9u32, 0u64, 0u64, 2u64)? is .None
+            // more slices than nanoseconds, and a range after the thread's end
+            let .Some(few) = Store.open("/h").timeline("r1", 1u32, 10u64, 13u64, 200u64)? else { return std.test.fail_msg("no t1") }
+            assert few.slices.len() == 3u64
+            let .Some(none) = Store.open("/h").timeline("r1", 1u32, 3_000_000_000u64, 0u64, 5u64)? else { return std.test.fail_msg("no t1") }
+            assert none.slices.is_empty()
+        }
+        run.reductions.push(bh_runlog.Reduction { t_ns: 700u64, end_ns: 800u64, what: "events_dropped", detail: "" })
+        provide { RunSource.Fake(run, events), Resolver.Small } {
+            let .Some(t) = Store.open("/h").timeline("r1", 1u32, 0u64, 1000u64, 2u64)? else { return std.test.fail_msg("no t1") }
+            assert t.slices[0].kept && !t.slices[1].kept
+        }
+    }
+}

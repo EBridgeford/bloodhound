@@ -1,0 +1,108 @@
+namespace bh_store
+
+// Every sampled stack of a run as one tree of functions. It is kept with the totals, so that a summary or a
+// comparison can cut the run's time by what calls what without reading the run's own files.
+
+/// Entry 0 is above everything. An entry's parent comes before it. `func` is a function's ID number; `n` samples
+/// ended exactly there, with `ns` of program time between them.
+pub struct CallTree { pub parent: Vec<u32>, pub func: Vec<u32>, pub n: Vec<u64>, pub ns: Vec<f64> }
+
+/// The tree while a run is counted: functions are a builder's own numbers and `weight` is cycles.
+struct TreeSum {
+    keys: PairIds = PairIds {}
+    parent: Vec<u32> = [0u32], func: Vec<u32> = [NOBODY], n: Vec<u64> = [0u64], weight: Vec<u64> = [0u64]
+}
+
+fn TreeSum.child(mut t: TreeSum, parent: u32, func: u32) -> u32 {
+    let k = t.keys.number(parent.to_u64(), func.to_u64()) + 1u64
+    if k == t.parent.len() {
+        t.parent.push(parent)
+        t.func.push(func)
+        t.n.push(0u64)
+        t.weight.push(0u64)
+    }
+    k.to_u32()
+}
+
+/// through the functions of the address at index `at` of `frames`, which are kept innermost first
+fn TreeSum.through(mut t: TreeSum, frames: Frames, at: u32, parent: u32) -> u32 {
+    let out = parent
+    let from = frames.start(at)
+    let k = frames.ends[at.to_u64()].to_u64()
+    while k > from {
+        k -= 1u64
+        out = t.child(out, frames.func[k])
+    }
+    out
+}
+
+// _frames.data, third row: for each entry but the first u32 parent, u32 function, u32 samples, u64 weight.
+fn TreeSum.encode(t: TreeSum, fid: Vec<u32>) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(t.parent.len() * 20u64)
+    for i in 1u64..t.parent.len() {
+        b.push_u32_le(t.parent[i])
+        b.push_u32_le(fid[t.func[i].to_u64()])
+        b.push_u32_le(std.num.min(t.n[i], 4294967295u64).to_u32())
+        b.push_u64_le(t.weight[i])
+    }
+    b.into_vec()
+}
+
+priv fn decode_tree(data: [u8], program_ns: u64) -> CallTree fails { std.Malformed } {
+    let t = CallTree { parent: [0u32], func: [0u32], n: [0u64], ns: [0.0] }
+    let weight = 0u64
+    let r = std.bytes.Reader.new(data)
+    while r.remaining() > 0u64 {
+        let .Some(parent) = r.u32_le() else { fail std.Malformed { at: r.pos() } }
+        let .Some(func) = r.u32_le() else { fail std.Malformed { at: r.pos() } }
+        let .Some(n) = r.u32_le() else { fail std.Malformed { at: r.pos() } }
+        let .Some(w) = r.u64_le() else { fail std.Malformed { at: r.pos() } }
+        if parent.to_u64() >= t.parent.len() { fail std.Malformed { at: r.pos() } }
+        t.parent.push(parent)
+        t.func.push(func)
+        t.n.push(n.to_u64())
+        t.ns.push(w.to_f64())
+        weight += w
+    }
+    let scale = if weight == 0u64 { 0.0 } else { program_ns.to_f64() / weight.to_f64() }
+    for i in 0u64..t.ns.len() { t.ns[i] = t.ns[i] * scale }
+    t
+}
+
+/// The tree of a run saved before the totals held it.
+priv fn tree_of(run: bh_runlog.Run, stored: Stored) -> CallTree {
+    let found = stacks_of(run, stored.frames)
+    let size = found.paths.parent.len()
+    let t = CallTree { parent: found.paths.parent.clone(), func: found.paths.func.clone(), n: Vec.filled(size, 0u64), ns: Vec.filled(size, 0.0) }
+    let weight = 0u64
+    for s in found.stacks {
+        if s.what == bh_runlog.SAMPLE { weight += s.ns }
+    }
+    let scale = if weight == 0u64 { 0.0 } else { (stored.program_ns ?? 0u64).to_f64() / weight.to_f64() }
+    for s in found.stacks {
+        if s.what != bh_runlog.SAMPLE { continue }
+        t.n[s.path.to_u64()] += s.n
+        t.ns[s.path.to_u64()] += s.ns.to_f64() * scale
+    }
+    t
+}
+
+/// The sampled stacks of `run` as a tree of function ID numbers.
+pub fn Store.tree(s: Store, run: str) -> CallTree needs { std.sys.Fs, RunSource, Resolver } fails { Error } {
+    let path = s.totals(run)?
+    let db: bsqlite.Database = open_totals(path)?
+    defer bsqlite.Database.close(move db)
+    let kept = try { db.query("SELECT data,(SELECT program_ns FROM runs) FROM _frames LIMIT 1 OFFSET 2")? } catch {
+        e => fail damaged(path, bsqlite.error_text(e))
+    }
+    if !kept.rows.is_empty() && kept.rows[0].vals[0] is .Blob(b) {
+        let program = if kept.rows[0].vals[1] is .Int(x) { std.num.max(x, 0i64).to_u64() } else { 0u64 }
+        return try { decode_tree(b.view_of(), program)? } catch { _ => fail damaged(path, "call tree cut short") }
+    }
+    let stored = read_stored(path, mut db)?
+    let dir = "${s.home}/runs/$run"
+    let data = try { RunSource.run(dir)? } catch {
+        LoadError { message } => fail damaged(dir, message)
+    }
+    tree_of(data, stored)
+}

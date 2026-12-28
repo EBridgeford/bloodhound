@@ -32,6 +32,17 @@ pub layer Store.Home(move home: str): Store needs { std.sys.Fs, bh_store.RunSour
             e => fail QueryError { msg: refusal(e) }
         }
     }
+    fn tree(run: str) -> bh_store.CallTree fails { QueryError } {
+        try { bh_store.Store.open(home.clone()).tree(run)? } catch {
+            e => fail QueryError { msg: refusal(e) }
+        }
+    }
+    fn timeline(run: str, thread: u32, from_ns: u64, to_ns: u64, slices: u64) -> bh_store.Timeline fails { QueryError } {
+        let got = try { bh_store.Store.open(home.clone()).timeline(run, thread, from_ns, to_ns, slices)? } catch {
+            e => fail QueryError { msg: refusal(e) }
+        }
+        match move got { .Some(t) => t, .None => fail QueryError { msg: "no such id in ${run}: t${thread}" } }
+    }
     fn code(run: str, function: u32) -> bh_store.Code fails { QueryError } {
         try { bh_store.Store.open(home.clone()).code(run, function)? } catch {
             e => fail QueryError { msg: refusal(e) }

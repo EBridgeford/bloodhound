@@ -19,6 +19,10 @@ pub service Store {
     fn runs() -> Vec<str> fails { QueryError };
     /// The calls samples passed through into and out of function number `function` of `run`.
     fn call_sites(run: str, function: u32) -> bh_store.CallSites fails { QueryError };
+    /// The sampled stacks of `run` as a tree of function numbers.
+    fn tree(run: str) -> bh_store.CallTree fails { QueryError };
+    /// Thread number `thread` of `run` from `from_ns` to `to_ns` (0 for its end) in equal slices.
+    fn timeline(run: str, thread: u32, from_ns: u64, to_ns: u64, slices: u64) -> bh_store.Timeline fails { QueryError };
     /// The machine code of function number `function` of `run` with the samples on each instruction.
     fn code(run: str, function: u32) -> bh_store.Code fails { QueryError };
 }

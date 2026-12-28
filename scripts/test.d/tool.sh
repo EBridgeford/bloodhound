@@ -43,8 +43,12 @@ has "$d" "A r1, B r2" diff
 has "$("$BH" query r1 "SELECT count(*) AS n FROM threads")" "5" query
 has "$("$BH" query r1 r2 "SELECT run, path FROM stacks WHERE kind='blocked' ORDER BY total_ns DESC LIMIT 2")" " > " "stacks of two runs"
 has "$("$BH" query r1 --from 1 --to 2 "SELECT kind, count(*) FROM events GROUP BY kind")" "blocked" "events in a range"
-has "$("$BH" query r1 "SELECT t_ns FROM events")" "more rows left out" "rows left out"
-"$BH" query r1 --json "SELECT t_ns FROM events" | jq -e '(.rows | length) == 30 and .left_out > 0' >/dev/null || fail "left_out"
+# rows left out are told before the rows and on stderr; JSON leaves none out
+has "$("$BH" query r1 "SELECT t_ns FROM events" 2>/dev/null | sed -n 1p)" "more rows left out" "rows left out, first line"
+has "$("$BH" query r1 "SELECT t_ns FROM events" 2>&1 >/dev/null)" "more rows left out" "rows left out, stderr"
+events=$("$BH" query r1 "SELECT count(*) AS n FROM events" | sed -n 2p)
+[ "$events" -gt 30 ] || fail "too few events to leave any out: $events"
+"$BH" query r1 --json "SELECT t_ns FROM events" | jq -e --argjson n "$events" '(.rows | length) == $n and .left_out == 0' >/dev/null || fail "JSON leaves rows out"
 "$BH" query r1 --json "SELECT t_ns FROM events LIMIT 100" | jq -e '(.rows | length) == 100 and .left_out == 0' >/dev/null || fail "LIMIT raises the cap"
 has "$("$BH" query --schema)" "wait_lengths" schema
 ok "show, around, diff, query"

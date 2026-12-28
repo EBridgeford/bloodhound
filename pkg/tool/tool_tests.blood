@@ -28,7 +28,43 @@ layer Store.File(move path: str): Store needs { std.sys.Fs } {
         out
     }
     fn call_sites(run: str, function: u32) -> bh_store.CallSites fails { QueryError } { made_sites(function) }
+    fn tree(run: str) -> bh_store.CallTree fails { QueryError } { made_tree(query_file(path, "SELECT function,self_samples,self_ns FROM cpu WHERE run=${quote(run)}", ALL_ROWS)?) }
+    fn timeline(run: str, thread: u32, from_ns: u64, to_ns: u64, slices: u64) -> bh_store.Timeline fails { QueryError } { made_timeline() }
     fn code(run: str, function: u32) -> bh_store.Code fails { QueryError } { made_code(run) }
+}
+
+// Every function called from f3, jobq::main.
+fn made_tree(t: Table) -> bh_store.CallTree {
+    let out = bh_store.CallTree { parent: [0u32, 0u32], func: [0u32, 3u32], n: [0u64, 0u64], ns: [0.0, 0.0] }
+    for i in 0u64..t.len() {
+        out.parent.push(1u32)
+        out.func.push(id_number(t.str_at(i, 0u64)))
+        out.n.push(t.num(i, 1u64) ?? 0u64)
+        out.ns.push(t.real(i, 2u64) ?? 0.0)
+    }
+    out
+}
+
+fn moment(path: u32, wait: u32, n: u64, ns: u64) -> bh_store.Moment { bh_store.Moment { path, wait, n, ns } }
+
+fn made_slice(k: u64, samples: u64, blocked_ns: u64, at: Vec<bh_store.Moment>) -> bh_store.Slice {
+    bh_store.Slice {
+        from_ns: k * 100000000u64, to_ns: (k + 1u64) * 100000000u64, kept: k != 4u64
+        running_ns: 100000000u64 - blocked_ns, blocked_ns, pushed_ns: 0u64, samples, at: at.clone()
+        mates_ns: 150000000u64, mates: [moment(4u32, 0u32, 80u64, 0u64)], others: []
+    }
+}
+
+// f3 main > { f1, f5 pop, f6 worker > f2 }: parses, waits for two slices, parses with 3 samples, and a slice that was dropped.
+fn made_timeline() -> bh_store.Timeline {
+    let slices: Vec<bh_store.Slice> = [
+        made_slice(0u64, 90u64, 0u64, [moment(2u32, 0u32, 60u64, 0u64), moment(3u32, 0u32, 30u64, 0u64)]),
+        made_slice(1u64, 0u64, 100000000u64, [moment(3u32, 1u32, 0u64, 100000000u64)]),
+        made_slice(2u64, 1u64, 99000000u64, [moment(3u32, 1u32, 0u64, 99000000u64), moment(2u32, 0u32, 1u64, 0u64)]),
+        made_slice(3u64, 3u64, 0u64, [moment(2u32, 0u32, 3u64, 0u64)]),
+        made_slice(4u64, 0u64, 0u64, []),
+    ]
+    bh_store.Timeline { parent: [0u32, 0u32, 1u32, 1u32, 1u32], func: [0u32, 3u32, 1u32, 5u32, 6u32], slices, cut: "" }
 }
 
 fn made_site(other: u32, line: u32, in_loop: bool, inlined: bool, samples: u64) -> bh_store.CallSite {
@@ -234,7 +270,7 @@ fn hostile() -> str {
     sql.push_str("UPDATE waits SET place='${long} < '||char(0x9b)||CAST(x'c3' AS TEXT), call=CAST(x'ffff' AS TEXT);")
     sql.push_str("UPDATE threads SET name='${long}'||char(7);")
     for i in 10u64..1310u64 {
-        sql.push_str("INSERT INTO processes VALUES('r1','p${i}',${i},'p1','${long}'||char(10),'${long}',0,1,1,${i});")
+        sql.push_str("INSERT INTO processes VALUES('r1','p${i}',${i},'p1','${i}${long}'||char(10),'${long}',0,1,1,${i});")
     }
     for i in 10u64..60u64 {
         let id = "f${i}"
@@ -442,6 +478,9 @@ test "query and schema" {
             assert q == "run | wall_ns | signal\nr1 | 1200000000 | NULL\n"
             let many = ran(path, ["query", "r1", "SELECT a.run FROM events a, events b"])
             assert_has(many, "51 more rows left out")
+            // before the rows, where a script that takes them meets it
+            assert many.split("\n")[0u64].contains("more rows left out")
+            assert_lacks(ran(path, ["query", "r1", "--json", "SELECT a.run FROM events a, events b"]), "left out")
             assert_has(ran(path, ["query", "SELECT nothing FROM nowhere"]), "error: ")
             assert_has(ran(path, ["query", "DELETE FROM runs"]), "error: ")
             assert_has(ran(path, ["query", "SELECT count(*) FROM runs"]), "\n4\n")
@@ -489,7 +528,7 @@ test "arguments" {
         _ => std.test.fail_msg("not run"),
     }
     match move parsed(["show", "r1,r3", "f1,w2", "r5..r6"])?.command {
-        .Show { runs, ids } => {
+        .Show { runs, ids, .. } => {
             assert std.text.join(runs, " ") == "r1 r3 r5 r6"
             assert std.text.join(ids, " ") == "f1 w2"
         },
@@ -569,5 +608,82 @@ test "run passes the status on and prints the summary on stderr" {
                 assert_has(err, "bloodhound: cannot run missing")
                 assert_no_judging(err)
             }
+    }
+}
+
+fn made_functions(names: [str]) -> Functions {
+    let out = Functions { list: [Function { name: "", file: "", line: .None, module: "", class: .Program }] }
+    for n in names { out.list.push(Function { name: n.clone(), file: "", line: .None, module: "app", class: class_of(n, "", "app") }) }
+    out
+}
+
+fn cut_text(parent: Vec<u32>, func: Vec<u32>, ns: Vec<f64>, f: Functions) -> str {
+    let p = plain_tree(parent, func, f)
+    let c = Cut.new(p.parent, p.func, [p.weigh(ns)], [x.class == .Made for x in f.list])
+    std.text.join(["${f.name(x.func, 80u64)} ${x.time.to_u64()}" for x in parts_of(mut c, LARGE, SMALLEST)], ", ")
+}
+
+test "parts: every stack counts once, a caller is a row only when what it calls says less" {
+    let f = made_functions(["main", "std.rt.pool", "build", "emit", "check", "tiny", "qfnthunk_1"])
+    // main > pool > build > { emit 50, check 30 }; the pool and the thunk are not rows
+    assert cut_text([0u32, 0u32, 1u32, 2u32, 3u32, 3u32], [0u32, 1u32, 2u32, 3u32, 4u32, 5u32], [0.0, 5.0, 5.0, 10.0, 50.0, 30.0], f) == "emit 50, check 30"
+    // most of build is in parts too small for a row: build stays
+    assert cut_text([0u32, 0u32, 1u32, 2u32, 2u32], [0u32, 1u32, 3u32, 6u32, 4u32], [0.0, 1.0, 97.0, 1.0, 1.0], f) == "build 99"
+    // library time belongs to its caller, and recursion opens once
+    assert cut_text([0u32, 0u32, 1u32, 2u32, 3u32], [0u32, 3u32, 4u32, 2u32, 4u32], [0.0, 0.0, 10.0, 80.0, 10.0], f) == "emit 100"
+    // nothing but library code on the stack
+    assert cut_text([0u32, 0u32, 1u32], [0u32, 2u32, 7u32], [0.0, 60.0, 40.0], f) == "std.rt.pool 60"
+}
+
+test "names are shortened from what tells least" {
+    assert function_name("a::b::parse(int, char)", 40u64) == "a::b::parse(int, char)"
+    assert function_name("ns::Class::parse(std::vector<int>, char const*)", 24u64) == "ns::Class::parse(..)"
+    assert function_name("blood.emit.global.buf_apply_static_writes", 30u64) == "..buf_apply_static_writes"
+    for max in 8u64..60u64 {
+        for n in ["ééé::日本語::fn_é(日本語, é)", "((((", "::::::::", "<<<<a::b", "a.b.c.d.e.f.g.h.i.j.k.l.m.n.o.p.q.r.s.t", ")))>>>a::bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"] {
+            assert function_name(n, max).len() <= max
+        }
+    }
+}
+
+test "a thread over time" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = made(dir.path(), "")?
+        let t = ran(path, ["show", "r1", "t1"])
+        assert_has(t, "t1 in r1: thread 100")
+        assert_has(t, "t1 over time: 5 slices of 100.0 ms")
+        // the two slices of waiting are one row
+        assert_has(t, "0.10-0.30 s  blocked 100%  ")
+        assert_has(t, "jobq::pop")
+        assert_has(t, "w1 199.0 ms futex")
+        assert_has(t, "meanwhile ran: p1's other threads 300.0 ms")
+        assert_has(t, "only 3 samples")
+        assert_has(t, "0.40-0.50 s  not known: the order of events was dropped here")
+        assert t.len() <= TIMELINE_LIMIT
+        assert_no_judging(t)
+        let only = ran(path, ["show", "r1", "--slices", "5"])
+        assert only.starts_with("t1 over time")
+        let j = ran(path, ["show", "r1", "t1", "--json"])
+        assert_json(j)
+        assert_has(j, "\"timeline\":{")
+        assert_json(ran(path, ["show", "r1", "--from", "0.1", "--to", "0.2", "--json"]))
+        for argv in [["--from", "2", "--to", "1"], ["--slices", "0", "t1", "r1"], ["--slices", "201", "t1", "r1"], ["f1", "--slices", "3", "r1"]] {
+            let whole: Vec<str> = ["show"]
+            for a in argv { whole.push(a.clone()) }
+            assert (try parse(whole.view_of())) is .Err(_)
+        }
+    }
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = made(dir.path(), hostile())?
+        let t = ran(path, ["show", "r1", "t1"])
+        assert t.len() <= TIMELINE_LIMIT
+        for l in t.lines() {
+            for i in 0u64..l.len() { assert l.byte(i) >= 32u8 && l.byte(i) != 127u8 }
+        }
+        assert_json(ran(path, ["show", "r1", "t1", "--json"]))
     }
 }

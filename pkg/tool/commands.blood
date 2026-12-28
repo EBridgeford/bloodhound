@@ -18,10 +18,11 @@ fn chosen(wanted: [str]) -> Vec<str> needs { Store } fails { QueryError } {
 }
 
 /// What a command writes on stdout, and why it also failed: "" when all of it was answered.
-pub struct Reply { pub out: str, pub refused: str }
+/// `note` goes to stderr too.
+pub struct Reply { pub out: str, pub refused: str, pub note: str }
 
 // The text of one ID, and the modules whose binary it found gone.
-fn show_one(run: str, id: str, json: bool, code: bool, mut gone: Vec<str>) -> str needs { Store } fails { QueryError } {
+fn show_one(run: str, id: str, json: bool, code: bool, span: Span, mut gone: Vec<str>) -> str needs { Store } fails { QueryError } {
     let kind = id.byte(0u64)
     if kind == 102u8 {
         if code { return code_output(run, id, json)? }
@@ -35,8 +36,7 @@ fn show_one(run: str, id: str, json: bool, code: bool, mut gone: Vec<str>) -> st
         let w = wait_facts(run, id)?
         if json { std.json.encode(w) } else { wait_text(w) }
     } else if kind == 116u8 {
-        let t = thread_facts(run, id)?
-        if json { std.json.encode(t) } else { thread_text(t) }
+        thread_output(run, id, span, json)?
     } else {
         let p = process_facts(run, id)?
         if json { std.json.encode(p) } else { process_text(p) }
@@ -82,7 +82,7 @@ fn absent(run: str, id: str, json: bool) -> str {
     if json { std.json.encode(Absent { id: id.clone(), run: run.clone(), missing }) } else { "${id} in ${run}: ${missing}\n" }
 }
 
-fn show(runs: [str], ids: [str], json: bool, code: bool) -> Reply needs { Store } fails { QueryError } {
+fn show(runs: [str], ids: [str], json: bool, code: bool, span: Span) -> Reply needs { Store } fails { QueryError } {
     let parts = Vec.new<str>()
     let unknown = Vec.new<str>()
     let gone = Vec.new<str>()
@@ -101,7 +101,7 @@ fn show(runs: [str], ids: [str], json: bool, code: bool) -> Reply needs { Store 
                 continue
             }
             for i in 0u64..picked.len() {
-                parts.push(if held[i] { show_one(picked[i], id, json, code, mut gone)? } else { absent(picked[i], id, json) })
+                parts.push(if held[i] { show_one(picked[i], id, json, code, span, mut gone)? } else { absent(picked[i], id, json) })
             }
         }
     }
@@ -113,34 +113,38 @@ fn show(runs: [str], ids: [str], json: bool, code: bool) -> Reply needs { Store 
         let text = std.text.join(parts, "\n")
         if gone.is_empty() { text } else { "${text}loops not looked for: the binary is gone or changed (${std.text.join(gone, ", ")})\n" }
     }
-    Reply { out, refused }
+    Reply { out, refused, note: "" }
 }
 
-// Several statements give several tables, one after another.
-fn query(runs: [str], from_ns: u64, to_ns: u64, sql: str, json: bool) -> str needs { Store } fails { QueryError } {
+// Several statements give several tables, one after another. JSON is for programs, so it holds every row.
+fn query(runs: [str], from_ns: u64, to_ns: u64, sql: str, json: bool) -> Reply needs { Store } fails { QueryError } {
     let statements = bh_store.statements(sql)
     let picked = chosen(runs)?
     let tables = Vec.new<str>()
+    let note = ""
     for i in 0u64..statements.len() {
-        let got = try { Store.query(picked.view_of(), from_ns, to_ns, statements[i], rows_shown(statements[i]))? }
+        let got = try { Store.query(picked.view_of(), from_ns, to_ns, statements[i], if json { MOST_ROWS } else { rows_shown(statements[i]) })? }
         match move got {
-            .Ok(t) => tables.push(if json { table_json(t) } else { table_text(t) }),
+            .Ok(t) => {
+                if t.left_out > 0u64 { note = left_out_text(t) }
+                tables.push(if json { table_json(t) } else { table_text(t) })
+            },
             .Err(e) => fail QueryError { msg: if statements.len() == 1u64 { e.msg.clone() } else { "statement ${i + 1u64}: ${e.msg}" } },
         }
     }
-    if !json { return std.text.join(tables, "\n") }
-    if tables.len() == 1u64 { return tables[0u64].clone() }
+    if !json { return Reply { out: std.text.join(tables, "\n"), refused: "", note } }
+    if tables.len() == 1u64 { return Reply { out: tables[0u64].clone(), refused: "", note } }
     let each = [t.trim().clone() for t in tables]
-    "[${std.text.join(each, ",")}]\n"
+    Reply { out: "[${std.text.join(each, ",")}]\n", refused: "", note }
 }
 
-fn reply(out: str) -> Reply { Reply { out: out.clone(), refused: "" } }
+fn reply(out: str) -> Reply { Reply { out: out.clone(), refused: "", note: "" } }
 
 /// What a command other than run writes on stdout.
 pub fn answer(move line: Line) -> Reply needs { Store } fails { QueryError, UsageError } {
     let json = line.json
     match move line.command {
-        .Show { runs, ids, code } => show(runs.view_of(), ids.view_of(), json, code)?,
+        .Show { runs, ids, code, span } => show(runs.view_of(), ids.view_of(), json, code, span)?,
         .Around { id, run } => {
             let wanted = Vec.new<str>()
             if run is .Some(r) { wanted.push(r.clone()) }
@@ -153,7 +157,7 @@ pub fn answer(move line: Line) -> Reply needs { Store } fails { QueryError, Usag
             let right = chosen(b.view_of())?
             reply(diff_output(left.view_of(), right.view_of(), json)?)
         },
-        .Query { runs, from_ns, to_ns, sql } => reply(query(runs.view_of(), from_ns, to_ns, sql, json)?),
+        .Query { runs, from_ns, to_ns, sql } => query(runs.view_of(), from_ns, to_ns, sql, json)?,
         .Schema { table } => {
             let .Some(text) = bh_store.schema_text(table) else { fail UsageError { msg: "no such table: ${name(table, 40u64)}" } }
             reply(if json { "${std.json.encode(text)}\n" } else { text })

@@ -1,0 +1,312 @@
+namespace bloodhound
+
+// `show t1` over time: what the thread did in equal slices, neighbours that say the same joined.
+
+pub const TIMELINE_LIMIT: u64 = 3000u64
+pub const SLICES: u64 = 20u64
+pub const MOST_SLICES: u64 = 200u64
+/// With fewer samples in a slice that ran for a tenth of its time or more, the output says so.
+pub const FEW_SAMPLES: u64 = 20u64
+/// Functions with more than half of a slice are opened where they can be, and parts under a tenth of it are left out.
+priv const SLICE_LARGE: f64 = 0.5
+priv const SLICE_SMALLEST: f64 = 0.10
+priv const SLICE_PARTS: u64 = 3u64
+
+@derive(std.Json)
+pub struct SlicePart { pub id: str, pub name: str, pub share: f64 }
+
+@derive(std.Json)
+pub struct SliceWait { pub id: str, pub call: str, pub place: str, pub ns: u64 }
+
+@derive(std.Json)
+pub struct BesideRow { pub name: str, pub processes: u64, pub running_ns: u64 }
+
+/// `slices` equal slices that say the same. Shares are of the time from `from_ns` to `to_ns`, with callees, waits
+/// included. `range` is the most a share can be off by sampling, 95 %.
+@derive(std.Json)
+pub struct SliceRow {
+    pub from_ns: u64, pub to_ns: u64, pub slices: u64
+    pub events_dropped: bool
+    pub running_ns: u64, pub blocked_ns: u64, pub pushed_off_ns: u64
+    pub samples: u64, pub few_samples: bool, pub range: f64
+    pub parts: Vec<SlicePart>
+    /// The place with the most blocked time.
+    pub longest_wait: Option<SliceWait>
+    /// Given where the thread was blocked for half of the time or more: the thread's own process first.
+    pub other_threads_ns: Option<u64>, pub other_threads_in: Vec<SlicePart>, pub other_threads_samples: u64
+    pub beside: Vec<BesideRow>, pub more_beside: u64
+}
+
+@derive(std.Json)
+pub struct TimelineFacts {
+    pub id: str, pub run: str, pub process: str
+    pub from_ns: u64, pub to_ns: u64, pub slices: u64, pub slice_ns: u64
+    pub rows: Vec<SliceRow>, pub cut: str
+}
+
+/// What a timeline is asked for: 0 slices and times stand for the default.
+@derive(Copy)
+pub struct Span { pub from_ns: u64, pub to_ns: u64, pub slices: u64 }
+
+pub fn Span.whole(s: Span) -> bool { s.from_ns == 0u64 && s.to_ns == 0u64 && s.slices == 0u64 }
+
+// Neighbouring slices taken together.
+fn joined(a: bh_store.Slice, b: bh_store.Slice) -> bh_store.Slice {
+    let at = a.at.clone()
+    for m in b.at { at.push(m) }
+    let mates = a.mates.clone()
+    for m in b.mates { mates.push(m) }
+    let others = a.others.clone()
+    for o in b.others { others.push(o) }
+    bh_store.Slice {
+        from_ns: a.from_ns, to_ns: b.to_ns, kept: a.kept && b.kept
+        running_ns: a.running_ns + b.running_ns, blocked_ns: a.blocked_ns + b.blocked_ns, pushed_ns: a.pushed_ns + b.pushed_ns
+        samples: a.samples + b.samples, at, mates_ns: a.mates_ns + b.mates_ns, mates, others
+    }
+}
+
+// The time in `moments` by entry of the plain tree: samples share `running` ns between them, waits have their own.
+fn moments_ns(moments: Vec<bh_store.Moment>, running: u64, plain: Plain) -> Vec<f64> {
+    let samples = 0u64
+    for m in moments { samples = samples + m.n }
+    let each = if samples > 0u64 { running.to_f64() / samples.to_f64() } else { 0.0 }
+    let out: Vec<f64> = Vec.filled(plain.parent.len(), 0.0)
+    for m in moments {
+        let k = plain.to[m.path.to_u64()].to_u64()
+        out[k] = out[k] + m.n.to_f64() * each + m.ns.to_f64()
+    }
+    out
+}
+
+fn slice_parts(moments: Vec<bh_store.Moment>, running: u64, wide: Vec<bool>, plain: Plain) -> Vec<Part> {
+    let c = Cut.new(plain.parent, plain.func, [moments_ns(moments, running, plain)], wide.clone())
+    parts_of(mut c, SLICE_LARGE, SLICE_SMALLEST)
+}
+
+fn mostly_blocked(s: bh_store.Slice) -> bool { s.blocked_ns * 2u64 >= s.to_ns - s.from_ns }
+
+// The functions on more than 95 % of the thread's time in all slices: they say nothing about one of them.
+fn wide_functions(slices: Vec<bh_store.Slice>, plain: Plain, functions: u64) -> Vec<bool> {
+    let time: Vec<f64> = Vec.filled(plain.parent.len(), 0.0)
+    for s in slices {
+        let v = moments_ns(s.at, s.running_ns, plain)
+        for i in 0u64..v.len() { time[i] = time[i] + v[i] }
+    }
+    let whole = 0.0
+    let total: Vec<f64> = Vec.filled(functions, 0.0)
+    let seen: Vec<u64> = Vec.filled(functions, 0u64)        // the last entry a function was counted for
+    for i in 0u64..time.len() {
+        whole = whole + time[i]
+        let k = i
+        while k != 0u64 && time[i] > 0.0 {
+            let f = plain.func[k].to_u64()
+            if seen[f] != i { total[f] = total[f] + time[i] }
+            seen[f] = i
+            k = plain.parent[k].to_u64()
+        }
+    }
+    [t > whole * EVERYWHERE && whole > 0.0 for t in total]
+}
+
+priv struct Labelled { s: bh_store.Slice, slices: u64, first: u32 }
+
+pub fn timeline_facts(run: str, id: str, span: Span) -> TimelineFacts needs { Store } fails { QueryError } {
+    let wanted = if span.slices == 0u64 { SLICES } else { span.slices }
+    let t = Store.timeline(run, id_number(id), span.from_ns, span.to_ns, wanted)?
+    let owner = ask(run, "SELECT process FROM threads WHERE run=${quote(run)} AND id=${quote(id)}")?
+    let functions = functions_of([run.clone()])?
+    let plain = plain_tree(t.parent, t.func, functions)
+    let wide = wide_functions(t.slices, plain, functions.list.len())
+
+    // neighbours are joined when the same function has most of both, and both are mostly blocked or neither is
+    let list = Vec.new<Labelled>()
+    for s in t.slices {
+        let parts = slice_parts(s.at, s.running_ns, wide, plain)
+        let most = !parts.is_empty() && parts[0u64].time * 2.0 >= (s.to_ns - s.from_ns).to_f64()
+        let first = if !s.kept { 0u32 } else if most { parts[0u64].func } else { NO_ROW }
+        let k = list.len()
+        if k > 0u64 && first != NO_ROW && list[k - 1u64].first == first && list[k - 1u64].s.kept == s.kept && mostly_blocked(list[k - 1u64].s) == mostly_blocked(s) {
+            let both = joined(list[k - 1u64].s, s)
+            let n = list[k - 1u64].slices + 1u64
+            list[k - 1u64] = Labelled { s: both, slices: n, first }
+        } else {
+            list.push(Labelled { s: s.clone(), slices: 1u64, first })
+        }
+    }
+
+    let names = Map.new<u32, str>()
+    let p = ask(run, "SELECT id,name FROM processes WHERE run=${quote(run)}")?
+    for i in 0u64..p.len() { names.insert(id_number(p.str_at(i, 0u64)), p.str_at(i, 1u64)) }
+    let w = ask(run, "SELECT id,call,place FROM waits")?
+    let waits = Map.new<u32, u64>()
+    for i in 0u64..w.len() { waits.insert(id_number(w.str_at(i, 0u64)), i) }
+
+    let none: Vec<bool> = Vec.filled(wide.len(), false)
+    let rows = Vec.new<SliceRow>()
+    for l in list { rows.push(slice_row(l, wide, none, names, w, waits, plain, functions)) }
+    let count = t.slices.len()
+    let from_ns = if count > 0u64 { t.slices[0u64].from_ns } else { span.from_ns }
+    let to_ns = if count > 0u64 { t.slices[count - 1u64].to_ns } else { span.to_ns }
+    TimelineFacts {
+        id: id.clone(), run: run.clone(), process: if owner.len() > 0u64 { owner.str_at(0u64, 0u64) } else { "" }
+        from_ns, to_ns, slices: count, slice_ns: if count > 0u64 { (to_ns - from_ns) / count } else { 0u64 }, rows, cut: name(t.cut, 200u64)
+    }
+}
+
+fn named_parts(parts: Vec<Part>, whole: f64, names: Functions) -> Vec<SlicePart> {
+    let out = Vec.new<SlicePart>()
+    for p in parts {
+        if out.len() == SLICE_PARTS || whole <= 0.0 { break }
+        out.push(SlicePart { id: "f${p.func}", name: names.name(p.func, 160u64), share: std.num.min(p.time / whole, 1.0) })
+    }
+    out
+}
+
+fn slice_row(l: Labelled, wide: Vec<bool>, none: Vec<bool>, names: Map<u32, str>, w: Table, waits: Map<u32, u64>, plain: Plain, functions: Functions) -> SliceRow {
+    let s = l.s.clone()
+    let whole = (s.to_ns - s.from_ns).to_f64()
+    let ran = s.running_ns.to_f64() / whole
+    let row = SliceRow {
+        from_ns: s.from_ns, to_ns: s.to_ns, slices: l.slices, events_dropped: !s.kept
+        running_ns: s.running_ns, blocked_ns: s.blocked_ns, pushed_off_ns: s.pushed_ns
+        samples: s.samples, few_samples: ran >= 0.1 && s.samples < FEW_SAMPLES, range: spread_of(0.5, s.samples) * ran
+        parts: named_parts(slice_parts(s.at, s.running_ns, wide, plain), whole, functions)
+        longest_wait: .None, other_threads_ns: .None, other_threads_in: Vec.new<SlicePart>(), other_threads_samples: 0u64
+        beside: Vec.new<BesideRow>(), more_beside: 0u64
+    }
+    if !s.kept { return row }
+
+    let sums = Map.new<u32, u64>()
+    for m in s.at {
+        if m.wait != 0u32 { sums.insert(m.wait, (sums.lookup(m.wait) ?? 0u64) + m.ns) }
+    }
+    let best = 0u32
+    let most = 0u64
+    for e in sums.entries() {
+        if e.1 > most || (e.1 == most && e.0 < best) {
+            best = e.0
+            most = e.1
+        }
+    }
+    if most * 10u64 >= s.to_ns - s.from_ns && waits.lookup(best) is .Some(i) {
+        row.longest_wait = Option.Some(SliceWait { id: "w${best}", call: name(w.str_at(i, 1u64), 20u64), place: name(w.str_at(i, 2u64), 100u64), ns: most })
+    }
+    if !mostly_blocked(s) { return row }
+
+    for m in s.mates { row.other_threads_samples = row.other_threads_samples + m.n }
+    row.other_threads_ns = Option.Some(s.mates_ns)
+    row.other_threads_in = named_parts(slice_parts(s.mates, s.mates_ns, none, plain), s.mates_ns.to_f64(), functions)
+    let programs = Map.new<str, u64>()
+    let seen = Set.new<u32>()
+    let all = Vec.new<BesideRow>()
+    for o in s.others {
+        let program = names.lookup(o.process) ?? ""
+        let k = match programs.lookup(program.clone()) {
+            .Some(k) => k,
+            .None => {
+                programs.insert(program.clone(), all.len())
+                all.push(BesideRow { name: name(program, 40u64), processes: 0u64, running_ns: 0u64 })
+                all.len() - 1u64
+            },
+        }
+        all[k].running_ns = all[k].running_ns + o.ns
+        if seen.insert(o.process) { all[k].processes = all[k].processes + 1u64 }
+    }
+    all.sort_by { a, b => match b.running_ns.cmp(a.running_ns) { .Equal => a.name.cmp(b.name), o => o } }
+    row.more_beside = all.len() - std.num.min(all.len(), 3u64)
+    all.truncate(3u64)
+    row.beside = all
+    row
+}
+
+/// How much of a timeline the text gives.
+@derive(Copy)
+struct TimelineCaps { width: u64, parts: u64, beside: u64 }
+
+fn parts_text(parts: Vec<SlicePart>, caps: TimelineCaps) -> str {
+    let out = Vec.new<str>()
+    for i in 0u64..std.num.min(parts.len(), caps.parts) {
+        out.push("${whole_pct(parts[i].share)} ${parts[i].id} ${function_name(parts[i].name, caps.width)}")
+    }
+    std.text.join(out, ", ")
+}
+
+fn state_text(r: SliceRow) -> str {
+    let whole = (r.to_ns - r.from_ns).to_f64()
+    let out = Vec.new<str>()
+    if r.running_ns.to_f64() >= whole * 0.015 { out.push("running ${whole_pct(r.running_ns.to_f64() / whole)}") }
+    if r.blocked_ns.to_f64() >= whole * 0.015 { out.push("blocked ${whole_pct(r.blocked_ns.to_f64() / whole)}") }
+    if r.pushed_off_ns.to_f64() >= whole * 0.015 { out.push("pushed off ${whole_pct(r.pushed_off_ns.to_f64() / whole)}") }
+    std.text.join(out, " ")
+}
+
+fn whole_pct(share: f64) -> str { "${(share * 100.0 + 0.5).to_u64()}%" }
+
+fn samples_text(r: SliceRow) -> str {
+    if r.running_ns * 10u64 < r.to_ns - r.from_ns { return "" }
+    if r.samples == 0u64 { return "no samples" }
+    if r.few_samples { return "only ${r.samples} samples, ±${(r.range * 100.0 + 0.5).to_u64()}" }
+    "±${(r.range * 100.0 + 0.5).to_u64()}"
+}
+
+// From and to, in a unit fine enough for the slices.
+fn range_of(from: u64, to: u64, slice: u64) -> str {
+    let u = if slice >= 10000000u64 { Unit.S } else if slice >= 100000u64 { Unit.Ms } else { Unit.Us }
+    "${in_unit(from.to_f64(), u)}-${in_unit(to.to_f64(), u)} ${unit_name(u)}"
+}
+
+fn row_text(r: SliceRow, process: str, caps: TimelineCaps) -> str {
+    let head = "  ${range_of(r.from_ns, r.to_ns, (r.to_ns - r.from_ns) / r.slices)}"
+    if r.events_dropped { return "${head}  not known: the order of events was dropped here" }
+    let out = Vec.new<str>()
+    out.push(head)
+    out.push(state_text(r))
+    let precision = samples_text(r)
+    if !precision.is_empty() { out.push(precision) }
+    if !r.parts.is_empty() { out.push(parts_text(r.parts, caps)) }
+    if r.longest_wait is .Some(w) {
+        let call = if w.call.is_empty() { "" } else { " ${w.call}" }
+        out.push("${w.id} ${dur(w.ns)}${call}")
+    }
+    let line = std.text.join(out, "  ")
+    let beside = Vec.new<str>()
+    if r.other_threads_ns is .Some(ns) && ns > 0u64 && caps.beside > 0u64 {
+        let place = if r.other_threads_in.is_empty() { "" } else { " (${parts_text(r.other_threads_in, TimelineCaps { parts: std.num.min(caps.parts, 2u64), ..caps })})" }
+        beside.push("${process}'s other threads ${dur(ns)}${place}")
+    }
+    for i in 0u64..std.num.min(r.beside.len(), caps.beside) {
+        let many = if r.beside[i].processes == 1u64 { "" } else { " x${count(r.beside[i].processes)}" }
+        beside.push("${r.beside[i].name}${many} ${dur(r.beside[i].running_ns)}")
+    }
+    let left = r.more_beside + (r.beside.len() - std.num.min(r.beside.len(), caps.beside))
+    if left > 0u64 && caps.beside > 0u64 { beside.push("${left} more programs") }
+    if beside.is_empty() { line } else { "${line}\n      meanwhile ran: ${std.text.join(beside, ", ")}" }
+}
+
+fn timeline_lines(t: TimelineFacts, caps: TimelineCaps) -> str {
+    let out = Vec.new<str>()
+    if t.rows.is_empty() { return "${t.id} in ${t.run}: not alive in this time\n" }
+    out.push("${t.id} over time: ${t.slices} slices of ${dur(t.slice_ns)}, joined where one function has most of both. Functions: share of the slice, with callees and waits, sampled while running, ± in points:")
+    for r in t.rows { out.push(row_text(r, t.process, caps)) }
+    if !t.cut.is_empty() { out.push("not read: ${t.cut}") }
+    lines_text(out)
+}
+
+/// The timeline in at most `limit` bytes, and more only when more slices were asked for.
+pub fn timeline_text(t: TimelineFacts, limit: u64) -> str {
+    let most = if t.slices > SLICES { limit * t.slices / SLICES } else { limit }
+    let caps = TimelineCaps { width: 60u64, parts: SLICE_PARTS, beside: 3u64 }
+    loop {
+        let out = timeline_lines(t, caps)
+        if out.len() <= most { break out }
+        if caps.width > 40u64 { caps = TimelineCaps { width: caps.width - 10u64, ..caps } }
+        else if caps.parts > 2u64 { caps = TimelineCaps { parts: 2u64, ..caps } }
+        else if caps.width > 32u64 { caps = TimelineCaps { width: 32u64, ..caps } }
+        else if caps.beside > 2u64 { caps = TimelineCaps { beside: 2u64, ..caps } }
+        else if caps.parts > 1u64 { caps = TimelineCaps { parts: 1u64, ..caps } }
+        else if caps.width > 24u64 { caps = TimelineCaps { width: 24u64, ..caps } }
+        else if caps.beside > 0u64 { caps = TimelineCaps { beside: caps.beside - 1u64, ..caps } }
+        else { break whole_lines(out, most) }
+        continue()
+    }
+}

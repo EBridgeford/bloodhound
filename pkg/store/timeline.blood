@@ -1,0 +1,192 @@
+namespace bh_store
+
+// What one thread did in equal slices of time, and what ran beside it.
+
+/// Time at one place: `path` is an entry of the timeline's tree. For samples `n` counts them and `ns` is 0; for a
+/// wait `ns` is the part of it inside the slice and `wait` its number.
+@derive(Copy)
+pub struct Moment { pub path: u32, pub wait: u32, pub n: u64, pub ns: u64 }
+
+/// Running time of one process inside a slice.
+@derive(Copy)
+pub struct Beside { pub process: u32, pub ns: u64 }
+
+/// `kept` is false where events of the slice were dropped from the run, so that nothing is known about it.
+/// `mates` are the samples of the other threads of the thread's process, and `mates_ns` their running time.
+pub struct Slice {
+    pub from_ns: u64, pub to_ns: u64, pub kept: bool
+    pub running_ns: u64, pub blocked_ns: u64, pub pushed_ns: u64, pub samples: u64
+    pub at: Vec<Moment>
+    pub mates_ns: u64, pub mates: Vec<Moment>
+    pub others: Vec<Beside>
+}
+
+/// `parent` and `func` are a tree of function ID numbers as in `CallTree`. `cut` says what could not be read.
+pub struct Timeline { pub parent: Vec<u32>, pub func: Vec<u32>, pub slices: Vec<Slice>, pub cut: str }
+
+/// The part of [a, b) inside [lo, hi).
+priv fn overlap(a: u64, b: u64, lo: u64, hi: u64) -> u64 {
+    let from = std.num.max(a, lo)
+    let to = std.num.min(b, hi)
+    if to > from { to - from } else { 0u64 }
+}
+
+/// Equal slices of [lo, hi): slice i begins at `edge(i)`.
+@derive(Copy)
+priv struct Grid { lo: u64, hi: u64, n: u64 }
+
+fn Grid.edge(g: Grid, i: u64) -> u64 { g.lo + (g.hi - g.lo) / g.n * i + (g.hi - g.lo) % g.n * i / g.n }
+
+/// The slice that holds `t`, which lies in [lo, hi).
+fn Grid.at(g: Grid, t: u64) -> u64 {
+    let i = std.num.min((t - g.lo) / std.num.max((g.hi - g.lo) / g.n, 1u64), g.n - 1u64)
+    while i > 0u64 && g.edge(i) > t { i -= 1u64 }
+    while i + 1u64 < g.n && g.edge(i + 1u64) <= t { i += 1u64 }
+    i
+}
+
+/// Calls `give(slice, ns)` for each slice that [a, b) touches.
+fn Grid.spread(g: Grid, a: u64, b: u64, give: |u64, u64| -> ()) {
+    let from = std.num.max(a, g.lo)
+    let to = std.num.min(b, g.hi)
+    if from >= to { return }
+    let i = g.at(from)
+    while i < g.n && g.edge(i) < to {
+        let ns = overlap(from, to, g.edge(i), g.edge(i + 1u64))
+        if ns > 0u64 { give(i, ns) }
+        i += 1u64
+    }
+}
+
+/// Sums of a slice by path and wait.
+priv struct Moments { keys: PairIds = PairIds {}, list: Vec<Moment> = [] }
+
+fn Moments.add(mut m: Moments, path: u32, wait: u32, n: u64, ns: u64) {
+    let k = m.keys.number(path.to_u64(), wait.to_u64())
+    if k == m.list.len() { m.list.push(Moment { path, wait, n: 0u64, ns: 0u64 }) }
+    m.list[k].n += n
+    m.list[k].ns += ns
+}
+
+/// Thread number `thread` of `run` from `from_ns` to `to_ns` (0 for its end) in `slices` equal parts. .None for a
+/// thread the run does not have.
+pub fn Store.timeline(s: Store, run: str, thread: u32, from_ns: u64, to_ns: u64, slices: u64) -> Option<Timeline>
+    needs { std.sys.Fs, RunSource, Resolver } fails { Error }
+{
+    let path = s.totals(run)?
+    let db: bsqlite.Database = open_totals(path)?
+    defer bsqlite.Database.close(move db)
+    let stored = read_stored(path, mut db)?
+    let dir = "${s.home}/runs/$run"
+    try {
+        let data = RunSource.run(dir)?
+        let ids = number_ids(data)
+        if thread == 0u32 || thread.to_u64() > ids.threads.len() { return .None }
+        let me = ids.threads[thread.to_u64() - 1u64].to_u64()
+        let lo = std.num.max(from_ns, data.threads[me].start_ns)
+        let hi = if to_ns == 0u64 { data.threads[me].end_ns } else { std.num.min(to_ns, data.threads[me].end_ns) }
+        if hi <= lo { return .Some(Timeline { parent: [0u32], func: [0u32], slices: [], cut: "" }) }
+        let events = RunSource.events(data, lo, hi)?
+        let grid = Grid { lo, hi, n: std.num.max(std.num.min(slices, hi - lo), 1u64) }
+        .Some(cut_up(data, stored, ids, me, events, grid))
+    } catch {
+        LoadError { message } => fail damaged(dir, message)
+    }
+}
+
+priv fn cut_up(run: bh_runlog.Run, stored: Stored, ids: Ids, me: u64, events: bh_runlog.Events, grid: Grid) -> Timeline {
+    let tree = stacks_of(run, stored.frames)
+    let n = grid.n
+    let blocked: Vec<u64> = Vec.filled(n, 0u64)
+    let pushed: Vec<u64> = Vec.filled(n, 0u64)
+    let samples: Vec<u64> = Vec.filled(n, 0u64)
+    let at: Vec<Moments> = [Moments {} for _ in 0u64..n]
+    let mates: Vec<Moments> = [Moments {} for _ in 0u64..n]
+
+    // each thread's process, numbered from 0, and the running time of each process in each slice
+    let owner: Vec<u32> = [ids.process_at(run, t.pid, t.start_ns) ?? 0u32 for t in run.threads]
+    let mine = owner[me]
+    let keys = PairIds {}
+    let ran: Vec<(u32, Vec<u64>)> = []
+    let row: Vec<u32> = Vec.filled(run.threads.len(), 0u32)      // index in `ran` plus one
+    for i in 0u64..run.threads.len() {
+        if i == me || overlap(run.threads[i].start_ns, run.threads[i].end_ns, grid.lo, grid.hi) == 0u64 { continue }
+        let k = keys.number(0u64, owner[i].to_u64())
+        if k == ran.len() { ran.push((owner[i], Vec.filled(n, 0u64))) }
+        row[i] = (k + 1u64).to_u32()
+        grid.spread(run.threads[i].start_ns, run.threads[i].end_ns) { j, ns => ran[k].1[j] += ns }
+    }
+
+    let wait: Map<u64, u32> = Map.new()
+    let scratch: Vec<u32> = []
+    for e in events.list {
+        let who = e.thread.to_u64()
+        if who >= run.threads.len() { continue }
+        let known = e.site != bh_runlog.NO_SITE && e.site.to_u64() < run.sites.len()
+        let place = if known { tree.stacks[tree.of_site[e.site.to_u64()].to_u64()].path } else { 0u32 }
+        if e.kind == bh_runlog.SAMPLE {
+            if e.t_ns < grid.lo || e.t_ns >= grid.hi { continue }
+            let j = grid.at(e.t_ns)
+            if who == me {
+                samples[j] += 1u64
+                at[j].add(place, 0u32, 1u64, 0u64)
+            } else if owner[who] == mine {
+                mates[j].add(place, 0u32, 1u64, 0u64)
+            }
+            continue
+        }
+        let stopped = bh_runlog.is_wait(e.kind)
+        if !stopped && e.kind != bh_runlog.PUSHED { continue }
+        let end = e.t_ns + e.dur_ns
+        if who != me {
+            if row[who] == 0u32 { continue }
+            let k = row[who].to_u64() - 1u64
+            grid.spread(e.t_ns, std.num.min(end, run.threads[who].end_ns)) { j, ns => ran[k].1[j] = ran[k].1[j].saturating_sub(ns) }
+            continue
+        }
+        if !stopped {
+            grid.spread(e.t_ns, end) { j, ns => pushed[j] += ns }
+            continue
+        }
+        let id = 0u32
+        if known {
+            let i = e.site.to_u64()
+            id = match wait.lookup(i) {
+                .Some(w) => w
+                .None => {
+                    let w = wait_of(run, stored, run.sites[i], mut scratch)
+                    let given = if w == NONE { 0u32 } else { w }
+                    wait.insert(i, given)
+                    given
+                }
+            }
+        }
+        grid.spread(e.t_ns, end) { j, ns =>
+            blocked[j] += ns
+            at[j].add(place, id, 0u64, ns)
+        }
+    }
+
+    let out: Vec<Slice> = []
+    for j in 0u64..n {
+        let from = grid.edge(j)
+        let to = grid.edge(j + 1u64)
+        let kept = true
+        for r in run.reductions {
+            if (r.what == "events_dropped" || r.what == "events_stopped") && overlap(r.t_ns, r.end_ns, from, to) > 0u64 { kept = false }
+        }
+        let others: Vec<Beside> = []
+        let mates_ns = 0u64
+        for r in ran {
+            if r.1[j] == 0u64 { continue }
+            if r.0 == mine { mates_ns += r.1[j] } else { others.push(Beside { process: r.0, ns: r.1[j] }) }
+        }
+        others.sort_by { (a: Beside, b: Beside) -> std.Ordering => b.ns.cmp(a.ns).then(a.process.cmp(b.process)) }
+        out.push(Slice {
+            from_ns: from, to_ns: to, kept
+            running_ns: (to - from).saturating_sub(blocked[j] + pushed[j]), blocked_ns: blocked[j], pushed_ns: pushed[j], samples: samples[j]
+            at: at[j].list.clone(), mates_ns, mates: mates[j].list.clone(), others
+        })
+    }
+    Timeline { parent: tree.paths.parent.clone(), func: tree.paths.func.clone(), slices: out, cut: events.cut.clone() }
+}

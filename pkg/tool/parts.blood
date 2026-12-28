@@ -1,0 +1,223 @@
+namespace bloodhound
+
+// Cutting a tree of calls into parts, so that each row says something the others do not.
+//
+// Every stack is cut at one function, from the outside in: the first that is not opened. Opening a function puts
+// what it calls in its place. A caller decides which functions may be opened; one is opened only when the parts
+// that are large enough to be rows hold at least half of what it held. What is left is counted, not listed.
+
+pub const HELD: f64 = 0.5            // of a function's time, in parts large enough, for it to be opened
+pub const EVERYWHERE: f64 = 0.95     // functions on more of the samples are always opened
+pub const LARGE: f64 = 0.10          // functions with more of the time are opened where they can be
+pub const SMALLEST: f64 = 0.02       // parts with less are not rows
+
+@derive(Copy, Eq)
+pub enum Class {
+    Program      // the program's functions, and any library's
+    Runtime      // the language's standard library and the C library
+    Made         // made by the compiler: thunks, drop and retain code
+}
+
+priv const C_RUNTIME: [str; 6] = ["libc.so", "libm.so", "ld-linux", "libpthread", "libstdc++", "libgcc_s"]
+
+pub fn class_of(name: str, file: str, module: str) -> Class {
+    if bh_store.made_name(name) { return .Made }
+    if !file.is_empty() && bh_store.is_std_source(file) { return .Runtime }
+    for m in C_RUNTIME {
+        if module.starts_with(m) { return .Runtime }
+    }
+    if name == "_start" || name.starts_with("blood_rt_") || name.starts_with("std.rt.") { .Runtime } else { .Program }
+}
+
+pub struct Function { pub name: str, pub file: str, pub line: Option<u64>, pub module: str, pub class: Class }
+
+/// The functions of some runs by ID number; an entry without one has the name "".
+pub struct Functions { pub list: Vec<Function> }
+
+pub fn functions_of(runs: [str]) -> Functions needs { Store } fails { QueryError } {
+    let f = Store.query(runs, 0u64, 0u64, "SELECT id,name,file,line,module FROM functions", ALL_ROWS)?
+    let out = Functions { list: [] }
+    for i in 0u64..f.len() {
+        let id = id_number(f.str_at(i, 0u64)).to_u64()
+        while out.list.len() <= id { out.list.push(Function { name: "", file: "", line: .None, module: "", class: .Program }) }
+        let file = f.str_at(i, 2u64)
+        let module = f.str_at(i, 4u64)
+        let named = f.str_at(i, 1u64)
+        out.list[id] = Function { class: class_of(named, file, module), name: named, file, line: f.num(i, 3u64), module }
+    }
+    out
+}
+
+pub fn Functions.class(f: Functions, func: u32) -> Class {
+    if func.to_u64() < f.list.len() { f.list[func.to_u64()].class } else { .Program }
+}
+
+pub fn Functions.name(f: Functions, func: u32, max: u64) -> str {
+    if func.to_u64() < f.list.len() { function_name(f.list[func.to_u64()].name, max) } else { "" }
+}
+
+pub fn Functions.at(f: Functions, func: u32, max: u64) -> str {
+    if func.to_u64() >= f.list.len() { return "" }
+    let x = f.list[func.to_u64()]
+    location(x.file, x.line, x.module, max)
+}
+
+/// A tree of calls with only the functions a reader of the program knows. Library time counts for the program's
+/// function that called it, and so does what the compiler made; where no such function is on the stack, the
+/// innermost library function stands for it. `to` gives for each entry of the first tree the one its time goes to.
+pub struct Plain { pub parent: Vec<u32>, pub func: Vec<u32>, pub to: Vec<u32> }
+
+pub fn plain_tree(parent: Vec<u32>, func: Vec<u32>, names: Functions) -> Plain {
+    let out = Plain { parent: [0u32], func: [0u32], to: Vec.filled(parent.len(), 0u32) }
+    let under: Vec<u32> = Vec.filled(parent.len(), 0u32)       // the innermost program function so far, as an entry
+    let at = Map.new<u64, u32>()
+    for i in 1u64..parent.len() {
+        let above = under[parent[i].to_u64()]
+        let known = names.class(func[i]) == .Program
+        under[i] = above
+        out.to[i] = above
+        if !known && above != 0u32 { continue }
+        let key = (above.to_u64() << 32u64) | func[i].to_u64()
+        let k = match at.lookup(key) {
+            .Some(k) => k,
+            .None => {
+                let k = out.parent.len().to_u32()
+                at.insert(key, k)
+                out.parent.push(above)
+                out.func.push(func[i])
+                k
+            },
+        }
+        out.to[i] = k
+        if known { under[i] = k }
+    }
+    out
+}
+
+/// Weights by entry of the first tree as weights by entry of the plain one.
+pub fn Plain.weigh(p: Plain, weight: Vec<f64>) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(p.parent.len(), 0.0)
+    for i in 1u64..weight.len() { out[p.to[i].to_u64()] = out[p.to[i].to_u64()] + weight[i] }
+    out
+}
+
+pub const NO_ROW: u32 = 4294967295u32
+
+/// A tree of calls with a weight for each side, cut at one function on each stack. `row` is that function for each
+/// entry of the tree, NO_ROW where every function so far is opened.
+pub struct Cut {
+    parent: Vec<u32>, func: Vec<u32>
+    weight: Vec<Vec<f64>>                // side, entry
+    open: Vec<bool>                      // by function
+    row: Vec<u32>
+    pub sum: Vec<Vec<f64>>               // side, function: the time cut at it
+    members: Vec<Vec<u32>>               // function: the entries cut at it, parents first
+}
+
+pub fn Cut.new(parent: Vec<u32>, func: Vec<u32>, move weight: Vec<Vec<f64>>, move open: Vec<bool>) -> Cut {
+    let functions = open.len()
+    let sides = weight.len()
+    let c = Cut {
+        parent: parent.clone(), func: func.clone(), weight, open, row: Vec.filled(parent.len(), NO_ROW)
+        sum: [Vec.filled(functions, 0.0) for _ in 0u64..sides], members: [[] for _ in 0u64..functions]
+    }
+    for i in 1u64..parent.len() {
+        let above = c.row[c.parent[i].to_u64()]
+        let r = if above != NO_ROW { above } else if c.open[c.func[i].to_u64()] { NO_ROW } else { c.func[i] }
+        c.row[i] = r
+        if r == NO_ROW { continue }
+        c.members[r.to_u64()].push(i.to_u32())
+        for s in 0u64..sides { c.sum[s][r.to_u64()] += c.weight[s][i] }
+    }
+    c
+}
+
+/// What would be in the place of a function: the entries' new rows, and for each function there what it gains.
+pub struct Opened { entries: Vec<u32>, to: Vec<u32>, pub funcs: Vec<u32>, pub gain: Vec<Vec<f64>> }
+
+pub fn Cut.try_open(mut c: Cut, func: u32) -> Opened {
+    let sides = c.weight.len()
+    let out = Opened { entries: c.members[func.to_u64()].clone(), to: [], funcs: [], gain: [[] for _ in 0u64..sides] }
+    let at: Map<u32, u64> = Map.new()
+    // while it is worked out, `row` holds the new rows; they are put back below
+    for i in out.entries {
+        let p = c.parent[i.to_u64()].to_u64()
+        let above = c.row[p]
+        let own = c.func[i.to_u64()]
+        let r = if above != NO_ROW { above } else if own == func || c.open[own.to_u64()] { NO_ROW } else { own }
+        c.row[i.to_u64()] = r
+        out.to.push(r)
+        if r == NO_ROW { continue }
+        let k = match at.lookup(r) {
+            .Some(k) => k,
+            .None => {
+                let k = out.funcs.len()
+                at.insert(r, k)
+                out.funcs.push(r)
+                for s in 0u64..sides { out.gain[s].push(0.0) }
+                k
+            },
+        }
+        for s in 0u64..sides { out.gain[s][k] += c.weight[s][i.to_u64()] }
+    }
+    for i in out.entries { c.row[i.to_u64()] = func }
+    out
+}
+
+pub fn Cut.accept(mut c: Cut, func: u32, o: Opened) {
+    let sides = c.weight.len()
+    c.open[func.to_u64()] = true
+    c.members[func.to_u64()] = []
+    for s in 0u64..sides { c.sum[s][func.to_u64()] = 0.0 }
+    let changed: Vec<u32> = [f for f in o.funcs if !c.members[f.to_u64()].is_empty()]
+    for k in 0u64..o.entries.len() {
+        c.row[o.entries[k].to_u64()] = o.to[k]
+        if o.to[k] == NO_ROW { continue }
+        c.members[o.to[k].to_u64()].push(o.entries[k])
+    }
+    // the entries of a function that was a row already stay in order
+    for f in changed { c.members[f.to_u64()].sort() }
+    for k in 0u64..o.funcs.len() {
+        for s in 0u64..sides { c.sum[s][o.funcs[k].to_u64()] += o.gain[s][k] }
+    }
+}
+
+/// The functions that have time cut at them.
+pub fn Cut.rows(c: Cut) -> Vec<u32> { [f.to_u32() for f in 0u64..c.members.len() if !c.members[f].is_empty()] }
+
+@derive(Copy)
+pub struct Part { pub func: u32, pub time: f64 }
+
+/// The parts of one side's time, largest first. Functions with more than `large` of the time are opened; parts
+/// under `smallest` are left out.
+pub fn parts_of(mut c: Cut, large: f64, smallest: f64) -> Vec<Part> {
+    let whole = 0.0
+    for w in c.weight[0u64] { whole = whole + w }
+    let least = whole * smallest
+    let final_ = Set.new<u32>()
+    loop {
+        let best = NO_ROW
+        let most = 0.0
+        for f in 0u64..c.sum[0u64].len() {
+            let t = c.sum[0u64][f]
+            if t <= most || t < least || final_.contains(f.to_u32()) { continue }
+            if t <= whole * large { continue }
+            best = f.to_u32()
+            most = t
+        }
+        if best == NO_ROW { break }
+        let o = c.try_open(best)
+        let held = 0.0
+        for k in 0u64..o.funcs.len() {
+            if c.sum[0u64][o.funcs[k].to_u64()] + o.gain[0u64][k] >= least { held = held + o.gain[0u64][k] }
+        }
+        if held >= most * HELD { c.accept(best, o) } else { final_.insert(best); () }
+    }
+    let out = Vec.new<Part>()
+    for f in 0u64..c.sum[0u64].len() {
+        let t = c.sum[0u64][f]
+        if t > 0.0 && t >= least { out.push(Part { func: f.to_u32(), time: t }) }
+    }
+    out.sort_by { a, b => if a.time > b.time { .Less } else if a.time < b.time { .Greater } else { a.func.cmp(b.func) } }
+    out
+}

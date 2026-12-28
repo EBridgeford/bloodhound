@@ -22,8 +22,14 @@ fn cell_text(v: Value) -> str {
     }
 }
 
+/// Said before the rows, and by `query` on stderr as well, so that a script that takes the rows does not miss it.
+pub fn left_out_text(t: Table) -> str {
+    "${count(t.len())} rows shown, ${count(t.left_out)} more rows left out (a LIMIT in the statement or --json gives more)"
+}
+
 pub fn table_text(t: Table) -> str {
     let out = Vec.new<str>()
+    if t.left_out > 0u64 { out.push(left_out_text(t)) }
     let head = Vec.new<str>()
     for c in t.columns { head.push(name(c, 60u64)) }
     out.push(middle(std.text.join(head, " | "), 1000u64))
@@ -32,7 +38,6 @@ pub fn table_text(t: Table) -> str {
         for v in t.rows[i] { cells.push(cell_text(v)) }
         out.push(middle(std.text.join(cells, " | "), 1000u64))
     }
-    if t.left_out > 0u64 { out.push("${count(t.left_out)} more rows left out") }
     if !t.missing.is_empty() { out.push("not read: ${name(t.missing, 400u64)}") }
     lines_text(out)
 }

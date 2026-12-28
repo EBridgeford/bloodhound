@@ -112,6 +112,45 @@ pub fn middle(s: str, max: u64) -> str {
 /// Target text, escaped and shortened.
 pub fn name(s: str, max: u64) -> str { middle(clean(s), max) }
 
+// Whether byte `i` of `s` begins a separator of a qualified name; its length, else 0.
+fn separator(s: str, i: u64) -> u64 {
+    if s.byte(i) == 46u8 { 1u64 } else if s.byte(i) == 58u8 && i + 1u64 < s.len() && s.byte(i + 1u64) == 58u8 { 2u64 } else { 0u64 }
+}
+
+/// A function's name in at most `max` bytes. What tells it apart is kept longest: first its arguments go, then the
+/// namespaces from the left; only then is the middle cut.
+pub fn function_name(full: str, max: u64) -> str {
+    let s = clean(full)
+    if s.len() <= max { return s }
+    // the arguments begin at the first "(" outside of <...> that something stands before
+    let depth = 0i64
+    let args = s.len()
+    for i in 0u64..s.len() {
+        let c = s.byte(i)
+        if c == 60u8 { depth = depth + 1i64 }
+        else if c == 62u8 { depth = depth - 1i64 }
+        else if c == 40u8 && depth <= 0i64 && i > 0u64 && !s[i..s.len()].starts_with("(anonymous") {
+            args = i
+            break
+        }
+    }
+    let short = if args < s.len() { "${s[0u64..args]}(..)" } else { s.clone() }
+    if short.len() <= max { return short }
+    let level = 0i64
+    let last = 0u64
+    for i in 0u64..short.len() {
+        let c = short.byte(i)
+        if c == 60u8 || c == 40u8 { level = level + 1i64 }
+        else if c == 62u8 || c == 41u8 { level = level - 1i64 }
+        if level > 0i64 { continue }
+        let n = separator(short, i)
+        if n == 0u64 || i + n >= short.len() || short.byte(i + n) == 46u8 { continue }
+        if short.len() - i - n + 2u64 <= max { return "..${short[i + n..short.len()]}" }
+        last = i + n
+    }
+    middle(short[last..short.len()].clone(), max)
+}
+
 /// Where a function is: file and line, or its module when the file says nothing about the program.
 pub fn location(file: str, line: Option<u64>, module: str, max: u64) -> str {
     if file.is_empty() || file.contains("/library/") {
@@ -120,9 +159,16 @@ pub fn location(file: str, line: Option<u64>, module: str, max: u64) -> str {
     let parts = file.split("/")
     let tail = ""
     let first = if parts.len() > 3u64 { parts.len() - 3u64 } else { 0u64 }
-    for i in first..parts.len() {
-        if i > first { tail.push("/") }
-        tail.push(parts[i])
+    loop {
+        tail = ""
+        for i in first..parts.len() {
+            if i > first { tail.push("/") }
+            tail.push(parts[i])
+        }
+        // directories go before the file's name is cut
+        if tail.len() <= max || first + 1u64 >= parts.len() { break }
+        first = first + 1u64
+        continue()
     }
     match line {
         .Some(n) => "${name(tail, max)}:${n}",

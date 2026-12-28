@@ -362,5 +362,7 @@ for _ in 1 2 3 4 5 6; do BLOODHOUND_HOME="$work/many" "$work/bh" run sleep 4 2>/
 sleep 0.7
 together=$(BLOODHOUND_HOME="$work/together" KNOWN_TRUTH=/dev/null "$work/bh" run out/known/nofp 2>&1 >/dev/null)
 wait
-grep -q "outer_1" <<< "$together" || { echo "record: FAIL: no names with other recordings running: $together"; exit 1; }
+# from the saved run: the summary gives one row of a call chain, which need not be this one
+named=$(BLOODHOUND_HOME="$work/together" "$work/bh" query --json "SELECT f.name FROM cpu c JOIN functions f ON f.id = c.function WHERE f.name = 'outer_1' AND c.total_share BETWEEN 0.05 AND 0.95" 2>&1) || true
+grep -q "outer_1" <<< "$named" || { echo "record: FAIL: no names with other recordings running: $together $named"; exit 1; }
 echo "record: passed"

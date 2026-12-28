@@ -11,6 +11,7 @@ pub struct ThreadFacts {
     pub start_ns: Option<u64>, pub end_ns: Option<u64>
     pub running_ns: Option<u64>, pub pushed_off_ns: Option<u64>, pub blocked_ns: Option<u64>, pub samples: Option<u64>
     pub functions: Vec<SampleRow>, pub waits: Vec<InsideWait>, pub events_note: str
+    pub timeline: Option<TimelineFacts>
 }
 
 pub fn thread_facts(run: str, id: str) -> ThreadFacts needs { Store } fails { QueryError } {
@@ -39,7 +40,7 @@ pub fn thread_facts(run: str, id: str) -> ThreadFacts needs { Store } fails { Qu
         tid: t.num(0u64, 1u64), process: name(t.str_at(0u64, 2u64), 12u64)
         start_ns: t.num(0u64, 3u64), end_ns: t.num(0u64, 4u64)
         running_ns: t.num(0u64, 5u64), pushed_off_ns: t.num(0u64, 6u64), blocked_ns: t.num(0u64, 7u64), samples: t.num(0u64, 8u64)
-        functions, waits, events_note: note
+        functions, waits, events_note: note, timeline: .None
     }
 }
 
@@ -48,15 +49,32 @@ pub fn thread_text(t: ThreadFacts) -> str {
     out.push("${t.id} in ${t.run}: thread ${count_or(t.tid)} ${t.name}  process ${t.process}  from ${dur_or(t.start_ns)} to ${dur_or(t.end_ns)}")
     out.push("exact: running ${dur_or(t.running_ns)}, pushed off CPU ${dur_or(t.pushed_off_ns)}, blocked ${dur_or(t.blocked_ns)}; ${count_or(t.samples)} samples")
     if !t.functions.is_empty() {
-        out.push("samples by function:")
+        out.push("most samples by function:")
         for f in t.functions { out.push("  ${count(f.samples)}  ${f.function}  ${f.name}") }
     }
     if !t.waits.is_empty() {
-        out.push("blocked by place:")
+        out.push("most blocked time by place:")
         for w in t.waits { out.push("  ${w.id}  ${dur(w.total_ns)}  ${count(w.count)} times  ${w.call}  ${w.place}") }
     }
     if !t.events_note.is_empty() { out.push("functions and places: ${t.events_note}") }
     lines_text(out)
+}
+
+/// A thread's totals and its time in slices; only the slices when a part of the run or their number is asked for.
+pub fn thread_output(run: str, id: str, span: Span, json: bool) -> str needs { Store } fails { QueryError } {
+    let slices = timeline_facts(run, id, span)?
+    if !span.whole() { return if json { std.json.encode(slices) } else { timeline_text(slices, TIMELINE_LIMIT) } }
+    let t = thread_facts(run, id)?
+    if json {
+        t.timeline = Option.Some(slices)
+        return std.json.encode(t)
+    }
+    // the slices need the room
+    t.functions.truncate(3u64)
+    t.waits.truncate(3u64)
+    for i in 0u64..t.waits.len() { t.waits[i].place = middle(t.waits[i].place, 60u64) }
+    let head = thread_text(t)
+    "${head}${timeline_text(slices, TIMELINE_LIMIT - std.num.min(head.len(), TIMELINE_LIMIT / 2u64))}"
 }
 
 @derive(std.Json)
