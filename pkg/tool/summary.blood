@@ -51,6 +51,8 @@ pub struct Summary {
     pub waits: Vec<WaitRow>, pub more_waits: u64, pub more_waits_ns: u64
     pub calls_are: str, pub calls_partial: bool
     pub calls: Vec<CallRow>, pub more_calls: u64, pub futex_traced: Option<f64>
+    /// stretches of the run that futex calls were traced in, when that was not one
+    pub futex_windows: Option<u64>
     pub busiest: Vec<ProcRow>, pub more_processes: u64
     pub short_threads: Option<u64>, pub short_threads_ns: Option<u64>, pub short_threads_samples: Option<u64>
     pub reduced: Vec<str>, pub lost_records: Option<u64>, pub lost_call_records: Option<u64>, pub profiler_ns: Option<u64>, pub est_cost_ns: Option<u64>, pub unfinished: bool
@@ -106,6 +108,7 @@ priv struct Facts {
     calls: Table
     busiest: Vec<ProcRow>
     reduced: Vec<str>, cut: str
+    windows: Option<u64>
 }
 
 /// What was sampled of one function.
@@ -243,7 +246,7 @@ priv fn gather(run: str) -> Facts needs { Store } fails { QueryError } {
         r, names, own, listed, listed_share, made, parts, smaller
         waits: with_columns(waits, 0u64, places), waits_all
         calls: with_columns(calls, 1u64, callers), busiest
-        reduced: reductions_of(run)?, cut: cut_of(run)?
+        reduced: reductions_of(run)?, cut: cut_of(run)?, windows: windows_of(run)?
     }
 }
 
@@ -376,7 +379,7 @@ priv fn shape(run: str, facts: Facts, caps: Caps) -> Summary {
         waits, more_waits: places - keep, more_waits_ns: rest_ns
         calls_are: if others { "system" } else { "futex" }
         calls_partial: partial
-        calls, more_calls, futex_traced: traced
+        calls, more_calls, futex_traced: traced, futex_windows: facts.windows
         busiest, more_processes
         short_threads: r.num(0u64, 23u64), short_threads_ns: r.num(0u64, 24u64), short_threads_samples: r.num(0u64, 25u64)
         reduced: facts.reduced.clone()
@@ -454,6 +457,29 @@ pub fn reductions_of(run: str) -> Vec<str> needs { Store } fails { QueryError } 
         out.push("${name(t.str_at(i, 0u64), 24u64)}${times} from ${dur_or(t.num(i, 2u64))} to ${dur_or(t.num(i, 3u64))}")
     }
     out
+}
+
+/// The number of windows of futex tracing, from "traced in N windows" in the recorder's reduction.
+fn windows_of(run: str) -> Option<u64> needs { Store } fails { QueryError } {
+    let t = ask(run, "SELECT detail FROM reductions WHERE run=${quote(run)} AND what='futex_partial'")?
+    for i in 0u64..t.len() {
+        let words = t.str_at(i, 0u64).split(" ")
+        for k in 2u64..words.len() {
+            if words[k].starts_with("window") && words[k - 2u64] == "in" {
+                let n: Option<u64> = try std.num.parse_u64(words[k - 1u64])
+                return n
+            }
+        }
+    }
+    .None
+}
+
+/// What the heading over traced calls adds when tracing ran in windows.
+priv fn windows_note(windows: Option<u64>) -> str {
+    match windows {
+        .Some(n) if n > 1u64 => ", in ${count(n)} windows",
+        _ => "",
+    }
 }
 
 /// How long futex tracing was on, when that was not the whole run.
@@ -558,11 +584,12 @@ pub fn summary_text(s: Summary) -> str {
     if !s.calls.is_empty() || s.more_calls > 0u64 {
         let part = partial_note(s.futex_traced)
         let how = if !part.is_empty() { part } else if s.calls_partial { "partial" } else { "exact" }
-        out.push("${s.calls_are} calls by place, ${how}${lost_calls_note(s.lost_call_records)}:")
+        let windows = if part.is_empty() { "" } else { windows_note(s.futex_windows) }
+        out.push("${s.calls_are} calls by place, ${how}${windows}${lost_calls_note(s.lost_call_records)}:")
         for c in s.calls { out.push(call_line(c)) }
         if s.more_calls > 0u64 { out.push("  ${count(s.more_calls)} ${if s.calls.is_empty() { "places" } else { "more" }}") }
     } else if !partial_note(s.futex_traced).is_empty() {
-        out.push("futex calls: none seen, ${partial_note(s.futex_traced)}${lost_calls_note(s.lost_call_records)}")
+        out.push("futex calls: none seen, ${partial_note(s.futex_traced)}${windows_note(s.futex_windows)}${lost_calls_note(s.lost_call_records)}")
     }
     if (s.short_threads ?? 0u64) > 0u64 {
         out.push("threads too short to sample well: ${count_or(s.short_threads)}, running ${dur_or(s.short_threads_ns)} in all, ${count_or(s.short_threads_samples)} samples")

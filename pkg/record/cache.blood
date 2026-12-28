@@ -1,0 +1,101 @@
+namespace bh_record
+
+// Answers that depend only on the mapped files, kept from one sample to the next: the same addresses come again and
+// again, also in the hundreds of processes that map the same files. The room is fixed. A key has two places, and a
+// new one takes the place of the one of the two used longer ago.
+
+/// a u32 for each 64-bit key that is not 0
+pub struct Answers { keys: Vec<u64>, vals: Vec<u32>, mask: u64 }
+
+/// room for twice `sets` answers
+pub fn Answers.new(sets: u64) -> Answers requires sets != 0u64 && (sets & (sets - 1u64)) == 0u64 {
+    Answers { keys: Vec.filled(sets * 2u64, 0u64), vals: Vec.filled(sets * 2u64, 0u32), mask: sets - 1u64 }
+}
+
+@inline
+priv fn set_of(key: u64, mask: u64) -> u64 { ((key ^ (key >> 32u64)) & mask) * 2u64 }
+
+pub fn Answers.get(mut a: Answers, key: u64) -> Option<u32> {
+    let i = set_of(key, a.mask)
+    if a.keys[i] == key { return .Some(a.vals[i]) }
+    if a.keys[i + 1u64] != key { return .None }
+    // the one just used goes first
+    let v = a.vals[i + 1u64]
+    a.keys[i + 1u64] = a.keys[i]
+    a.vals[i + 1u64] = a.vals[i]
+    a.keys[i] = key
+    a.vals[i] = v
+    .Some(v)
+}
+
+/// keep the answer for a key that `get` did not have
+pub fn Answers.put(mut a: Answers, key: u64, val: u32) {
+    let i = set_of(key, a.mask)
+    a.keys[i + 1u64] = a.keys[i]
+    a.vals[i + 1u64] = a.vals[i]
+    a.keys[i] = key
+    a.vals[i] = val
+}
+
+/// The unwind rules by normalized address. A rule with an expression names it by its number in the file's table,
+/// which forgets its expressions when the tables are trimmed, so such a rule lasts only until then.
+pub struct Rules {
+    keys: Vec<u64>
+    vals: Vec<Option<Rule>>
+    read_in: Vec<u32>    // the epoch a rule was read in; matters only for one with expressions
+    mask: u64
+    epoch: u32
+}
+
+pub fn Rules.new(sets: u64) -> Rules requires sets != 0u64 && (sets & (sets - 1u64)) == 0u64 {
+    Rules {
+        keys: Vec.filled(sets * 2u64, 0u64), vals: Vec.filled(sets * 2u64, Option<Rule>.None),
+        read_in: Vec.filled(sets * 2u64, 0u32), mask: sets - 1u64, epoch: 0u32
+    }
+}
+
+priv fn has_expression(s: bh_remote.Step) -> bool {
+    let cfa = if s.cfa is .Expr { id: _ } { true } else { false }
+    let ra = if s.ra is .Expr { id: _ } { true } else { false }
+    let rbp = if s.rbp is .Expr { id: _ } { true } else { false }
+    cfa || ra || rbp
+}
+
+priv fn Rules.stale(c: Rules, i: u64) -> bool {
+    if c.read_in[i] == c.epoch { return false }
+    if c.vals[i] is .Some(r) { has_expression(r.step) } else { false }
+}
+
+/// the first of the two places of a set becomes the second
+priv fn Rules.age(mut c: Rules, i: u64) {
+    c.keys[i + 1u64] = c.keys[i]
+    c.vals[i + 1u64] = c.vals[i]
+    c.read_in[i + 1u64] = c.read_in[i]
+}
+
+/// .None when nothing is kept for `addr`; .Some(.None) when it has no rules
+pub fn Rules.get(mut c: Rules, addr: u64) -> Option<Option<Rule>> {
+    let i = set_of(addr, c.mask)
+    if c.keys[i] == addr { return if c.stale(i) { .None } else { .Some(c.vals[i]) } }
+    if c.keys[i + 1u64] != addr || c.stale(i + 1u64) { return .None }
+    let rule = c.vals[i + 1u64]
+    let epoch = c.read_in[i + 1u64]
+    c.age(i)
+    c.keys[i] = addr
+    c.vals[i] = rule
+    c.read_in[i] = epoch
+    .Some(rule)
+}
+
+pub fn Rules.put(mut c: Rules, addr: u64, rule: Option<Rule>) {
+    let i = set_of(addr, c.mask)
+    if c.keys[i] != addr {
+        c.age(i)
+        c.keys[i] = addr
+    }
+    c.vals[i] = rule
+    c.read_in[i] = c.epoch
+}
+
+/// the tables no longer hold the expressions they gave out
+pub fn Rules.forget_expressions(mut c: Rules) { c.epoch += 1u32 }

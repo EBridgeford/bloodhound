@@ -6,6 +6,10 @@ namespace bh_record
 const MOST_REDUCTIONS: u64 = 200u64
 const DROPS_APART: u64 = 1000000u64
 const DROPPED: str = "events_dropped"
+/// how often the limits are applied, and the length of a window of tracing
+const CHECK_EVERY: u64 = 50000000u64
+/// switching tracing takes longer with more threads: a window lasts this many times as long as the switch at least
+const WINDOW_SWITCHES: u64 = 50u64
 
 pub struct Governor {
     limit: Limit
@@ -13,17 +17,22 @@ pub struct Governor {
     level: u64              // the level in force
     sampling: bool
     tracing: bool
-    closed: bool
     random: u64
+    start_ns: u64           // the run's start on the clock of `mono_ns`
     traced_ns: u64
     since: u64              // when tracing was last looked at
+    windows: u64            // the stretches of tracing so far
+    off_first: u64          // when tracing was first switched off, NOT_YET before
+    held: u64               // checks before tracing may be switched again
     list: Vec<bh_runlog.Reduction>
 }
 
-pub fn Governor.new(seed: u64) -> Governor {
+const NOT_YET: u64 = 18446744073709551615u64
+
+pub fn Governor.new(start_ns: u64) -> Governor {
     Governor {
-        limit: Limit.new(), disk_level: 0u64, level: 0u64, sampling: true, tracing: true, closed: false,
-        random: seed | 1u64, traced_ns: 0u64, since: 0u64, list: []
+        limit: Limit.new(), disk_level: 0u64, level: 0u64, sampling: true, tracing: true, random: start_ns | 1u64,
+        start_ns, traced_ns: 0u64, since: 0u64, windows: 1u64, off_first: NOT_YET, held: 0u64, list: []
     }
 }
 
@@ -72,6 +81,22 @@ pub fn Governor.dropped(mut g: Governor, from: u64, to: u64) {
     g.list = kept
 }
 
+/// `ns` as seconds with one decimal
+priv fn seconds(ns: u64) -> str {
+    let tenths = ns / 100000000u64
+    "${tenths / 10u64}.${tenths % 10u64} s"
+}
+
+/// The one reduction for the windows of tracing. The summary takes their number from "in N windows".
+fn Governor.windowed(g: Governor, t: u64) -> bh_runlog.Reduction {
+    let from = seconds(g.off_first)
+    let n = g.windows
+    bh_runlog.Reduction {
+        t_ns: g.off_first, end_ns: t, what: "futex_partial",
+        detail: "system calls traced in $n windows, with gaps from $from on, to keep within the cost limit"
+    }
+}
+
 /// the reductions as of `t`, open ones ending there
 pub fn Governor.reductions(g: Governor, t: u64) -> Vec<bh_runlog.Reduction> {
     let out: Vec<bh_runlog.Reduction> = []
@@ -80,6 +105,7 @@ pub fn Governor.reductions(g: Governor, t: u64) -> Vec<bh_runlog.Reduction> {
             t_ns: r.t_ns, end_ns: std.num.min(r.end_ns, t), what: r.what.clone(), detail: r.detail.clone()
         })
     }
+    if g.off_first != NOT_YET { out.push(g.windowed(t)) }
     out
 }
 
@@ -95,7 +121,32 @@ priv fn Governor.draw(mut g: Governor) -> u64 {
 
 priv fn Governor.account(mut g: Governor, t: u64) {
     if g.tracing { g.traced_ns += t.saturating_sub(g.since) }
-    g.since = t
+    g.since = std.num.max(g.since, t)
+}
+
+priv fn Governor.now(g: Governor) -> u64 needs { bh_sys.Sys } { bh_sys.mono_ns() - g.start_ns }
+
+/// Switch the tracing of calls. The time without it runs from before it is switched off to after it is on again.
+fn Governor.switch(mut g: Governor, mut s: Session, mut core: Core, mut d: Decoder, on: bool) needs { bh_sys.Sys } {
+    let before = g.now()
+    g.account(before)
+    if on {
+        s.tracing(true)
+    } else {
+        core.gaps.open(before)
+        d.throttle.switched_off(mut core.gaps, before)
+        s.tracing(false)
+    }
+    let after = g.now()
+    g.tracing = on
+    if on {
+        core.gaps.close(after)
+        g.windows += 1u64
+        g.since = after
+    } else if g.off_first == NOT_YET {
+        g.off_first = before
+    }
+    g.held = (after - before) * WINDOW_SWITCHES / CHECK_EVERY
 }
 
 /// one check, at run time `t`: move the events to what the limits now allow
@@ -104,7 +155,9 @@ pub fn Governor.check(
 ) needs { bh_sys.Sys } {
     g.account(t)
     let seen = Seen { samples: core.samples, switches: core.switches, enters: core.enters, exits: core.leaves }
-    g.limit.check(cpu_ns, own_ns, seen)
+    let draw = Option<u64>.None
+    if g.held > 0u64 { g.held -= 1u64 } else { draw = .Some(g.draw() % CERTAIN) }
+    g.limit.check(cpu_ns, own_ns, seen, draw)
 
     let level = std.num.min(g.limit.level + g.disk_level, MAX_LEVEL)
     if level != g.level {
@@ -121,26 +174,7 @@ pub fn Governor.check(
         s.sampling(on)
     }
 
-    if s.traces.len() == 0u64 || g.closed { return }
-    if g.limit.closed {
-        g.closed = true
-        g.tracing = false
-        core.gaps.open(t)
-        s.drop_traces()
-        g.end(t, "futex_partial")
-        g.begin(t, "futex_closed", "system call tracing closed: it did not fit the cost limit")
-    } else if g.limit.tracing != g.tracing {
-        g.tracing = g.limit.tracing
-        if g.tracing {
-            s.tracing(true)
-            core.gaps.close(t)
-            g.end(t, "futex_partial")
-        } else {
-            core.gaps.open(t)
-            s.tracing(false)
-            g.begin(t, "futex_partial", "system call tracing off to keep within the cost limit")
-        }
-    }
+    if s.traces.len() > 0u64 && g.limit.tracing != g.tracing { g.switch(mut s, mut core, mut d, g.limit.tracing) }
 }
 
 /// say which later programs of the run have callers that follow frame pointers only

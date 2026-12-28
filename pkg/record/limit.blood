@@ -22,7 +22,7 @@ pub const TOTAL_SHARE: u64 = 35u64
 pub const ALLOWANCE_NS: u64 = 10000000u64
 /// the recorder's own CPU time that every run has once, however short: reading unwind tables, the first stacks
 pub const START_NS: u64 = 30000000u64
-/// samples after which their rate gives way before the tracing of calls does: a share is known to about 0.6 % by then
+/// samples after which their rate gives way when the total is over its share: a share is known to about 0.6 % by then
 const PLENTY: u64 = 25000u64
 /// how far the rate gives way for that
 const GIVE_WAY: u64 = 2u64
@@ -30,9 +30,18 @@ const GIVE_WAY: u64 = 2u64
 pub const MAX_LEVEL: u64 = 3u64
 /// CPU time over which the cost of samples at the current rate is judged
 const JUDGE_NS: u64 = 100000000u64
-/// CPU time of the program with tracing off, and costing more than its share even so, before the trace events are
-/// closed: they stay closed, so a burst that later time makes up for must not do it.
-const CLOSE_AFTER_NS: u64 = 5000000000u64
+
+// Tracing of calls that does not fit the total runs in windows: each check draws whether it is on. Its chance is
+// what calls may cost over what they cost while traced.
+
+/// the share of the target's CPU time, in thousandths, that calls get at the least, whatever else costs
+pub const CALL_SHARE_LEAST: u64 = 10u64
+/// the recorder's own CPU time for a traced call, its two records
+pub const RECORDER_CALL: u64 = 600u64
+/// CPU time over which what was spent above the total, or left of it, is made up; more for a run that had more
+const REPAY_NS: u64 = 2000000000u64
+/// the chance of a window, and a draw for it, are in millionths
+pub const CERTAIN: u64 = 1000000u64
 
 /// records seen so far, by kind
 @derive(Copy)
@@ -41,62 +50,108 @@ pub struct Seen { samples: u64, switches: u64, enters: u64, exits: u64 }
 pub struct Limit {
     level: u64             // sampling runs 1 in 2^level of the time
     tracing: bool
-    closed: bool
+    windowed: bool         // the calls did not fit once: tracing is drawn at each check from then on
     off: bool              // nothing is limited: the cost itself is being measured
     asked: bool            // the calls were asked for, so tracing stays on whatever it costs
     copies: bool           // records carry copies of the stack, which cost more
-    off_since: u64         // CPU time when tracing went off, and the cost by then
-    off_cost: u64
     mark_cpu: u64
     mark_samples: u64
+    /// what was counted at the last check
+    last_cpu: u64
+    last_enters: u64
+    last_exits: u64
+    /// what calls cost and the CPU time the program used while they were traced, the latest weighing most
+    traced_cost: u64
+    traced_cpu: u64
 }
 
 pub fn Limit.new() -> Limit {
-    Limit { level: 0u64, tracing: true, closed: false, off: false, asked: false, copies: false, off_since: 0u64, off_cost: 0u64, mark_cpu: 0u64, mark_samples: 0u64 }
+    Limit {
+        level: 0u64, tracing: true, windowed: false, off: false, asked: false, copies: false, mark_cpu: 0u64, mark_samples: 0u64,
+        last_cpu: 0u64, last_enters: 0u64, last_exits: 0u64, traced_cost: 0u64, traced_cpu: 0u64
+    }
 }
 
 fn Limit.sample_price(l: Limit) -> u64 { if l.copies { PRICE_SAMPLE_COPY } else { PRICE_SAMPLE } }
 
+/// what the records of `enters` entries and `exits` exits cost the target
+fn Limit.call_price(l: Limit, enters: u64, exits: u64) -> u64 {
+    enters * (if l.copies { PRICE_ENTER_COPY } else { PRICE_ENTER }) + exits * PRICE_EXIT
+}
+
 pub fn Limit.estimate(l: Limit, seen: Seen, own_ns: u64) -> u64 {
-    let enter = if l.copies { PRICE_ENTER_COPY } else { PRICE_ENTER }
     own_ns.saturating_sub(START_NS) + seen.samples * PRICE_SAMPLE_HIGH + seen.switches * PRICE_SWITCH
-        + seen.enters * enter + seen.exits * PRICE_EXIT
+        + l.call_price(seen.enters, seen.exits)
 }
 
 pub fn allowed(cpu_ns: u64, share: u64) -> u64 { cpu_ns / 1000u64 * share + ALLOWANCE_NS }
 
-/// samples are over their share: halve their rate, if the current rate is what keeps them over it
-pub fn Limit.check(mut l: Limit, cpu_ns: u64, own_ns: u64, seen: Seen) {
+/// The chance, in millionths, that the next window is traced: calls may cost what everything else leaves of the
+/// total, more or less what was saved or overspent before, and at least their own share.
+fn Limit.chance(l: Limit, cpu_ns: u64, own_ns: u64, seen: Seen) -> u64 {
+    if l.traced_cost == 0u64 { return CERTAIN }
+    let total = l.estimate(seen, own_ns)
+    // calls, with the recorder's time for them, as far as that time was spent
+    let recorder = std.num.min(seen.enters * RECORDER_CALL, own_ns.saturating_sub(START_NS))
+    let others = total.saturating_sub(l.call_price(seen.enters, seen.exits) + recorder)
+    let cpu = std.num.max(cpu_ns, 1u64)
+    // shares in millionths of CPU time
+    let spent = others.saturating_sub(ALLOWANCE_NS).saturating_mul(CERTAIN) / cpu
+    let left = (TOTAL_SHARE * 1000u64).saturating_sub(spent)
+    let over_ns = std.num.max(cpu, REPAY_NS)
+    let most = allowed(cpu_ns, TOTAL_SHARE)
+    let may = if total <= most {
+        left + (most - total).saturating_mul(CERTAIN) / over_ns
+    } else {
+        left.saturating_sub((total - most).saturating_mul(CERTAIN) / over_ns)
+    }
+    may = std.num.max(may, CALL_SHARE_LEAST * 1000u64)
+    let costs = l.traced_cost.saturating_mul(CERTAIN) / std.num.max(l.traced_cpu, 1u64)
+    if costs <= may { CERTAIN } else { may * CERTAIN / costs }
+}
+
+/// keep what calls cost in the time since the last check, if they were traced then
+fn Limit.measure(mut l: Limit, cpu_ns: u64, seen: Seen) {
+    let cpu = cpu_ns.saturating_sub(l.last_cpu)
+    let enters = seen.enters - l.last_enters
+    let exits = seen.exits - l.last_exits
+    l.last_cpu = cpu_ns
+    l.last_enters = seen.enters
+    l.last_exits = seen.exits
+    // a program that did not run says nothing about its rate of calls
+    if !l.tracing || cpu == 0u64 { return }
+    l.traced_cost = l.traced_cost / 4u64 * 3u64 + l.call_price(enters, exits) + enters * RECORDER_CALL
+    l.traced_cpu = l.traced_cpu / 4u64 * 3u64 + cpu
+}
+
+/// One check. `draw`, below CERTAIN, decides whether calls are traced from now to the next check; .None leaves
+/// that as it is.
+pub fn Limit.check(mut l: Limit, cpu_ns: u64, own_ns: u64, seen: Seen, draw: Option<u64>) {
     if l.off { return }
+    // samples are over their share: halve their rate, if the current rate is what keeps them over it
     let cost = seen.samples * l.sample_price()
     let since_cpu = cpu_ns.saturating_sub(l.mark_cpu)
     let since_cost = (seen.samples - l.mark_samples) * l.sample_price()
     if l.level < MAX_LEVEL && cost > allowed(cpu_ns, SAMPLE_SHARE) && since_cpu >= JUDGE_NS
         && since_cost > since_cpu / 1000u64 * SAMPLE_SHARE
     {
-        l.level += 1u64
-        l.mark_cpu = cpu_ns
-        l.mark_samples = seen.samples
+        l.give_way(cpu_ns, seen)
     }
-    if l.closed || l.asked { return }
-    let total = l.estimate(seen, own_ns)
-    let most = allowed(cpu_ns, TOTAL_SHARE)
-    if l.tracing {
-        if total > most {
-            l.tracing = false
-            l.off_since = cpu_ns
-            l.off_cost = total
-            // fewer samples first: what they no longer cost lets the tracing come back
-            if seen.samples >= PLENTY && l.level < GIVE_WAY {
-                l.level += 1u64
-                l.mark_cpu = cpu_ns
-                l.mark_samples = seen.samples
-            }
+    if l.asked { return }
+    l.measure(cpu_ns, seen)
+    if l.estimate(seen, own_ns) > allowed(cpu_ns, TOTAL_SHARE) {
+        l.windowed = true
+        // fewer samples first: what they no longer cost is left for the calls
+        if seen.samples >= PLENTY && l.level < GIVE_WAY && cpu_ns.saturating_sub(l.mark_cpu) >= JUDGE_NS {
+            l.give_way(cpu_ns, seen)
         }
-    } else if total <= most / 10u64 * 9u64 {
-        l.tracing = true
-    } else {
-        let off = cpu_ns.saturating_sub(l.off_since)
-        if off >= CLOSE_AFTER_NS && total - l.off_cost > off / 1000u64 * TOTAL_SHARE { l.closed = true }
     }
+    if !l.windowed { return }
+    if draw is .Some(d) { l.tracing = d < l.chance(cpu_ns, own_ns, seen) }
+}
+
+fn Limit.give_way(mut l: Limit, cpu_ns: u64, seen: Seen) {
+    l.level += 1u64
+    l.mark_cpu = cpu_ns
+    l.mark_samples = seen.samples
 }

@@ -286,12 +286,17 @@ pub fn File.function_below(f: File, pc: u64) -> Option<(u64, u64)> {
     bh_unwind.hdr_search(f.hdr, f.hdr_addr, f.info, pc)
 }
 
+// bytes read at once for a record; most are shorter
+const RECORD_GUESS: u64 = 128u64
+
 // The length-prefixed record at link address addr.
 fn record(f: File, addr: u64) -> Vec<u8> needs { Files } {
-    let head = File.at_vaddr(f, addr, 4u64)
-    let len = le(head, 0u64, 4u64)
+    let got = File.at_vaddr(f, addr, RECORD_GUESS)
+    let len = le(got, 0u64, 4u64)
     if len < 8u64 || len > 1048576u64 { return Vec.new() }
-    File.at_vaddr(f, addr, len + 4u64)
+    if len + 4u64 > got.len() { return File.at_vaddr(f, addr, len + 4u64) }
+    got.truncate(len + 4u64)
+    got
 }
 
 fn keep_expr(mut f: File, bytes: [u8], at: u64, end: u64) -> u64 {
@@ -341,19 +346,16 @@ fn decode(mut f: File, fde_addr: u64, pc: u64) -> Step needs { Files } fails { b
     Step { lo: got.lo, hi: got.hi, cfa, rbp, ra, signal: got.signal }
 }
 
-// The rules at link address pc, cached. None: no usable description covers it.
-pub fn File.step(mut f: File, pc: u64) -> Option<Step> needs { Files } {
-    if f.row_at.lookup(pc) is .Some(i) {
-        if i == 0u64 { return .None }
-        return .Some(f.rows[i - 1u64])
+// The rules at link address pc from the frame description that covers it.
+fn find_step(mut f: File, pc: u64) -> Option<Step> needs { Files } {
+    let at = File.function_below(f, pc)?
+    match try decode(mut f, at.1, pc) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
     }
-    let got = Option<Step>.None
-    if File.function_below(f, pc) is .Some(at) {
-        match try decode(mut f, at.1, pc) {
-            .Ok(s) => got = .Some(s),
-            .Err(_) => {},
-        }
-    }
+}
+
+fn keep_step(mut f: File, pc: u64, got: Option<Step>) {
     f.size += ROW_COST
     match got {
         .Some(s) => {
@@ -361,6 +363,32 @@ pub fn File.step(mut f: File, pc: u64) -> Option<Step> needs { Files } {
             f.row_at.insert(pc, f.rows.len())
         },
         .None => f.row_at.insert(pc, 0u64),
+    }
+}
+
+fn kept_step(f: File, pc: u64) -> Option<Option<Step>> {
+    let i = f.row_at.lookup(pc)?
+    .Some(if i == 0u64 { .None } else { .Some(f.rows[i - 1u64]) })
+}
+
+// The rules at link address pc, cached. None: no usable description covers it.
+pub fn File.step(mut f: File, pc: u64) -> Option<Step> needs { Files } {
+    if kept_step(f, pc) is .Some(known) { return known }
+    let got = find_step(mut f, pc)
+    keep_step(mut f, pc, got)
+    got
+}
+
+// As `step`, for a caller that keeps the rules itself: they take no room here, so that a caller of very many
+// addresses does not push the tables out. A step with expressions is cached all the same: each decoding adds them.
+pub fn File.step_once(mut f: File, pc: u64) -> Option<Step> needs { Files } {
+    if kept_step(f, pc) is .Some(known) { return known }
+    let got = find_step(mut f, pc)
+    if got is .Some(s) {
+        let cfa = if s.cfa is .Expr { id: _ } { true } else { false }
+        let ra = if s.ra is .Expr { id: _ } { true } else { false }
+        let rbp = if s.rbp is .Expr { id: _ } { true } else { false }
+        if cfa || ra || rbp { keep_step(mut f, pc, got) }
     }
     got
 }

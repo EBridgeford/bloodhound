@@ -336,52 +336,164 @@ test "the slowest waits are the longest" {
 test "samples over their share halve the rate, down to one in eight" {
     let l = Limit.new()
     // a second of CPU sampled 1,000 times stays within the allowance
-    l.check(1000u64 * MS, 0u64, Seen { samples: 1000u64, switches: 0u64, enters: 0u64, exits: 0u64 })
+    l.check(1000u64 * MS, 0u64, Seen { samples: 1000u64, switches: 0u64, enters: 0u64, exits: 0u64 }, .None)
     assert l.level == 0u64
-    l.check(10000u64 * MS, 0u64, Seen { samples: 20000u64, switches: 0u64, enters: 0u64, exits: 0u64 })
+    l.check(10000u64 * MS, 0u64, Seen { samples: 20000u64, switches: 0u64, enters: 0u64, exits: 0u64 }, .None)
     assert l.level == 1u64
     // at half the rate it fits, so it stays
-    l.check(20000u64 * MS, 0u64, Seen { samples: 24000u64, switches: 0u64, enters: 0u64, exits: 0u64 })
+    l.check(20000u64 * MS, 0u64, Seen { samples: 24000u64, switches: 0u64, enters: 0u64, exits: 0u64 }, .None)
     assert l.level == 1u64
     let n = 24000u64
     for i in 3u64..10u64 {
         n += 20000u64
-        l.check(i * 10000u64 * MS, 0u64, Seen { samples: n, switches: 0u64, enters: 0u64, exits: 0u64 })
+        l.check(i * 10000u64 * MS, 0u64, Seen { samples: n, switches: 0u64, enters: 0u64, exits: 0u64 }, .None)
     }
     assert l.level == MAX_LEVEL
 }
 
-test "tracing over the budget runs part of the time, then not at all" {
-    let l = Limit.new()
-    // 100 ms of CPU allows 13.5 ms: a burst of 7,000 calls fits
-    l.check(100u64 * MS, 0u64, Seen { samples: 0u64, switches: 0u64, enters: 7000u64, exits: 7000u64 })
-    assert l.tracing
-    l.check(200u64 * MS, 0u64, Seen { samples: 0u64, switches: 0u64, enters: 40000u64, exits: 40000u64 })
-    assert !l.tracing
-    assert !l.closed
-    // the program goes on and the calls so far fit again
-    l.check(3000u64 * MS, 0u64, Seen { samples: 0u64, switches: 0u64, enters: 40000u64, exits: 40000u64 })
-    assert l.tracing
-    // switches alone are over the budget: turning tracing off is not enough
-    let seen = Seen { samples: 0u64, switches: 2000000u64, enters: 40000u64, exits: 40000u64 }
-    l.check(3001u64 * MS, 0u64, seen)
-    // a burst that is over: still over the budget, but it will be made up for
-    seen.switches = 2000100u64
-    l.check(8100u64 * MS, 0u64, seen)
-    assert !l.tracing && !l.closed
-    seen.switches = 4000000u64
-    l.check(8200u64 * MS, 0u64, seen)
-    assert l.closed
+/// A made-up program: every check it has used 100 ms more of CPU, and in that time made `calls` calls (seen
+/// only while they are traced) and took `samples` samples.
+struct Made { limit: Limit, seen: Seen, cpu: u64, random: u64 }
+
+priv fn made() -> Made {
+    Made { limit: Limit.new(), seen: Seen { samples: 0u64, switches: 0u64, enters: 0u64, exits: 0u64 }, cpu: 0u64, random: 12345u64 }
 }
 
-test "with samples in plenty their rate gives way with the tracing" {
+/// `checks` of them; returns how many of the windows after them were traced
+@overflow(wrap)
+priv fn Made.run(mut m: Made, checks: u64, calls: u64, samples: u64) -> u64 {
+    let traced = 0u64
+    for _ in 0u64..checks {
+        m.cpu += 100u64 * MS
+        m.seen.samples += samples >> m.limit.level
+        if m.limit.tracing {
+            m.seen.enters += calls
+            m.seen.exits += calls
+        }
+        m.random = m.random * 6364136223846793005u64 + 1442695040888963407u64
+        m.limit.check(m.cpu, START_NS, m.seen, .Some((m.random >> 33u64) % CERTAIN))
+        if m.limit.tracing { traced += 1u64 }
+    }
+    traced
+}
+
+/// what was recorded cost this share of the CPU time, in thousandths
+priv fn Made.share(m: Made) -> u64 { m.limit.estimate(m.seen, START_NS) * 1000u64 / m.cpu }
+
+test "calls that fit are all traced" {
+    let m = made()
+    // 500 calls in 100 ms cost under 1 % of it
+    assert m.run(200u64, 500u64, 10u64) == 200u64
+    assert !m.limit.windowed
+}
+
+test "calls that do not fit are traced in windows that keep to the total" {
+    let m = made()
+    // 10,000 calls in 100 ms cost 19 % of it
+    let traced = m.run(2000u64, 10000u64, 10u64)
+    assert traced > 200u64 && traced < 500u64
+    assert m.share() >= 25u64 && m.share() <= 40u64
+    // and they go on being traced to the end
+    assert m.run(500u64, 10000u64, 10u64) > 40u64
+}
+
+test "a burst lowers the chance for a while, and a calm after it brings tracing back whole" {
+    let m = made()
+    assert m.run(20u64, 100u64, 10u64) == 20u64
+    let _ = m.run(100u64, 50000u64, 10u64)
+    let after = m.run(100u64, 50000u64, 10u64)
+    assert after > 0u64 && after < 20u64
+    let _ = m.run(1000u64, 100u64, 10u64)
+    assert m.run(100u64, 100u64, 10u64) == 100u64
+}
+
+test "when samples use up the total they give way, and calls keep a share of their own" {
+    let m = made()
+    // samples cost 30 % of the CPU time, calls 4 %
+    let traced = m.run(3000u64, 2000u64, 3000u64)
+    assert m.limit.level == MAX_LEVEL
+    // 1 % of 100 ms pays for calls in a quarter of the windows
+    assert traced > 3000u64 / 8u64 && traced < 3000u64 / 2u64
+    assert m.seen.enters * (PRICE_ENTER + PRICE_EXIT + RECORDER_CALL) < m.cpu / 1000u64 * (CALL_SHARE_LEAST + 3u64)
+}
+
+test "with samples in plenty their rate gives way at any check that is over the total" {
     let l = Limit.new()
-    let seen = Seen { samples: 26000u64, switches: 0u64, enters: 400000u64, exits: 400000u64 }
-    l.check(30000u64 * MS, 0u64, seen)
+    let seen = Seen { samples: 10000u64, switches: 0u64, enters: 700000u64, exits: 700000u64 }
+    l.check(30000u64 * MS, 0u64, seen, .Some(0u64))
+    assert l.windowed && l.level == 0u64
+    // tracing is off by now; the samples that came meanwhile are plenty
+    l.check(31000u64 * MS, 0u64, seen, .Some(CERTAIN - 1u64))
+    seen.samples = 26000u64
+    l.check(32000u64 * MS, 0u64, seen, .None)
     assert !l.tracing && l.level == 1u64
-    let few = Limit.new()
-    few.check(30000u64 * MS, 0u64, Seen { samples: 5000u64, switches: 0u64, enters: 700000u64, exits: 700000u64 })
-    assert !few.tracing && few.level == 0u64
+}
+
+test "calls that were asked for stay traced" {
+    let m = made()
+    m.limit.asked = true
+    assert m.run(100u64, 100000u64, 10u64) == 100u64
+    assert !m.limit.windowed
+}
+
+test "a check without a draw leaves the window as it is" {
+    let l = Limit.new()
+    let seen = Seen { samples: 0u64, switches: 0u64, enters: 700000u64, exits: 700000u64 }
+    l.check(1000u64 * MS, 0u64, seen, .None)
+    assert l.windowed && l.tracing
+}
+
+test "the recorder's one reduction tells the windows" {
+    let g = Governor.new(1u64)
+    assert g.reductions(MS).len() == 0u64
+    g.off_first = 1500u64 * MS
+    g.windows = 7u64
+    let r = g.reductions(9000u64 * MS)
+    assert r.len() == 1u64
+    assert r[0u64].what == "futex_partial" && r[0u64].t_ns == 1500u64 * MS && r[0u64].end_ns == 9000u64 * MS
+    assert r[0u64].detail == "system calls traced in 7 windows, with gaps from 1.5 s on, to keep within the cost limit"
+}
+
+test "gaps: every window stays apart, lost records join what they reach" {
+    let g = Gaps.new()
+    for i in 0u64..3000u64 {
+        g.open((i * 10u64 + 5u64) * GAP_MARGIN)
+        g.close((i * 10u64 + 8u64) * GAP_MARGIN)
+    }
+    // inside the first and the last window, and across one gap
+    assert !g.spans(2u64 * GAP_MARGIN, 3u64 * GAP_MARGIN)
+    assert !g.spans(29990u64 * GAP_MARGIN, 29992u64 * GAP_MARGIN)
+    assert g.spans(17000u64 * GAP_MARGIN, 17010u64 * GAP_MARGIN)
+    assert !g.spans(17000u64 * GAP_MARGIN, 17002u64 * GAP_MARGIN)
+    // lost records that reach back over several gaps make one
+    g.add(12u64 * GAP_MARGIN, 35000u64 * GAP_MARGIN)
+    assert g.at.len() == 2u64
+    assert g.spans(34000u64 * GAP_MARGIN, 34001u64 * GAP_MARGIN)
+    assert !g.spans(2u64 * GAP_MARGIN, 3u64 * GAP_MARGIN)
+}
+
+test "gaps: with little room nothing before a dropped one is trusted" {
+    let g = Gaps.with_room(2u64)
+    for i in 1u64..=4u64 { g.add(i * 100u64 * GAP_MARGIN, (i * 100u64 + 1u64) * GAP_MARGIN) }
+    assert g.spans(150u64 * GAP_MARGIN, 160u64 * GAP_MARGIN)
+    assert !g.spans(350u64 * GAP_MARGIN, 360u64 * GAP_MARGIN)
+    assert g.spans(350u64 * GAP_MARGIN, 401u64 * GAP_MARGIN)
+    // one still open
+    g.open(500u64 * GAP_MARGIN)
+    assert g.spans(450u64 * GAP_MARGIN, 600u64 * GAP_MARGIN)
+    assert !g.spans(450u64 * GAP_MARGIN, 460u64 * GAP_MARGIN)
+}
+
+test "tracing switched off ends what the kernel had held back" {
+    let g = Gaps.new()
+    let h = Throttle.new()
+    h.stop(mut g, 10u64 * MS)
+    h.switched_off(mut g, 12u64 * MS)
+    // records from before it, read after, change nothing
+    h.stop(mut g, 11u64 * MS)
+    h.go_on(mut g, 11u64 * MS)
+    assert h.lost_ns(100u64 * MS) == 2u64 * MS
+    assert !g.spans(20u64 * MS, 30u64 * MS)
 }
 
 test "the recorder's own time counts" {

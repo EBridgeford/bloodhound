@@ -55,15 +55,34 @@ priv fn direct_target(b: [u8], p: u64, at: u64) -> u64 {
     at + p + 5u64 + ext
 }
 
+/// the first byte of a direct call in `b` from `from` on, or the length of `b`
+@overflow(wrap)
+priv fn next_call(b: [u8], from: u64) -> u64 {
+    let p = from
+    // eight bytes at a time while none of them is 0xe8
+    while p + 8u64 <= b.len() {
+        let x = std.bytes.load_u64_le(b, p) ^ 0xe8e8_e8e8_e8e8_e8e8u64
+        if ((x - 0x0101_0101_0101_0101u64) & (x ^ 0xffff_ffff_ffff_ffffu64) & 0x8080_8080_8080_8080u64) != 0u64 { break }
+        p += 8u64
+    }
+    while p < b.len() && b[p] != 0xe8u8 { p += 1u64 }
+    p
+}
+
 /// the end in `b`, a function's code, of the call that entered the function at `entry` when the code is now at
 /// `b[pc]`: the last direct call to it before `pc`, else the first after it (the next round of a loop), else an
 /// indirect call just before `pc` when `indirect` allows one
 @overflow(wrap)
 pub fn call_into(b: [u8], at: u64, entry: u64, pc: u64, indirect: bool) -> Option<u64> {
     let found = Option<u64>.None
-    for p in 0u64..b.len() {
-        if b[p] != 0xe8u8 || p + 5u64 > b.len() || direct_target(b, p, at) != entry { continue }
-        if p + 5u64 <= pc || found.is_none() { found = .Some(p + 5u64) }
+    let next = next_call(b, 0u64)
+    while next + 5u64 <= b.len() {
+        if direct_target(b, next, at) == entry {
+            if next + 5u64 <= pc || found.is_none() { found = .Some(next + 5u64) }
+            // past the pc only the first counts
+            if next + 5u64 > pc { break }
+        }
+        next = next_call(b, next + 1u64)
     }
     if found.is_some() || !indirect { return found }
     let from = pc.saturating_sub(INDIRECT_WITHIN)
@@ -143,8 +162,17 @@ fn Deep.led_to(mut d: Deep, procs: Procs, proc: u32, ra: u64, file: u64, entry: 
     let stub = bh_remote.File.at_vaddr(d.tables.files[slot], target, 16u64)
     if is_linkage(stub.view_of()) { return !same }
     let .Some(rule) = d.rule(procs, procs.norm(proc, ra + (target - at - 5u64))) else { return true }
-    let code = d.code(slot, rule.step.lo, rule.step.hi)
-    code.len() == 0u64 || may_jump_out(code.view_of(), rule.step.lo)
+    d.jumps_out(slot, bh_runlog.addr_file(from), rule.step.lo, rule.step.hi)
+}
+
+/// whether the function [lo, hi) of the file may be left by another way than returning; also when its code is not read
+fn Deep.jumps_out(mut d: Deep, slot: u64, file: u64, lo: u64, hi: u64) -> bool needs { bh_remote.Files } {
+    let k = key_of(mix(mix(file, lo), hi))
+    if d.jumps.get(k) is .Some(v) { return v == 1u32 }
+    let code = d.code(slot, lo, hi)
+    let may = code.len() == 0u64 || may_jump_out(code.view_of(), lo)
+    d.jumps.put(k, if may { 1u32 } else { 0u32 })
+    may
 }
 
 /// Whether `ra` is the return address of a call that can have led to the function at `entry` in `file`. The answer is
@@ -154,12 +182,9 @@ fn Deep.entered_from(mut d: Deep, procs: Procs, proc: u32, ra: u64, file: u64, e
     // an address of no known file may get one later
     if bh_runlog.addr_file(from) == 0u64 { return false }
     let k = key_of(mix(mix(from, file), entry))
-    let at = d.entered.slot(k)
-    if d.entered.keys[at] == k { return d.entered.vals[at] == 1u32 }
+    if d.entered.get(k) is .Some(v) { return v == 1u32 }
     let led = d.returns_to(procs, proc, ra) && d.led_to(procs, proc, ra, file, entry)
-    if d.entered.used * 4u64 >= ENTERED_SLOTS * 3u64 { d.entered.clear() }
-    let free = d.entered.slot(k)
-    d.entered.put(free, k, if led { 1u32 } else { 0u32 })
+    d.entered.put(k, if led { 1u32 } else { 0u32 })
     led
 }
 
@@ -282,9 +307,54 @@ fn Deep.code(d: Deep, slot: u64, lo: u64, hi: u64) -> Vec<u8> needs { bh_remote.
     bh_remote.File.at_vaddr(d.tables.files[slot], lo, hi - lo)
 }
 
-priv fn last_part(path: str) -> str {
-    let parts = path.split("/")
-    if parts.len() == 0u64 { "" } else { parts[parts.len() - 1u64].clone() }
+/// where the file name of `path` starts
+priv fn name_at(path: str) -> u64 {
+    let i = path.len()
+    while i > 0u64 && path.byte(i - 1u64) != '/' { i -= 1u64 }
+    i
+}
+
+/// whether two paths end in the same file name
+priv fn same_name(a: str, b: str) -> bool {
+    let i = name_at(a)
+    let j = name_at(b)
+    if a.len() - i != b.len() - j { return false }
+    for k in 0u64..(a.len() - i) {
+        if a.byte(i + k) != b.byte(j + k) { return false }
+    }
+    true
+}
+
+/// A call found by `find_call`: how far its return address is from the address asked about, and how it goes there.
+/// 0 is no call.
+const BY_CALL: u32 = 1u32
+const BY_LINKAGE: u32 = 2u32
+const FROM_BIAS: u64 = 1048576u64
+
+priv fn found_call(end: u64, pc: u64, how: u32) -> u32 { (end + FROM_BIAS - pc).to_u32() * 4u32 + how }
+
+/// The call by which the function of `gone` is entered from the function at the normalized address `addr`, the
+/// frame being at that instruction. It depends on the files alone.
+@overflow(wrap)
+fn Deep.find_call(mut d: Deep, procs: Procs, addr: u64, gone: Gone, interrupted: bool) -> u32
+    needs { bh_remote.Files }
+{
+    let .Some(rule) = d.rule(procs, addr) else { return 0u32 }
+    let .Some((slot, here)) = d.code_at(procs, addr) else { return 0u32 }
+    let lo = rule.step.lo
+    let b = d.code(slot, lo, rule.step.hi)
+    if here < lo || here - lo >= b.len() { return 0u32 }
+    let pc = here - lo + (if interrupted { 0u64 } else { 1u64 })
+    if bh_runlog.addr_file(addr) == gone.file {
+        let .Some(end) = call_into(b.view_of(), lo, gone.entry, pc, interrupted) else { return 0u32 }
+        return found_call(end, pc, BY_CALL)
+    }
+    // Another module's function is entered through the linkage table. One of the same file is taken not to be: a call
+    // through the table there can as well have gone elsewhere, and no caller is better than a wrong one.
+    if !interrupted { return 0u32 }
+    let .Some((end, target)) = last_call(b.view_of(), lo, pc) else { return 0u32 }
+    let stub = bh_remote.File.at_vaddr(d.tables.files[slot], target, 16u64)
+    if is_linkage(stub.view_of()) { found_call(end, pc, BY_LINKAGE) } else { 0u32 }
 }
 
 /// the return address, at run time, of the call by which the function of `gone` is entered from the function
@@ -294,25 +364,24 @@ fn Deep.call_of(mut d: Deep, procs: Procs, proc: u32, gone: Gone, now: u64, inte
     needs { bh_remote.Files }
 {
     let addr = procs.norm(proc, if interrupted { now } else { now - 1u64 })
-    let rule = d.rule(procs, addr)?
-    let (slot, here) = d.code_at(procs, addr)?
-    let lo = rule.step.lo
-    let b = d.code(slot, lo, rule.step.hi)
-    if here < lo || here - lo >= b.len() { return .None }
-    let pc = here - lo + (if interrupted { 0u64 } else { 1u64 })
-    let start = now - pc
-    if bh_runlog.addr_file(addr) == gone.file {
-        let end = call_into(b.view_of(), lo, gone.entry, pc, interrupted)?
-        return .Some(start + end)
+    // an address of no known file may get one later
+    if bh_runlog.addr_file(addr) == 0u64 { return .None }
+    let k = key_of(mix(mix(mix(addr, gone.file), gone.entry), if interrupted { 1u64 } else { 0u64 }))
+    let found = 0u32
+    if d.calls.get(k) is .Some(v) {
+        found = v
+    } else {
+        found = d.find_call(procs, addr, gone, interrupted)
+        d.calls.put(k, found)
     }
-    // Another module's function is entered through the linkage table. One of the same file is taken not to be: a call
-    // through the table there can as well have gone elsewhere, and no caller is better than a wrong one.
-    if !interrupted { return .None }
-    // nor is a function of the program itself entered from a library that way
-    if gone.file > 0u64 && last_part(procs.files[gone.file - 1u64].path) == last_part(procs.recs[proc.to_u64()].exe) { return .None }
-    let (end, target) = last_call(b.view_of(), lo, pc)?
-    let stub = bh_remote.File.at_vaddr(d.tables.files[slot], target, 16u64)
-    if is_linkage(stub.view_of()) { .Some(start + end) } else { .None }
+    if found == 0u32 { return .None }
+    // nor is a function of the program itself entered from a library through the linkage table
+    if (found & 3u32) == BY_LINKAGE && gone.file > 0u64
+        && same_name(procs.files[gone.file - 1u64].path, procs.recs[proc.to_u64()].exe)
+    {
+        return .None
+    }
+    .Some(now + (found >> 2u32).to_u64() - FROM_BIAS)
 }
 
 /// As `place`, for the kernel's chain: a function that has returned is put under the interrupted one, or under one
@@ -341,8 +410,7 @@ pub fn Deep.sampled_in(mut d: Deep, procs: Procs, proc: u32, pc: u64, mut ips: V
     let addr = procs.norm(proc, pc)
     let .Some(rule) = d.rule(procs, addr) else { return .Proved }
     let .Some((slot, _)) = d.code_at(procs, addr) else { return .Proved }
-    let b = d.code(slot, rule.step.lo, rule.step.hi)
-    if b.len() == 0u64 || may_jump_out(b.view_of(), rule.step.lo) { return .Proved }
+    if d.jumps_out(slot, bh_runlog.addr_file(addr), rule.step.lo, rule.step.hi) { return .Proved }
     ips.truncate(1u64)
     .Unproved
 }

@@ -10,9 +10,12 @@ namespace bh_record
 const MOST_FRAMES: u64 = HEADROOM - 16u64
 /// threads whose last whole stack is remembered
 const THREADS: u64 = 512u64
-/// cached rules; emptied when three quarters full
-const RULE_SLOTS: u64 = 32768u64
-const NO_RULE: u32 = 4294967295u32
+/// the sets of two of the answers kept (cache.blood): rules by address, whether a call can have led to a function,
+/// where the call is that entered one, whether a function may jump out
+const RULE_SETS: u64 = 16384u64
+const ENTERED_SETS: u64 = 16384u64
+const CALL_SETS: u64 = 8192u64
+const JUMP_SETS: u64 = 4096u64
 const UNUSABLE: u64 = 18446744073709551615u64
 const TRIM_EVERY: u64 = 256u64
 
@@ -36,25 +39,27 @@ struct Prev { tid: u32, links: Vec<Link> }
 @derive(Copy)
 struct Opened { slot: u64, serial: u64 }
 
-const ENTERED_SLOTS: u64 = 4096u64
-
 pub struct Deep {
     on: bool
     tables: bh_remote.Tables
     files: Vec<Opened>     // by file number; serial 0 not opened yet
-    tab: Tab
-    rules: Vec<Rule>
+    rules: Rules
     misses: u64
     regs: Vec<u64>         // for DWARF expressions
     last: Vec<Prev>        // by thread id modulo THREADS
     links: Vec<Link>       // of the walk in hand
-    entered: Tab           // by return address and function: 1 when that call can have led to it, else 0
+    entered: Answers       // by return address and function: 1 when that call can have led to it, else 0
+    calls: Answers         // by address and function: the call that entered it, as `Deep.find_call` gives it
+    jumps: Answers         // by function: 1 when it may jump out, else 0
 }
 
 pub fn Deep.new(on: bool) -> Deep {
+    // one that is off is never asked
     let d = Deep {
-        on, tables: bh_remote.Tables.new(), files: [], tab: Tab.new(if on { RULE_SLOTS } else { 2u64 }), rules: [],
-        misses: 0u64, regs: Vec.filled(bh_unwind.NREGS, 0u64), last: [], links: Vec.with_capacity(HEADROOM), entered: Tab.new(ENTERED_SLOTS)
+        on, tables: bh_remote.Tables.new(), files: [], rules: Rules.new(if on { RULE_SETS } else { 1u64 }),
+        misses: 0u64, regs: Vec.filled(bh_unwind.NREGS, 0u64), last: [], links: Vec.with_capacity(HEADROOM),
+        entered: Answers.new(if on { ENTERED_SETS } else { 1u64 }), calls: Answers.new(if on { CALL_SETS } else { 1u64 }),
+        jumps: Answers.new(if on { JUMP_SETS } else { 1u64 })
     }
     if on {
         for _ in 0u64..THREADS { d.last.push(Prev { tid: 0u32, links: [] }) }
@@ -63,19 +68,7 @@ pub fn Deep.new(on: bool) -> Deep {
 }
 
 /// remember the rules at the normalized address `addr`
-pub fn Deep.learn(mut d: Deep, addr: u64, r: Option<Rule>) {
-    if d.tab.used * 4u64 >= RULE_SLOTS * 3u64 {
-        d.tab.clear()
-        d.rules.clear()
-    }
-    let k = d.tab.slot(addr)
-    if r is .Some(rule) {
-        d.tab.put(k, addr, d.rules.len().to_u32())
-        d.rules.push(rule)
-    } else {
-        d.tab.put(k, addr, NO_RULE)
-    }
-}
+pub fn Deep.learn(mut d: Deep, addr: u64, r: Option<Rule>) { d.rules.put(addr, r) }
 
 /// the table of file number `file`
 fn Deep.table(mut d: Deep, procs: Procs, file: u64) -> Option<u64> needs { bh_remote.Files } {
@@ -102,16 +95,12 @@ fn Deep.table(mut d: Deep, procs: Procs, file: u64) -> Option<u64> needs { bh_re
 /// the rules at normalized address `addr`, read from the file's unwind table on first use
 fn Deep.rule(mut d: Deep, procs: Procs, addr: u64) -> Option<Rule> needs { bh_remote.Files } {
     if bh_runlog.addr_file(addr) == 0u64 { return .None }
-    let k = d.tab.slot(addr)
-    if d.tab.keys[k] == addr {
-        let v = d.tab.vals[k]
-        return if v == NO_RULE { .None } else { .Some(d.rules[v.to_u64()]) }
-    }
+    if d.rules.get(addr) is .Some(known) { return known }
     d.misses += 1u64
     let got = Option<Rule>.None
     if d.table(procs, bh_runlog.addr_file(addr)) is .Some(slot) {
         if bh_remote.File.code_address(d.tables.files[slot], bh_runlog.addr_offset(addr)) is .Some(pc) {
-            if bh_remote.File.step(mut d.tables.files[slot], pc) is .Some(step) { got = .Some(Rule { step, slot }) }
+            if bh_remote.File.step_once(mut d.tables.files[slot], pc) is .Some(step) { got = .Some(Rule { step, slot }) }
         }
     }
     d.learn(addr, got)
@@ -124,10 +113,7 @@ fn Deep.trim(mut d: Deep) needs { bh_remote.Files } {
     d.misses = 0u64
     let before = bh_remote.Tables.bytes(d.tables)
     bh_remote.Tables.trim(mut d.tables)
-    if bh_remote.Tables.bytes(d.tables) < before {
-        d.tab.clear()
-        d.rules.clear()
-    }
+    if bh_remote.Tables.bytes(d.tables) < before { d.rules.forget_expressions() }
 }
 
 /// the 8 bytes of the copy at stack address `at`; the copy starts at `base`

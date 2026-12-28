@@ -332,11 +332,9 @@ fn Session.call_rings(mut s: Session, pid: i32, cpus: Vec<i32>, pages: u64, at: 
 
 /// close every event and ring
 fn Session.unmap(mut s: Session) needs { bh_sys.Sys } {
-    for r in s.rings {
-        if r.base != 0u64 { let _ = bh_sys.Sys.munmap(r.base, r.size + PAGE) }
-    }
+    for r in s.rings { let _ = bh_sys.Sys.munmap(r.base, r.size + PAGE) }
     for r in s.execs { let _ = bh_sys.Sys.munmap(r.base, r.size + PAGE) }
-    for fd in s.fds { if fd >= 0i32 { close_fd(fd) } }
+    for fd in s.fds { close_fd(fd) }
     s.rings.clear()
     s.execs.clear()
     s.fds.clear()
@@ -354,31 +352,11 @@ pub fn Session.sampling(s: Session, on: bool) needs { bh_sys.Sys } { set_all(s.s
 
 pub fn Session.tracing(s: Session, on: bool) needs { bh_sys.Sys } { set_all(s.traces.view_of(), on) }
 
-/// Close the trace events for good, with their rings: a mapped ring keeps its event alive. Take what is in them first.
-pub fn Session.drop_traces(mut s: Session) needs { bh_sys.Sys } {
-    for fd in s.traces { let _ = bh_sys.Sys.ioctl(fd, IOC_DISABLE, 0u64) }
-    for i in 0u64..s.rings.len() {
-        if !s.rings[i].calls { continue }
-        let _ = bh_sys.Sys.munmap(s.rings[i].base, s.rings[i].size + PAGE)
-        s.rings[i].base = 0u64
-        s.rings[i].fd = -1i32
-    }
-    for fd in s.traces {
-        close_fd(fd)
-        for i in 0u64..s.fds.len() {
-            if s.fds[i] == fd { s.fds[i] = -1i32 }
-        }
-    }
-    s.traces.clear()
-}
-
 /// stop every event, so that the rings can be drained to the end
 pub fn Session.stop(s: Session) needs { bh_sys.Sys } {
     set_all(s.samplers.view_of(), false)
     set_all(s.traces.view_of(), false)
-    for r in s.rings {
-        if r.fd >= 0i32 { let _ = bh_sys.Sys.ioctl(r.fd, IOC_DISABLE, 0u64) }
-    }
+    for r in s.rings { let _ = bh_sys.Sys.ioctl(r.fd, IOC_DISABLE, 0u64) }
 }
 
 /// the counters' values; one that was not counting all the time is not exact and is left out

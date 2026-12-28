@@ -233,6 +233,20 @@ test "with every system call recorded" {
     }
 }
 
+test "futex calls traced in windows say in how many" {
+    provide { std.sys.Host } {
+        let dir1 = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir1)?
+        let path = made(dir1.path(), "INSERT INTO reductions VALUES('r3',900000000,2000000000,'futex_partial','system calls traced in 1234 windows, with gaps from 0.9 s on, to keep within the cost limit')")?
+            let s = ran(path, ["show", "r3"])
+            assert_has(s, "futex calls by place, counted for 62 % of the run, in 1,234 windows:")
+            assert_has(s, "reduced: futex_partial from 900.0 ms to 2.00 s")
+            assert_json(ran(path, ["show", "r3", "--json"]))
+            assert_has(ran(path, ["show", "r3", "--json"]), "\"futex_windows\":1234")
+            assert_lacks(ran(path, ["show", "r1"]), "windows")
+    }
+}
+
 test "what was not recorded is never a zero" {
     provide { std.sys.Host } {
         let dir1 = std.r#test.TempDir.with_prefix("bh-tool")?

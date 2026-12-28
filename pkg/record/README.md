@@ -26,6 +26,13 @@ says why; `dir` is then "". The caller provides `bh_sys.Sys.Live`, `bh_sys.Raw`,
 | `limit.blood`, `disk.blood`, `govern.blood` | Cost and disk budgets, and the reductions |
 | `sink.blood` | State machine to `bh_runlog.Writer` |
 
+## Tracing in windows
+
+`limit.blood` decides and `govern.blood` applies it; the rule is in docs/profiler-design.md, Cost limit. `gaps.blood` keeps up to
+4,096 times without tracing apart from each other, so that a call entered in one window is not believed past the next gap; with
+more, everything before the oldest dropped one is distrusted. A wait is taken for traced only when its entry was seen and no gap
+lies between the entry and the block.
+
 ## Programs without frame pointers
 
 Judged from the unwind tables before the events are opened: `main` keeps none, or more than 10 % of a sample of
@@ -57,6 +64,10 @@ between is dropped from the chain. A function that returned in between is put ba
 under one above it, only where that one's code calls it directly (for the interrupted one also through the linkage
 table, or by an indirect call just before it). Where none does, and the sampled function has no jump out of it, the chain belongs to another moment: the sample keeps its
 own address and no callers, and is counted.
+
+What depends on the mapped files alone is kept from one sample to the next, in fixed room (`cache.blood`): the unwind
+rule of an address, whether a call before a return address can have led to a function, where a function calls
+another, whether it may jump out. The same files are mapped by every process of a build, so this serves all of them.
 
 A traced call made by the program's own code is treated the same way, from its 64 bytes of stack; libc's and the
 loader's frames are read by `wrappers.blood`.
