@@ -50,7 +50,7 @@ used as their manuals advise, at no higher cost, and it must take fewer steps to
 
 | Data | Ordinary user | With the admin helper | Kind |
 |---|---|---|---|
-| CPU time by function, line, instruction | Program code | Also kernel code | Sampled |
+| CPU time by function, line, instruction | Program code. Kernel time is given as one separate number | Also kernel code | Sampled |
 | Call stacks | Program side | Also kernel side | Sampled |
 | Recent branches (last 16 on this CPU) | Yes | Yes | Sampled |
 | Cache and branch misses, memory delay | Yes | Yes | Counted or sampled |
@@ -58,7 +58,7 @@ used as their manuals advise, at no higher cost, and it must take fewer steps to
 | Time waiting for a CPU | Thread total | Per wait | Exact |
 | Code at a wait | Exact stack for traced calls, else last sample before it | Exact stack | Exact / sampled |
 | Which thread woke which | No | Yes | Exact |
-| Syscalls | Chosen calls, with timing and stack; read/write totals | Every call, with timing, at lower cost | Exact |
+| Syscalls | `futex` by place, with timing; read/write totals for the whole program. With `--calls`, a wider set by place. Any other call is listed as not recorded | Every call, with timing, at lower cost | Exact |
 | Page faults, with address and code | Yes | Yes | Exact |
 | Disk and network delay per request | No | Yes | Exact |
 | Allocation calls | No | Opt-in, by hooking `malloc` | Exact |
@@ -74,10 +74,13 @@ The ordinary mode must be useful alone. Its report lists what it could not see a
    - Measured on a loop whose instructions run equally often: ordinary sampling put 76% of samples on one instruction.
      IBS operation mode gave most instructions about 8%, which is right.
 2. **Thread stops and starts.** Kernel switch records, about 0.6 µs each (measured).
-3. **Exact code at a wait, without admin.** An ordinary user may trace single syscalls in their own programs, with the call
-   stack. Tracing the 11 calls that usually block, and joining them to the switch records, gives the stack at each wait. The
-   kernel's ID numbers for those calls are listed only for root, so they are found by trying them, once per boot (about 0.8 s
-   to find, then over a minute of background clean-up; both measured).
+3. **Exact code at a wait, without admin.** Two ways, joined to the switch records:
+   - `futex` is traced with its call stack, on by default. Most blocked time in threaded programs is there.
+   - A thread that has been blocked for 5 ms has its stack read from outside, without stopping it. A stack that cannot be proved
+     to belong to that wait is not used.
+   `--calls` traces a wider set of calls with exact counts, times and places. It costs more, and its output says how much. The kernel's
+   ID for a call is listed only for root, so it is worked out from the kernel's own symbol order, verified by counting a known number
+   of calls, and kept for the current boot. Without it the run still works and says what is missing.
 4. **Admin helper, optional and later.** A small separate program holding `CAP_PERFMON`, `CAP_BPF` and `CAP_SYSLOG`, limited to
    one group. It checks that the caller owns the target, because these capabilities skip the kernel's own check. It opens a fixed
    set of events and probes for that target, hands them to the profiler and exits. It accepts no code, reads no binaries and
@@ -87,27 +90,25 @@ The ordinary mode must be useful alone. Its report lists what it could not see a
 
 ## 6. How it is stored
 
-One append-only file per run. Three parts share the same stack numbers.
+One directory per run: an append-only log, and a SQLite file with the totals. Three parts share the same stack numbers.
 
 - **Stack table.** A tree of call sites. The exact instruction is stored beside the tree. Recursion is folded, with a mark.
-  At its size limit, the rarest branches fold into their callers.
-- **Totals.** Counters on tree nodes, histograms of wait times, and the 100 slowest events in full. They cover the whole
-  run. Folding can move a count to a caller, but never loses it.
+  At its size limit the whole table is written out and a new one starts, so no stack is folded into its caller.
+- **Totals.** Counters on tree nodes, histograms of wait times, and the 100 slowest events in full. They cover the whole run.
 - **Ordered log.** Half-second blocks, each compressed and readable alone. An event is a stack number, the time since that
   thread's last event, and a duration for waits. Measured: about 5 bytes an event.
 
 Each block has a checksum. The block being filled lives in a shared memory-mapped area, so it survives the profiler being
 killed. Names and lines are added at the end, only for code that appeared, so a profile stays readable after the program is
-rebuilt. If the profiler is killed first, names are added when the file is opened, provided the same binary still exists.
+rebuilt. If the profiler is killed first, names are added when the run is opened, provided the same binary still exists.
 
 ### Budget
 
 250 MB an hour is about 69 KB a second, or roughly 14,000 events a second. **There is no limit per run**: a day at the full
 rate is 6 GB. When a run is over the average, detail is given up in this order:
 
-1. Fold rare stacks.
-2. Take fewer CPU samples.
-3. Turn ordinary blocks into totals. Keep the start, the latest part, and the blocks around the slowest events.
+1. Take fewer CPU samples.
+2. Turn ordinary blocks into totals. Keep the start, the latest part, and the blocks around the slowest events.
 
 Stops and waits are therefore the last thing reduced. If the disk is nearly full or a write fails, the log stops, the
 totals continue in memory, and the report says so.
@@ -162,10 +163,9 @@ Agents already know SQL, so it is the general query language instead of a new on
 `bloodhound query --schema`: `runs`, `functions`, `lines`, `stacks`, `waits`, `threads`, `events`. Each value has a column saying
 exact or sampled. Queries cannot write. Output is capped, and says how many rows were left out.
 
-Leading storage option, not tested: one SQLite file per run. Totals are ordinary tables that any SQLite tool can open, and
-the compressed log blocks of section 6 are stored in it as they are. `events` decodes only the time range asked for. Storing
-each event as a row instead would use several times more disk (estimate). Blood has its own SQLite, `pkg/bsqlite`, but it does not support
-custom virtual tables, so `events` must be filled in before the query runs.
+Storage: the ordered log stays in its own compressed files, and the totals are ordinary tables in a SQLite file that any SQLite tool
+can open. `events` and `stacks` are read from the log when a query names them, for the time range asked for. How each number is made, the tables
+and the command line are in [profiler-design.md](profiler-design.md).
 
 ### Agents
 
@@ -266,7 +266,7 @@ Ordered by how much each could change the design.
 | Easy to query, and a routine part of development for agents | Made by the user |
 | The profiler measures and does not interpret | Made by the user |
 | Command line and skill first, MCP after that | Made by the user |
-| SQL as the general query language | Proposed |
+| SQL as the general query language | Accepted with stage A's design |
 | Syscalls are tracked accurately | Made by the user |
 | The admin helper is deferred; the first version works without it | Made by the user |
 | Up to 5% extra CPU is acceptable, lower is always better | Made by the user |
@@ -274,6 +274,10 @@ Ordered by how much each could change the design.
 | Old code is deleted once its replacement passes | Made by the user |
 | Linux x86-64 first, starting with AMD | Made by the user |
 | 16 MB of memory | Made by the user |
+| `futex` tracing is on by default, with outside stack reads for waits over 5 ms | Made by the main session, within what the user allowed |
+| Default: `futex` calls exact by place and read/write totals for the whole program. Other calls are listed as not recorded, never as zero. `--calls` records a wider set and states its cost | Made by the main session, within what the user allowed |
+| A log plus a SQLite totals file; a full stack table is written out, not folded; program code and kernel time kept apart; CPU time in threads too short to sample is stated | Accepted by the main session after stage A |
+| Stage A accepted | Main session, after its own rerun: +1.4% for CPU samples, +4.2% with waits traced, nothing lost, 99.93% of blocked time exact |
 
 ## 12. What to reuse from Bloodhound
 
