@@ -457,6 +457,13 @@ def check_waits(res):
         if place == "nap_short" and not rows:
             line(f"waits: {place} (sleeps of 2 ms)", len(durs), "no place recorded", "-", "-", None)
             continue
+        if place == "nap_short":
+            # Too short to be read from outside: one is placed only when the thread's last sample happened to be in
+            # nap_short, so some of them are here, never more than there were, and never marked exact.
+            some = sum(r["count"] for r in rows)
+            line(f"waits: {place} placed by the last sample, at most all", len(durs), some, "-", "-", some <= len(durs))
+            exact(f"waits: {place} marked exact", 0, sum(r["count"] for r in rows if r["stack_is"] == "exact"))
+            continue
         exact(f"waits: {place} count", len(durs), count)
         near(f"waits: {place} total (P1, 1 % of lifetime)", sum(durs), sum(r["total_ns"] for r in rows), limit)
         ids = {str(r["wait"]) for r in rows}
