@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Builds the programs with known answers into out/known/. Run in the devshell (clang, rustc, blood).
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+SRC="$ROOT/fixtures/known"
+OUT="$ROOT/out/known"
+
+WARN="$HOME/.local/state/btrfs-space-warning"
+if [[ -e "$WARN" ]]; then
+    echo "known/build: $WARN exists, so the disk is about to fail writes; not compiling. Its text:" >&2
+    cat "$WARN" >&2
+    exit 1
+fi
+mkdir -p "$OUT"
+cd "$SRC"
+
+# Frame pointers and no sibling calls, so that stacks are what the source says.
+CFLAGS=(-O2 -g -Wall -Wextra -Wno-unused-function -pthread -fno-omit-frame-pointer -fno-optimize-sibling-calls)
+cc_() { clang "${CFLAGS[@]}" "$@"; }
+
+cc_ -o "$OUT/split-c" split.c
+cc_ -o "$OUT/tiny" tiny.c tiny.S
+for p in waits crowd pingpong memory recurse shorts deaths io tree; do
+    cc_ -o "$OUT/$p" "$p.c"
+done
+cc_ -o "$OUT/calls-base" calls_more.c
+cc_ -DCALLS=5000 -DITERS=200000 -o "$OUT/calls-often" calls_more.c
+cc_ -DCALLS=500 -DITERS=2000000 -o "$OUT/calls-slow" calls_more.c
+
+NOFP=(-O2 -Wall -Wextra -Wno-unused-function -pthread -fomit-frame-pointer -fno-optimize-sibling-calls)
+clang "${NOFP[@]}" -g -o "$OUT/nofp" nofp.c
+clang "${NOFP[@]}" -o "$OUT/noline" nofp.c
+clang "${NOFP[@]}" -s -o "$OUT/stripped" nofp.c
+
+rustc --edition 2021 -C opt-level=3 -C debuginfo=2 -C force-frame-pointers=yes -o "$OUT/split-rs" split.rs
+
+(cd blood && blood build known.main --release --symbols -o "$OUT/known-blood")
+
+echo "built out/known"
