@@ -82,6 +82,8 @@ priv struct RunData {
     own_share: Map<str, f64>
     with_share: Map<str, f64>
     waits: Map<str, f64>
+    // waits whose stack is not exact, with what it is
+    inexact: Map<str, str>
     counts: Map<str, f64>
     kernel: Map<str, f64>
     traced: Option<f64>
@@ -98,7 +100,7 @@ fn load(run: str) -> RunData needs { Store } fails { QueryError } {
     let d = RunData {
         run: run.clone(), samples: r.num(0u64, 17u64) ?? 0u64, program_ns: r.real(0u64, 4u64) ?? 0.0, totals
         own: Map.new(), with: Map.new(), own_share: Map.new(), with_share: Map.new()
-        waits: Map.new(), counts: Map.new(), kernel: Map.new(), traced: r.real(0u64, 18u64)
+        waits: Map.new(), inexact: Map.new(), counts: Map.new(), kernel: Map.new(), traced: r.real(0u64, 18u64)
     }
     let c = ask(run, "SELECT function,self_ns,total_ns,self_share,total_share FROM cpu WHERE run=${at}")?
     for i in 0u64..c.len() {
@@ -108,8 +110,12 @@ fn load(run: str) -> RunData needs { Store } fails { QueryError } {
         d.own_share.insert(id.clone(), c.real(i, 3u64) ?? 0.0)
         d.with_share.insert(id, c.real(i, 4u64) ?? 0.0)
     }
-    let w = ask(run, "SELECT wait,total_ns FROM wait_times WHERE run=${at}")?
-    for i in 0u64..w.len() { d.waits.insert(w.str_at(i, 0u64), w.real(i, 1u64) ?? 0.0) }
+    let w = ask(run, "SELECT wait,total_ns,stack_is FROM wait_times WHERE run=${at}")?
+    for i in 0u64..w.len() {
+        d.waits.insert(w.str_at(i, 0u64), w.real(i, 1u64) ?? 0.0)
+        let how = w.str_at(i, 2u64)
+        if how != "exact" { d.inexact.insert(w.str_at(i, 0u64), how) }
+    }
     let k = ask(run, "SELECT call,function,sum(count),sum(total_ns-blocked_ns) FROM calls WHERE run=${at} GROUP BY call,function")?
     for i in 0u64..k.len() {
         let key = "${k.str_at(i, 0u64)}\n${k.str_at(i, 1u64)}"
@@ -170,9 +176,18 @@ fn rank(mut rows: Vec<Ranked>) {
     rows.sort_by { a, b => if a.weight > b.weight { .Less } else if a.weight < b.weight { .Greater } else { a.key.cmp(b.key) } }
 }
 
+// The IDs and names of the compared runs.
+fn compared(a: [RunData], b: [RunData], sql: str) -> Table needs { Store } fails { QueryError } {
+    let runs = Vec.new<str>()
+    for group in [a, b] {
+        for r in group { runs.push(r.run.clone()) }
+    }
+    Store.query(runs.view_of(), 0u64, 0u64, sql)?
+}
+
 fn function_diffs(a: [RunData], b: [RunData], caps: DiffCaps) -> (Vec<FnDiff>, u64) needs { Store } fails { QueryError } {
     let ids = keys_of(a, b) { r => r.own.keys_view().to_vec() }
-    let f = Store.query(Vec.new<str>().view_of(), 0u64, 0u64, "SELECT id,name,file,line,module FROM functions")?
+    let f = compared(a, b, "SELECT id,name,file,line,module FROM functions")?
     let row = Map.new<str, u64>()
     for i in 0u64..f.len() { row.insert(f.str_at(i, 0u64), i) }
     let ranked = Vec.new<Ranked>()
@@ -212,7 +227,7 @@ fn function_diffs(a: [RunData], b: [RunData], caps: DiffCaps) -> (Vec<FnDiff>, u
 
 fn wait_diffs(a: [RunData], b: [RunData], caps: DiffCaps) -> (Vec<WaitDiff>, u64) needs { Store } fails { QueryError } {
     let ids = keys_of(a, b) { r => r.waits.keys_view().to_vec() }
-    let w = Store.query(Vec.new<str>().view_of(), 0u64, 0u64, "SELECT w.id,w.call,w.place,t.stack_is FROM waits w LEFT JOIN wait_times t ON t.wait=w.id GROUP BY w.id,w.call,w.place")?
+    let w = compared(a, b, "SELECT id,call,place FROM waits")?
     let row = Map.new<str, u64>()
     for i in 0u64..w.len() { row.insert(w.str_at(i, 0u64), i) }
     let ranked = Vec.new<Ranked>()
@@ -233,12 +248,22 @@ fn wait_diffs(a: [RunData], b: [RunData], caps: DiffCaps) -> (Vec<WaitDiff>, u64
             id: name(id, 12u64)
             call: if known { name(w.str_at(i, 1u64), 20u64) } else { "" }
             place: if known { name(w.str_at(i, 2u64), caps.width + 10u64) } else { "" }
-            stack_is: if known { name(w.str_at(i, 3u64), 24u64) } else { "" }
+            stack_is: name(inexact_of(a, b, id), 24u64)
             a: x, b: y
         })
     }
     let more = ranked.len() - out.len()
     (out, more)
+}
+
+// How the stack of a wait is known where it is not exact in some compared run; else "exact".
+fn inexact_of(a: [RunData], b: [RunData], id: str) -> str {
+    for group in [a, b] {
+        for r in group {
+            if r.inexact.lookup(id.clone()) is .Some(how) { return how }
+        }
+    }
+    "exact"
 }
 
 fn count_of(runs: [RunData], key: str) -> Option<Side> {
@@ -264,7 +289,7 @@ fn call_diffs(a: [RunData], b: [RunData], caps: DiffCaps) -> (Vec<CallDiff>, u64
         }
     }
     rank(mut ranked)
-    let f = Store.query(Vec.new<str>().view_of(), 0u64, 0u64, "SELECT id,name FROM functions")?
+    let f = compared(a, b, "SELECT id,name FROM functions")?
     let names = Map.new<str, str>()
     for i in 0u64..f.len() { names.insert(f.str_at(i, 0u64), f.str_at(i, 1u64)) }
     let out = Vec.new<CallDiff>()
@@ -309,30 +334,31 @@ fn notes_of(runs: [str], label: str, data: [RunData]) -> Vec<str> needs { Store 
     out
 }
 
-pub fn diff_facts(a: [str], b: [str], caps: DiffCaps) -> DiffFacts needs { Store } fails { QueryError } {
-    let left = Vec.new<RunData>()
-    for r in a { left.push(load(r)?) }
-    let right = Vec.new<RunData>()
-    for r in b { right.push(load(r)?) }
+fn load_all(runs: [str]) -> Vec<RunData> needs { Store } fails { QueryError } {
+    let out = Vec.new<RunData>()
+    for r in runs { out.push(load(r)?) }
+    out
+}
 
+fn diff_facts(a: [str], b: [str], left: [RunData], right: [RunData], caps: DiffCaps) -> DiffFacts needs { Store } fails { QueryError } {
     let whole = Vec.new<Metric>()
     let alike = Vec.new<str>()
     let missing = Vec.new<str>()
     for i in 0u64..17u64 {
         let label = METRICS[i].0.clone()
-        let x = side(Values { v: each_total(left.view_of(), i), noise: 0.0 })
-        let y = side(Values { v: each_total(right.view_of(), i), noise: 0.0 })
+        let x = side(Values { v: each_total(left, i), noise: 0.0 })
+        let y = side(Values { v: each_total(right, i), noise: 0.0 })
         match (x, y) {
             (.Some(p), .Some(q)) if same(p, q) => alike.push(label),
             (.None, .None) => missing.push(label),
             _ => whole.push(Metric { name: label, kind: kind_name(METRICS[i].2), a: x, b: y }),
         }
     }
-    let (functions, more_functions) = function_diffs(left.view_of(), right.view_of(), caps)?
-    let (waits, more_waits) = wait_diffs(left.view_of(), right.view_of(), caps)?
-    let (calls, more_calls) = call_diffs(left.view_of(), right.view_of(), caps)?
-    let notes = notes_of(a, "A", left.view_of())?
-    for n in notes_of(b, "B", right.view_of())? { notes.push(n.clone()) }
+    let (functions, more_functions) = function_diffs(left, right, caps)?
+    let (waits, more_waits) = wait_diffs(left, right, caps)?
+    let (calls, more_calls) = call_diffs(left, right, caps)?
+    let notes = notes_of(a, "A", left)?
+    for n in notes_of(b, "B", right)? { notes.push(n.clone()) }
     if notes.len() > caps.notes {
         let over = notes.len() - caps.notes
         notes.truncate(caps.notes)
@@ -369,7 +395,7 @@ fn side_text(s: Side, kind: str, runs: u64) -> str {
     let out = plain(s.median, kind)
     if runs == 1u64 {
         // A single run has only its sampling range.
-        if s.noise > s.median * 0.02 { out = "${out} ±${plain(s.noise, kind)}" }
+        if s.median > 0.0 && s.noise > s.median * 0.02 { out = "${out} ±${plain(s.noise, kind)}" }
     } else if wide(s) {
         if kind == "ns" {
             let u = unit_of(s.median)
@@ -408,14 +434,14 @@ pub fn diff_text(d: DiffFacts) -> str {
     out.push("A ${group_text(d.a_runs.view_of())}, B ${group_text(d.b_runs.view_of())}: A -> B (B-A), ${how}")
     for m in d.whole {
         match (m.a, m.b) {
-            (.Some(a), .Some(b)) => out.push("  ${m.name}: ${change(a, b, m.kind.clone(), na, nb)}"),
-            (.Some(a), .None) => out.push("  ${m.name}: ${side_text(a, m.kind.clone(), na)} -> not recorded"),
-            (.None, .Some(b)) => out.push("  ${m.name}: not recorded -> ${side_text(b, m.kind.clone(), nb)}"),
+            (.Some(a), .Some(b)) => out.push("  ${m.name}: ${change(a, b, m.kind, na, nb)}"),
+            (.Some(a), .None) => out.push("  ${m.name}: ${side_text(a, m.kind, na)} -> not recorded"),
+            (.None, .Some(b)) => out.push("  ${m.name}: not recorded -> ${side_text(b, m.kind, nb)}"),
             (.None, .None) => (),
         }
     }
-    if !d.same.is_empty() { out.push("same within the spread: ${std.text.join(d.same.clone(), ", ")}") }
-    if !d.not_recorded.is_empty() { out.push("not recorded: ${std.text.join(d.not_recorded.clone(), ", ")}") }
+    if !d.same.is_empty() { out.push("same within the spread: ${std.text.join(d.same, ", ")}") }
+    if !d.not_recorded.is_empty() { out.push("not recorded: ${std.text.join(d.not_recorded, ", ")}") }
     if !d.functions.is_empty() || d.more_functions > 0u64 {
         out.push("functions, sampled: own code; with callees")
         for f in d.functions {
@@ -445,9 +471,11 @@ pub fn diff_text(d: DiffFacts) -> str {
 
 /// The comparison as text or JSON, within DIFF_LIMIT bytes.
 pub fn diff_output(a: [str], b: [str], json: bool) -> str needs { Store } fails { QueryError } {
+    let left = load_all(a)?
+    let right = load_all(b)?
     let caps = DiffCaps { width: 60u64, rows: 5u64, notes: 6u64 }
     loop {
-        let d = diff_facts(a, b, caps)?
+        let d = diff_facts(a, b, left.view_of(), right.view_of(), caps)?
         let out = if json { "${std.json.encode(d)}\n" } else { diff_text(d) }
         if out.len() <= DIFF_LIMIT { break out }
         if caps.width > 30u64 { caps = DiffCaps { width: caps.width - 10u64, ..caps } }

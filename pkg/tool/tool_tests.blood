@@ -99,6 +99,18 @@ test "summary of the latest run and of a named one" {
     }
 }
 
+test "with every system call recorded" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = made(dir.path(), "INSERT INTO calls VALUES('r1','read','f1',50,2000000,0,'exact')")?
+        let s = ran(path, ["show", "r1"])
+        assert_has(s, "system calls by place, exact:\n  futex 600 times")
+        assert_has(s, "read 50 times, 2.0 ms in the kernel, 0 ns blocked  in f1")
+        assert_lacks(s, "other system calls")
+    }
+}
+
 test "what was not recorded is never a zero" {
     provide { std.sys.Host } {
         let dir1 = std.r#test.TempDir.with_prefix("bh-tool")?
@@ -291,10 +303,12 @@ test "query and schema" {
         defer std.r#test.TempDir.close(move dir7)?
         let path = made(dir7.path(), "")?
             let q = ran(path, ["query", "SELECT run, wall_ns, signal FROM runs WHERE run='r1'"])
-            assert q == "run | wall_ns | signal\nr1 | 1200000000 | not recorded\n"
+            assert q == "run | wall_ns | signal\nr1 | 1200000000 | NULL\n"
             let many = ran(path, ["query", "r1", "SELECT a.run FROM events a, events b"])
             assert_has(many, "51 more rows left out")
             assert_has(ran(path, ["query", "SELECT nothing FROM nowhere"]), "error: ")
+            assert_has(ran(path, ["query", "DELETE FROM runs"]), "error: ")
+            assert_has(ran(path, ["query", "SELECT count(*) FROM runs"]), "\n4\n")
             let j = ran(path, ["query", "--json", "SELECT run, signal, 1.5 FROM runs WHERE run='r1'"])
             assert_json(j)
             assert_has(j, "[\"r1\",null,1.5]")

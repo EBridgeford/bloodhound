@@ -4,7 +4,7 @@ namespace bh_main
 
 pub const QUERY_ROWS: u64 = 30u64
 
-pub const SCHEMA: str = r#"Every table has a run column except functions and waits. Times are ns. NULL means not recorded.
+pub const SCHEMA: str = r#"Every table has a run column except functions and waits. Times are ns. NULL: not recorded, or does not apply.
 runs(run,command,wall_ns,exit_code,signal,processes,threads,running_ns,program_ns,kernel_ns,pushed_off_ns,blocked_ns,samples,sampler,instructions,cycles,cache_misses,branch_misses,page_faults,read_calls,read_bytes,write_calls,write_bytes,futex_traced,short_threads,short_threads_ns,short_threads_samples,lost_records,own_cpu_ns,complete)  exact, except program_ns and kernel_ns (kernel's clock tick); futex_traced is the share of the run it was on
 functions(id,name,file,line,module)
 cpu(run,function,self_samples,total_samples,self_share,total_share,self_ns,total_ns)  sampled; shares and ns are of program code
@@ -22,7 +22,7 @@ reductions(run,from_ns,to_ns,what,detail)
 
 fn cell_text(v: Value) -> str {
     match v {
-        .Null => "not recorded",
+        .Null => "NULL",
         .Int(n) => "${n}",
         .Real(x) => "${x}",
         .Text(s) => name(s, 110u64),

@@ -102,7 +102,7 @@ pub fn around_text(a: AroundFacts) -> str {
     let out = Vec.new<str>()
     out.push("${a.id} in ${a.run}: longest wait, on ${a.thread} from ${dur(a.t_ns)} for ${dur(a.dur_ns)}. What every thread did from ${dur(a.from_ns)} to ${dur(a.to_ns)}:")
     for t in a.threads {
-        let did = if t.did.is_empty() { "no events" } else { std.text.join(t.did.clone(), "; ") }
+        let did = if t.did.is_empty() { "no events" } else { std.text.join(t.did, "; ") }
         out.push("  ${t.thread}  ${did}")
     }
     if a.more_threads > 0u64 { out.push("  ${count(a.more_threads)} more threads left out") }

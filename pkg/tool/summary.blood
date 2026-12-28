@@ -155,6 +155,8 @@ pub fn summary_of(run: str, caps: Caps) -> Summary needs { Store } fails { Query
         }
     }
     if n == 0u64 { missing.push("CPU time by function") }
+    if r.num(0u64, 23u64).is_none() { missing.push("threads too short to sample") }
+    if r.num(0u64, 26u64).is_none() { missing.push("lost kernel records") }
     if traced.is_none() { missing.push("futex calls by place") }
     if !others { missing.push("counts and places of other system calls that did not block") }
     missing.push("wake-ups")
@@ -175,7 +177,7 @@ pub fn summary_of(run: str, caps: Caps) -> Summary needs { Store } fails { Query
         samples, sampler: if sampler.is_empty() { Option.None } else { Option.Some(name(sampler, 32u64)) }
         functions, more_functions, more_functions_share: more_share
         waits, more_waits: t.len() - keep, more_waits_ns: rest_ns
-        calls_are: if others { "system call" } else { "futex" }
+        calls_are: if others { "system" } else { "futex" }
         calls, more_calls, futex_traced: traced
         busiest, more_processes
         short_threads: r.num(0u64, 23u64), short_threads_ns: r.num(0u64, 24u64), short_threads_samples: r.num(0u64, 25u64)
@@ -315,7 +317,7 @@ pub fn summary_text(s: Summary) -> str {
     for r in s.reduced { out.push("reduced: ${r}") }
     if (s.lost_records ?? 0u64) > 0u64 { out.push("lost: ${count_or(s.lost_records)} kernel records") }
     if s.unfinished { out.push("the profiler did not finish: the run is incomplete") }
-    out.push("not recorded: ${std.text.join(s.not_recorded.clone(), ", ")}")
+    out.push("not recorded: ${std.text.join(s.not_recorded, ", ")}")
     lines_text(out)
 }
 

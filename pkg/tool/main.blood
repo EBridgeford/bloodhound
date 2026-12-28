@@ -51,7 +51,8 @@ fn pass_on(status: i32) -> u8 needs { bh_sys.Sys, bh_sys.Raw } {
 }
 
 fn die_by(signal: i32) needs { bh_sys.Sys, bh_sys.Raw } {
-    // A zeroed struct sigaction is the default action.
+    // A zeroed struct sigaction is the default action. Where either call fails, the signal below may not
+    // kill, and the caller exits with 128 + signal instead.
     let zeroed = bh_sys.Sys.map_anon(4096u64)
     if zeroed > 0i64 {
         let old = std.bytes.Bytes.zeroed(152u64)
