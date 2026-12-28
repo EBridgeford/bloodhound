@@ -224,7 +224,7 @@ test "what is left running at the end is counted and closed" {
 test "lost records are kept, and nothing that spans them is trusted" {
     let c = app()
     c.enter(MS, APP, APP, 202u16, ips(4300u64, 4400u64).view_of(), true)
-    c.lose(2u64 * MS, 12u64)
+    c.lose(2u64 * MS, 2u64 * MS, 12u64, true)
     c.switch(3u64 * MS, APP, APP, true, false)
     c.switch(4u64 * MS, APP, APP, false, false)
     assert event(c, 0u64).kind == bh_runlog.WAIT_LAST

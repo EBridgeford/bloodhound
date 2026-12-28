@@ -30,7 +30,7 @@ priv fn table_name(t: u64) -> str {
 
 priv fn table_columns(t: u64) -> str {
     match t {
-        0 => "run TEXT, command TEXT, wall_ns INTEGER, exit_code INTEGER, signal INTEGER, processes INTEGER, threads INTEGER, running_ns INTEGER, program_ns INTEGER, kernel_ns INTEGER, pushed_off_ns INTEGER, blocked_ns INTEGER, samples INTEGER, sampler TEXT, instructions INTEGER, cycles INTEGER, cache_misses INTEGER, branch_misses INTEGER, page_faults INTEGER, read_calls INTEGER, read_bytes INTEGER, write_calls INTEGER, write_bytes INTEGER, futex_traced REAL, short_threads INTEGER, short_threads_ns INTEGER, short_threads_samples INTEGER, lost_records INTEGER, own_cpu_ns INTEGER, complete INTEGER"
+        0 => "run TEXT, command TEXT, wall_ns INTEGER, exit_code INTEGER, signal INTEGER, processes INTEGER, threads INTEGER, running_ns INTEGER, program_ns INTEGER, kernel_ns INTEGER, pushed_off_ns INTEGER, blocked_ns INTEGER, samples INTEGER, sampler TEXT, instructions INTEGER, cycles INTEGER, cache_misses INTEGER, branch_misses INTEGER, page_faults INTEGER, read_calls INTEGER, read_bytes INTEGER, write_calls INTEGER, write_bytes INTEGER, futex_traced REAL, short_threads INTEGER, short_threads_ns INTEGER, short_threads_samples INTEGER, lost_records INTEGER, lost_call_records INTEGER, own_cpu_ns INTEGER, complete INTEGER"
         1 => "id TEXT, name TEXT, file TEXT, line INTEGER, module TEXT"
         2 => "run TEXT, function TEXT, self_samples INTEGER, total_samples INTEGER, self_share REAL, total_share REAL, self_ns INTEGER, total_ns INTEGER"
         3 => "run TEXT, function TEXT, file TEXT, line INTEGER, samples INTEGER, share REAL"

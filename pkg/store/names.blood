@@ -30,6 +30,10 @@ pub layer Resolver.Names(move dir: str): Resolver needs { std.sys.Fs, std.tasks.
     fn frames(files: [bh_runlog.File], addrs: [u64]) -> Vec<Named> {
         let cache = bh_names.Names.open(dir)
         let out: Vec<Named> = unnamed_all(addrs.len(), "no file is known for the address")
+        // the recorder's address for a stop whose stack it could not have
+        for i in 0..addrs.len() {
+            if addrs[i] == 0 { out[i].missing = "stack not known" }
+        }
         for n in 1..=files.len() {
             let at: Vec<u64> = [i for i in 0..addrs.len() if bh_runlog.addr_file(addrs[i]) == n]
             if at.is_empty() { continue }

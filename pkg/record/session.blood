@@ -1,7 +1,7 @@
 namespace bh_record
 
-// The kernel events of one run: a ring for each CPU that carries everything in time order, a small one for exec
-// names, the sampling and tracing events redirected into the first, and the counters.
+// The kernel events of one run. Each CPU has a ring for switches, samples, forks and maps, one for traced calls, so
+// that a storm of calls can lose only calls, and a small one for exec names. Then the counters.
 
 const IOC_ENABLE: u64 = 0x2400u64
 const IOC_DISABLE: u64 = 0x2401u64
@@ -9,7 +9,8 @@ const IOC_SET_OUTPUT: u64 = 0x2405u64
 const IOC_ID: u64 = 0x80082407u64
 const CLOEXEC: u64 = 8u64
 const PAGE: u64 = 4096u64
-const RING_PAGES: u64 = 128u64
+const RING_PAGES: u64 = 64u64
+const CALL_PAGES: u64 = 64u64
 const EXEC_PAGES: u64 = 2u64
 
 /// what a sample record stands for: 1 a CPU sample, 2 + 2k entry of traced call k, 3 + 2k its exit
@@ -23,6 +24,8 @@ pub struct Ring {
     lo: u64
     hi: u64
     tail: u64
+    calls: bool        // carries traced calls and nothing else
+    last: u64          // when the record last taken from it happened
 }
 
 pub struct Session {
@@ -82,7 +85,7 @@ priv fn map_ring(fd: i32, pages: u64) -> Option<Ring> needs { bh_sys.Sys } {
         if got >= 0i64 {
             return .Some(Ring {
                 fd, base: got.to_u64(), size: n * PAGE, stage: std.bytes.Bytes.zeroed(n * PAGE * 2u64), lo: 0u64, hi: 0u64,
-                tail: 0u64
+                tail: 0u64, calls: false, last: 0u64
             })
         }
         n = n / 2u64
@@ -213,6 +216,7 @@ pub fn Session.open(pid: i32, move calls: Vec<bh_traceid.Found>) -> Session need
     let chosen = s.choose_sampler(pid, cpus[0u64])
     if chosen.is_none() { s.missing.push("CPU samples cannot be opened here.") }
     let refused: Set<str> = Set.new()
+    let led = 0u64
     for cpu in cpus {
         let lead = open_event(side_attr(RING_PAGES * PAGE / 4u64), pid, cpu)
         if lead < 0i64 { continue }
@@ -220,6 +224,7 @@ pub fn Session.open(pid: i32, move calls: Vec<bh_traceid.Found>) -> Session need
         if map_ring(l, RING_PAGES) is .Some(r) {
             s.rings.push(r)
             s.fds.push(l)
+            led += 1u64
         } else {
             close_fd(l)
             continue
@@ -237,13 +242,29 @@ pub fn Session.open(pid: i32, move calls: Vec<bh_traceid.Found>) -> Session need
             let fd = open_event(s.sampler_attr(k), pid, cpu)
             if s.redirect(fd, l, at, IS_SAMPLE) { s.samplers.push(fd.to_i32()) }
         }
+        // the first call that opens owns the ring of calls
+        let owner = -1i32
         for i in 0u64..s.calls.len() {
             let name = s.calls[i].name.clone()
             if refused.contains(name.clone()) { continue }
-            let enter = open_event(enter_attr(s.calls[i].enter), pid, cpu)
+            let enter = open_event(enter_attr(s.calls[i].enter, CALL_PAGES * PAGE / 4u64), pid, cpu)
             let exit = open_event(exit_attr(s.calls[i].exit), pid, cpu)
-            let ok_enter = s.redirect(enter, l, at, (2u64 + 2u64 * i).to_u32())
-            let ok_exit = s.redirect(exit, l, at, (3u64 + 2u64 * i).to_u32())
+            let ok_enter = false
+            if owner < 0i32 && enter >= 0i64 {
+                if map_ring(enter.to_i32(), CALL_PAGES) is .Some(r) {
+                    r.calls = true
+                    s.rings.push(r)
+                    owner = enter.to_i32()
+                    s.fds.push(owner)
+                    s.id_of(owner, at, (2u64 + 2u64 * i).to_u32())
+                    ok_enter = true
+                } else {
+                    close_fd(enter.to_i32())
+                }
+            } else {
+                ok_enter = s.redirect(enter, owner, at, (2u64 + 2u64 * i).to_u32())
+            }
+            let ok_exit = s.redirect(exit, owner, at, (3u64 + 2u64 * i).to_u32())
             if ok_enter { s.traces.push(enter.to_i32()) }
             if ok_exit { s.traces.push(exit.to_i32()) }
             if !ok_enter || !ok_exit {
@@ -256,7 +277,7 @@ pub fn Session.open(pid: i32, move calls: Vec<bh_traceid.Found>) -> Session need
     if s.rings.len() == 0u64 {
         s.missing.push("Kernel events cannot be opened here (kernel.perf_event_paranoid, or a limit on locked memory).")
     } else {
-        if s.rings.len() < cpus.len() { s.missing.push("Events cannot be opened on every CPU.") }
+        if led < cpus.len() { s.missing.push("Events cannot be opened on every CPU.") }
         s.open_counters(pid)
     }
     s
@@ -274,9 +295,15 @@ pub fn Session.sampling(s: Session, on: bool) needs { bh_sys.Sys } { set_all(s.s
 
 pub fn Session.tracing(s: Session, on: bool) needs { bh_sys.Sys } { set_all(s.traces.view_of(), on) }
 
-/// close the trace events for good
+/// Close the trace events for good, with their rings: a mapped ring keeps its event alive. Take what is in them first.
 pub fn Session.drop_traces(mut s: Session) needs { bh_sys.Sys } {
     for fd in s.traces { let _ = bh_sys.Sys.ioctl(fd, IOC_DISABLE, 0u64) }
+    for i in 0u64..s.rings.len() {
+        if !s.rings[i].calls { continue }
+        let _ = bh_sys.Sys.munmap(s.rings[i].base, s.rings[i].size + PAGE)
+        s.rings[i].base = 0u64
+        s.rings[i].fd = -1i32
+    }
     for fd in s.traces {
         close_fd(fd)
         for i in 0u64..s.fds.len() {
@@ -290,7 +317,9 @@ pub fn Session.drop_traces(mut s: Session) needs { bh_sys.Sys } {
 pub fn Session.stop(s: Session) needs { bh_sys.Sys } {
     set_all(s.samplers.view_of(), false)
     set_all(s.traces.view_of(), false)
-    for r in s.rings { let _ = bh_sys.Sys.ioctl(r.fd, IOC_DISABLE, 0u64) }
+    for r in s.rings {
+        if r.fd >= 0i32 { let _ = bh_sys.Sys.ioctl(r.fd, IOC_DISABLE, 0u64) }
+    }
 }
 
 /// the counters' values; one that was not counting all the time is not exact and is left out
@@ -310,7 +339,9 @@ pub fn Session.counts(s: Session, mut out: Vec<bh_runlog.Counter>, mut multiplex
 }
 
 pub fn Session.close(mut s: Session) needs { bh_sys.Sys } {
-    for r in s.rings { let _ = bh_sys.Sys.munmap(r.base, r.size + PAGE) }
+    for r in s.rings {
+        if r.base != 0u64 { let _ = bh_sys.Sys.munmap(r.base, r.size + PAGE) }
+    }
     for r in s.execs { let _ = bh_sys.Sys.munmap(r.base, r.size + PAGE) }
     for fd in s.fds { if fd >= 0i32 { close_fd(fd) } }
     s.rings.clear()

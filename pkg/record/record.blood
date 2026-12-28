@@ -15,7 +15,7 @@ const SYS_PIDFD_OPEN: i64 = 434i64
 const PROCESS_CPU_CLOCK: i32 = 2i32
 const REALTIME_CLOCK: i32 = 0i32
 const POLL_IN: u64 = 1u64
-const POLL_GONE: u64 = 24u64
+const POLL_GONE: u64 = 56u64
 
 /// Run `args` and record it under `o.home`. Fails only when the program could not be started: when it cannot be
 /// recorded it runs all the same, and the outcome says why.
@@ -237,7 +237,7 @@ priv fn merge(
 ) needs { std.sys.Fs, bh_sys.Sys, bh_sys.Raw } {
     begin_merge(s.rings, mut heads)
     while earliest(heads, limit) is .Some(i) {
-        d.record(mut core, s.rings[i].stage.view_of(), s.rings[i].lo)
+        d.record(mut core, s.rings[i].stage.view_of(), s.rings[i].lo, s.rings[i].calls, s.rings[i].last)
         advance(mut s.rings, i, mut heads)
         if core.out.len() >= HELD_EVENTS || core.stacks.full() {
             let at = core.latest
@@ -342,7 +342,8 @@ priv fn watch(
         if revents(polls, 1u64) != 0u64 { let _ = bh_sys.forward_pending(signals, pid) }
         // an event that has nothing more to say stays ready for ever
         for i in 2u64..polls.len() / 8u64 {
-            if (revents(polls, i) & POLL_GONE) != 0u64 { polls.put_u32_le(i * 8u64, 4294967295u32) }
+            let dropped = i - 2u64 < s.rings.len() && s.rings[i - 2u64].fd < 0i32
+            if dropped || (revents(polls, i) & POLL_GONE) != 0u64 { polls.put_u32_le(i * 8u64, 4294967295u32) }
         }
         let now = bh_sys.mono_ns()
         let t = now - start_ns
@@ -421,6 +422,7 @@ priv fn watch(
         if io_value(io_text, io[i].0) is .Some(v) { counters.push(bh_runlog.Counter { name: io[i].1.clone(), value: v }) }
     }
     counters.push(bh_runlog.Counter { name: "stored_bytes", value: most_stored })
+    if core.lost > 0u64 { counters.push(bh_runlog.Counter { name: "lost_call_records", value: core.lost_calls }) }
     if left > 0u64 { counters.push(bh_runlog.Counter { name: "left_running", value: left }) }
 
     let own = bh_sys.Sys.clock_ns(PROCESS_CPU_CLOCK).to_u64() - cpu0

@@ -321,8 +321,8 @@ fn notes_of(runs: [str], label: str, data: [RunData]) -> Vec<str> needs { Store 
     if low < 1.0 { out.push("${label}: futex calls ${partial_note(Option.Some(low))} or more: counts are partial") }
     for run in runs {
         let at = quote(run)
-        let r = ask(run, "SELECT lost_records,complete FROM runs WHERE run=${at}")?
-        if (r.num(0u64, 0u64) ?? 0u64) > 0u64 { out.push("${run}: lost ${count_or(r.num(0u64, 0u64))} kernel records") }
+        let r = ask(run, "SELECT lost_records,complete,lost_call_records FROM runs WHERE run=${at}")?
+        if (r.num(0u64, 0u64) ?? 0u64) > 0u64 { out.push("${run}: lost ${lost_text(r.num(0u64, 0u64), r.num(0u64, 2u64))}") }
         if (r.num(0u64, 1u64) ?? 1u64) == 0u64 {
             let cut = cut_of(run)?
             out.push(if cut.is_empty() { "${run}: incomplete, the profiler did not finish" } else { "${run}: incomplete: ${name(cut, 120u64)}" })

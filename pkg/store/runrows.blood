@@ -78,7 +78,7 @@ priv fn run_row(name: str, run: bh_runlog.Run, totals: Totals, samples: u64, mut
         counter(run, "instructions"), counter(run, "cycles"), counter(run, "cache_misses"), counter(run, "branch_misses")
         counter(run, "page_faults"), counter(run, "read_calls"), counter(run, "read_bytes"), counter(run, "write_calls")
         counter(run, "write_bytes"), futex, int(short), int(short_ns), int(short_samples)
-        int(lost_records(run.losses)), opt_int(own), int(if complete { 1u64 } else { 0u64 })
+        int(lost_records(run.losses)), if lost_records(run.losses) == 0 { int(0u64) } else { counter(run, "lost_call_records") }, opt_int(own), int(if complete { 1u64 } else { 0u64 })
     ])
 }
 

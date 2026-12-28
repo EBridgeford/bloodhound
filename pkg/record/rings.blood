@@ -4,6 +4,7 @@ namespace bh_record
 
 /// copy what the kernel has written since last time behind what is still held; returns how much
 pub fn Ring.fill(mut r: Ring) -> u64 needs { bh_sys.Raw } {
+    if r.base == 0u64 { return 0u64 }
     let head = bh_sys.load_u64(r.base + bh_sys.PERF_DATA_HEAD)
     std.sync.fence(std.sync.Ordering.Acquire)
     let n = head.saturating_sub(r.tail)
@@ -55,6 +56,8 @@ pub fn record_time(b: [u8], at: u64) -> u64 {
     if kind == RECORD_SWITCH { return u64_at(b, at + 16u64) }
     if kind == RECORD_FORK || kind == RECORD_EXIT { return u64_at(b, at + 24u64) }
     if kind == RECORD_THROTTLE || kind == RECORD_UNTHROTTLE { return u64_at(b, at + 8u64) }
+    // header, id, count, pid and tid, time; the event that lost it may add its own number behind
+    if kind == RECORD_LOST { return u64_at(b, at + 32u64) }
     u64_at(b, at + size_at(b, at) - 8u64)
 }
 
@@ -87,6 +90,7 @@ pub fn earliest(heads: Vec<u64>, limit: u64) -> Option<u64> {
 
 /// take the record just handled
 pub fn advance(mut rings: Vec<Ring>, i: u64, mut heads: Vec<u64>) {
+    rings[i].last = record_time(rings[i].stage.view_of(), rings[i].lo)
     rings[i].lo += size_at(rings[i].stage.view_of(), rings[i].lo)
     heads[i] = head_time(rings[i])
 }

@@ -117,8 +117,9 @@ fn Decoder.mmap(mut d: Decoder, mut core: Core, b: [u8], at: u64, end: u64, misc
     if file != 0u32 && is_wrapper(path) { d.wrappers.load(file, path) }
 }
 
-/// hand one record of a main ring to the state machine
-pub fn Decoder.record(mut d: Decoder, mut core: Core, b: [u8], at: u64) needs { std.sys.Fs } {
+/// Hand one record to the state machine. Its ring carries `calls` alone or everything else, and the record before it
+/// in that ring happened at `before`.
+pub fn Decoder.record(mut d: Decoder, mut core: Core, b: [u8], at: u64, calls: bool, before: u64) needs { std.sys.Fs } {
     let kind = u32_at(b, at)
     let misc = std.bytes.load_u16_le(b, at + 4u64).to_u64()
     let end = at + size_at(b, at)
@@ -144,8 +145,8 @@ pub fn Decoder.record(mut d: Decoder, mut core: Core, b: [u8], at: u64) needs { 
         core.comm(t, pid, u32_at(b, at + 12u64), text_in(b[at + 16u64..end - 16u64]), exec)
     } else if kind == RECORD_MMAP2 {
         d.mmap(mut core, b, at, end, misc, t)
-    } else if kind == RECORD_LOST && end >= at + 24u64 {
-        core.lose(t, u64_at(b, at + 16u64))
+    } else if kind == RECORD_LOST && end >= at + 40u64 {
+        core.lose(before.saturating_sub(d.start_ns), t, u64_at(b, at + 16u64), calls)
     } else if kind == RECORD_THROTTLE {
         d.throttled += 1u64
     }

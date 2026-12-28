@@ -26,12 +26,6 @@ pub fn Gaps.close(mut g: Gaps, t: u64) {
     if g.at[last].1 == std.u64.MAX { g.at[last].1 = t }
 }
 
-/// a moment at which records were lost
-pub fn Gaps.point(mut g: Gaps, t: u64) {
-    g.open(t)
-    g.close(t)
-}
-
 /// whether anything between `from` and `to` went unrecorded
 pub fn Gaps.spans(g: Gaps, from: u64, to: u64) -> bool {
     if from < g.oldest_dropped.saturating_add(GAP_MARGIN) { return true }

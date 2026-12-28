@@ -47,6 +47,7 @@ pub struct Core {
     enters: u64
     leaves: u64
     lost: u64
+    lost_calls: u64    // of those, records of traced calls
     unmatched: u64
     same: u64
     differ: u64
@@ -57,7 +58,7 @@ pub fn Core.new(main_pid: u32, name: str, exe: str, args: Vec<str>, outside_on: 
         stacks: Stacks.new(), threads: Threads.new(), procs: Procs.new(), out: Vec.with_capacity(HELD_EVENTS), slow: Slowest.new()
         gaps: Gaps.new(), cache: Tab.new(CACHE_SLOTS), wants: [], wants_at: 0u64, described: Map.new(), losses: [], ended: []
         addrs: Vec.with_capacity(HEADROOM), main_pid, latest: 0u64, main_exec_seen: false, check, outside_on, samples: 0u64, sample_weight: 0u64, switches: 0u64
-        enters: 0u64, leaves: 0u64, lost: 0u64, unmatched: 0u64, same: 0u64, differ: 0u64
+        enters: 0u64, leaves: 0u64, lost: 0u64, lost_calls: 0u64, unmatched: 0u64, same: 0u64, differ: 0u64
     }
     let p = c.procs.add(main_pid, 0u32, 0u64)
     let u = c.procs.slots[p.to_u64()].uid.to_u64()
@@ -346,9 +347,12 @@ pub fn Core.mmap(mut c: Core, t: u64, pid: u32, start: u64, len: u64, offset: u6
     file
 }
 
-pub fn Core.lose(mut c: Core, t: u64, records: u64) {
+/// `records` were lost somewhere between `from` and `t`: traced calls only, or anything else
+pub fn Core.lose(mut c: Core, from: u64, t: u64, records: u64, calls: bool) {
     c.lost += records
-    c.gaps.point(t)
+    if calls { c.lost_calls += records }
+    c.gaps.open(from)
+    c.gaps.close(t)
     c.losses.push(bh_runlog.Loss { t_ns: t, records })
 }
 

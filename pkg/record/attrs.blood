@@ -36,7 +36,9 @@ const ST_SIDE: u64 = 6u64    // TID | TIME
 /// the bytes of user stack copied at the entry of a traced call, for the frames of a library without frame pointers
 pub const STACK_COPY: u64 = 64u64
 
-const BASE: u64 = F_DISABLED | F_INHERIT | F_EXCLUDE_KERNEL_HV | F_ENABLE_ON_EXEC | F_NO_KERNEL_CHAIN | F_CLOCKID
+const BASE: u64 = F_DISABLED | F_INHERIT | F_EXCLUDE_KERNEL_HV | F_ENABLE_ON_EXEC | F_NO_KERNEL_CHAIN | F_CLOCKID | F_SAMPLE_ID_ALL
+
+// F_SAMPLE_ID_ALL is for every event, since the kernel stamps a lost record as the event that lost it asks.
 
 priv fn attr(kind: u64, config: u64, period: u64, sample_type: u64, flags: u64) -> std.bytes.Bytes {
     let a = std.bytes.Bytes.zeroed(128u64)
@@ -51,7 +53,7 @@ priv fn attr(kind: u64, config: u64, period: u64, sample_type: u64, flags: u64) 
 
 /// the event that owns a ring and carries switches, forks, exits, maps and names; wakes at `wake` bytes
 fn side_attr(wake: u64) -> std.bytes.Bytes {
-    let flags = F_MMAP | F_MMAP2 | F_BUILD_ID | F_COMM | F_COMM_EXEC | F_TASK | F_SWITCH | F_WATERMARK | F_SAMPLE_ID_ALL
+    let flags = F_MMAP | F_MMAP2 | F_BUILD_ID | F_COMM | F_COMM_EXEC | F_TASK | F_SWITCH | F_WATERMARK
     let a = attr(TYPE_SOFTWARE, SW_DUMMY, 0u64, ST_SIDE, flags)
     a.put_u32_le(48u64, wake.to_u32())
     a
@@ -59,7 +61,7 @@ fn side_attr(wake: u64) -> std.bytes.Bytes {
 
 /// names alone, waking at once, so that /proc is read while a new program still runs
 fn exec_attr() -> std.bytes.Bytes {
-    let a = attr(TYPE_SOFTWARE, SW_DUMMY, 0u64, ST_SIDE, F_COMM | F_COMM_EXEC | F_WATERMARK | F_SAMPLE_ID_ALL)
+    let a = attr(TYPE_SOFTWARE, SW_DUMMY, 0u64, ST_SIDE, F_COMM | F_COMM_EXEC | F_WATERMARK)
     a.put_u32_le(48u64, 1u32)
     a
 }
@@ -73,8 +75,10 @@ fn ibs_attr(kind: u64, period: u64) -> std.bytes.Bytes {
 fn cycles_attr(hz: u64) -> std.bytes.Bytes { attr(TYPE_HARDWARE, 0u64, hz, ST_SAMPLE, F_FREQ) }
 fn timer_attr(period_ns: u64) -> std.bytes.Bytes { attr(TYPE_SOFTWARE, SW_CPU_CLOCK, period_ns, ST_SAMPLE, 0u64) }
 
-fn enter_attr(id: u64) -> std.bytes.Bytes {
-    let a = attr(TYPE_TRACEPOINT, id, 1u64, ST_ENTER, 0u64)
+/// `wake` is for the one that owns a ring of calls
+fn enter_attr(id: u64, wake: u64) -> std.bytes.Bytes {
+    let a = attr(TYPE_TRACEPOINT, id, 1u64, ST_ENTER, F_WATERMARK)
+    a.put_u32_le(48u64, wake.to_u32())
     a.put_u32_le(88u64, STACK_COPY.to_u32())
     a
 }
