@@ -9,8 +9,9 @@ CREATE TABLE wait_lengths(run TEXT, wait TEXT, from_ns INTEGER, to_ns INTEGER, c
 CREATE TABLE calls(run TEXT, call TEXT, function TEXT, count INTEGER, total_ns INTEGER, blocked_ns INTEGER, counted TEXT);
 CREATE TABLE threads(run TEXT, id TEXT, tid INTEGER, process TEXT, name TEXT, start_ns INTEGER, end_ns INTEGER, running_ns INTEGER, pushed_off_ns INTEGER, blocked_ns INTEGER, samples INTEGER);
 CREATE TABLE processes(run TEXT, id TEXT, pid INTEGER, parent TEXT, name TEXT, command TEXT, start_ns INTEGER, end_ns INTEGER, threads INTEGER, running_ns INTEGER);
-CREATE TABLE stacks(run TEXT, id INTEGER, function TEXT, kind TEXT, call TEXT, count INTEGER, total_ns INTEGER, path TEXT);
-CREATE TABLE events(run TEXT, t_ns INTEGER, thread TEXT, kind TEXT, dur_ns INTEGER, function TEXT, wait TEXT, stack INTEGER);
+CREATE TABLE slowest(run TEXT, wait TEXT, t_ns INTEGER, thread TEXT, dur_ns INTEGER, stack_is TEXT);
+CREATE TABLE stacks(run TEXT, id TEXT, function TEXT, wait TEXT, kind TEXT, call TEXT, count INTEGER, total_ns INTEGER, path TEXT);
+CREATE TABLE events(run TEXT, t_ns INTEGER, thread TEXT, kind TEXT, dur_ns INTEGER, function TEXT, wait TEXT, stack TEXT);
 CREATE TABLE reductions(run TEXT, from_ns INTEGER, to_ns INTEGER, what TEXT, detail TEXT);
 
 INSERT INTO runs VALUES
@@ -67,18 +68,23 @@ INSERT INTO threads VALUES
 INSERT INTO processes VALUES ('r1','p1',100,NULL,'jobq','jobq 8',0,1200000000,3,2000000000);
 
 INSERT INTO stacks VALUES
-('r1',1,'f1','sample',NULL,900,900000000,'jobq::main > jobq::worker > jobq::parse_row'),
-('r1',2,'f2','sample',NULL,450,450000000,'jobq::main > jobq::worker > jobq::parse_row_helper > jobq::hash_key'),
-('r1',3,'f5','blocked','futex',300,800000000,'jobq::main > jobq::worker > jobq::pop'),
-('r1',4,'f3','blocked',NULL,4,100000000,'jobq::main');
+('r1','s1','f1',NULL,'sample',NULL,900,900000000,'jobq::main > jobq::worker > jobq::parse_row'),
+('r1','s2','f2',NULL,'sample',NULL,450,450000000,'jobq::main > jobq::worker > jobq::parse_row_helper > jobq::hash_key'),
+('r1','s3','f5','w1','blocked','futex',300,800000000,'jobq::main > jobq::worker > jobq::pop'),
+('r1','s4','f3','w2','blocked',NULL,4,100000000,'jobq::main');
 
 INSERT INTO events VALUES
 ('r1',1000000,'t1','start',0,NULL,NULL,NULL),
-('r1',10000000,'t2','sample',0,'f1',NULL,1),
-('r1',11000000,'t2','sample',0,'f1',NULL,1),
-('r1',12000000,'t2','sample',0,'f2',NULL,2),
-('r1',50000000,'t2','blocked',30000000,'f5','w1',3),
-('r1',55000000,'t3','sample',0,'f1',NULL,1),
-('r1',60000000,'t3','pushed off',2000000,'f1',NULL,1),
-('r1',65000000,'t1','blocked',60000000,'f3','w2',4),
-('r1',90000000,'t3','blocked',5000000,'f5','w1',3);
+('r1',10000000,'t2','sample',0,'f1',NULL,'s1'),
+('r1',11000000,'t2','sample',0,'f1',NULL,'s1'),
+('r1',12000000,'t2','sample',0,'f2',NULL,'s2'),
+('r1',50000000,'t2','blocked',30000000,'f5','w1','s3'),
+('r1',55000000,'t3','sample',0,'f1',NULL,'s1'),
+('r1',60000000,'t3','pushed off CPU',2000000,'f1',NULL,'s1'),
+('r1',65000000,'t1','blocked',60000000,'f3','w2','s4'),
+('r1',90000000,'t3','blocked',5000000,'f5','w1','s3');
+
+INSERT INTO slowest VALUES
+('r1','w2',65000000,'t1',60000000,'last sample before'),
+('r1','w1',50000000,'t2',30000000,'exact'),
+('r1','w1',90000000,'t3',5000000,'exact');

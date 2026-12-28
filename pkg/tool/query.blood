@@ -4,21 +4,14 @@ namespace bh_main
 
 pub const QUERY_ROWS: u64 = 30u64
 
-pub const SCHEMA: str = r#"Every table has a run column except functions and waits. Times are ns. NULL: not recorded, or does not apply.
-runs(run,command,wall_ns,exit_code,signal,processes,threads,running_ns,program_ns,kernel_ns,pushed_off_ns,blocked_ns,samples,sampler,instructions,cycles,cache_misses,branch_misses,page_faults,read_calls,read_bytes,write_calls,write_bytes,futex_traced,short_threads,short_threads_ns,short_threads_samples,lost_records,own_cpu_ns,complete)  exact, except program_ns and kernel_ns (kernel's clock tick); futex_traced is the share of the run it was on
-functions(id,name,file,line,module)
-cpu(run,function,self_samples,total_samples,self_share,total_share,self_ns,total_ns)  sampled; shares and ns are of program code
-lines(run,function,file,line,samples,share)  sampled
-waits(id,call,place)  one row for each place
-wait_times(run,wait,count,total_ns,max_ns,stack_is)  times exact; stack_is is 'exact' or 'last sample before'
-wait_lengths(run,wait,from_ns,to_ns,count,total_ns)  exact
-calls(run,call,function,count,total_ns,blocked_ns,counted)  counted is 'exact' or 'partial'
-threads(run,id,tid,process,name,start_ns,end_ns,running_ns,pushed_off_ns,blocked_ns,samples)  exact
-processes(run,id,pid,parent,name,command,start_ns,end_ns,threads,running_ns)  exact
-stacks(run,id,function,kind,call,count,total_ns,path)  path is outermost first, joined with ' > '
-events(run,t_ns,thread,kind,dur_ns,function,wait,stack)  every event, in order; --from and --to (seconds) limit it
-reductions(run,from_ns,to_ns,what,detail)
-"#
+// An explicit LIMIT raises the number of rows shown, up to this.
+pub const MOST_ROWS: u64 = 10000000u64
+
+/// How many rows `query` shows of this statement.
+pub fn rows_shown(sql: str) -> u64 {
+    let asked = bh_store.sql_limit(sql) ?? 0u64
+    std.num.min(std.num.max(QUERY_ROWS, asked), MOST_ROWS)
+}
 
 fn cell_text(v: Value) -> str {
     match v {
@@ -34,12 +27,13 @@ pub fn table_text(t: Table) -> str {
     let head = Vec.new<str>()
     for c in t.columns { head.push(name(c, 60u64)) }
     out.push(middle(std.text.join(head, " | "), 1000u64))
-    for i in 0u64..std.num.min(QUERY_ROWS, t.len()) {
+    for i in 0u64..t.len() {
         let cells = Vec.new<str>()
         for v in t.rows[i] { cells.push(cell_text(v)) }
         out.push(middle(std.text.join(cells, " | "), 1000u64))
     }
-    if t.len() > QUERY_ROWS { out.push("${count(t.len() - QUERY_ROWS)} more rows left out") }
+    if t.left_out > 0u64 { out.push("${count(t.left_out)} more rows left out") }
+    if !t.missing.is_empty() { out.push("not read: ${name(t.missing, 400u64)}") }
     lines_text(out)
 }
 
@@ -55,7 +49,7 @@ pub fn table_json(t: Table) -> str {
         push_json_str(mut out, t.columns[i])
     }
     out.push_str("],\"rows\":[")
-    for i in 0u64..std.num.min(QUERY_ROWS, t.len()) {
+    for i in 0u64..t.len() {
         if i > 0u64 { out.push_byte(44u8) }
         out.push_byte(91u8)
         for k in 0u64..t.rows[i].len() {
@@ -69,8 +63,9 @@ pub fn table_json(t: Table) -> str {
         }
         out.push_byte(93u8)
     }
-    out.push_str("],\"rows_left_out\":")
-    out.push_u64(t.len() - std.num.min(QUERY_ROWS, t.len()))
+    out.push_str("],\"left_out\":")
+    out.push_u64(t.left_out)
+    if !t.missing.is_empty() { out.push_str(",\"missing\":"); push_json_str(mut out, t.missing) }
     out.push_str("}\n")
     out.to_str() ?? ""
 }

@@ -34,6 +34,7 @@ BIN = ROOT / "out" / "known"
 P1 = 0.01       # of a lifetime
 P2 = 2.0        # points of share
 SUMMARY = 2048  # bytes
+ROWS = 10_000_000
 
 failures = 0
 
@@ -98,7 +99,8 @@ def bloodhound():
 
 
 def query(home, table):
-    p = subprocess.run([*bloodhound(), "query", "--json", f"SELECT * FROM {table}"],
+    # the LIMIT lifts the cap on rows shown; events past a million need --from/--to, more than these programs make
+    p = subprocess.run([*bloodhound(), "query", "--json", f"SELECT * FROM {table} LIMIT {ROWS}"],
                        env={**os.environ, "BLOODHOUND_HOME": str(home)}, capture_output=True, text=True, timeout=120)
     if p.returncode:
         raise RuntimeError(f"query {table}: exit {p.returncode}: {p.stderr.strip()[:200]}")
@@ -221,12 +223,11 @@ def common(label, res):
 
 
 def is_wait(e):
-    k = str(e["kind"]).lower()
-    return "wait" in k or "block" in k
+    return e["kind"] == "blocked"
 
 
 def is_stop(e):
-    return is_wait(e) or "push" in str(e["kind"]).lower()
+    return e["kind"] in ("blocked", "pushed off CPU")
 
 
 def shares(label, res, truth_ns, all_ns=None, column="self_share", normalise=True):
@@ -234,8 +235,7 @@ def shares(label, res, truth_ns, all_ns=None, column="self_share", normalise=Tru
     the program) the named functions' part of program code."""
     names = res.tables.function_names()
     rows = res.tables["cpu"]
-    scale = 100.0 if sum(r["self_share"] or 0 for r in rows) <= 1.5 else 1.0
-    got = {f: scale * sum(r[column] or 0 for r in rows
+    got = {f: 100.0 * sum(r[column] or 0 for r in rows
                           if is_function(names.get(str(r["function"]), r["function"]), f)) for f in truth_ns}
     total_truth, total_got = sum(truth_ns.values()), sum(got.values())
     for f, ns in truth_ns.items():
@@ -592,9 +592,8 @@ def case_nofp():
         exact("stripped: names invented for a program without symbols", [], named)
         own = {str(f["id"]) for f in res.tables["functions"] if str(f["module"]).endswith("stripped")}
         rows = [r for r in res.tables["cpu"] if str(r["function"]) in own]
-        scale = 100.0 if sum(r["self_share"] or 0 for r in res.tables["cpu"]) <= 1.5 else 1.0
         near("stripped: share of program code in the program's file (P2)", 100.0,
-             scale * sum(r["self_share"] or 0 for r in rows), P2, "points")
+             100.0 * sum(r["self_share"] or 0 for r in rows), P2, "points")
 
     simple("nofp", [exe("nofp")], full("nofp"), stdout="nofp done\n")
     simple("noline", [exe("noline")], noline, stdout="nofp done\n")
@@ -956,14 +955,14 @@ if sys.argv[1] == "run":
         signal.signal(-code, signal.SIG_DFL)
         os.kill(os.getpid(), -code)
     sys.exit(code)
-table = sys.argv[-1].split()[-1]
+table = sys.argv[-1].split()[3]
 code = json.load(open(home + "/status"))
 rows = {
     "runs": [{"complete": 1, "lost_records": 0, "exit_code": None if code < 0 else code + skew,
               "signal": -code if code < 0 else None}],
     "threads": [{"id": "t1", "tid": 1, "start_ns": 0, "end_ns": 1000, "running_ns": 700 + 100 * skew,
                  "pushed_off_ns": 100, "blocked_ns": 200}],
-    "events": [{"t_ns": 10, "thread": "t1", "kind": "wait", "dur_ns": 200}],
+    "events": [{"t_ns": 10, "thread": "t1", "kind": "blocked", "dur_ns": 200}],
     "reductions": [],
 }
 print(json.dumps(rows[table]))
@@ -1003,8 +1002,8 @@ def self_test():
             "cpu": [{"function": "f1", "self_share": 1 - share_b}, {"function": "f2", "self_share": share_b}],
             "threads": [{"id": "t1", "tid": 7, "running_ns": 1_000_000}],
             "waits": [{"id": "w1", "place": "nap_long < main"}, {"id": "w2", "place": "nap_short < main"}],
-            "events": events or [{"t_ns": 5 + 0, "thread": "t1", "kind": "wait", "dur_ns": 100_000_000, "wait": "w1"},
-                                 {"t_ns": 5 + base // 5, "thread": "t1", "kind": "wait", "dur_ns": 2_000_000,
+            "events": events or [{"t_ns": 5 + 0, "thread": "t1", "kind": "blocked", "dur_ns": 100_000_000, "wait": "w1"},
+                                 {"t_ns": 5 + base // 5, "thread": "t1", "kind": "blocked", "dur_ns": 2_000_000,
                                   "wait": "w2"}],
             "wait_times": [{"wait": "w1", "count": 1, "total_ns": 100_000_000, "stack_is": stack},
                            {"wait": "w2", "count": 1, "total_ns": 2_000_000, "stack_is": stack}],

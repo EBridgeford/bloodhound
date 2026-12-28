@@ -34,7 +34,7 @@ fn store_small(home: str, name: str, run: bh_runlog.Run) -> Db needs { std.sys.F
 }
 
 fn ask(home: str, runs: Vec<str>, sql: str) -> str needs { std.sys.Fs } fails { Error } {
-    provide { RunSource.Fake(small_run(), small_events()) } {
+    provide { RunSource.Fake(small_run(), small_events()), Resolver.Small } {
         show(Store.open(home).query(runs, .None, .None, sql, 100)?)
     }
 }
@@ -105,19 +105,83 @@ test "stacks and events come from the run's files" {
         let home = "/h"
         let _ = store_small(home, "r1", small_run())?
         expect(ask(home, [], "SELECT id, kind, call, count, total_ns, path FROM stacks WHERE kind <> 'sample' ORDER BY id")?,
-            "s3|wait_traced|futex|4|8000|main > work > std::sync::lock > __futex_wait\ns4|call|futex|7|9000|main > work > std::sync::lock > __futex_wait\ns6|wait_last|futex|1|500|main > work > std::sync::lock > __futex_wait\n")
+            "s3|blocked|futex|5|8500|main > work > std::sync::lock > __futex_wait\ns4|call|futex|7|9000|main > work > std::sync::lock > __futex_wait\n")
         expect(ask(home, [], "SELECT total_ns, path FROM stacks WHERE id = 's2'")?, "225000000|main > work > hash\n")
         expect(ask(home, [], "SELECT e.t_ns, e.thread, e.kind, e.dur_ns, f.name, w.place, e.stack FROM events e LEFT JOIN functions f ON f.id = e.function LEFT JOIN waits w ON w.id = e.wait")?,
-            "0|t1|start|-|-|-|-\n10|t1|sample|-|work|-|s1\n600|t2|wait_traced|2000|__futex_wait|work < main|s3\n")
-        provide { RunSource.Fake(small_run(), small_events()) } {
+            "0|t1|start|-|-|-|-\n10|t1|sample|-|work|-|s1\n600|t2|blocked|2000|__futex_wait|work < main|s3\n")
+        provide { RunSource.Fake(small_run(), small_events()), Resolver.Small } {
             let part = Store.open(home).query([], .Some(5u64), .Some(600u64), "SELECT count(*) FROM events", 10)?
-            expect(show(part), "1\n")
+            expect(show(part), "2\n")
         }
     }
 }
 
+/// The same rows whether or not the loader is told what to leave out: `1=1 OR ...` stops it.
+fn same(home: str, select: str, condition: str, order: str) -> str needs { std.sys.Fs } fails { Error } {
+    let pushed = ask(home, [], "$select WHERE $condition $order")?
+    let whole = ask(home, [], "$select WHERE ($condition) OR 1 = 0 $order")?
+    expect(pushed.clone(), whole)
+    pushed
+}
+
+test "stacks: conditions pushed to the loader and late paths give the same rows" {
+    provide { std.sys.MemFs } {
+        let home = "/h"
+        let _ = store_small(home, "r1", small_run())?
+        let lock = "main > work > std::sync::lock > __futex_wait"
+        let from = "SELECT id, wait, path FROM stacks"
+        expect(same(home, from, "kind = 'blocked'", "ORDER BY total_ns DESC")?, "s3|w1|$lock\n")
+        expect(same(home, from, "wait IN ('w1', 'w9') AND run = 'r1'", "")?, "s3|w1|$lock\n")
+        expect(same(home, from, "wait = 'w9'", "")?, "")
+        expect(same(home, from, "instr(path, 'hash') > 0 AND kind = 'sample'", "")?, "s2|-|main > work > hash\n")
+        expect(same(home, from, "instr(path, 'work > hash') > 0", "")?, "s2|-|main > work > hash\n")
+        expect(same(home, from, "call = 'futex' AND kind = 'call'", "")?, "s4|-|$lock\n")
+        expect(same(home, from, "kind = 'sample' AND function IN ('f1')", "")?, "s1|-|main > work\n")
+        expect(ask(home, [], "SELECT path, total_ns FROM stacks ORDER BY total_ns DESC, id LIMIT 1")?, "main > work|450000000\n")
+        expect(ask(home, [], "SELECT s.path, s.id FROM stacks AS s WHERE s.id = 's2'")?, "main > work > hash|s2\n")
+        expect(ask(home, [], "SELECT * FROM stacks WHERE id = 's2'")?, "r1|s2|f2|-|sample|-|30|225000000|main > work > hash\n")
+        expect(ask(home, [], "SELECT path FROM stacks WHERE run = 'r7'")?, "")
+        expect(ask(home, [], "SELECT count(*) FROM stacks")?, "5\n")
+        expect(ask(home, [], "SELECT kind, count(*) FROM stacks GROUP BY kind ORDER BY kind")?, "blocked|1\ncall|1\nsample|3\n")
+        expect(ask(home, [], "SELECT DISTINCT path FROM stacks WHERE kind IN ('blocked', 'call')")?, "$lock\n")
+    }
+}
+
+test "slowest waits and a run the reader had to cut" {
+    provide { std.sys.MemFs } {
+        let run = small_run()
+        run.slowest = [bh_runlog.Event { thread: 0u32, kind: bh_runlog.WAIT_LAST, t_ns: 600u64, dur_ns: 500u64, site: 5u32 }]
+        run.cut = "events.0001 is cut short"
+        let db = store_small("/h", "r1", run)?
+        expect(show(db.query("SELECT wait, t_ns, thread, dur_ns, stack_is FROM slowest", 10)?), "w1|600|t2|500|last sample before\n")
+        expect(show(db.query("SELECT complete FROM runs", 1)?), "0\n")
+        expect(show(db.query("SELECT what, detail FROM reductions", 1)?), "cut|events.0001 is cut short\n")
+    }
+}
+
+/// Answers nothing: the binaries are gone.
+layer Resolver.Gone: Resolver {
+    fn frames(_files: [bh_runlog.File], addrs: [u64]) -> Vec<Named> {
+        [Named { frames: [], missing: "the file is gone" } for _ in addrs]
+    }
+}
+
+test "a run without totals.db is built on first use, and unnamed rows say so" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/runs/r1")?
+        std.sys.write_text("/h/runs/r1/stacks", "x")?
+        let run = small_run()
+        run.files = [bh_runlog.File { path: "/w/app", build_id: "", size: 1u64, mtime_ns: 1u64 }]
+        provide { RunSource.Fake(run, small_events()), Resolver.Gone } {
+            let t = Store.open("/h").query([], .None, .None, "SELECT name, module FROM functions", 10)?
+            expect(show(t), "[no name: the file is gone]|app\n")
+        }
+        assert std.sys.Fs.exists("/h/runs/r1/totals.db")?
+    }
+}
+
 fn refusal(home: str, sql: str) -> str needs { std.sys.Fs } {
-    provide { RunSource.Fake(small_run(), small_events()) } {
+    provide { RunSource.Fake(small_run(), small_events()), Resolver.Small } {
         try {
             let _ = Store.open(home).query([], .None, .None, sql, 10)?
             "ran"
@@ -164,7 +228,7 @@ test "failures name what is missing" {
         let _ = store_small(home, "r1", small_run())?
         std.sys.Fs.make_dir_all("$home/runs/r2")?
         assert refusal(home, "SELECT 1").contains("NoTotals")
-        provide { RunSource.Fake(small_run(), small_events()) } {
+        provide { RunSource.Fake(small_run(), small_events()), Resolver.Small } {
             for name in ["r3", "../r1", "r", "x1"] {
                 let got = try {
                     let _ = Store.open(home).query([name.clone()], .None, .None, "SELECT 1", 1)?
@@ -177,7 +241,7 @@ test "failures name what is missing" {
         }
         let big = small_run()
         big.blocks[0].events = 2_000_000u32
-        provide { RunSource.Fake(big, small_events()) } {
+        provide { RunSource.Fake(big, small_events()), Resolver.Small } {
             let store = Store.open(home)
             let got = try {
                 let _ = store.query(["r1"], .None, .None, "SELECT count(*) FROM events", 1)?
@@ -186,7 +250,7 @@ test "failures name what is missing" {
                 e => "$e"
             }
             assert got.contains("RangeNeeded")
-            assert store.query(["r1"], .Some(0u64), .None, "SELECT count(*) FROM events", 1)?.rows.len() == 1
+            assert store.query(["r1"], .Some(5u64), .None, "SELECT count(*) FROM events", 1)?.rows.len() == 1
         }
     }
 }

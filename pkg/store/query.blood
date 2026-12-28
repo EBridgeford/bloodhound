@@ -43,13 +43,27 @@ priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { Error } {
 }
 
 /// The path of a run's totals.db, which must be there.
-priv fn Store.totals(s: Store, run: str) -> str needs { std.sys.Fs } fails { Error } {
+priv fn Store.totals(s: Store, run: str) -> str needs { std.sys.Fs, RunSource, Resolver } fails { Error } {
     if run_number(run).is_none() { fail Error.NoRun { run: run.clone() } }
     let dir = "${s.home}/runs/$run"
     let path = "$dir/totals.db"
     if !exists(dir)? { fail Error.NoRun { run: run.clone() } }
-    if !exists(path)? { fail Error.NoTotals { run: run.clone() } }
+    // the profiler did not get to write it
+    if !exists(path)? { s.build(run)? }
     path
+}
+
+/// Makes the run's totals.db from its own files, replacing one already there.
+pub fn Store.build(s: Store, run: str) needs { std.sys.Fs, RunSource, Resolver } fails { Error } {
+    let dir = "${s.home}/runs/$run"
+    if !exists("$dir/stacks")? { fail Error.NoTotals { run: run.clone() } }
+    try {
+        let data = RunSource.run(dir)?
+        save(s.home, run, data)?.write("$dir/totals.db")?
+    } catch {
+        LoadError { message } => fail damaged(dir, message)
+        e => fail e
+    }
 }
 
 priv fn damaged(path: str, message: str) -> Error { .Damaged { path: path.clone(), message: message.clone() } }
@@ -120,29 +134,33 @@ priv fn read_stored(path: str, mut db: bsqlite.Database) -> Stored needs { std.s
 @derive(Copy)
 priv struct Window { from_ns: Option<u64>, to_ns: Option<u64> }
 
-priv fn events_of(run: bh_runlog.Run, window: Window) -> Vec<bh_runlog.Event> needs { RunSource } fails { Error, LoadError } {
+priv fn events_of(run: bh_runlog.Run, window: Window) -> bh_runlog.Events needs { RunSource } fails { Error, LoadError } {
     let from = window.from_ns ?? 0u64
     let to = window.to_ns ?? std.u64.MAX
-    if window.from_ns.is_none() && window.to_ns.is_none() {
-        let all = 0u64
-        for b in run.blocks { all += b.events.to_u64() }
-        if all > MAX_EVENTS { fail Error.RangeNeeded { events: all } }
+    // Blocks wholly inside the range are known to be too many without being read.
+    let inside = 0u64
+    for b in run.blocks {
+        if b.from_ns >= from && b.to_ns <= to { inside += b.events.to_u64() }
     }
+    if inside > MAX_EVENTS { fail Error.RangeNeeded { events: inside } }
     let events = RunSource.events(run, from, to)?
-    if events.len() > MAX_EVENTS { fail Error.RangeNeeded { events: events.len() } }
+    if events.list.len() > MAX_EVENTS { fail Error.RangeNeeded { events: events.list.len() } }
     events
 }
 
 /// stacks and events of one run.
-priv fn derive(dir: str, name: str, stored: Stored, named: Vec<bool>, window: Window, mut rows: Rows) needs { RunSource } fails { Error } {
+priv fn derive(
+    dir: str, name: str, stored: Stored, named: Vec<bool>, window: Window, plan: Plan, mut texts: Texts, mut rows: Rows, mut missing: Vec<str>,
+) needs { RunSource } fails { Error } {
     try {
         let run = RunSource.run(dir)?
-        let (stacks, of_site) = stacks_of(run, stored.frames)
-        if named[STACKS] { stack_rows(name, run, stored, stacks, mut rows) }
+        let tree = stacks_of(run, stored.frames)
         if named[EVENTS] {
             let events = events_of(run, window)?
-            event_rows(name, run, stored, events, of_site, mut rows)
+            if !events.cut.is_empty() { missing.push("$name: ${events.cut}") }
+            event_rows(name, run, stored, events.list, tree.of_site, plan, mut rows)
         }
+        if named[STACKS] { stack_rows(name, run, stored, move tree, plan, mut texts, mut rows)? }
     } catch {
         LoadError { message } => fail damaged(dir, message)
         e => fail e
@@ -160,11 +178,24 @@ priv fn query_rows(rows: Rows, named: Vec<bool>, sql: str, limit: u64) -> Table 
     run_select(mut db, sql, limit)?
 }
 
+/// Writes the paths of the rows SQL returned.
+priv fn write_paths(mut t: Table, texts: Texts) {
+    for c in 0..t.columns.len() {
+        if std.text.ascii_lower_str(t.columns[c].clone()) != "path" { continue }
+        for i in 0..t.rows.len() {
+            if t.rows[i][c] is .Int(k) {
+                let (tree, path) = texts.wanted[k.to_u64()]
+                t.rows[i][c] = Cell.Text(path_text(texts.trees[tree].0, texts.trees[tree].1, path))
+            }
+        }
+    }
+}
+
 /// Runs one read-only statement over `runs` (none means the latest). `from_ns` and
 /// `to_ns` limit `events`. `stacks` and `events` are read through `RunSource`.
 pub fn Store.query(
     s: Store, runs: Vec<str>, from_ns: Option<u64>, to_ns: Option<u64>, sql: str, limit: u64,
-) -> Table needs { std.sys.Fs, RunSource } fails { Error } {
+) -> Table needs { std.sys.Fs, RunSource, Resolver } fails { Error } {
     let words = tokens(sql)
     check_read_only(words)?
     let named = named_tables(words)
@@ -180,9 +211,14 @@ pub fn Store.query(
         defer bsqlite.Database.close(move db)
         return run_select(mut db, sql, limit)?
     }
+    let plan = make_plan(words)
     let rows = Rows.new()
+    let texts = Texts {}
+    let missing: Vec<str> = []
     let seen: Vec<Set<str>> = [Set.new(), Set.new()]
     for run in chosen {
+        // a plan has conditions only when one derived table is all the query reads
+        if !allows(plan, "run", .Some(run.clone())) { continue }
         let path = s.totals(run)?
         let db: bsqlite.Database = open_totals(path)?
         defer bsqlite.Database.close(move db)
@@ -193,8 +229,11 @@ pub fn Store.query(
         }
         if derived {
             let stored = read_stored(path, mut db)?
-            derive("${s.home}/runs/$run", run, stored, named, Window { from_ns, to_ns }, mut rows)?
+            derive("${s.home}/runs/$run", run, stored, named, Window { from_ns, to_ns }, plan, mut texts, mut rows, mut missing)?
         }
     }
-    query_rows(rows, named, sql, limit)?
+    let table = query_rows(rows, named, sql, limit)?
+    if plan.lazy_path { write_paths(mut table, texts) }
+    table.missing = std.text.join(missing, "; ")
+    table
 }

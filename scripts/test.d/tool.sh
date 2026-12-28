@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The command line (pkg/tool) end to end on a database made by the sqlite3 tool: the commands, their limits, exit codes,
+# The command line (pkg/tool) end to end on runs written by bh_runlog: the commands, their limits, exit codes,
 # and that run passes the program's streams, exit code and signal through. Exits non-zero on the first failure.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
@@ -16,34 +16,48 @@ has() { grep -qF -- "$2" <<<"$1" || fail "$3: no '$2' in: $1"; }
 
 T=out/tool-test
 rm -rf "$T"
-mkdir -p "$T/home" "$T/empty" out/bin
+mkdir -p "$T/home/runs" "$T/empty"
 blood build bh_main.main --release -o "$T/bh"
+blood build bh_runlog_tool.main --release -o "$T/rl"
 BH=$PWD/$T/bh
-sqlite3 "$T/home/stand-in.db" < pkg/tool/testdata/fixture.sql
 export BLOODHOUND_HOME=$PWD/$T/home
+# random runs; a seed divisible by 3 ends without final totals, as a killed profiler would. None has a totals.db.
+for seed in 1 2 3; do "$T/rl" gen "$T/home/runs/r$seed" "$seed"; done
 
 s=$("$BH" show r1)
-has "$s" "r1  1.20 s wall  3 threads  exit 0  jobq 8" summary
+has "$s" "r1  5.00 s wall  5 threads" summary
+has "$s" "[no name: the file is gone]" "unnamed rows"
+has "$s" "counted for 80 % of the run" "partial counts"
+[ -f "$T/home/runs/r1/totals.db" ] || fail "totals.db was not saved on first use"
 [ "$(wc -c <<<"$s")" -le 2048 ] || fail "summary over 2,048 bytes"
-has "$("$BH" show)" "r4  " "latest run"
-has "$("$BH" show r1 f1 w1)" "w1 in r1: futex" "show ids"
-has "$("$BH" around w1 r1)" "longest wait" around
-d=$("$BH" diff r1..r2 r3..r4)
-has "$d" "wall: 1.21 s -> 1.93 s" diff
+has "$("$BH" show)" "r3  " "latest run"
+has "$("$BH" show r3)" "incomplete" "a cut run"
+has "$("$BH" query r3 "SELECT complete FROM runs")" "0" "complete of a cut run"
+w=$("$BH" query r1 "SELECT wait FROM slowest WHERE wait IS NOT NULL LIMIT 1" | sed -n 2p)
+[ -n "$w" ] || w=w1
+has "$("$BH" show r1 f1 w1 t1 p1)" "w1 in r1: futex" "show ids"
+has "$("$BH" around "$w" r1)" "longest wait" around
+d=$("$BH" diff r1 r2)
+has "$d" "A r1, B r2" diff
 [ "$(wc -c <<<"$d")" -le 3000 ] || fail "diff over 3,000 bytes"
-has "$("$BH" query r1 "SELECT count(*) AS n FROM threads WHERE run='r1'")" "3" query
-has "$("$BH" query --schema)" "wait_lengths(" schema
+has "$("$BH" query r1 "SELECT count(*) AS n FROM threads")" "5" query
+has "$("$BH" query r1 r2 "SELECT run, path FROM stacks WHERE kind='blocked' ORDER BY total_ns DESC LIMIT 2")" " > " "stacks of two runs"
+has "$("$BH" query r1 --from 1 --to 2 "SELECT kind, count(*) FROM events GROUP BY kind")" "blocked" "events in a range"
+has "$("$BH" query r1 "SELECT t_ns FROM events")" "more rows left out" "rows left out"
+"$BH" query r1 --json "SELECT t_ns FROM events" | jq -e '(.rows | length) == 30 and .left_out > 0' >/dev/null || fail "left_out"
+"$BH" query r1 --json "SELECT t_ns FROM events LIMIT 100" | jq -e '(.rows | length) == 100 and .left_out == 0' >/dev/null || fail "LIMIT raises the cap"
+has "$("$BH" query --schema)" "wait_lengths" schema
 ok "show, around, diff, query"
 
-for c in "show" "show r1 f1 w1 t2 p1" "around w1 r1" "diff r1 r3"; do
+for c in "show" "show r1 f1 w1 t2 p1" "around $w r1" "diff r1 r2"; do
     # shellcheck disable=SC2086
     "$BH" $c --json | jq -e . >/dev/null || fail "not JSON: $c --json"
 done
-"$BH" --json query "SELECT * FROM runs" | jq -e '.rows | length == 4' >/dev/null || fail "query --json"
+"$BH" --json query "SELECT * FROM runs" | jq -e '.columns[0] == "run" and (.rows | length) == 1' >/dev/null || fail "query --json"
 ok "--json parses"
 
 code() { set +e; "$@" >"$T/out" 2>"$T/err"; rc=$?; set -e; }
-for c in "" "frob" "show r9" "show f99" "diff r1" "query nonsense"; do
+for c in "" "frob" "show r9" "show f99" "diff r1" "query nonsense" "query DELETE"; do
     # shellcheck disable=SC2086
     code "$BH" $c
     [ "$rc" = 2 ] || fail "'$c' exited $rc, not 2"

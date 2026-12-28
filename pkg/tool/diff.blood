@@ -110,7 +110,7 @@ fn load(run: str) -> RunData needs { Store } fails { QueryError } {
         d.own_share.insert(id.clone(), c.real(i, 3u64) ?? 0.0)
         d.with_share.insert(id, c.real(i, 4u64) ?? 0.0)
     }
-    let w = ask(run, "SELECT wait,total_ns,stack_is FROM wait_times WHERE run=${at}")?
+    let w = ask(run, "SELECT wait,sum(total_ns),max(stack_is) FROM wait_times WHERE run=${at} GROUP BY wait")?
     for i in 0u64..w.len() {
         d.waits.insert(w.str_at(i, 0u64), w.real(i, 1u64) ?? 0.0)
         let how = w.str_at(i, 2u64)
@@ -182,7 +182,7 @@ fn compared(a: [RunData], b: [RunData], sql: str) -> Table needs { Store } fails
     for group in [a, b] {
         for r in group { runs.push(r.run.clone()) }
     }
-    Store.query(runs.view_of(), 0u64, 0u64, sql)?
+    Store.query(runs.view_of(), 0u64, 0u64, sql, ALL_ROWS)?
 }
 
 fn function_diffs(a: [RunData], b: [RunData], caps: DiffCaps) -> (Vec<FnDiff>, u64) needs { Store } fails { QueryError } {
@@ -323,8 +323,11 @@ fn notes_of(runs: [str], label: str, data: [RunData]) -> Vec<str> needs { Store 
         let at = quote(run)
         let r = ask(run, "SELECT lost_records,complete FROM runs WHERE run=${at}")?
         if (r.num(0u64, 0u64) ?? 0u64) > 0u64 { out.push("${run}: lost ${count_or(r.num(0u64, 0u64))} kernel records") }
-        if (r.num(0u64, 1u64) ?? 1u64) == 0u64 { out.push("${run}: incomplete, the profiler did not finish") }
-        let w = ask(run, "SELECT what FROM reductions WHERE run=${at} GROUP BY what ORDER BY what LIMIT 6")?
+        if (r.num(0u64, 1u64) ?? 1u64) == 0u64 {
+            let cut = cut_of(run)?
+            out.push(if cut.is_empty() { "${run}: incomplete, the profiler did not finish" } else { "${run}: incomplete: ${name(cut, 120u64)}" })
+        }
+        let w = ask(run, "SELECT what FROM reductions WHERE run=${at} AND what!='cut' GROUP BY what ORDER BY what LIMIT 6")?
         if w.len() > 0u64 {
             let kinds = Vec.new<str>()
             for i in 0u64..w.len() { kinds.push(name(w.str_at(i, 0u64), 24u64)) }

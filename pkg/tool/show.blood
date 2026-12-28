@@ -20,7 +20,7 @@ pub struct FunctionFacts {
     pub lines: Vec<LineRow>, pub more_lines: u64
     pub callers: Vec<PathRow>, pub more_callers: u64
     pub callees: Vec<PathRow>, pub more_callees: u64
-    pub waits_inside: Vec<InsideWait>, pub more_waits_inside: u64, pub waits_note: str
+    pub waits_inside: Vec<InsideWait>, pub more_waits_inside: u64
     pub calls: Vec<CallRow>, pub more_calls: u64, pub calls_counted: str
 }
 
@@ -78,16 +78,20 @@ pub fn function_facts(run: str, id: str) -> FunctionFacts needs { Store } fails 
         })
     }
 
-    let s = ask(run, "SELECT id,path,count,kind FROM stacks WHERE run=${at} AND instr(path,${quote(raw)})>0")?
+    let s = ask(run, "SELECT wait,kind,count,total_ns,path FROM stacks WHERE run=${at} AND kind IN ('sample','blocked') AND instr(path,${quote(raw)})>0")?
     let up = Map.new<str, u64>()
     let down = Map.new<str, u64>()
-    let holding = Set.new<str>()
+    let blocked = Map.new<str, (u64, u64)>()
     for i in 0u64..s.len() {
-        let frames = s.str_at(i, 1u64).split(" > ")
+        let frames = s.str_at(i, 4u64).split(" > ")
         let .Some(j) = last_at(frames.view_of(), raw) else { continue }
-        holding.insert(s.str_at(i, 0u64))
-        if !s.str_at(i, 3u64).starts_with("sample") { continue }
         let hits = s.num(i, 2u64) ?? 0u64
+        if s.str_at(i, 1u64) == "blocked" {
+            let wait = s.str_at(i, 0u64)
+            let had = blocked.get(wait.clone()) ?? (0u64, 0u64)
+            blocked.insert(wait, (had.0 + hits, had.1 + (s.num(i, 3u64) ?? 0u64)))
+            continue
+        }
         let caller = if j == 0u64 { "(top)" } else { frames[j - 1u64].clone() }
         let before = up.get(caller.clone()) ?? 0u64
         up.insert(caller, before + hits)
@@ -99,23 +103,9 @@ pub fn function_facts(run: str, id: str) -> FunctionFacts needs { Store } fails 
     }
     let (callers, more_callers) = heaviest(up, 6u64)
     let (callees, more_callees) = heaviest(down, 6u64)
-
-    let inside = Vec.new<InsideWait>()
-    let more_inside = 0u64
-    let note = ""
-    match try waits_inside(run, holding) {
-        .Ok(all) => {
-            for w in all {
-                if inside.len() < 6u64 {
-                    inside.push(InsideWait { id: w.id.clone(), call: w.call.clone(), place: w.place.clone(), total_ns: w.total_ns, count: w.count })
-                } else {
-                    more_inside = more_inside + 1u64
-                }
-            }
-            note = events_kept_note(run)?
-        },
-        .Err(e) => note = "not given: ${name(e.msg, 120u64)}",
-    }
+    let inside = waits_inside(run, blocked)?
+    let more_inside = inside.len() - std.num.min(6u64, inside.len())
+    inside.truncate(6u64)
 
     let k = ask(run, "SELECT c.call,c.function,f.name,sum(c.count),sum(c.total_ns),sum(c.blocked_ns),sum(c.counted!='exact') FROM calls c LEFT JOIN functions f ON f.id=c.function WHERE c.run=${at} AND c.function=${key} GROUP BY c.call,c.function,f.name ORDER BY sum(c.total_ns) DESC,c.call")?
     let calls = Vec.new<CallRow>()
@@ -138,23 +128,14 @@ pub fn function_facts(run: str, id: str) -> FunctionFacts needs { Store } fails 
         with_callees_ns: if hit { c.num(0u64, 3u64) } else { Option.Some(0u64) }
         lines, more_lines: l.len() - std.num.min(10u64, l.len())
         callers, more_callers, callees, more_callees
-        waits_inside: inside, more_waits_inside: more_inside, waits_note: note
+        waits_inside: inside, more_waits_inside: more_inside
         more_calls: k.len() - calls.len(), calls
         calls_counted: if partial { "partial" } else { "exact" }
     }
 }
 
-// The waits whose stack is one of `holding`, the longest total first.
-fn waits_inside(run: str, holding: Set<str>) -> Vec<InsideWait> needs { Store } fails { QueryError } {
-    let at = quote(run)
-    let e = ask(run, "SELECT wait,stack,count(*),sum(dur_ns) FROM events WHERE run=${at} AND wait IS NOT NULL GROUP BY wait,stack")?
-    let sums = Map.new<str, (u64, u64)>()
-    for i in 0u64..e.len() {
-        if !holding.contains(e.str_at(i, 1u64)) { continue }
-        let id = e.str_at(i, 0u64)
-        let had = sums.get(id.clone()) ?? (0u64, 0u64)
-        sums.insert(id, (had.0 + (e.num(i, 2u64) ?? 0u64), had.1 + (e.num(i, 3u64) ?? 0u64)))
-    }
+// `sums`: wait -> (count, total ns), from the stacks that hold the function. The longest total first.
+fn waits_inside(run: str, sums: Map<str, (u64, u64)>) -> Vec<InsideWait> needs { Store } fails { QueryError } {
     let out = Vec.new<InsideWait>()
     if sums.len() == 0u64 { return out }
     let w = ask(run, "SELECT id,call,place FROM waits")?
@@ -201,12 +182,9 @@ pub fn function_text(f: FunctionFacts) -> str {
         if f.more_callees > 0u64 { out.push("  ${count(f.more_callees)} more") }
     }
     if !f.waits_inside.is_empty() {
-        let note = if f.waits_note.is_empty() { "exact times" } else { f.waits_note.clone() }
-        out.push("blocked inside it (with callees), ${note}:")
+        out.push("blocked inside it (with callees), exact times:")
         for w in f.waits_inside { out.push("  ${w.id}  ${dur(w.total_ns)}  ${count(w.count)} times  ${w.call}  ${w.place}") }
         if f.more_waits_inside > 0u64 { out.push("  ${count(f.more_waits_inside)} more places") }
-    } else if f.waits_note.starts_with("not given") {
-        out.push("blocked inside it: ${f.waits_note}")
     }
     if !f.calls.is_empty() {
         out.push("system calls made in it, ${f.calls_counted}: count, time in the kernel, time blocked")
@@ -220,9 +198,6 @@ pub fn function_text(f: FunctionFacts) -> str {
 pub struct LengthRow { pub from_ns: u64, pub to_ns: u64, pub count: u64, pub total_ns: u64 }
 
 @derive(std.Json)
-pub struct ByThread { pub thread: str, pub name: str, pub count: u64, pub total_ns: u64 }
-
-@derive(std.Json)
 pub struct OneWait { pub t_ns: u64, pub thread: str, pub dur_ns: u64 }
 
 @derive(std.Json)
@@ -231,15 +206,14 @@ pub struct WaitFacts {
     pub row: WaitRow
     pub stack: Vec<str>, pub more_frames: u64
     pub lengths: Vec<LengthRow>
-    pub threads: Vec<ByThread>, pub more_threads: u64
-    pub longest: Vec<OneWait>
-    pub events_note: str
+    /// Of the run's 100 longest waits, those at this place.
+    pub longest: Vec<OneWait>, pub more_longest: u64
 }
 
 pub fn wait_facts(run: str, id: str) -> WaitFacts needs { Store } fails { QueryError } {
     let at = quote(run)
     let key = quote(id)
-    let t = ask(run, "SELECT w.id,w.call,w.place,t.count,t.total_ns,t.max_ns,t.stack_is FROM waits w LEFT JOIN wait_times t ON t.wait=w.id AND t.run=${at} WHERE w.id=${key}")?
+    let t = ask(run, "SELECT w.id,w.call,w.place,sum(t.count),sum(t.total_ns),max(t.max_ns),${STACK_IS} FROM waits w LEFT JOIN wait_times t ON t.wait=w.id AND t.run=${at} WHERE w.id=${key} GROUP BY w.id,w.call,w.place")?
     if t.len() == 0u64 { fail QueryError { msg: "no such id in ${run}: ${id}" } }
     let happened = t.num(0u64, 3u64).is_some()
 
@@ -250,42 +224,31 @@ pub fn wait_facts(run: str, id: str) -> WaitFacts needs { Store } fails { QueryE
     }
 
     let stack = Vec.new<str>()
-    let threads = Vec.new<ByThread>()
     let longest = Vec.new<OneWait>()
     let more_frames = 0u64
-    let more_threads = 0u64
-    let note = ""
+    let more_longest = 0u64
     if happened {
-        try {
-            let top = ask(run, "SELECT s.path FROM stacks s JOIN (SELECT stack,sum(dur_ns) AS d FROM events WHERE run=${at} AND wait=${key} GROUP BY stack ORDER BY d DESC LIMIT 1) e ON s.id=e.stack WHERE s.run=${at} LIMIT 1")?
-            if top.len() > 0u64 {
-                let frames = top.str_at(0u64, 0u64).split(" > ")
-                let i = frames.len()
-                while i > 0u64 && stack.len() < 14u64 {
-                    i = i - 1u64
-                    stack.push(name(frames[i], 100u64))
-                }
-                more_frames = i
+        let top = ask(run, "SELECT path FROM stacks WHERE run=${at} AND wait=${key} ORDER BY total_ns DESC,id LIMIT 1")?
+        if top.len() > 0u64 {
+            let frames = top.str_at(0u64, 0u64).split(" > ")
+            let i = frames.len()
+            while i > 0u64 && stack.len() < 14u64 {
+                i = i - 1u64
+                stack.push(name(frames[i], 100u64))
             }
-            let b = ask(run, "SELECT e.thread,t.name,count(*),sum(e.dur_ns) FROM events e LEFT JOIN threads t ON t.run=e.run AND t.id=e.thread WHERE e.run=${at} AND e.wait=${key} GROUP BY e.thread,t.name ORDER BY sum(e.dur_ns) DESC,e.thread")?
-            for i in 0u64..std.num.min(8u64, b.len()) {
-                threads.push(ByThread { thread: name(b.str_at(i, 0u64), 12u64), name: name(b.str_at(i, 1u64), 32u64), count: b.num(i, 2u64) ?? 0u64, total_ns: b.num(i, 3u64) ?? 0u64 })
-            }
-            more_threads = b.len() - threads.len()
-            let m = ask(run, "SELECT t_ns,thread,dur_ns FROM events WHERE run=${at} AND wait=${key} ORDER BY dur_ns DESC,t_ns LIMIT 3")?
-            for i in 0u64..m.len() {
-                longest.push(OneWait { t_ns: m.num(i, 0u64) ?? 0u64, thread: name(m.str_at(i, 1u64), 12u64), dur_ns: m.num(i, 2u64) ?? 0u64 })
-            }
-            note = events_kept_note(run)?
-        } catch {
-            QueryError { msg } => note = "not given: ${name(msg, 120u64)}",
+            more_frames = i
         }
+        let m = ask(run, "SELECT t_ns,thread,dur_ns FROM slowest WHERE run=${at} AND wait=${key} ORDER BY dur_ns DESC,t_ns")?
+        for i in 0u64..std.num.min(5u64, m.len()) {
+            longest.push(OneWait { t_ns: m.num(i, 0u64) ?? 0u64, thread: name(m.str_at(i, 1u64), 12u64), dur_ns: m.num(i, 2u64) ?? 0u64 })
+        }
+        more_longest = m.len() - longest.len()
     }
 
     WaitFacts {
         id: id.clone(), run: run.clone(), happened
         row: wait_row(t, 0u64, 100u64)
-        stack, more_frames, lengths, threads, more_threads, longest, events_note: note
+        stack, more_frames, lengths, longest, more_longest
     }
 }
 
@@ -298,25 +261,20 @@ pub fn wait_text(w: WaitFacts) -> str {
     }
     out.push("blocked ${dur(w.row.total_ns)} in ${count(w.row.count)} waits, exact; longest ${dur_or(w.row.max_ns)}; stack: ${w.row.stack_is}")
     if !w.stack.is_empty() {
-        out.push("most common stack, innermost first:")
+        out.push("stack with the most blocked time, innermost first:")
         for s in w.stack { out.push("  ${s}") }
         if w.more_frames > 0u64 { out.push("  ${count(w.more_frames)} more frames") }
-    } else if w.events_note.is_empty() {
+    } else {
         out.push("stack: not recorded")
     }
     if !w.lengths.is_empty() {
         out.push("by length, exact:")
         for l in w.lengths { out.push("  ${dur(l.from_ns)} to ${dur(l.to_ns)}: ${count(l.count)} waits, ${dur(l.total_ns)}") }
     }
-    if !w.threads.is_empty() {
-        out.push("by thread:")
-        for t in w.threads { out.push("  ${t.thread} ${t.name}: ${count(t.count)} waits, ${dur(t.total_ns)}") }
-        if w.more_threads > 0u64 { out.push("  ${count(w.more_threads)} more threads") }
-    }
     if !w.longest.is_empty() {
-        out.push("longest: time in the run, thread, length")
+        out.push("among the run's 100 longest waits: time in the run, thread, length")
         for l in w.longest { out.push("  at ${dur(l.t_ns)}  ${l.thread}  ${dur(l.dur_ns)}") }
+        if w.more_longest > 0u64 { out.push("  ${count(w.more_longest)} more") }
     }
-    if !w.events_note.is_empty() { out.push("stack, threads and longest: ${w.events_note}") }
     lines_text(out)
 }

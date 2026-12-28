@@ -1,7 +1,6 @@
 namespace bh_store
 
 // What this package needs from the outside: names for addresses and the run's own files.
-// Layers that serve them from bh_names and bh_runlog's reader belong in this file.
 
 pub struct Frame {
     pub function: str          // display name, without the compiler's hash
@@ -12,10 +11,13 @@ pub struct Frame {
     pub decl_line: u32
 }
 
+/// What is known about one address: its frames, innermost first, and when there are none, why.
+pub struct Named { pub frames: Vec<Frame>, pub missing: str }
+
 /// Names for the addresses of the run being saved.
 pub service Resolver {
-    /// Frames of one address, innermost first. Addresses are as the run recorded them.
-    fn frames(addr: u64) -> Vec<Frame>;
+    /// One answer for each address, in order. `files[n - 1]` is file n of the addresses.
+    fn frames(files: [bh_runlog.File], addrs: [u64]) -> Vec<Named>;
 }
 
 pub struct LoadError { pub message: str }
@@ -24,7 +26,22 @@ pub struct LoadError { pub message: str }
 pub service RunSource {
     /// The stacks of the run directory `dir`.
     fn run(dir: str) -> bh_runlog.Run fails { LoadError };
-    /// Events with from_ns <= t_ns < to_ns, in order. `Event.site` indexes `run.sites`
-    /// and `Event.thread` is the thread's tid.
-    fn events(run: bh_runlog.Run, from_ns: u64, to_ns: u64) -> Vec<bh_runlog.Event> fails { LoadError };
+    /// The events going on between from_ns and to_ns (both included), in order of start.
+    /// `cut` says what could not be read.
+    /// `Event.site` indexes `run.sites` and `Event.thread` `run.threads`.
+    fn events(run: bh_runlog.Run, from_ns: u64, to_ns: u64) -> bh_runlog.Events fails { LoadError };
+}
+
+/// The run directory as bh_runlog wrote it.
+pub layer RunSource.Disk: RunSource needs { std.sys.Fs } {
+    fn run(dir: str) -> bh_runlog.Run fails { LoadError } {
+        try { bh_runlog.read(dir)? } catch {
+            e => fail LoadError { message: "$e" }
+        }
+    }
+    fn events(run: bh_runlog.Run, from_ns: u64, to_ns: u64) -> bh_runlog.Events fails { LoadError } {
+        try { bh_runlog.events(run, from_ns, to_ns)? } catch {
+            e => fail LoadError { message: "$e" }
+        }
+    }
 }

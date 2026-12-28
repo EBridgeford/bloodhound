@@ -12,40 +12,51 @@ pub fn home_dir() -> str needs { std.sys.Env } {
     "${std.sys.Env.var("HOME") ?? "."}/.local/state/bloodhound"
 }
 
-/// One SQLite file that holds the tables of every run. It ignores `runs`, `from_ns` and `to_ns`.
-pub layer Store.File(move path: str): Store needs { std.sys.Fs } {
-    fn query(runs: [str], from_ns: u64, to_ns: u64, sql: str) -> Table fails { QueryError } {
-        query_file(path, sql)?
+/// The saved runs under `home`, through bh_store.
+pub layer Store.Home(move home: str): Store needs { std.sys.Fs, bh_store.RunSource, bh_store.Resolver } {
+    fn query(runs: [str], from_ns: u64, to_ns: u64, sql: str, limit: u64) -> Table fails { QueryError } {
+        let from: Option<u64> = if from_ns == 0u64 { .None } else { .Some(from_ns) }
+        let to: Option<u64> = if to_ns == 0u64 { .None } else { .Some(to_ns) }
+        let names = Vec.new<str>()
+        for r in runs { names.push(r.clone()) }
+        try { cells(bh_store.Store.open(home.clone()).query(names, from, to, sql, limit)?) } catch {
+            e => fail QueryError { msg: refusal(e) }
+        }
+    }
+    fn runs() -> Vec<str> fails { QueryError } {
+        try { bh_store.Store.open(home.clone()).runs()? } catch {
+            e => fail QueryError { msg: refusal(e) }
+        }
     }
 }
 
-pub fn query_file(path: str, sql: str) -> Table needs { std.sys.Fs } fails { QueryError } {
-    if !(std.sys.Fs.exists(path) ?? false) { fail QueryError { msg: "no saved runs" } }
-    let db = try { bsqlite.Database.open(path)? } catch { e => fail QueryError { msg: "cannot open the database: ${e}" } }
-    let got = try db.query(sql)
-    bsqlite.Database.close(move db)
-    let rows = match move got {
-        .Ok(r) => r,
-        .Err(e) => fail QueryError { msg: "${e}" },
-    }
-    let columns = Vec.new<str>()
-    for c in rows.columns { columns.push(c.name.clone()) }
-    let out = Vec.new<Vec<Value>>()
-    for i in 0u64..rows.len() {
-        let row = Vec.new<Value>()
-        for k in 0u64..columns.len() {
-            let .Some(v) = rows.cell(i, k) else { continue }
-            row.push(match v {
+fn cells(t: bh_store.Table) -> Table {
+    let rows = Vec.new<Vec<Value>>()
+    for row in t.rows {
+        let out = Vec.new<Value>()
+        for c in row {
+            out.push(match c {
                 .Null => Value.Null,
-                .Int(n) => Value.Int(n),
+                .Int(x) => Value.Int(x),
                 .Real(x) => Value.Real(x),
-                .Text(b) => Value.Text(std.text.from_utf8_lossy(b.view_of())),
-                .Blob(b) => Value.Text("${b.len()} bytes"),
+                .Text(s) => Value.Text(s.clone()),
             })
         }
-        out.push(row)
+        rows.push(out)
     }
-    Table { columns, rows: out }
+    Table { columns: t.columns.clone(), rows, left_out: t.left_out, missing: t.missing.clone() }
+}
+
+fn refusal(e: bh_store.Error) -> str {
+    match e {
+        .NoRun { run } => if run.is_empty() { "no saved runs" } else { "no such run: ${run}" },
+        .NoTotals { run } => "${run} holds no recorded data",
+        .NotReadOnly => "only statements that read are run",
+        .BadSql { message } => "${message}",
+        .RangeNeeded { events } => "${count(events)} events: give a range with --from and --to",
+        .Damaged { path, message } => "${path}: ${message}",
+        .Io { message } => "${message}",
+    }
 }
 
 fn inherited() -> std.sys.SpawnOptions {

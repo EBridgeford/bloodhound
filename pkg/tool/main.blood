@@ -1,7 +1,7 @@
 namespace bh_main
 
 pub fn main() -> u8 {
-    provide { bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child, std.sys.Host } {
+    provide { bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child, std.sys.Host, std.tasks.PoolTasks } {
         let argv = std.os.args()
         dispatch(argv.view_of())
     }
@@ -17,24 +17,27 @@ fn refuse(msg: str) -> u8 needs { std.sys.Stdio } {
     2u8
 }
 
-fn dispatch(argv: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, bh_sys.Sys, bh_sys.Raw } {
+fn dispatch(argv: [str]) -> u8
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, bh_sys.Sys, bh_sys.Raw }
+ {
     let line = try { parse(argv)? } catch {
         UsageError { msg } => {
             std.sys.Stdio.eprintln("bloodhound: ${msg}\n${USAGE}")
             return 2u8
         },
     }
-    let path = "${home_dir()}/stand-in.db"
-    provide { Store.File(move path), Recorder.Plain } {
-        match line.command {
-            .Run { options, args } => pass_on(run_program(options, args.view_of(), line.json)),
-            _ => try {
-                say(answer(move line)?)
-                0u8
-            } catch {
-                QueryError { msg } => refuse(name(msg, 400u64)),
-                UsageError { msg } => refuse(msg),
-            },
+    provide { bh_store.RunSource.Disk, bh_store.Resolver.Names("${home_dir()}/names") } {
+        provide { Store.Home(home_dir()), Recorder.Plain } {
+            match line.command {
+                .Run { options, args } => pass_on(run_program(options, args.view_of(), line.json)),
+                _ => try {
+                    say(answer(move line)?)
+                    0u8
+                } catch {
+                    QueryError { msg } => refuse(name(msg, 400u64)),
+                    UsageError { msg } => refuse(msg),
+                },
+            }
         }
     }
 }

@@ -8,7 +8,12 @@ fn fr(function: str, file: str, line: u32, module: str) -> Frame {
 
 /// Addresses 1 to 9 of a small program in file 1.
 layer Resolver.Small: Resolver {
-    fn frames(addr: u64) -> Vec<Frame> {
+    fn frames(_files: [bh_runlog.File], addrs: [u64]) -> Vec<Named> {
+        [Named { frames: small_frames(a), missing: "" } for a in addrs]
+    }
+}
+
+fn small_frames(addr: u64) -> Vec<Frame> {
         match bh_runlog.addr_offset(addr) {
             1u64 => [fr("main", "src/main.rs", 10u32, "/w/app")]
             2u64 => [fr("work", "src/work.rs", 20u32, "/w/app")]
@@ -19,7 +24,6 @@ layer Resolver.Small: Resolver {
             6u64 => [fr("deep", "src/work.rs", 40u32, "/w/app")]
             _ => []
         }
-    }
 }
 
 fn at(offset: u64) -> u64 { bh_runlog.addr_of(1u64, offset) }
@@ -85,29 +89,33 @@ fn small_run() -> bh_runlog.Run {
 /// A RunSource that answers from memory.
 layer RunSource.Fake(run: bh_runlog.Run, events: Vec<bh_runlog.Event>): RunSource {
     fn run(dir: str) -> bh_runlog.Run fails { LoadError } { run.clone() }
-    fn events(_run: bh_runlog.Run, from_ns: u64, to_ns: u64) -> Vec<bh_runlog.Event> fails { LoadError } {
-        [e for e in events if e.t_ns >= from_ns && e.t_ns < to_ns]
+    fn events(_run: bh_runlog.Run, from_ns: u64, to_ns: u64) -> bh_runlog.Events fails { LoadError } {
+        bh_runlog.Events { list: [e for e in events if e.t_ns <= to_ns && bh_runlog.end_of(e) >= from_ns], cut: "" }
     }
 }
 
 fn small_events() -> Vec<bh_runlog.Event> {
     [
-        bh_runlog.Event { thread: 7u32, kind: bh_runlog.START, t_ns: 0u64, dur_ns: 0u64, site: bh_runlog.NO_SITE }
-        bh_runlog.Event { thread: 7u32, kind: bh_runlog.SAMPLE, t_ns: 10u64, dur_ns: 100u64, site: 0u32 }
-        bh_runlog.Event { thread: 8u32, kind: bh_runlog.WAIT_TRACED, t_ns: 600u64, dur_ns: 2000u64, site: 2u32 }
+        bh_runlog.Event { thread: 1u32, kind: bh_runlog.START, t_ns: 0u64, dur_ns: 0u64, site: bh_runlog.NO_SITE }
+        bh_runlog.Event { thread: 1u32, kind: bh_runlog.SAMPLE, t_ns: 10u64, dur_ns: 100u64, site: 0u32 }
+        bh_runlog.Event { thread: 0u32, kind: bh_runlog.WAIT_TRACED, t_ns: 600u64, dur_ns: 2000u64, site: 2u32 }
     ]
 }
 
 /// The size of the speed target: 4,000 functions, 25,000 nodes, 40,000 sites, 1,300 processes
 /// and 6,000 distinct addresses.
 layer Resolver.Big: Resolver {
-    fn frames(addr: u64) -> Vec<Frame> {
+    fn frames(_files: [bh_runlog.File], addrs: [u64]) -> Vec<Named> {
+        [Named { frames: big_frames(a), missing: "" } for a in addrs]
+    }
+}
+
+fn big_frames(addr: u64) -> Vec<Frame> {
         let i = bh_runlog.addr_offset(addr)
         let f = i % 4000u64
         let name = "crate::module_${f % 31u64}::function_number_$f"
         let file = "src/module_${f % 31u64}/file_${f % 7u64}.rs"
         [fr(name, file, (i % 300u64).to_u32() + 1u32, "/w/app")]
-    }
 }
 
 fn mix(i: u64) -> u64 { (i * 2654435761u64) % 1_000_003u64 }
@@ -138,5 +146,5 @@ fn big_run() -> bh_runlog.Run {
 }
 
 fn big_events() -> Vec<bh_runlog.Event> {
-    [bh_runlog.Event { thread: 100u32 + (i % 1300u64).to_u32(), kind: (i % 6u64).to_u8(), t_ns: i * 66_000u64, dur_ns: 1000u64, site: (mix(i) % 40000u64).to_u32() } for i in 0..15000u64]
+    [bh_runlog.Event { thread: (i % 1300u64).to_u32(), kind: (i % 6u64).to_u8(), t_ns: i * 66_000u64, dur_ns: 1000u64, site: (mix(i) % 40000u64).to_u32() } for i in 0..15000u64]
 }

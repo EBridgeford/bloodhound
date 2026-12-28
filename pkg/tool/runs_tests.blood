@@ -1,0 +1,137 @@
+namespace bh_main
+
+// The commands against runs written by bh_runlog and read back through bh_store.
+
+// Addresses 1 to 5 of file 1.
+layer bh_store.Resolver.Made: bh_store.Resolver {
+    fn frames(_files: [bh_runlog.File], addrs: [u64]) -> Vec<bh_store.Named> {
+        let names = ["main", "serve", "lock", "parse", "__futex_wait"]
+        let out = Vec.new<bh_store.Named>()
+        for a in addrs {
+            let i = bh_runlog.addr_offset(a) - 1u64
+            let module = if i == 4u64 { "/usr/lib/libc.so.6" } else { "/w/app" }
+            let frame = bh_store.Frame {
+                function: names[i].clone(), file: "src/app.rs", line: 10u32 + i.to_u32(), module: module.clone()
+                decl_file: "src/app.rs", decl_line: 1u32 + i.to_u32()
+            }
+            out.push(bh_store.Named { frames: [frame], missing: "" })
+        }
+        out
+    }
+}
+
+fn addr(n: u64) -> u64 { bh_runlog.addr_of(1u64, n) }
+
+const SECOND: u64 = 1000000000u64
+
+/// Thread 1 waits 400 ms in main > serve > lock > __futex_wait while thread 0 parses. With `finished`
+/// false the profiler was killed: no final record.
+fn write_run(dir: str, finished: bool) needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError } {
+    let meta = bh_runlog.Meta {
+        args: ["app"], cwd: "/w", started_unix_ns: 1u64, sampler: "cycles", period: 1000000u64
+        outside_after_ns: 5000000u64, traced: [202u16], missing: []
+    }
+    let w = bh_runlog.Writer.create(dir, meta)?
+    let result = try fill(mut w, finished)
+    w.close()
+    result?
+}
+
+fn fill(mut w: bh_runlog.Writer, finished: bool) needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError } {
+    let files = [bh_runlog.File { path: "/w/app", build_id: "ab", size: 1u64, mtime_ns: 1u64 }]
+    let nodes = [
+        bh_runlog.Node { parent: 0u32, addr: addr(1u64) },
+        bh_runlog.Node { parent: 1u32, addr: addr(2u64) },
+        bh_runlog.Node { parent: 2u32, addr: addr(3u64) },
+    ]
+    let sites = [
+        bh_runlog.Site { node: 2u32, leaf: addr(4u64), what: bh_runlog.SAMPLE, call: bh_runlog.NO_CALL },
+        bh_runlog.Site { node: 3u32, leaf: addr(5u64), what: bh_runlog.WAIT_TRACED, call: 202u16 },
+    ]
+    for f in files { let _ = w.add_file(f.clone())? }
+    for n in nodes { let _ = w.add_node(n.parent, n.addr)? }
+    for s in sites { let _ = w.add_site(s)? }
+    w.add_thread(0u32, 7u32, 7u32)
+    w.add_thread(1u32, 8u32, 7u32)
+    let thread = [0u32, 1u32, 0u32]
+    let kind = [bh_runlog.SAMPLE, bh_runlog.WAIT_TRACED, bh_runlog.SAMPLE]
+    let t_ns = [100000000u64, 200000000u64, 300000000u64]
+    let dur = [3000000u64, 400000000u64, 3000000u64]
+    let site = [0u32, 1u32, 0u32]
+    for i in 0u64..thread.len() { w.add_event(thread[i], kind[i], t_ns[i], dur[i], site[i])? }
+    let _ = w.flush(0u64, SECOND)?
+    let counts = [
+        bh_runlog.Counts { n: 2u64, ns: 6000000u64, max_ns: 3000000u64, blocked_ns: 0u64 },
+        bh_runlog.Counts { n: 1u64, ns: 400000000u64, max_ns: 400000000u64, blocked_ns: 0u64 },
+    ]
+    let buckets = [bh_runlog.Bucket { site: 1u32, bucket: 28u8, n: 1u64, ns: 400000000u64 }]
+    w.totals(0u32, counts, buckets)?
+    let threads = [
+        bh_runlog.Thread { tid: 7u32, pid: 7u32, name: "app", start_ns: 0u64, end_ns: SECOND, run_ns: 900000000u64, blocked_ns: 0u64, pushed_ns: 0u64, samples: 2u64, stops: 0u64 },
+        bh_runlog.Thread { tid: 8u32, pid: 7u32, name: "worker", start_ns: 50u64, end_ns: SECOND, run_ns: 500000000u64, blocked_ns: 400000000u64, pushed_ns: 0u64, samples: 0u64, stops: 1u64 },
+    ]
+    w.threads(threads)?
+    w.processes([bh_runlog.Process { pid: 7u32, ppid: 1u32, name: "app", exe: "/w/app", args: ["app"], start_ns: 0u64, end_ns: SECOND }])?
+    w.slowest([bh_runlog.SlowWait { epoch: 0u32, event: bh_runlog.Event { thread: 1u32, kind: bh_runlog.WAIT_TRACED, t_ns: 200000000u64, dur_ns: 400000000u64, site: 1u32 } }])?
+    if finished {
+        w.record_final(bh_runlog.Final {
+            status: 0i32, wall_ns: SECOND, user_ns: 3u64, kernel_ns: 1u64, counters: []
+            traced_ns: SECOND, own_cpu_ns: 1u64, est_cost_ns: 1u64, records: 3u64, samples: 2u64
+        })?
+    }
+}
+
+fn said(home: str, argv: [str]) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let line = match try parse(argv) {
+        .Ok(l) => l,
+        .Err(e) => return "usage: ${e.msg}",
+    }
+    provide { bh_store.RunSource.Disk, bh_store.Resolver.Made } {
+        provide { Store.Home(home.clone()) } {
+            try { answer(move line)? } catch {
+                QueryError { msg } => "error: ${msg}",
+                UsageError { msg } => "usage: ${msg}",
+            }
+        }
+    }
+}
+
+test "the commands on runs written by bh_runlog" {
+    provide { std.sys.Host, bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child } {
+        let dir = std.r#test.TempDir.with_prefix("bh-runs")?
+        defer std.r#test.TempDir.close(move dir)?
+        let home = dir.path()
+        write_run("${home}/runs/r1", true)?
+        write_run("${home}/runs/r2", false)?
+        // neither has a totals.db yet
+        let s = said(home, ["show", "r1"])
+        assert_has(s, "r1  1.00 s wall  2 threads  exit 0  app")
+        assert_has(s, "parse  src/app.rs:4")
+        assert_has(s, "w1  400.0 ms  1 times  longest 400.0 ms  futex  lock < serve < main")
+        assert_lacks(s, "incomplete")
+        assert std.sys.Fs.exists("${home}/runs/r1/totals.db")?
+        let cut = said(home, ["show", "r2"])
+        assert_has(cut, "the profiler did not finish")
+        assert_has(said(home, ["query", "r2", "SELECT complete FROM runs"]), "\n0\n")
+        let w = said(home, ["show", "r1", "w1"])
+        assert_has(w, "innermost first:\n  __futex_wait\n  lock\n  serve\n  main")
+        assert_has(w, "at 200.0 ms  t2  400.0 ms")
+        let f = said(home, ["show", "r1", "f1"])
+        assert_has(said(home, ["query", "r1", "SELECT name FROM functions WHERE id='f1'"]), "parse")
+        assert_has(f, "called from, samples:\n  2  serve")
+        let serve = said(home, ["query", "r1", "SELECT id FROM functions WHERE name='serve'"])
+        let inside = said(home, ["show", "r1", serve.split("\n")[1u64].clone()])
+        assert_has(inside, "w1  400.0 ms  1 times  futex  lock < serve < main")
+        let a = said(home, ["around", "w1", "r1"])
+        assert_has(a, "w1 in r1: longest wait, on t2 from 200.0 ms for 400.0 ms.")
+        assert_has(a, "t2  blocked 400.0 ms at w1")
+        assert_has(a, "samples in")
+        assert_has(said(home, ["query", "r1", "--from", "0.25", "--to", "0.5", "SELECT thread, kind FROM events ORDER BY t_ns"]), "thread | kind\nt2 | blocked\nt1 | sample\n")
+        let paths = said(home, ["query", "r1", "SELECT path FROM stacks WHERE kind='blocked'"])
+        assert paths == "path\nmain > serve > lock > __futex_wait\n"
+        let j = said(home, ["query", "r1", "--json", "SELECT wait, path FROM stacks WHERE wait='w1'"])
+        assert_has(j, "\"left_out\":0")
+        assert_has(said(home, ["diff", "r1", "r2"]), "r2: incomplete")
+        for t in [s, cut, w, f, a] { assert_no_judging(t) }
+    }
+}

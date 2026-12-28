@@ -3,6 +3,9 @@ namespace bh_main
 // `around ID`: what every thread did around the longest event of a wait.
 
 pub const AROUND_THREADS: u64 = 24u64
+// At most this much before and after the wait, and in all, so that only events near it are read.
+priv const AROUND_SIDE_NS: u64 = 250000000u64
+priv const AROUND_SPAN_NS: u64 = 1000000000u64
 
 @derive(std.Json)
 pub struct AroundThread { pub thread: str, pub did: Vec<str> }
@@ -18,17 +21,44 @@ pub struct AroundFacts {
 // One thing a thread did in the window.
 priv struct Part { thread: str, time: u64, events: u64, text: str }
 
+// The longest recorded time of a wait: from `slowest`, else from the events when the run is small
+// enough to read them all.
+fn longest_of(run: str, id: str) -> (u64, str, u64) needs { Store } fails { QueryError } {
+    let at = quote(run)
+    let where_ = "run=${at} AND wait=${quote(id)} ORDER BY dur_ns DESC,t_ns LIMIT 1"
+    let e = ask(run, "SELECT t_ns,thread,dur_ns FROM slowest WHERE ${where_}")?
+    if e.len() == 0u64 {
+        let known = ask(run, "SELECT count(*) FROM wait_times WHERE run=${at} AND wait=${quote(id)}")?
+        if (known.num(0u64, 0u64) ?? 0u64) > 0u64 {
+            match try ask(run, "SELECT t_ns,thread,dur_ns FROM events WHERE ${where_}") {
+                .Ok(t) => e = t,
+                .Err(_) => fail QueryError { msg: "no time of ${id} in ${run} is at hand: it is not among the run's 100 longest waits, and the run has too many events to search" },
+            }
+        }
+    }
+    if e.len() == 0u64 { fail QueryError { msg: "no event of ${id} in ${run}" } }
+    (e.num(0u64, 0u64) ?? 0u64, e.str_at(0u64, 1u64), e.num(0u64, 2u64) ?? 0u64)
+}
+
 pub fn around_facts(run: str, id: str) -> AroundFacts needs { Store } fails { QueryError } {
     let at = quote(run)
-    let e = ask(run, "SELECT t_ns,thread,dur_ns FROM events WHERE run=${at} AND wait=${quote(id)} ORDER BY dur_ns DESC,t_ns LIMIT 1")?
-    if e.len() == 0u64 { fail QueryError { msg: "no event of ${id} in ${run}" } }
-    let t = e.num(0u64, 0u64) ?? 0u64
-    let d = e.num(0u64, 2u64) ?? 0u64
-    let waiter = e.str_at(0u64, 1u64)
-    let lo = if t > d / 2u64 { t - d / 2u64 } else { 0u64 }
-    let hi = t + d + d / 2u64
+    let (t, waiter, d) = longest_of(run, id)?
+    let side = std.num.min(d / 2u64, AROUND_SIDE_NS)
+    let lo = if t > side { t - side } else { 0u64 }
+    let hi = std.num.min(t + d + side, lo + AROUND_SPAN_NS)
 
-    let s = Store.query([run.clone()], lo, hi, "SELECT thread,kind,function,wait,count(*),sum(min(t_ns+dur_ns,${hi})-max(t_ns,${lo})) FROM events WHERE run=${at} AND t_ns<${hi} AND t_ns+dur_ns>=${lo} GROUP BY thread,kind,function,wait")?
+    let sql = "SELECT thread,kind,function,wait,count(*),sum(min(t_ns+dur_ns,${hi})-max(t_ns,${lo})) FROM events WHERE run=${at} GROUP BY thread,kind,function,wait"
+    // Where even that holds too many events, a shorter stretch from the same start is read.
+    let s = loop {
+        match try Store.query([run.clone()], lo, hi, sql, ALL_ROWS) {
+            .Ok(found) => break found,
+            .Err(e) => {
+                if hi - lo <= 1000000u64 { fail QueryError { msg: e.msg.clone() } }
+                hi = lo + (hi - lo) / 4u64
+            },
+        }
+    }
+
     let names = Map.new<str, str>()
     let f = ask(run, "SELECT id,name FROM functions")?
     for i in 0u64..f.len() { names.insert(f.str_at(i, 0u64), f.str_at(i, 1u64)) }
@@ -45,7 +75,7 @@ pub fn around_facts(run: str, id: str) -> AroundFacts needs { Store } fails { Qu
             "${count(events)} samples in ${name(function, 12u64)} ${name(full, 40u64)}"
         } else if !wait.is_empty() {
             "blocked ${dur(time)} at ${name(wait, 12u64)}"
-        } else if kind.starts_with("push") {
+        } else if kind == "pushed off CPU" {
             "pushed off CPU ${dur(time)}"
         } else if time > 0u64 {
             "${name(kind, 16u64)} ${dur(time)}"
