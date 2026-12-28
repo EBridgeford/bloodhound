@@ -44,7 +44,7 @@ pub fn function_key(module: str, sym: str, fallback: str) -> str   // "rfx!rfx::
 | `_ZN…17h<16 hex>E` (also `ZN…`, `__ZN…`) | Rust | the path with `::` and escapes decoded, hash removed |
 | `_R…` / `__R…` followed by an uppercase letter | Rust | v0 printed path, see below; malformed: raw |
 | `blood$…$<hash>` | Blood | the Blood path, see below |
-| other `_Z…` / `__Z…` | Cpp | Itanium subset; anything else: raw |
+| other `_Z…` / `__Z…` (and `_ZN…E` naming an anonymous namespace) | Cpp | Itanium subset; anything else: raw |
 | C identifier (`[A-Za-z_][A-Za-z0-9_]*`) | C | the input |
 | anything else (`.fn_…`, spaces, empty) | Unknown | the input |
 
@@ -111,16 +111,22 @@ blood$std.rt.guard_ensure_2dc42bf3a5d6befbe3e0ab22a588effe55b9a8bc5d7d$f5a7760a9
 
 ## Itanium C++ (subset)
 
-Decoded: nested names (`N…E`, with `const`/`volatile`), unscoped and `St`-prefixed names, source names, anonymous
-namespaces, constructors and destructors, operators (`operator new`, `operator<=>`, …), template arguments with
-literals, builtin types, class types, pointers, references, `const`/`volatile`, arrays, substitutions (`S_`,
-`S0_`, `Sa`, `Sb`, `Ss`, `Si`, `So`, `Sd`), and a function's parameters (`v` is `()`), with a template
-function's return type first. Example: `_ZNSt6vectorIiSaIiEE9push_backERKi` gives
-`std::vector<int, std::allocator<int> >::push_back(int const&)`.
+Decoded, and printed as llvm-cxxfilt prints them: nested and unscoped names, ABI tags (`[abi:cxx11]`), anonymous
+namespaces, constructors and destructors, operators and conversion operators, template arguments with literals and
+argument packs (empty ones too), template parameters `T_` and pack expansions, builtin, class, function, array and
+member-pointer types, pointers, references, cv and ref qualifiers, substitutions (`S_`, `S0_`, `Sa`, `Sb`,
+`Ss`, …), thunks, and clone suffixes (`foo() (.cold)`). Example: `_ZNSt6vectorIiSaIiEE9push_backERKi` gives
+`std::vector<int, std::allocator<int>>::push_back(int const&)`.
 
-Not decoded (raw, `lang` Cpp): function types `F…E`, lambdas and unnamed types, local names `Z…E`, special names
-(vtables, guards, thunks, `TV`/`TI`/`GV`), template parameters `T_` (they need the outer arguments),
-expressions and decltype, ref-qualifiers, and `.cold`/`.isra` clone suffixes.
+Not decoded (raw, `lang` Cpp): lambdas and unnamed types, local names `Z…E`, vtables, typeinfo, VTTs and guard
+variables, expressions and `decltype` (`X…E` other than `X T_ E`), external literals `L_Z…`, floating literals,
+and conversion operators whose template argument is used before it is given.
+
+Every copy a substitution or template parameter makes counts against 4 MiB, a name against 1 MiB (`MAX_OUT`),
+nesting against `MAX_DEPTH`.
+
+A `_ZN…E` symbol with no hash has the shape of a legacy Rust name and is printed as one, except when it names an
+anonymous namespace.
 
 ## Testing
 
@@ -134,7 +140,8 @@ expressions and decltype, ref-qualifiers, and `.cold`/`.isra` clone suffixes.
 ## Limits
 
 - Only the subset above; everything else is raw, never a wrong guess (within the Rust schemes, the output is
-  rustc-demangle's). The Itanium subset is not checked against an oracle beyond the unit tests.
+  rustc-demangle's). The Itanium subset was compared with llvm-cxxfilt on the symbols of libLLVM, libclang-cpp and libstdc++ by hand; the
+  oracle script does not gate it.
 - Legacy and v0 must be ASCII before the escapes; non-ASCII input is raw.
 - A punycode identifier longer than 128 characters, or one that fails to decode, prints as `punycode{…}` (not
   raw), as rustc-demangle does.
