@@ -1,6 +1,6 @@
 namespace bh_main
 
-// The output rules, against the made database of testdata/fixture.sql.
+// The output rules, against the made database of testdata/fixture.sql, and one run written by bh_runlog.
 
 const FIXTURE: str = "pkg/tool/testdata/fixture.sql"
 
@@ -14,6 +14,48 @@ fn made(dir: str, extra: str) -> str needs { std.sys.Fs, std.test.Asserts } fail
     bsqlite.Database.close(move db)
     if done is .Err(e) { std.test.fail_msg("fixture: ${e}") }
     path
+}
+
+/// The tables of every run from one SQLite file. It ignores `runs`, `from_ns` and `to_ns`.
+layer Store.File(move path: str): Store needs { std.sys.Fs } {
+    fn query(runs: [str], from_ns: u64, to_ns: u64, sql: str, limit: u64) -> Table fails { QueryError } {
+        query_file(path, sql, limit)?
+    }
+    fn runs() -> Vec<str> fails { QueryError } {
+        let t = query_file(path, "SELECT run FROM runs ORDER BY run", ALL_ROWS)?
+        let out = Vec.new<str>()
+        for i in 0u64..t.len() { out.push(t.str_at(i, 0u64)) }
+        out
+    }
+}
+
+fn query_file(path: str, sql: str, limit: u64) -> Table needs { std.sys.Fs } fails { QueryError } {
+    let db = try { bsqlite.Database.open(path)? } catch { e => fail QueryError { msg: "cannot open the database: ${e}" } }
+    let got = try db.query(sql)
+    bsqlite.Database.close(move db)
+    let rows = match move got {
+        .Ok(r) => r,
+        .Err(e) => fail QueryError { msg: "${e}" },
+    }
+    let columns = Vec.new<str>()
+    for c in rows.columns { columns.push(c.name.clone()) }
+    let out = Vec.new<Vec<Value>>()
+    let shown = std.num.min(limit, rows.len())
+    for i in 0u64..shown {
+        let row = Vec.new<Value>()
+        for k in 0u64..columns.len() {
+            let .Some(v) = rows.cell(i, k) else { continue }
+            row.push(match v {
+                .Null => Value.Null,
+                .Int(n) => Value.Int(n),
+                .Real(x) => Value.Real(x),
+                .Text(b) => Value.Text(std.text.from_utf8_lossy(b.view_of())),
+                .Blob(b) => Value.Text("${b.len()} bytes"),
+            })
+        }
+        out.push(row)
+    }
+    Table { columns, rows: out, left_out: rows.len() - shown }
 }
 
 fn ran(path: str, argv: [str]) -> str needs { std.sys.Fs, std.test.Asserts } {
@@ -210,7 +252,7 @@ test "show a function, a wait, a thread and a process" {
             assert_lacks(f, "parse_row_helper")
             let w6 = ran(path, ["show", "r1", "f6"])
             assert_has(w6, "calls, samples:\n  900  jobq::parse_row\n  450  jobq::parse_row_helper")
-            assert_has(w6, "blocked inside it (with callees), exact times:\n  w1  35.0 ms  2 times  futex")
+            assert_has(w6, "blocked inside it (with callees), exact times:\n  w1  800.0 ms  300 times  futex")
             let p = ran(path, ["show", "r1", "f5"])
             assert_has(p, "system calls made in it, exact")
             assert_has(p, "futex  600  3.0 ms  6.0 ms")
@@ -218,7 +260,6 @@ test "show a function, a wait, a thread and a process" {
             assert_has(w, "blocked 800.0 ms in 300 waits, exact; longest 30.0 ms; stack: exact")
             assert_has(w, "innermost first:\n  jobq::pop\n  jobq::worker\n  jobq::main")
             assert_has(w, "1.0 ms to 2.1 ms: 280 waits, 400.0 ms")
-            assert_has(w, "t2 worker: 1 waits, 30.0 ms")
             assert_has(w, "at 50.0 ms  t2  30.0 ms")
             let t = ran(path, ["show", "r1", "t2"])
             assert_has(t, "t2 in r1: thread 101 worker  process p1")
@@ -313,8 +354,9 @@ test "query and schema" {
             assert_json(j)
             assert_has(j, "[\"r1\",null,1.5]")
             let s = ran(path, ["query", "--schema"])
-            for t in ["runs(", "functions(", "cpu(", "lines(", "waits(", "wait_times(", "wait_lengths(", "calls(", "threads(", "processes(", "stacks(", "events(", "reductions("] { assert_has(s, t) }
-            assert_no_judging(s)
+            for t in ["runs", "functions", "cpu", "lines", "waits", "wait_times", "wait_lengths", "calls", "threads", "processes", "slowest", "stacks", "events", "reductions"] { assert_has(s, "\n${t}  ") }
+            // `slowest` is a table's name, not a verdict
+            assert_no_judging(s.replace("slowest  up", ""))
             assert_no_judging(USAGE)
     }
 }

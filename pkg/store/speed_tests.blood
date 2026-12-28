@@ -16,7 +16,7 @@ fn report(what: str, since: u64) needs { std.sys.Fs, std.sys.Stdio } {
     std.sys.Stdio.eprintln("cpu ${(cpu_us() - since) / 1000u64} ms  $what")
 }
 
-fn timed_query(store: Store, runs: Vec<str>, to_ns: Option<u64>, what: str, sql: str) needs { std.sys.Fs, std.sys.Stdio, RunSource } fails { Error } {
+fn timed_query(store: Store, runs: Vec<str>, to_ns: Option<u64>, what: str, sql: str) needs { std.sys.Fs, std.sys.Stdio, RunSource, Resolver } fails { Error } {
     let since = cpu_us()
     let t = store.query(runs, .None, to_ns, sql, 20)?
     report(what, since)
@@ -43,7 +43,7 @@ fn measure(home: str) needs { std.sys.Fs, std.sys.Stdio } fails { Error, std.sys
         report("save and first join, in memory", since)
         assert t.rows.len() == 10
     }
-    provide { RunSource.Fake(run, big_events()) } {
+    provide { RunSource.Fake(run, big_events()), Resolver.Big } {
         let store = Store.open(home)
         timed_query(store, ["r1"], .None, "query one table", "SELECT * FROM runs")?
         timed_query(store, ["r1"], .None, "query top functions", "SELECT function, self_share FROM cpu ORDER BY self_samples DESC LIMIT 10")?

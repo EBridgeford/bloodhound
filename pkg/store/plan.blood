@@ -1,0 +1,175 @@
+namespace bh_store
+
+// What a query over `stacks` or `events` lets the loader leave out. Only a single SELECT from one of
+// them is looked at; anything else is loaded whole. A condition pushed down here is applied again by
+// SQL, so it only has to keep every row SQL would keep.
+
+priv struct Cond { column: str, values: Vec<str> }
+
+priv struct Plan {
+    conds: Vec<Cond> = []          // column is one of the values
+    path_has: Vec<str> = []        // instr(path, x) > 0
+    lazy_path: bool = false        // path is only selected: write it for the returned rows alone
+}
+
+priv fn is_word(t: Vec<Token>, i: u64, w: str) -> bool { i < t.len() && t[i].kind == .Word && t[i].text == w }
+
+priv fn is_digits(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) < '0' || s.byte(i) > '9' { return false }
+    }
+    !s.is_empty()
+}
+
+/// The position of each token's parenthesis depth, counting a bracket as outside itself.
+priv fn depths(t: Vec<Token>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let d = 0u64
+    for i in 0..t.len() {
+        if is_punct(t[i], ")") && d > 0 { d -= 1 }
+        out.push(d)
+        if is_punct(t[i], "(") { d += 1 }
+    }
+    out
+}
+
+/// The LIMIT of the outermost statement, when it is a plain number.
+pub fn sql_limit(sql: str) -> Option<u64> {
+    let t = tokens(sql)
+    let d = depths(t)
+    for i in 0..t.len() {
+        if d[i] != 0 || !is_word(t, i, "limit") || i + 1 >= t.len() || !is_digits(t[i + 1].text) { continue }
+        // LIMIT offset, count
+        let at = if i + 3 < t.len() && is_punct(t[i + 2], ",") { i + 3 } else { i + 1 }
+        if !is_digits(t[at].text) { return .None }
+        return try { .Some(std.num.parse_u64(t[at].text.clone())?) } catch {
+            std.Malformed { .. } | std.Overflow { .. } => .None
+        }
+    }
+    .None
+}
+
+/// The column of `col` or `alias.col` starting at i, and the position after it.
+priv fn column_at(t: Vec<Token>, i: u64) -> Option<(str, u64)> {
+    if i >= t.len() || !(t[i].kind == .Word || t[i].kind == .Name) { return .None }
+    if i + 2 < t.len() && is_punct(t[i + 1], ".") && (t[i + 2].kind == .Word || t[i + 2].kind == .Name) {
+        return .Some((t[i + 2].text.clone(), i + 3))
+    }
+    .Some((t[i].text.clone(), i + 1))
+}
+
+/// One condition of the WHERE clause, the tokens from `i` to `end`.
+priv fn condition(t: Vec<Token>, i: u64, end: u64, mut plan: Plan) {
+    if is_word(t, i, "instr") && i + 1 < end && is_punct(t[i + 1], "(") {
+        let .Some((col, k)) = column_at(t, i + 2) else { return }
+        if col != "path" || k + 5 != end || !is_punct(t[k], ",") || t[k + 1].kind != .Text || !is_punct(t[k + 2], ")")
+            || !is_punct(t[k + 3], ">") || t[k + 4].text != "0" { return }
+        let x = t[k + 1].text.clone()
+        // text that could reach across the separator of a path is left to SQL
+        if x.contains(" > ") || x.starts_with(" ") || x.ends_with(" ") || x.starts_with("> ") || x.ends_with(" >") || x == ">" { return }
+        plan.path_has.push(x)
+        return
+    }
+    let .Some((col, k)) = column_at(t, i) else { return }
+    if col != "run" && col != "function" && col != "wait" && col != "kind" && col != "call" && col != "thread" { return }
+    let values: Vec<str> = []
+    if k + 2 == end && is_punct(t[k], "=") && t[k + 1].kind == .Text {
+        values.push(t[k + 1].text.clone())
+    } else if k + 3 < end && is_word(t, k, "in") && is_punct(t[k + 1], "(") && is_punct(t[end - 1], ")") {
+        let at = k + 2
+        while at < end - 1 {
+            if t[at].kind != .Text { return }
+            values.push(t[at].text.clone())
+            at += 1
+            if at < end - 1 {
+                if !is_punct(t[at], ",") { return }
+                at += 1
+            }
+        }
+    } else {
+        return
+    }
+    plan.conds.push(Cond { column: col, values })
+}
+
+priv fn make_plan(t: Vec<Token>) -> Plan {
+    let plan = Plan {}
+    if !is_word(t, 0, "select") { return plan }
+    let d = depths(t)
+    let from = 0u64
+    let froms = 0u64
+    for i in 0..t.len() {
+        if t[i].kind != .Word { continue }
+        let w = t[i].text
+        if w == "join" || w == "union" || w == "except" || w == "intersect" || w == "distinct" || w == "group"
+            || w == "having" || w == "window" || w == "over" || (w == "select" && i > 0) { return plan }
+        if w == "from" {
+            froms += 1
+            if d[i] == 0 { from = i }
+        }
+    }
+    if froms != 1 || from == 0 || from + 1 >= t.len() { return plan }
+    let table = std.text.ascii_lower_str(t[from + 1].text.clone())
+    if table != "stacks" && table != "events" { return plan }
+    let i = from + 2
+    if is_word(t, i, "as") { i += 1 }
+    if i < t.len() && (t[i].kind == .Word || t[i].kind == .Name) && !is_word(t, i, "where") && !is_word(t, i, "order")
+        && !is_word(t, i, "limit") { i += 1 }
+    if i < t.len() && !is_word(t, i, "where") && !is_word(t, i, "order") && !is_word(t, i, "limit") && !is_punct(t[i], ";") {
+        return plan
+    }
+    if is_word(t, i, "where") {
+        let start = i + 1
+        let stop = start
+        while stop < t.len() && !(d[stop] == 0 && (is_word(t, stop, "order") || is_word(t, stop, "limit") || is_punct(t[stop], ";"))) {
+            stop += 1
+        }
+        let plain = true
+        for k in start..stop {
+            if (d[k] == 0 && is_word(t, k, "or")) || is_word(t, k, "between") || is_word(t, k, "case") { plain = false }
+        }
+        if plain {
+            let a = start
+            for k in start..=stop {
+                if k == stop || (d[k] == 0 && is_word(t, k, "and")) {
+                    if k > a { condition(t, a, k, mut plan) }
+                    a = k + 1
+                }
+            }
+        }
+    }
+    plan.lazy_path = path_only_selected(t, d, from)
+    plan
+}
+
+/// Whether `path` appears nowhere but as a bare item of the select list, and no ORDER BY counts columns.
+priv fn path_only_selected(t: Vec<Token>, d: Vec<u64>, from: u64) -> bool {
+    let ordering = false
+    for i in 0..t.len() {
+        if is_word(t, i, "order") && d[i] == 0 { ordering = true }
+        if is_word(t, i, "limit") && d[i] == 0 { ordering = false }
+        if ordering && i > 0 && is_digits(t[i].text) && (is_word(t, i - 1, "by") || is_punct(t[i - 1], ",")) { return false }
+        if !(t[i].kind == .Word || t[i].kind == .Name) || t[i].text != "path" { continue }
+        if i >= from || d[i] != 0 { return false }
+        let before = is_word(t, i - 1, "select") || is_punct(t[i - 1], ",") || is_punct(t[i - 1], ".")
+        if !before || !(i + 1 == from || is_punct(t[i + 1], ",")) { return false }
+    }
+    true
+}
+
+/// Whether the conditions on `column` allow `value`. No value is equal to none.
+priv fn allows(plan: Plan, column: str, value: Option<str>) -> bool {
+    for c in plan.conds {
+        if c.column != column { continue }
+        let .Some(v) = value else { return false }
+        if !c.values.contains(v) { return false }
+    }
+    true
+}
+
+priv fn constrains(plan: Plan, column: str) -> bool {
+    for c in plan.conds {
+        if c.column == column { return true }
+    }
+    false
+}

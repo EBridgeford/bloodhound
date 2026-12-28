@@ -2,23 +2,9 @@ namespace bh_main
 
 // What each command prints.
 
-/// The saved runs, oldest first.
-pub fn saved_runs() -> Vec<str> needs { Store } fails { QueryError } {
-    let t = Store.query(Vec.new<str>().view_of(), 0u64, 0u64, "SELECT run FROM runs")?
-    let numbered = Vec.new<(u64, str)>()
-    for i in 0u64..t.len() {
-        let r = t.str_at(i, 0u64)
-        if run_number(r) is .Some(n) { numbered.push((n, r)) }
-    }
-    numbered.sort_by { a, b => a.0.cmp(b.0) }
-    let out = Vec.new<str>()
-    for n in numbered { out.push(n.1.clone()) }
-    out
-}
-
 // `wanted`, checked against the saved runs; the latest when nothing is wanted.
 fn chosen(wanted: [str]) -> Vec<str> needs { Store } fails { QueryError } {
-    let saved = saved_runs()?
+    let saved = Store.runs()?
     if saved.is_empty() { fail QueryError { msg: "no saved runs" } }
     let out = Vec.new<str>()
     for w in wanted {
@@ -87,10 +73,10 @@ pub fn answer(move line: Line) -> str needs { Store } fails { QueryError, UsageE
         },
         .Query { runs, from_ns, to_ns, sql } => {
             let picked = chosen(runs.view_of())?
-            let t = Store.query(picked.view_of(), from_ns, to_ns, sql)?
+            let t = Store.query(picked.view_of(), from_ns, to_ns, sql, rows_shown(sql))?
             if json { table_json(t) } else { table_text(t) }
         },
-        .Schema => if json { "${std.json.encode(SCHEMA.clone())}\n" } else { SCHEMA.clone() },
+        .Schema => if json { "${std.json.encode(bh_store.schema())}\n" } else { bh_store.schema() },
         .Help => "${USAGE}\n",
         .Run { .. } => fail UsageError { msg: "run is not a query" },
     }

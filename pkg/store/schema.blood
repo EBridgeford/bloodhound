@@ -17,9 +17,10 @@ wait_lengths  exact.  run, wait, from_ns, to_ns, count, total_ns
 calls  run, call, function, count, total_ns, blocked_ns, counted ('exact' or 'partial')
 threads  exact.  run, id, tid, process, name, start_ns, end_ns, running_ns, pushed_off_ns, blocked_ns, samples
 processes  exact.  run, id, pid, parent, name, command, start_ns, end_ns, threads, running_ns
-reductions  run, from_ns, to_ns, what, detail
-stacks  read from the run's files.  run, id, function, kind, call, count, total_ns, path (outermost first, ' > ')
-  kind: sample, pushed, wait_traced, wait_outside, wait_last, call. total_ns of a sample is SAMPLED.
+slowest  up to 100 longest waits, exact.  run, wait, t_ns, thread, dur_ns, stack_is
+reductions  run, from_ns, to_ns, what, detail ('cut': what could not be read back)
+stacks  read from the run's files.  run, id, function, wait, kind, call, count, total_ns, path (outermost first, ' > ')
+  kind: 'sample', 'pushed off CPU', 'blocked', 'call'. total_ns of a sample is SAMPLED.
 events  every event in order, read from the run's files; --from and --to limit it, and past 1000000 events a range is needed.
   run, t_ns, thread, kind (those of stacks, and start, end, exec), dur_ns, function, wait, stack
 "#

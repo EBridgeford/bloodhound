@@ -13,17 +13,18 @@ priv const CALLS: u64 = 7
 priv const THREADS: u64 = 8
 priv const PROCESSES: u64 = 9
 priv const REDUCTIONS: u64 = 10
-priv const FRAMES: u64 = 11          // hidden: names of addresses, for stacks and events
-priv const STORED: u64 = 12
-priv const STACKS: u64 = 12          // made from the run's files when a query names them
-priv const EVENTS: u64 = 13
-priv const TABLES: u64 = 14
+priv const SLOWEST: u64 = 11
+priv const FRAMES: u64 = 12          // hidden: names of addresses, for stacks and events
+priv const STORED: u64 = 13
+priv const STACKS: u64 = 13          // made from the run's files when a query names them
+priv const EVENTS: u64 = 14
+priv const TABLES: u64 = 15
 
 priv fn table_name(t: u64) -> str {
     match t {
         0 => "runs", 1 => "functions", 2 => "cpu", 3 => "lines", 4 => "waits"
         5 => "wait_times", 6 => "wait_lengths", 7 => "calls", 8 => "threads"
-        9 => "processes", 10 => "reductions", 11 => "_frames", 12 => "stacks", _ => "events"
+        9 => "processes", 10 => "reductions", 11 => "slowest", 12 => "_frames", 13 => "stacks", _ => "events"
     }
 }
 
@@ -40,8 +41,9 @@ priv fn table_columns(t: u64) -> str {
         8 => "run TEXT, id TEXT, tid INTEGER, process TEXT, name TEXT, start_ns INTEGER, end_ns INTEGER, running_ns INTEGER, pushed_off_ns INTEGER, blocked_ns INTEGER, samples INTEGER"
         9 => "run TEXT, id TEXT, pid INTEGER, parent TEXT, name TEXT, command TEXT, start_ns INTEGER, end_ns INTEGER, threads INTEGER, running_ns INTEGER"
         10 => "run TEXT, from_ns INTEGER, to_ns INTEGER, what TEXT, detail TEXT"
-        11 => "data BLOB"
-        12 => "run TEXT, id TEXT, function TEXT, kind TEXT, call TEXT, count INTEGER, total_ns INTEGER, path TEXT"
+        11 => "run TEXT, wait TEXT, t_ns INTEGER, thread TEXT, dur_ns INTEGER, stack_is TEXT"
+        12 => "data BLOB"
+        13 => "run TEXT, id TEXT, function TEXT, wait TEXT, kind TEXT, call TEXT, count INTEGER, total_ns INTEGER, path TEXT"
         _ => "run TEXT, t_ns INTEGER, thread TEXT, kind TEXT, dur_ns INTEGER, function TEXT, wait TEXT, stack TEXT"
     }
 }

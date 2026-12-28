@@ -13,14 +13,14 @@ priv const NONE: u32 = 4294967295u32
 
 priv fn kind_name(what: u8) -> str {
     match what {
-        0u8 => "sample", 1u8 => "pushed", 2u8 => "wait_traced", 3u8 => "wait_outside", 4u8 => "wait_last"
+        0u8 => "sample", 1u8 => "pushed off CPU", 2u8 | 3u8 | 4u8 => "blocked"
         5u8 => "call", 6u8 => "start", 7u8 => "end", 8u8 => "exec", _ => "unknown"
     }
 }
 
 /// A stack: sites with the same functions, kind and call. `s1` is the first seen.
 @derive(Copy)
-priv struct Stack { site: u64, what: u8, call: u16, n: u64, ns: u64 }
+priv struct Stack { site: u64, what: u8, call: u16, path: u32, n: u64, ns: u64 }
 
 /// Function paths, outermost first, interned one function at a time, so that two sites are
 /// compared without writing their paths out. Path 0 is empty.
@@ -71,8 +71,10 @@ fn Paths.node(mut p: Paths, frames: Frames, run: bh_runlog.Run, node: u64) -> u3
     path
 }
 
-/// The stack of every site, numbered from 0.
-priv fn stacks_of(run: bh_runlog.Run, frames: Frames) -> (Vec<Stack>, Vec<u32>) {
+/// The stacks of one run, and the stack of every site, numbered from 0.
+priv struct Tree { paths: Paths, stacks: Vec<Stack>, of_site: Vec<u32> }
+
+priv fn stacks_of(run: bh_runlog.Run, frames: Frames) -> Tree {
     let paths = Paths { of_node: Vec.filled(run.nodes.len(), NONE) }
     let out: Vec<Stack> = []
     let at: Map<u64, u32> = Map.new()
@@ -81,12 +83,13 @@ priv fn stacks_of(run: bh_runlog.Run, frames: Frames) -> (Vec<Stack>, Vec<u32>) 
         let site = run.sites[i]
         let above = paths.node(frames, run, site.node.to_u64())
         let path = paths.through(frames, site.leaf, above)
-        let key = (path.to_u64() << 32u64) | (site.what.to_u64() << 16u64) | site.call.to_u64()
+        let group = if bh_runlog.is_wait(site.what) { bh_runlog.WAIT_TRACED } else { site.what }
+        let key = (path.to_u64() << 32u64) | (group.to_u64() << 16u64) | site.call.to_u64()
         let s = match at.lookup(key) {
             .Some(s) => s.to_u64()
             .None => {
                 at.insert(key, out.len().to_u32())
-                out.push(Stack { site: i, what: site.what, call: site.call, n: 0, ns: 0 })
+                out.push(Stack { site: i, what: group, call: site.call, path, n: 0, ns: 0 })
                 out.len() - 1
             }
         }
@@ -96,25 +99,18 @@ priv fn stacks_of(run: bh_runlog.Run, frames: Frames) -> (Vec<Stack>, Vec<u32>) 
             out[s].ns += run.counts[i].ns
         }
     }
-    (out, of_site)
+    Tree { paths, stacks: out, of_site }
 }
 
 priv fn number_or_null(letter: str, n: u32) -> bsqlite.OwnedVal {
     if n == NONE { .Null } else { id_text(letter, n.to_u64()) }
 }
 
-priv fn path_text(stored: Stored, run: bh_runlog.Run, site: bh_runlog.Site, mut stack: Vec<u32>) -> str {
-    stored.frames.stack(run, site, mut stack)
-    let text = ""
-    let k = stack.len()
-    while k > 0 {
-        k -= 1
-        if stored.names.get_view(stored.frames.func[stack[k].to_u64()]) is .Some(name) {
-            if !text.is_empty() { text.push(" > ") }
-            text.push(name)
-        }
-    }
-    text
+priv fn number_name(letter: str, n: u32) -> Option<str> {
+    if n == NONE { return .None }
+    let s = letter.clone()
+    s.push_u64(n.to_u64())
+    .Some(s)
 }
 
 /// The innermost function of a site.
@@ -124,59 +120,124 @@ priv fn function_of(frames: Frames, site: bh_runlog.Site) -> u32 {
     if k < frames.ends[i.to_u64()].to_u64() { frames.func[k] } else { NONE }
 }
 
-priv fn stack_rows(name: str, run: bh_runlog.Run, stored: Stored, stacks: Vec<Stack>, mut rows: Rows) {
-    let weight = 0u64
-    for s in stacks {
-        if s.what == bh_runlog.SAMPLE { weight += s.ns }
-    }
-    let scratch: Vec<u32> = []
-    for i in 0..stacks.len() {
-        let s = stacks[i]
-        let site = run.sites[s.site]
-        // a sample's `ns` is cycles: give its share of the program's time
-        let total = if s.what == bh_runlog.SAMPLE { opt_int(part_ns(s.ns, weight, stored.program_ns)) } else { int(s.ns) }
-        rows.add(STACKS, [
-            text(name), id_text("s", i + 1), number_or_null("f", function_of(stored.frames, site)), text(kind_name(s.what))
-            some_text(call_name(s.call)), int(s.n), total, text(path_text(stored, run, site, mut scratch))
-        ])
-    }
+/// The wait number of a blocked site.
+priv fn wait_of(run: bh_runlog.Run, stored: Stored, site: bh_runlog.Site, mut scratch: Vec<u32>) -> u32 {
+    stored.frames.stack(run, site, mut scratch)
+    let key = id_key(call_name(site.call), place_text(stored.frames.place(scratch), stored.names))
+    stored.waits.lookup(key) ?? NONE
 }
 
-priv fn event_rows(name: str, run: bh_runlog.Run, stored: Stored, events: Vec<bh_runlog.Event>, of_site: Vec<u32>, mut rows: Rows) {
+/// The paths that are written once SQL has chosen its rows: the `path` cell holds an index into them.
+priv struct Texts {
+    trees: Vec<(Paths, Map<u32, str>)> = []
+    wanted: Vec<(u64, u32)> = []          // tree, path
+}
+
+priv fn path_text(paths: Paths, names: Map<u32, str>, path: u32) -> str {
+    let funcs: Vec<u32> = []
+    let p = path
+    while p != 0u32 {
+        funcs.push(paths.func[p.to_u64()])
+        p = paths.parent[p.to_u64()]
+    }
+    let text = ""
+    let k = funcs.len()
+    while k > 0 {
+        k -= 1
+        if names.get_view(funcs[k]) is .Some(name) {
+            if !text.is_empty() { text.push(" > ") }
+            text.push(name)
+        }
+    }
+    text
+}
+
+/// For each path, whether one of its functions has `part` in its name.
+priv fn paths_with(paths: Paths, names: Map<u32, str>, part: str) -> Vec<bool> {
+    let has: Vec<bool> = [false]
+    // a path's parent always comes before it
+    for p in 1..paths.parent.len() {
+        let here = if names.get_view(paths.func[p]) is .Some(n) { n.contains(part) } else { false }
+        has.push(here || has[paths.parent[p].to_u64()])
+    }
+    has
+}
+
+priv fn stack_rows(name: str, run: bh_runlog.Run, stored: Stored, move tree: Tree, plan: Plan, mut texts: Texts, mut rows: Rows) {
+    let weight = 0u64
+    for s in tree.stacks {
+        if s.what == bh_runlog.SAMPLE { weight += s.ns }
+    }
+    let held: Vec<Vec<bool>> = [paths_with(tree.paths, stored.names, x) for x in plan.path_has]
+    let scratch: Vec<u32> = []
+    let written: Map<u32, str> = Map.new()
+    let number = texts.trees.len()
+    for i in 0..tree.stacks.len() {
+        let s = tree.stacks[i]
+        let site = run.sites[s.site]
+        let kind = kind_name(s.what)
+        if !allows(plan, "kind", .Some(kind.clone())) { continue }
+        let off = false
+        for h in held {
+            if !h[s.path.to_u64()] { off = true }
+        }
+        if off { continue }
+        let function = function_of(stored.frames, site)
+        if constrains(plan, "function") && !allows(plan, "function", number_name("f", function)) { continue }
+        let call = call_name(s.call)
+        if constrains(plan, "call") && !allows(plan, "call", if call.is_empty() { .None } else { .Some(call.clone()) }) { continue }
+        let wait = if bh_runlog.is_wait(s.what) { wait_of(run, stored, site, mut scratch) } else { NONE }
+        if constrains(plan, "wait") && !allows(plan, "wait", number_name("w", wait)) { continue }
+        // a sample's `ns` is cycles: give its share of the program's time
+        let total = if s.what == bh_runlog.SAMPLE { opt_int(part_ns(s.ns, weight, stored.program_ns)) } else { int(s.ns) }
+        let path: bsqlite.OwnedVal = if plan.lazy_path {
+            texts.wanted.push((number, s.path))
+            int(texts.wanted.len() - 1)
+        } else if written.get_view(s.path) is .Some(x) {
+            text(x)
+        } else {
+            let x = path_text(tree.paths, stored.names, s.path)
+            written.insert(s.path, x.clone())
+            bsqlite.OwnedVal.text(x)
+        }
+        rows.add(STACKS, [
+            text(name), id_text("s", i + 1), number_or_null("f", function), number_or_null("w", wait), text(kind)
+            some_text(call), int(s.n), total, path
+        ])
+    }
+    if plan.lazy_path { texts.trees.push((tree.paths, stored.names.clone())) }
+}
+
+priv fn event_rows(name: str, run: bh_runlog.Run, stored: Stored, events: Vec<bh_runlog.Event>, of_site: Vec<u32>, plan: Plan, mut rows: Rows) {
     let ids = number_ids(run)
     let wait: Map<u64, u32> = Map.new()      // worked out once for each waiting site
     let scratch: Vec<u32> = []
     for e in events {
+        let kind = kind_name(e.kind)
+        if !allows(plan, "kind", .Some(kind.clone())) { continue }
         let i = e.site.to_u64()
         let known = e.site != bh_runlog.NO_SITE && i < run.sites.len()
-        let function: bsqlite.OwnedVal = .Null
-        let place: bsqlite.OwnedVal = .Null
-        let stack: bsqlite.OwnedVal = .Null
-        if known {
-            let site = run.sites[i]
-            function = number_or_null("f", function_of(stored.frames, site))
-            stack = id_text("s", of_site[i].to_u64() + 1)
-            if is_wait(site.what) {
-                let w = match wait.lookup(i) {
-                    .Some(w) => w
-                    .None => {
-                        stored.frames.stack(run, site, mut scratch)
-                        let key = id_key(call_name(site.call), place_text(stored.frames.place(scratch), stored.names))
-                        let w = stored.waits.lookup(key) ?? NONE
-                        wait.insert(i, w)
-                        w
-                    }
+        let function = if known { function_of(stored.frames, run.sites[i]) } else { NONE }
+        if constrains(plan, "function") && !allows(plan, "function", number_name("f", function)) { continue }
+        let place = NONE
+        if known && bh_runlog.is_wait(run.sites[i].what) {
+            place = match wait.lookup(i) {
+                .Some(w) => w
+                .None => {
+                    let w = wait_of(run, stored, run.sites[i], mut scratch)
+                    wait.insert(i, w)
+                    w
                 }
-                place = number_or_null("w", w)
             }
         }
-        let thread = ids.thread_at(run, e.thread, e.t_ns)
-        let timed = e.kind == bh_runlog.PUSHED || is_wait(e.kind) || e.kind == bh_runlog.CALL
+        if constrains(plan, "wait") && !allows(plan, "wait", number_name("w", place)) { continue }
+        let thread = ids.of_thread(e.thread)
+        if constrains(plan, "thread") && !allows(plan, "thread", number_name("t", thread)) { continue }
+        let timed = e.kind == bh_runlog.PUSHED || bh_runlog.is_wait(e.kind) || e.kind == bh_runlog.CALL
         rows.add(EVENTS, [
-            text(name), int(e.t_ns)
-            if thread is .Some(t) { id_text("t", t.to_u64()) } else { .Null }
-            text(kind_name(e.kind)), if timed { int(e.dur_ns) } else { .Null }
-            function, place, stack
+            text(name), int(e.t_ns), number_or_null("t", thread), text(kind), if timed { int(e.dur_ns) } else { .Null }
+            number_or_null("f", function), number_or_null("w", place)
+            if known { id_text("s", of_site[i].to_u64() + 1) } else { .Null }
         ])
     }
 }

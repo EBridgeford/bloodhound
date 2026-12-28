@@ -1,0 +1,52 @@
+namespace bh_store
+
+// Names from ELF symbol tables alone: functions, with no files, lines or inlined frames.
+// A stand-in until bh_names is connected here.
+
+priv fn symbol_frames(file: bh_runlog.File, offsets: [u64]) -> Vec<Named> needs { std.sys.Fs } {
+    let none = |why: str| -> Vec<Named> { [Named { frames: [], missing: why.clone() } for _ in offsets] }
+    let meta = match try std.sys.Fs.stat(file.path) {
+        .Ok(m) => m
+        .Err(_) => return none("the file is gone")
+    }
+    if meta.len != file.size || std.num.max(meta.modified.ns, 0i64).to_u64() != file.mtime_ns {
+        return none("the file changed since the run")
+    }
+    let elf = match try bh_elf.Elf.open(file.path) {
+        .Ok(e) => e
+        .Err(_) => return none("the file cannot be read as ELF")
+    }
+    let table = match try bh_elf.SymbolTable.functions(elf) {
+        .Ok(t) => t
+        .Err(_) => return none("its symbols cannot be read")
+    }
+    let out: Vec<Named> = []
+    for off in offsets {
+        let found = if elf.offset_to_vaddr(off) is .Some(v) {
+            if table.lookup(v) is .Some(f) { bh_demangle.demangle(f.name).name.clone() } else { "" }
+        } else {
+            ""
+        }
+        if found.is_empty() {
+            out.push(Named { frames: [], missing: "no symbols cover the address" })
+        } else {
+            let frame = Frame { function: found, file: "", line: 0u32, module: file.path.clone(), decl_file: "", decl_line: 0u32 }
+            out.push(Named { frames: [frame], missing: "" })
+        }
+    }
+    out
+}
+
+pub layer Resolver.Symbols: Resolver needs { std.sys.Fs } {
+    fn frames(files: [bh_runlog.File], addrs: [u64]) -> Vec<Named> {
+        let out: Vec<Named> = [Named { frames: [], missing: "no file is known for the address" } for _ in addrs]
+        for n in 1..=files.len() {
+            let at: Vec<u64> = [i for i in 0..addrs.len() if bh_runlog.addr_file(addrs[i]) == n]
+            if at.is_empty() { continue }
+            let offsets: Vec<u64> = [bh_runlog.addr_offset(addrs[i]) for i in at]
+            let named = symbol_frames(files[n - 1], offsets.view_of())
+            for k in 0..at.len() { out[at[k]] = Named { frames: named[k].frames.clone(), missing: named[k].missing.clone() } }
+        }
+        out
+    }
+}
