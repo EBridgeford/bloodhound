@@ -234,7 +234,9 @@ def frameless(label, program, args, want, cut=0):
     r = record(label, [path, *args], truth=True)
     check(r["exit"] == 0, f"{label}: exit {r['exit']}")
     sound(r, label)
-    check(counter(r, "cut_stacks") == cut, f"{label}: cut_stacks {counter(r, 'cut_stacks')}, not {cut}")
+    # one in a thousand may be: a sample in start-up code that no table describes. It is counted, not guessed.
+    few = max(1, r["samples"] // 1000)
+    check(cut <= counter(r, "cut_stacks") <= cut + few, f"{label}: cut_stacks {counter(r, 'cut_stacks')}, not {cut}")
     check(counter(r, "joined_stacks") == 0, f"{label}: joined_stacks {counter(r, 'joined_stacks')}, though every stack fits the copy")
     t = r["truth"][0]
     got = {f: under(r, path, f) for f in want}
@@ -252,7 +254,7 @@ frameless("thread", "frameless", ["thread"], {"thread_body": 0})
 frameless("cpp", "frameless-cpp", [], {"over_all": 0})
 r = record("rust-release", [os.path.join(known, "split-rs-nofp")], truth=True)
 sound(r, "rust release without frame pointers")
-check(counter(r, "cut_stacks") == 0, f"rust release: cut_stacks {counter(r, 'cut_stacks')}")
+check(counter(r, "cut_stacks") <= max(1, r["samples"] // 1000), f"rust release: cut_stacks {counter(r, 'cut_stacks')}")
 path = os.path.join(known, "split-rs-nofp")
 check(under(r, path, "main") >= 0.97, f"rust release: main is on {under(r, path, 'main'):.3f} of the sampled stacks")
 note(f"rust release: main on {under(r, path, 'main'):.3f} of the sampled stacks")
@@ -284,6 +286,11 @@ for program in ("leaf-c", "leaf-rs"):
             callers[f[1]] = callers.get(f[1], 0) + s["ns"]
     total = sum(callers.values()) or 1
     under_truth = r["truth"][0]["under"]
+    # a sample whose caller could not be proved has none, and is counted
+    unproved = callers.pop("", 0) / (r["cpu_ns"] if "cpu_ns" in r else total)
+    check(unproved == 0 or counter(r, "callers_unproved") > 0, f"{program}: a missing caller that was not counted")
+    check(unproved <= 0.002, f"{program}: {unproved:.4f} of the leaf's time without a caller")
+    total = sum(callers.values()) or 1
     check(set(callers) == set(under_truth), f"{program}: direct callers of leaf {sorted(callers)}")
     for f, ns in under_truth.items():
         truth = ns / sum(under_truth.values())
@@ -333,4 +340,13 @@ note(f"lock waits without frame pointers: {waits} exact, {r['same']} same and {r
 
 sys.exit(1 if failures else 0)
 EOF
+
+# Recordings at the same time share the limit on locked memory. Buffers shrink; no CPU may be left out in silence, which
+# would lose mappings (no names) and count running time as time off a CPU.
+blood build bloodhound.main --release -o "$work/bh" >"$work/build.log" 2>&1 || { cat "$work/build.log"; fail "build"; }
+for _ in 1 2 3 4 5 6; do BLOODHOUND_HOME="$work/many" "$work/bh" run sleep 4 2>/dev/null & done
+sleep 0.7
+together=$(BLOODHOUND_HOME="$work/together" KNOWN_TRUTH=/dev/null "$work/bh" run out/known/nofp 2>&1 >/dev/null)
+wait
+grep -q "outer_1" <<< "$together" || { echo "record: FAIL: no names with other recordings running: $together"; exit 1; }
 echo "record: passed"

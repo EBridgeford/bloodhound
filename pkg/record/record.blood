@@ -54,6 +54,7 @@ fn start(o: Options, exe: str, args: Vec<str>, signals: i32) -> Outcome
     let deep = !keeps_frame_pointers(exe.clone(), search)
     let session = Session.open(held.pid, ids.found.clone(), o.calls, deep, o.stops)
     for m in ids.missing { session.missing.push("${m.name} is not traced: ${m.reason}") }
+    let odd = session.missing.clone()
     if !o.calls { session.missing.push("System calls other than futex are not recorded.") }
     session.missing.push("Kernel code and which thread woke which are not recorded.")
     let out = Outcome {}
@@ -65,7 +66,7 @@ fn start(o: Options, exe: str, args: Vec<str>, signals: i32) -> Outcome
         match move made {
             .Ok(claimed) => {
                 let (writer, dir) = claimed
-                out = watch(o, exe, args, move held, mut session, move writer, dir.clone(), signals)
+                out = watch(o, exe, args, move held, mut session, move writer, dir.clone(), signals, odd)
                 out.dir = dir
             },
             .Err(e) => out = unrecorded(move held, signals, "The run cannot be saved: $e"),
@@ -314,7 +315,7 @@ priv fn check_disk(mut w: bh_runlog.Writer, mut told: Told, mut g: Governor, mut
 /// release the held program and record it until it ends
 priv fn watch(
     o: Options, exe: str, args: Vec<str>, move held: bh_sys.HeldChild, mut s: Session, move writer: bh_runlog.Writer,
-    dir: str, signals: i32
+    dir: str, signals: i32, odd: Vec<str>
 ) -> Outcome needs { std.sys.Fs, bh_remote.Files, bh_sys.Sys, bh_sys.Raw } {
     let w = writer
     let pid = held.pid
@@ -334,6 +335,8 @@ priv fn watch(
     g.limit.asked = o.calls
     g.limit.off = !o.stops
     g.limit.copies = s.deep
+    // what could not be opened holds for the whole run
+    for why in odd { g.begin(0u64, "not_opened", why.clone()) }
     let heads: Vec<u64> = Vec.with_capacity(s.rings.len())
     let exit_fd = pidfd(pid)
 

@@ -495,6 +495,8 @@ test "arguments" {
         },
         _ => std.test.fail_msg("not show"),
     }
+    assert (parse_seconds("100ms") ?? 0u64) == 100000000u64 && (parse_seconds("1.5s") ?? 0u64) == 1500000000u64
+    assert (parse_seconds("5min") ?? 7u64) == 7u64
     match move parsed(["query", "r1..r2", "--from", "1.5", "--to", "2", "SELECT 1", "--json"])?.command {
         .Query { runs, from_ns, to_ns, sql } => {
             assert runs.len() == 2u64

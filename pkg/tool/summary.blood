@@ -261,8 +261,10 @@ pub fn call_row(c: Table, i: u64, width: u64) -> CallRow {
 
 /// One line for each kind of reduction: how often and over what time.
 pub fn reductions_of(run: str) -> Vec<str> needs { Store } fails { QueryError } {
-    let t = ask(run, "SELECT what,count(*),min(from_ns),max(to_ns) FROM reductions WHERE run=${quote(run)} AND what!='cut' GROUP BY what ORDER BY what LIMIT 6")?
+    let t = ask(run, "SELECT what,count(*),min(from_ns),max(to_ns) FROM reductions WHERE run=${quote(run)} AND what NOT IN ('cut','not_opened') GROUP BY what ORDER BY what LIMIT 6")?
     let out = Vec.new<str>()
+    let whole = ask(run, "SELECT detail FROM reductions WHERE run=${quote(run)} AND what='not_opened' LIMIT 3")?
+    for i in 0u64..whole.len() { out.push("whole run: ${name(whole.str_at(i, 0u64), 170u64)}") }
     for i in 0u64..t.len() {
         let times = if (t.num(i, 1u64) ?? 1u64) > 1u64 { " ${count(t.num(i, 1u64) ?? 0u64)} times," } else { "" }
         out.push("${name(t.str_at(i, 0u64), 24u64)}${times} from ${dur_or(t.num(i, 2u64))} to ${dur_or(t.num(i, 3u64))}")
