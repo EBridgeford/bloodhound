@@ -1,4 +1,4 @@
-# Blood toolchain, pinned release v0.0.25 (Linux x86_64 archive).
+# Blood toolchain, pinned release v0.0.26 (Linux x86_64 archive).
 # The wrapper puts clang and lld on PATH and defaults BLOOD_CC to clang: Blood links with
 # `clang -fuse-ld=lld` (GNU ld rejects Blood's TLS objects on NixOS).
 {
@@ -10,11 +10,11 @@
 }:
 stdenvNoCC.mkDerivation rec {
   pname = "blood";
-  version = "0.0.25";
+  version = "0.0.26";
 
   src = fetchurl {
     url = "https://github.com/anomalyco/blood/releases/download/v${version}/blood-${version}-linux-x86_64.tar.gz";
-    hash = "sha256-DF6Qh37aKhdFANvgLzezWwxedxp+YJGbPrQstRf9foQ=";
+    hash = "sha256-SNhVlUCDERKuNdVpnbmQ7sUXZWbu6OOsKVBf005iweY=";
   };
 
   nativeBuildInputs = [ makeWrapper ];

@@ -40,6 +40,9 @@ is in [profiler-replaced.md](profiler-replaced.md).
 | model | bh_model | what the eBPF session hands back |
 | runlog_tool | bh_runlog_tool | test tool: writes and reads run directories |
 | record_tool | bh_record_tool | test tool over bh_record |
+| names_tool | bh_names_tool | test tool over bh_names |
+| remote_tool | bh_remote_tool | test tool over bh_remote |
+| traceid_tool | bh_traceid_tool | test tool over bh_traceid |
 | elf_tool | bh_elf_tool | test tool over bh_elf |
 | dwarf_tool | bh_dwarf_tool | test tool over bh_dwarf |
 | demangle_tool | bh_demangle_tool | test tool over bh_demangle |
@@ -55,7 +58,7 @@ agent skill is `skill/bloodhound/SKILL.md`.
 
 ## Conventions
 
-- Blood 0.0.25 through the flake devshell (`nix develop -c <cmd>`). `blood check` and `blood test` from the repository
+- Blood 0.0.26 through the flake devshell (`nix develop -c <cmd>`). `blood check` and `blood test` from the repository
   root cover every member; `just test` is the full gate. Read `blood guide <topic>` before guessing syntax.
 - Every package sets `caps` (least authority); tests get `test_caps`.
 - Pure logic takes bytes and values and is tested with made-up inputs; only thin edges touch the system.

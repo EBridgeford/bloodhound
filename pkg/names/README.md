@@ -38,7 +38,7 @@ entries used longest ago are removed. An entry with 64 chunks drops them and sta
 ## Measured
 
 On a Blood compiler of 166 MB (20 MB `.debug_line`, 24 MB `.debug_info`, 63,000 units), 6,000 random code
-addresses, 16 CPUs with other builds running (load about 6), `names_tool`, wall time of the whole process:
+addresses, 16 CPUs with other builds running (load about 6), `names_tool` (`pkg/names_tool`), wall time of the whole process:
 
 | | wall | CPU (user + system) | peak RSS |
 |---|---|---|---|

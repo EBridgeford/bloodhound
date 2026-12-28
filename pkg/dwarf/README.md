@@ -87,3 +87,8 @@ single-byte corruption of the sample sections.
   llvm line agrees with ours, and every llvm line 0 is either approximate here or 0 here too.
 - `def_file`/`def_line` are the function's `DW_AT_decl_file`/`DW_AT_decl_line`, followed through
   `DW_AT_abstract_origin` and `DW_AT_specification` (a few levels). A helper with no declaration in DWARF has `""` and 0.
+
+## Folded code
+
+LLD folds functions with identical code onto one address and keeps the line sequence of each. Both readers take the
+sequence emitted first, as `llvm-symbolizer` does; the functions are not told apart.

@@ -50,5 +50,5 @@ mappings (an address in no known one) and replaced libraries (the code differs).
 ## Check
 
 `nix develop -c bash scripts/test.d/remote.sh` (`BH_BIG=<binary that blocks with argument lsp>` adds the
-large-binary timing). `tool.blood` is its driver and `fixtures/remote/check.py` judges the chains from the
+large-binary timing). `pkg/remote_tool` is its driver and `fixtures/remote/check.py` judges the chains from the
 target's ELF files and from the chains the targets recorded themselves.

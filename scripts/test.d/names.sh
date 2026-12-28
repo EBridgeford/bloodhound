@@ -20,7 +20,7 @@ mkdir -p "$OUT"
 fail() { echo "names: FAIL: $*" >&2; exit 1; }
 
 echo "== build"
-blood build bh_names.main --release --symbols -o "$OUT/names_tool" > /dev/null
+blood build bh_names_tool.main --release --symbols -o "$OUT/names_tool" > /dev/null
 TOOL="$OUT/names_tool"
 (cd fixtures/rust && forge build --release > /dev/null 2>&1) || fail "forge build of fixtures/rust"
 # Copies are compared: the originals may be rebuilt by another check.

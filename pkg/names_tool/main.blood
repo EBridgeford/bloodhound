@@ -1,10 +1,18 @@
-namespace bh_names
+namespace bh_names_tool
 
 // A diagnostic command for the checks: resolves the virtual addresses listed in a file and prints one line for
 // each frame (index, frame, function, symbol, file, line, declaring file, declaring line, what is missing),
 // tab-separated; an address with no frame gets one line with frame "-". Times go to stderr.
 //
 //   names_tool BINARY CACHE_DIR ADDRESS_FILE [--quiet]
+
+fn unmap(move m: std.ReadMap) {
+    // A failed unmap of a read-only map changes no answer.
+    match try std.ReadMap.close(move m) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
 
 fn hex_value(s: str) -> Option<u64> {
     let b: [u8] = s.trim()
@@ -56,9 +64,9 @@ pub fn main() fails { std.sys.IoError, std.Malformed, bh_elf.ElfError } {
             let offsets = offsets_of(path, addrs.view_of())?
             let st = std.sys.Fs.stat(path)?
             let returns = Vec.filled<bool>(offsets.len(), false)
-            let names = Names.open(args[1u64].clone())
+            let names = bh_names.Names.open(args[1u64].clone())
             let start = std.perf.now_ns()
-            let r = Names.resolve(names, path, "", st.len, std.num.max(st.modified.ns, 0i64).to_u64(), offsets.view_of(), returns.view_of())
+            let r = bh_names.Names.resolve(names, path, "", st.len, std.num.max(st.modified.ns, 0i64).to_u64(), offsets.view_of(), returns.view_of())
             let took = std.perf.now_ns() - start
             std.sys.Stdio.eprintln("addresses ${offsets.len()} units_cached ${r.units_cached} units_parsed ${r.units_parsed} resolve_us ${took / 1000u64}")
             if !args.contains("--quiet") {
@@ -72,12 +80,12 @@ pub fn main() fails { std.sys.IoError, std.Malformed, bh_elf.ElfError } {
     }
 }
 
-fn print_answer(mut out: std.bytes.Bytes, i: u64, a: Answer) {
+fn print_answer(mut out: std.bytes.Bytes, i: u64, a: bh_names.Answer) {
     if a.frames.is_empty() {
-        out.push_str("${i}\t-\t\t\t\t0\t\t0\t${Missing.sentence(a.missing)}\n")
+        out.push_str("${i}\t-\t\t\t\t0\t\t0\t${bh_names.Missing.sentence(a.missing)}\n")
     }
     for k in 0u64..a.frames.len() {
         let f = a.frames[k]
-        out.push_str("${i}\t${k}\t${f.function}\t${f.symbol}\t${f.file}\t${f.line}\t${f.decl_file}\t${f.decl_line}\t${Missing.sentence(a.missing)}\n")
+        out.push_str("${i}\t${k}\t${f.function}\t${f.symbol}\t${f.file}\t${f.line}\t${f.decl_file}\t${f.decl_line}\t${bh_names.Missing.sentence(a.missing)}\n")
     }
 }

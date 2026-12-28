@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Proof for pkg/remote (bh_remote): stacks of blocked threads read from outside, against programs whose chains
+# Proof for pkg/remote (bh_remote), through pkg/remote_tool: stacks of blocked threads read from outside, against programs whose chains
 # are known. C with and without frame pointers, PIE and not, stripped and not; the vDSO and signal frames;
 # threads that keep waking while read; exec; a library swapped in place; an exited process; Rust; Blood; and a
 # large binary when BH_BIG names one. Run from the repo root in the devshell:
@@ -17,7 +17,7 @@ fi
 
 BLOOD_NO_VERDICT_CACHE=1 blood test pkg/unwind
 BLOOD_NO_VERDICT_CACHE=1 blood test pkg/remote
-blood build bh_remote.main --release --symbols -o out/remote-check
+blood build bh_remote_tool.main --release --symbols -o out/remote-check
 
 SRC="$ROOT/fixtures/remote"
 OUT="$ROOT/out/remote"

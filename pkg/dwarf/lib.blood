@@ -243,14 +243,21 @@ pub fn Dwarf.locate_addr(mut d: Dwarf, vaddr: u64) -> Vec<Location> {
 }
 
 // Frames of `vaddr` from the units whose ranges are indexed.
+// Folded code lies in several units: one that names a function there beats one with only a line row, and of
+// those the first in .debug_info wins, as in llvm-symbolizer.
 pub fn Dwarf.locate_indexed(mut d: Dwarf, vaddr: u64) -> Vec<Location> {
-    for j in stab(d.spans, d.span_max, vaddr) {
-        let u = d.spans[j].idx
+    let units = Vec.new<u64>()
+    for j in stab(d.spans, d.span_max, vaddr) { units.push(d.spans[j].idx) }
+    units.sort()
+    let lines_only = Vec.new<Location>()
+    for u in units {
         Dwarf.ensure(mut d, u)
         let locs = d.cache[u].locate(vaddr)
-        if locs.len() > 0u64 { return locs }
+        if locs.len() == 0u64 { continue }
+        if locs[0u64].function.len() > 0u64 { return locs }
+        if lines_only.len() == 0u64 { lines_only = move locs }
     }
-    Vec.new<Location>()
+    lines_only
 }
 
 // Units with no root ranges (rustc's codegen units, for one) are covered by their functions' pc
