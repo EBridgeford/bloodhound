@@ -26,7 +26,7 @@ Then, in opencode, with `execute` (Code Mode):
 
 1. Set `globalThis.TRIAL = { repo: "<checkout>", dir: "<AGENT_TEST_DIR>", bloodhound: "<program>" }` and run the
    text of `trial.js`. Other options and their defaults are at its top: cases, arms, repetitions, model, skill
-   (the bloodhound arm reads `skill/bloodhound-next/SKILL.md`).
+   (the bloodhound arm reads `skill/bloodhound/SKILL.md`).
 2. Set `globalThis.GRADE = { repo: "<checkout>", dir: "<AGENT_TEST_DIR>" }` and run the text of `grade.js`.
    The grader model is an option and should differ from the trial's.
 3. `python3 scripts/agent-test/summary.py` prints the results by arm and by case.

@@ -1,4 +1,4 @@
-namespace bh_main
+namespace bloodhound
 
 // `show ID`: everything recorded about a function, a wait, a thread or a process of one run.
 

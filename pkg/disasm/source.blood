@@ -14,7 +14,7 @@ priv fn section_bytes(e: bh_elf.Elf, name: str) -> Vec<u8> {
     }
 }
 
-// The DWARF of an ELF file, loaded as bh_symbolize loads it (its .debug_* sections). .None when it has none that
+// The DWARF of an ELF file, from its .debug_* sections. .None when it has none that
 // the reader accepts. A separate debug file is not followed here: the lines of a stripped module are then empty.
 priv fn load_dwarf(e: bh_elf.Elf) -> Option<bh_dwarf.Dwarf> {
     if e.section_by_name(".debug_info") is .None { return .None }

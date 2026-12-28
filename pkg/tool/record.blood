@@ -1,4 +1,4 @@
-namespace bh_main
+namespace bloodhound
 
 // Recording is behind this one service. bh_record is connected by giving it a layer (see connect.blood).
 

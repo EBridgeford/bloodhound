@@ -1,4 +1,4 @@
-namespace bh_main
+namespace bloodhound
 
 pub fn main() -> u8 {
     provide { bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child, bh_traceid.Probe.Live, bh_remote.Files, std.sys.Host, std.tasks.PoolTasks } {

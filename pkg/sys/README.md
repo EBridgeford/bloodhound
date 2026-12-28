@@ -53,7 +53,7 @@ Design choice against the brief: the brief suggested 8-byte `Ptr<u64>.read`. Thi
 so it needs no `std.Unsafe`; the copies are libc `memcpy` calls, and the header and tail words are 8-byte copies. The
 `Ptr<u64>.read` path was not built, so there is no measurement comparing it with memcpy.
 
-Measured with `pkg/perf/bench.blood` (`scripts/test.d/perf.sh`) and an equivalent C harness (the old
+Measured with a benchmark that was part of the first profiler, and an equivalent C harness (the old
 `bh_sys.c` byte-loop drain, built with clang 21 `-O2` from the base commit), on the same host, same workload: 72-byte
 records, a 4 MiB data area, 512 rounds, 1 GiB in total, 14.9 M records, drain time only:
 
@@ -81,7 +81,7 @@ through and keeps argv[0] as typed while the exec path is separate.
 
 `SignalForwarder.open` blocks SIGHUP, SIGINT, SIGQUIT and SIGTERM in the calling thread (only those not already
 SIG_IGN on entry, so a background job's ignored SIGINT stays ignored) and opens a non-blocking, close-on-exec signalfd
-on them. The collector polls the signalfd with its perf fds (`bh_cli.gather`). Its `forward_pending(fd, pid)` reads
+on them. The recorder polls the signalfd with its event fds. Its `forward_pending(fd, pid)` reads
 every record and forwards a signal only if a process sent it: `ssi_code` SI_USER (0), SI_QUEUE (-1) or SI_TKILL (-6)
 with `ssi_pid != 0`. A terminal ^C (SI_KERNEL) is not forwarded, since the foreground group already delivered it to
 the target. The held child unblocks the four signals before `execve`, because a mask survives exec.
@@ -91,7 +91,7 @@ forward it to), closes the signalfd, and unblocks only the bits this forwarder n
 that was pending when the mask came off would take its default action.
 
 The main thread waits with `waitid(WNOWAIT)` (`wait_exited`): the child exits but stays a zombie, so its pid cannot be
-reused while the collector may still forward to it. The cli joins the collector, then reaps with `wait_child`.
+reused while the collector may still forward to it. The caller reaps with `wait_child` once it has finished forwarding.
 
 ## Limits
 

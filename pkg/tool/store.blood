@@ -1,4 +1,4 @@
-namespace bh_main
+namespace bloodhound
 
 // Everything printed comes from SQL on the tables of docs/profiler-design.md, through this one service.
 

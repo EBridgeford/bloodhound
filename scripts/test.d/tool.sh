@@ -17,7 +17,7 @@ has() { grep -qF -- "$2" <<<"$1" || fail "$3: no '$2' in: $1"; }
 T=out/tool-test
 rm -rf "$T"
 mkdir -p "$T/home/runs" "$T/empty"
-blood build bh_main.main --release -o "$T/bh"
+blood build bloodhound.main --release -o "$T/bh"
 blood build bh_runlog_tool.main --release -o "$T/rl"
 BH=$PWD/$T/bh
 export BLOODHOUND_HOME=$PWD/$T/home
@@ -68,14 +68,15 @@ code env BLOODHOUND_HOME="$PWD/$T/empty" "$BH" show
 "$BH" show | head -1 >/dev/null
 ok "exit codes"
 
-# run: no recorder is connected yet, so the program runs unprofiled and one line says so.
+# run: the program's streams and status pass through; the summary follows its stderr.
 set +e
 out=$(echo in | "$BH" run -- sh -c 'cat; echo "$@"; echo err >&2; exit 7' x --json -h 2>"$T/err")
 rc=$?
 set -e
 [ "$rc" = 7 ] || fail "run: exit $rc, not 7"
 [ "$out" = $'in\n--json -h' ] || fail "run: stdout was '$out'"
-[ "$(wc -l < "$T/err")" = 2 ] && grep -qx err "$T/err" && grep -q '^bloodhound: ' "$T/err" || fail "run: stderr was $(cat "$T/err")"
+[ "$(head -n 1 "$T/err")" = err ] || fail "run: the program's stderr was not first: $(cat "$T/err")"
+sed -n 2p "$T/err" | grep -q '^r4  .*exit 7  sh ' || grep -q '^bloodhound: ' "$T/err" || fail "run: no summary of r4 and no reason: $(cat "$T/err")"
 for sig in TERM KILL SEGV INT; do
     want=$((128 + $(kill -l "$sig")))
     set +e

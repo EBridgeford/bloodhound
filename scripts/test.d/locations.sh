@@ -1,10 +1,7 @@
 #!/usr/bin/env bash
-# Source locations (docs/self-optimization.md items 17, 21 and 31), checked end to end:
-#  1. Inlined callees get their own line, not 0. Every sampled pc of bloodhound's own release build is symbolized
-#     by dwarf_tool and by llvm-symbolizer --inlining. Where llvm has a line, ours must be the same file:line and not
-#     approximate; where llvm has line 0, ours is either 0 too, or approximate (line_approx true) with a line.
-#  2. Runtime helpers are located at their call site, with the definition as def_location (std.rt.* rows of top).
-#  3. The bfx clone_loop case: the clone glue's copy is named at its call site in user code, both in top and in explain.
+# Source lines of inlined code, end to end: every sampled pc of bloodhound's own release build is symbolized by
+# bh_dwarf_tool and by llvm-symbolizer --inlining. Where llvm has a line, ours must be the same file:line and not
+# approximate; where llvm has line 0, ours is either 0 too, or approximate (line_approx true) with a line.
 # Outputs under out/locations/. Run from the repo root in the devshell (just test-scripts does this).
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
@@ -27,9 +24,8 @@ bad() { echo "FAIL $*" >&2; fails=1; }
 BH=$ROOT/out/bin/bloodhound
 blood build bloodhound.main --release --symbols -o out/bin/bloodhound > "$O/build-bloodhound.log" 2>&1 || { cat "$O/build-bloodhound.log"; exit 1; }
 blood build bh_dwarf_tool.main --release -o "$O/dwarf_tool" > "$O/build-dwarf_tool.log" 2>&1 || { cat "$O/build-dwarf_tool.log"; exit 1; }
-blood build bfx.main --release --symbols -o "$O/bfx" > "$O/build-bfx.log" 2>&1 || { cat "$O/build-bfx.log"; exit 1; }
 
-# --- 1. line-0 inline cases against llvm-symbolizer ----------------------------------------------------------
+# --- line-0 inline cases against llvm-symbolizer ----------------------------------------------------------
 cat > "$O/llvm_frames.awk" <<'AWK'
 # llvm-symbolizer output: a function line and a file:line:col line per frame, then a blank line per address.
 # Prints "idx<TAB>frame<TAB>function<TAB>file<TAB>line".
@@ -100,37 +96,4 @@ else
     bad "inlined callees' lines disagree with llvm-symbolizer (above)"
 fi
 
-# --- 2 and 3. bfx clone_loop: a run, then top and explain --------------------------------------------------
-rundir() { ls -d "$1"/*/ | head -1 | sed 's:/$::'; }
-"$BH" run --quiet --label clone --out "$O/clone" -- "$O/bfx" clone-loop 2000000 > /dev/null
-RUN=$(rundir "$O/clone")
-"$BH" top "$RUN" -n 40 > "$O/top.json"
-LINE=$(grep -n 'read_len(src.clone())' fixtures/blood/bfx/scenarios.blood | head -1 | cut -d: -f1)
-[ -n "$LINE" ] || { bad "clone line not found in scenarios.blood"; LINE=0; }
-
-# 2. runtime helpers: call site, with the definition where DWARF has one (some helpers have no declaration).
-jq -e '[.rows[] | select(.name | startswith("std.rt."))] as $h
-    | ($h | length > 0) and ($h | all(.user_location_kind == "call_site")) and ($h | any((.def_location | test("std/rt/[a-z_]+\\.blood:[0-9]+$"))))' "$O/top.json" > /dev/null \
-    && ok "std.rt.* rows: user_location is the call site (call_site) and def_location is the helper's declaration" \
-    || bad "std.rt.* rows do not carry call_site and def_location (see $O/top.json)"
-jq -e '[.rows[] | select(.name == "bfx.clone_loop")][0] | .user_location_kind == "definition" and (.def_location | test("scenarios\\.blood:[0-9]+$"))' "$O/top.json" > /dev/null \
-    && ok "bfx.clone_loop row: user location is its own line (definition), def_location set" \
-    || bad "bfx.clone_loop row lacks definition kind or def_location"
-
-# 3. the clone glue's copy is named at the clone line, and explain shows it.
-jq -e --arg s "scenarios.blood:$LINE" '[.rows[] | select(.name | test("memcpy")) | select((.user_location | endswith($s)) and .user_location_kind == "call_site")] | length > 0' "$O/top.json" > /dev/null \
-    && ok "top: the memcpy row under clone glue is at scenarios.blood:$LINE (call_site)" \
-    || bad "top: no memcpy row at scenarios.blood:$LINE with call_site"
-ST=$(jq -r '[.rows[] | select(.name | test("memcpy"))][0].stack_id' "$O/top.json")
-"$BH" explain "$RUN" "$ST" > "$O/explain.json"
-jq -e --argjson l "$LINE" '(.frames | map(select((.file | endswith("scenarios.blood")) and .line == $l)) | length > 0)
-    and (.frames[-1].user_line == $l) and (.frames[-1].user_location_kind == "call_site")' "$O/explain.json" > /dev/null \
-    && ok "explain: the clone glue's frame names scenarios.blood:$LINE as its call site" \
-    || bad "explain: the clone glue's frame does not name scenarios.blood:$LINE (see $O/explain.json)"
-
-echo
-if [ "$fails" -ne 0 ]; then
-    echo "locations: FAILED" >&2
-    exit 1
-fi
-echo "locations: all checks passed"
+[ "$fails" -eq 0 ] && echo "locations: all checks passed" || { echo "locations: FAILED" >&2; exit 1; }

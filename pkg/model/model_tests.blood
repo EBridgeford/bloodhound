@@ -8,51 +8,9 @@ test "syscall names round trip" {
     assert syscall_name(100000u64) == ""
 }
 
-test "stacks intern densely and samples accumulate per kind" {
-    let a = Aggregates.new()
-    a.add_sample(10u32, 11u32, 5u64, .OnCpu, 1000u64, [3u64, 2u64, 1u64])
-    a.add_sample(10u32, 11u32, 9u64, .OnCpu, 1000u64, [3u64, 2u64, 1u64])
-    a.add_sample(10u32, 12u32, 7u64, .OffCpu, 500u64, [3u64, 2u64, 1u64])
-    a.add_sample(10u32, 12u32, 8u64, .OnCpu, 1000u64, [4u64])
-    assert a.stacks.len() == 2u64
-    let on = a.cells.get(0u64 * SAMPLE_KINDS + SampleKind.OnCpu.index())?
-    assert on.count == 2u64
-    assert on.weight == 2000u64
-    let off = a.cells.get(0u64 * SAMPLE_KINDS + SampleKind.OffCpu.index())?
-    assert off.weight == 500u64
-    let t = a.threads.get(11u32)?
-    assert t.samples == 2u64
-    assert t.on_cpu_ns == 2000u64
-    assert a.first_ns == 5u64
-    assert a.last_ns == 9u64
-}
-
-test "syscall events and kernel totals merge" {
-    let a = Aggregates.new()
-    a.add_syscall_event(1u64, 1500u64, 3i64, true)
-    a.add_syscall_event(1u64, 100u64, -9i64, true)
-    a.add_syscall_totals(SyscallAgg { nr: 1u64, calls: 2u64, total_ns: 10u64, max_ns: 6u64, min_ns: 4u64, bytes: 7u64, hist: [] })
-    let s = a.syscalls.get(1u64)?
-    assert s.calls == 4u64
-    assert s.errors == 1u64
-    assert s.bytes == 10u64
-    assert s.max_ns == 1500u64
-    assert s.min_ns == 4u64
-    assert s.hist[hist_bucket(1500u64)] == 1u64
-    assert hist_bucket(1024u64) == 10u64
+test "histogram buckets and byte-counting calls" {
     assert hist_bucket(0u64) == 0u64
-}
-
-test "a report encodes to JSON with stable keys" {
-    let r = Report {
-        run: RunInfo { id: "t-1", label: "t", argv: ["true"], cwd: "/", wall_ns: 1u64, exit_code: 0u64, signalled: false, sample_hz: 999u64, collectors: [Collector { name: "perf", active: true, detail: "" }], bloodhound_version: "0.1.0" },
-        usage: Usage { user_ns: 0u64, sys_ns: 0u64, maxrss_kb: 0u64, minflt: 0u64, majflt: 0u64, nvcsw: 0u64, nivcsw: 0u64, blockio: 0u64 },
-        counters: [], syscalls: [], threads: [], mappings: [], frames: [], stacks: [], samples: [], probes: [],
-        findings: [Finding { code: "cpu.hot_function", severity: .High, subject: "f", title: "t", detail: "d", metric: "m", value: 1.0, threshold: 0.5 }],
-    }
-    let j = std.json.encode(r)
-    assert j.contains("\"exit_code\":0")
-    assert j.contains("\"code\":\"cpu.hot_function\"")
-    let back: Report = std.json.decode(j)?
-    assert back == r
+    assert hist_bucket(1024u64) == 10u64
+    assert syscall_counts_bytes(1u64)
+    assert !syscall_counts_bytes(257u64)
 }

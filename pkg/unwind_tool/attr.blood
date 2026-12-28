@@ -1,0 +1,34 @@
+namespace bh_unwind_tool
+
+// The part of the kernel's perf_event_attr this tool sets, laid out at PERF_ATTR_SIZE_VER8 (136 bytes).
+
+const ATTR_BYTES: u64 = 136u64
+const TYPE_SOFTWARE: u32 = 1u32
+const SW_CPU_CLOCK: u64 = 0u64
+const PERF_FLAG_FD_CLOEXEC: u64 = 8u64
+
+// The flag bits of the word at offset 40.
+const DISABLED: u64 = 1u64
+const INHERIT: u64 = 2u64
+const EXCLUDE_KERNEL: u64 = 32u64
+const EXCLUDE_HV: u64 = 64u64
+const MMAP: u64 = 256u64
+const FREQ: u64 = 1024u64
+const ENABLE_ON_EXEC: u64 = 4096u64
+const EXCLUDE_CALLCHAIN_KERNEL: u64 = 2097152u64
+const MMAP2: u64 = 8388608u64
+
+// Software-clock sampling of one process at hz, with what `sample_type` names.
+priv fn attr_bytes(hz: u64, sample_type: u64, regs: u64, stack: u32, max_frames: u16) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.zeroed(ATTR_BYTES)
+    b.put_u32_le(0u64, TYPE_SOFTWARE)
+    b.put_u32_le(4u64, ATTR_BYTES.to_u32())
+    b.put_u64_le(8u64, SW_CPU_CLOCK)
+    b.put_u64_le(16u64, hz)
+    b.put_u64_le(24u64, sample_type)
+    b.put_u64_le(40u64, DISABLED + INHERIT + EXCLUDE_KERNEL + EXCLUDE_HV + MMAP + FREQ + ENABLE_ON_EXEC + EXCLUDE_CALLCHAIN_KERNEL + MMAP2)
+    b.put_u64_le(80u64, regs)
+    b.put_u32_le(88u64, stack)
+    b.put_u16_le(108u64, max_frames)
+    b
+}

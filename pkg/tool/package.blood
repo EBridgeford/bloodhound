@@ -1,7 +1,7 @@
 Package {
-    name: "bh_main"
+    name: "bloodhound"
     version: "0.1.0"
-    entry: "bh_main.main"
+    entry: "bloodhound.main"
     caps: [.Fs, .Env, .Stdio, .Clock, .Process, .Scheduler]
     ffi: Ffi {}
     test_caps: [.Fs, .Env, .Stdio, .Clock]

@@ -2,19 +2,17 @@
 
 Two programs, one scenario set. `rfx` is a Rust crate (`fixtures/rust`, built with `forge build --release`).
 `bfx` is a Blood package (`fixtures/blood/bfx`, `bfx.main`). Each scenario has a documented syscall profile,
-so bloodhound's end-to-end tests can assert what it reports against `strace -f -c`.
+so the tests can compare what a tool reports with `strace -f -c`.
 
 ```sh
 scripts/build-fixtures                      # out/fixtures/{rfx,bfx}, incremental
 out/fixtures/rfx hot                        # about 1 s
 scripts/fixtures-expected                   # build, then rewrite both expected.json files
 scripts/fixtures-expected --check           # small args under strace against the bounds
-scripts/overhead-bench -n 5 -- out/fixtures/rfx hot
-scripts/overhead-bench -n 5 --under bloodhound run -- out/fixtures/rfx hot   # prefix comparison
 ```
 
-`scripts/test.d/fixtures.sh` (run by `just test-scripts`) builds, checks the small-argument counts and the
-symbols, and smoke-tests the bench.
+`scripts/test.d/fixtures.sh` (run by `just test-scripts`) builds them and checks the small-argument counts and the
+symbols.
 
 ## Scenarios
 
@@ -57,7 +55,7 @@ Regenerate on the machine that will run the checks: the counts depend on the ker
 
 Both binaries keep the scenario function names, which bloodhound's symbolization tests can assert:
 `hot_spin`, `warm_spin`, `cold_spin`, `hot_path_parent`, `sleepy_wait`, `small_writes`, `buffered_writes`,
-`threads`, `faults`, `enoent`, `fork`, and bfx's `clone_loop` (the clone-loop scenario, whose clone line `scripts/test.d/locations.sh` checks). In rfx the names are Rust v0 mangled (`_RNv...3rfx8hot_spin`); in bfx
+`threads`, `faults`, `enoent`, `fork`, and bfx's `clone_loop` (the clone-loop scenario, the clone of `scenarios.blood`). In rfx the names are Rust v0 mangled (`_RNv...3rfx8hot_spin`); in bfx
 they read `blood$bfx_bfx.hot_spin$<hash>`.
 
 ## Limits

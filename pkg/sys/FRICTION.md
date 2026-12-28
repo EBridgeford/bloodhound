@@ -28,8 +28,8 @@
    `SigSet { words: [u64; 16] }` and reads into `SignalfdSiginfo { words: [u32; 32] }`. Binding libc `signalfd`
    directly with `@ptr [u8]` buffers keeps the offsets (`ssi_code` at 8, `ssi_pid` at 12) in one place.
 
-7. **`blood test` disables the verdict cache for pkg/perf, pkg/bpf and pkg/cli.** The note is
-   `test verdict cache disabled for pkg/perf: native link inputs could not be resolved`. Not investigated here (the
+7. **`blood test` disables the verdict cache for pkg/bpf (and two packages since removed).** The note is
+   `test verdict cache disabled for pkg/...: native link inputs could not be resolved`. Not investigated here (the
    cause is not in this package); it means those tests re-run on every `blood test`.
 
 8. **The brief's 8-byte `Ptr<u64>.read` needs `std.Unsafe`.** Only main, tests and @exports may provide it, so the

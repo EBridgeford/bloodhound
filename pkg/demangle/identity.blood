@@ -1,8 +1,6 @@
 namespace bh_demangle
 
-// Function identity across builds, for diffing a baseline against a rebuild. A key joins the same function
-// in two builds of one program; it is what `bloodhound diff` pairs on, and what the functions table stores
-// (`key`, see docs/tables.md).
+// Function identity across builds: a key joins the same function in two builds of one program.
 //
 // Left out of the key on purpose:
 //   - the Rust legacy hash (`::h<16 hex>`): it depends on the crate's dependency graph and metadata, so one
