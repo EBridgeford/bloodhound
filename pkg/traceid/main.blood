@@ -1,0 +1,37 @@
+namespace bh_traceid
+
+// Prints what `find` gives, for the live check and for timing:
+//
+//     bh_traceid HOME [--calls | NAME...]
+//
+// One line "name number enter exit" for each call found, "missing name: reason" for the rest, then the time taken to
+// find and to release.
+
+priv fn run(home: str, names: [str]) needs { Probe, std.sys.Fs, std.sys.Stdio } {
+    let t0 = std.perf.now_ns()
+    let ids = find(home, names)
+    let t1 = std.perf.now_ns()
+    for f in ids.found { std.sys.Stdio.eprintln("${f.name} ${f.nr} ${f.enter} ${f.exit}") }
+    for m in ids.missing { std.sys.Stdio.eprintln("missing ${m.name}: ${m.reason}") }
+    let held = ids.held.len()
+    let t2 = std.perf.now_ns()
+    Ids.release(move ids)
+    let t3 = std.perf.now_ns()
+    std.sys.Stdio.eprintln("find_us ${(t1 - t0) / 1000u64}")
+    std.sys.Stdio.eprintln("release_us ${(t3 - t2) / 1000u64} events ${held}")
+}
+
+pub fn main() {
+    provide { Probe.Live, bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child, std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.eprintln("usage: bh_traceid HOME [--calls | NAME...]")
+        } else {
+            let names = Vec.new<str>()
+            for i in 1u64..args.len() { names.push(args[i].clone()) }
+            if names.is_empty() { names.push("futex") }
+            if names[0u64] == "--calls" { names = call_names() }
+            run(args[0u64].clone(), names.view_of())
+        }
+    }
+}

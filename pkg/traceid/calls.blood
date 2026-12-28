@@ -1,0 +1,118 @@
+namespace bh_traceid
+
+// The system calls this package knows: the x86-64 number, the kernel's name for its trace events, and arguments that
+// make the call fail or do nothing, so that it can be repeated to check an ID.
+
+pub struct Call {
+    name: str
+    nr: u64
+    // NAME in the kernel's __event_enter__NAME, which differs for a few calls.
+    event: str
+    // False when no arguments are harmless: the ID then comes from the neighbours in the event table.
+    safe: bool
+    // The first argument is the address of a futex word of our own.
+    word: bool
+    a1: i64
+    a2: i64
+    a3: i64
+    a4: i64
+}
+
+priv fn call(name: str, nr: u64, a1: i64, a2: i64, a3: i64, a4: i64) -> Call {
+    Call { name: name.clone(), nr, event: name.clone(), safe: true, word: false, a1, a2, a3, a4 }
+}
+
+priv fn renamed(c: Call, event: str) -> Call {
+    Call { name: c.name.clone(), nr: c.nr, event: event.clone(), safe: c.safe, word: c.word, a1: c.a1, a2: c.a2, a3: c.a3, a4: c.a4 }
+}
+
+priv fn unsafe_call(name: str, nr: u64) -> Call {
+    Call { name: name.clone(), nr, event: name.clone(), safe: false, word: false, a1: 0i64, a2: 0i64, a3: 0i64, a4: 0i64 }
+}
+
+// A file descriptor of -1 gives EBADF, a null pointer EFAULT, and impossible flags or sizes EINVAL.
+pub fn known_calls() -> Vec<Call> {
+    let m: i64 = -1i64
+    let z: i64 = 0i64
+    let v = Vec.new<Call>()
+    v.push(Call { name: "futex", nr: 202u64, event: "futex", safe: true, word: true, a1: z, a2: 129i64, a3: 1i64, a4: z })
+    v.push(call("read", 0u64, m, z, z, z))
+    v.push(call("write", 1u64, m, z, z, z))
+    v.push(call("pread64", 17u64, m, z, z, z))
+    v.push(call("pwrite64", 18u64, m, z, z, z))
+    v.push(call("readv", 19u64, m, z, z, z))
+    v.push(call("writev", 20u64, m, z, z, z))
+    v.push(call("openat", 257u64, m, z, z, z))
+    v.push(call("open", 2u64, z, z, z, z))
+    v.push(call("close", 3u64, m, z, z, z))
+    v.push(call("fsync", 74u64, m, z, z, z))
+    v.push(call("fdatasync", 75u64, m, z, z, z))
+    v.push(call("flock", 73u64, m, z, z, z))
+    v.push(call("fcntl", 72u64, m, z, z, z))
+    v.push(call("epoll_wait", 232u64, m, z, z, z))
+    v.push(call("epoll_pwait", 281u64, m, z, z, z))
+    v.push(call("poll", 7u64, z, z, z, z))
+    // More descriptors than any limit allows, so the null timeout is never waited on.
+    v.push(call("ppoll", 271u64, z, m, z, z))
+    v.push(call("select", 23u64, m, z, z, z))
+    v.push(call("pselect6", 270u64, m, z, z, z))
+    v.push(call("nanosleep", 35u64, z, z, z, z))
+    v.push(call("clock_nanosleep", 230u64, m, z, z, z))
+    // Unknown option bits, so no child is ever reaped.
+    v.push(call("wait4", 61u64, m, z, m, z))
+    v.push(call("waitid", 247u64, m, z, z, m))
+    v.push(call("mmap", 9u64, z, z, z, z))
+    v.push(call("munmap", 11u64, 1i64, z, z, z))
+    v.push(call("mprotect", 10u64, 1i64, 1i64, m, z))
+    v.push(call("madvise", 28u64, 1i64, 1i64, m, z))
+    v.push(call("rename", 82u64, z, z, z, z))
+    v.push(call("renameat", 264u64, m, z, m, z))
+    v.push(call("renameat2", 316u64, m, z, m, z))
+    v.push(call("unlinkat", 263u64, m, z, z, z))
+    v.push(call("unlink", 87u64, z, z, z, z))
+    v.push(call("statx", 332u64, m, z, z, z))
+    v.push(call("newfstatat", 262u64, m, z, z, z))
+    v.push(renamed(call("stat", 4u64, z, z, z, z), "newstat"))
+    v.push(renamed(call("lstat", 6u64, z, z, z, z), "newlstat"))
+    v.push(call("readlink", 89u64, z, z, z, z))
+    v.push(call("getdents64", 217u64, m, z, z, z))
+    v.push(call("connect", 42u64, m, z, z, z))
+    v.push(call("accept", 43u64, m, z, z, z))
+    v.push(call("accept4", 288u64, m, z, z, z))
+    v.push(call("sendto", 44u64, m, z, z, z))
+    v.push(call("recvfrom", 45u64, m, z, z, z))
+    v.push(call("sendmsg", 46u64, m, z, z, z))
+    v.push(call("recvmsg", 47u64, m, z, z, z))
+    v.push(call("futex_wait", 455u64, z, z, z, m))
+    v.push(call("pipe2", 293u64, z, m, z, z))
+    // CLONE_THREAD without CLONE_SIGHAND is refused, so nothing is created.
+    v.push(call("clone", 56u64, 65536i64, z, z, z))
+    v.push(call("clone3", 435u64, z, z, z, z))
+    v.push(call("execve", 59u64, z, z, z, z))
+    v.push(call("execveat", 322u64, m, z, z, z))
+    v.push(unsafe_call("vfork", 58u64))
+    v.push(unsafe_call("fork", 57u64))
+    v.push(unsafe_call("exit_group", 231u64))
+    v.push(call("io_uring_enter", 426u64, m, z, z, z))
+    // Not traced for their own sake: neighbours that fix the place of a call that cannot be repeated.
+    v.push(call("rt_sigtimedwait", 128u64, z, z, z, z))
+    v.push(call("capget", 125u64, z, z, z, z))
+    v.push(call("personality", 135u64, 4294967295i64, z, z, z))
+    v
+}
+
+pub fn find_call(calls: Vec<Call>, name: str) -> Option<Call> {
+    for c in calls {
+        if c.name == name { return .Some(c.clone()) }
+    }
+    .None
+}
+
+// The names `--calls` asks for.
+pub fn call_names() -> Vec<str> {
+    let v = Vec.new<str>()
+    for c in known_calls() {
+        if c.name != "rt_sigtimedwait" && c.name != "capget" && c.name != "personality" { v.push(c.name.clone()) }
+    }
+    v
+}

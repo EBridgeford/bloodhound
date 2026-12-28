@@ -1,0 +1,77 @@
+namespace bh_traceid
+
+// Finding one call's pair of IDs from a prediction. Closing a trace event that nobody else holds costs tens of
+// milliseconds and delays other openers, so wrong guesses are limited and right ones are kept open.
+
+// Wrong guesses allowed over a whole `find`: all of them may go into the first verified call, which fixes the base;
+// after that one call gets fewer. The guess itself is always tried, so a spent budget still finds what is predicted.
+pub const MISS_LIMIT: u64 = 48u64
+pub const MISS_LIMIT_PER_NAME: u64 = 8u64
+
+@derive(Copy)
+pub struct Pair {
+    enter: u64
+    exit: u64
+}
+
+pub struct Search {
+    misses: u64 = 0u64
+    // Descriptors of verified events, kept open until the caller releases them.
+    held: Vec<i32> = Vec.new<i32>()
+    // The errno of the last refused open, and whether any open succeeded.
+    errno: i64 = 0i64
+    opened: bool = false
+}
+
+// Opens `id` and counts: the event stays held when it counted exactly the calls made.
+pub fn Search.matches(mut s: Search, c: Call, id: u64) -> bool needs { Probe } {
+    let fd = Probe.open_event(id)
+    if fd < 0i64 {
+        s.errno = 0i64 - fd
+        s.misses = s.misses + 1u64
+        return false
+    }
+    s.opened = true
+    if Probe.count_calls(fd.to_i32(), c) == REPEATS.to_i64() {
+        s.held.push(fd.to_i32())
+        return true
+    }
+    Probe.close_event(fd.to_i32())
+    s.misses = s.misses + 1u64
+    false
+}
+
+priv fn shifted(id: u64, by: i64) -> Option<u64> {
+    let v = id.to_i64() + by
+    if v > 0i64 { .Some(v.to_u64()) } else { .None }
+}
+
+// The pair that `id` belongs to, if it counts the call. It may be the entry or the exit: both count the same, and
+// the partner lies `step` (exit minus entry, +1 or -1) away on one side or the other.
+priv fn Search.pair_at(mut s: Search, c: Call, id: u64, step: i64) -> Option<Pair> needs { Probe } {
+    if !s.matches(c, id) { return .None }
+    if shifted(id, step) is .Some(x) {
+        if s.matches(c, x) { return .Some(Pair { enter: id, exit: x }) }
+    }
+    if shifted(id, 0i64 - step) is .Some(e) {
+        if s.matches(c, e) { return .Some(Pair { enter: e, exit: id }) }
+    }
+    .None
+}
+
+// Tries the guess, then 2, -2, 4, -4 ... away from it. Events of one kind have one parity, and if the guess has the
+// wrong one it lands on the exit events, which count just as well.
+pub fn Search.around(mut s: Search, c: Call, guess: u64, step: i64) -> Option<Pair> needs { Probe } {
+    let start = s.misses
+    let k: u64 = 0u64
+    let own = if s.held.is_empty() { MISS_LIMIT } else { MISS_LIMIT_PER_NAME }
+    while k == 0u64 || (s.misses < MISS_LIMIT && s.misses - start < own) {
+        let d = ((k + 1u64) / 2u64 * 2u64).to_i64()
+        let off = if k % 2u64 == 1u64 { d } else { 0i64 - d }
+        if shifted(guess, off) is .Some(id) {
+            if s.pair_at(c, id, step) is .Some(p) { return .Some(p) }
+        }
+        k = k + 1u64
+    }
+    .None
+}

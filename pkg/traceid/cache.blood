@@ -1,0 +1,76 @@
+namespace bh_traceid
+
+// $BLOODHOUND_HOME/trace-ids:
+//
+//     boot <boot id>
+//     kernel <the line of /proc/version>
+//     <name> <enter> <exit>                     verified by counting
+//     <name> <enter> <exit> <before> <after>    placed between these two verified calls
+
+pub struct Entry {
+    name: str
+    enter: u64
+    exit: u64
+    // Both empty for a verified entry.
+    before: str
+    after: str
+}
+
+pub struct Cache {
+    boot: str
+    kernel: str
+    entries: Vec<Entry> = Vec.new<Entry>()
+}
+
+pub fn Cache.get(c: Cache, name: str) -> Option<u64> {
+    for i in 0u64..c.entries.len() {
+        if c.entries[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Cache.put(mut c: Cache, move e: Entry) {
+    if c.get(e.name) is .Some(i) {
+        c.entries[i] = e
+    } else {
+        c.entries.push(move e)
+    }
+}
+
+// Anything that is not in the format is left out: a damaged cache costs a new search, nothing more.
+pub fn Cache.parse(text: str) -> Cache {
+    let c = Cache { boot: "", kernel: "" }
+    for line in text.lines() {
+        if line.starts_with("boot ") {
+            c.boot = line[5u64..line.len()].clone()
+            continue
+        }
+        if line.starts_with("kernel ") {
+            c.kernel = line[7u64..line.len()].clone()
+            continue
+        }
+        let w = line.split(" ")
+        if w.len() != 3u64 && w.len() != 5u64 { continue }
+        let enter = std.num.parse_u64(w[1u64]) ?? 0u64
+        let exit = std.num.parse_u64(w[2u64]) ?? 0u64
+        if enter == 0u64 || exit == 0u64 { continue }
+        let placed = w.len() == 5u64
+        c.put(Entry {
+            name: w[0u64].clone(),
+            enter,
+            exit,
+            before: if placed { w[3u64].clone() } else { "" },
+            after: if placed { w[4u64].clone() } else { "" },
+        })
+    }
+    c
+}
+
+pub fn Cache.text(c: Cache) -> str {
+    let t = "boot ${c.boot}\nkernel ${c.kernel}\n"
+    for e in c.entries {
+        let tail = if e.before.is_empty() { "" } else { " ${e.before} ${e.after}" }
+        t.push("${e.name} ${e.enter} ${e.exit}${tail}\n")
+    }
+    t
+}
