@@ -163,9 +163,13 @@ priv fn fill_run(mut w: bh_runlog.Writer, seed: u64) needs { std.sys.Fs, bh_sys.
         bh_runlog.Thread { tid: 100u32 + i.to_u32(), pid: 100u32 + (i / 3u64).to_u32(), name: "t${i}", start_ns: i, end_ns: from, run_ns: r.below(from), blocked_ns: r.below(from), pushed_ns: r.below(from), samples: r.below(5000u64), stops: r.below(5000u64) }
         for i in 0u64..5u64
     ]
-    w.threads(threads[0u64..if killed { 2u64 } else { 5u64 }])?
+    // in two pieces, the second saying again what the first said of one
+    let index: Vec<u32> = [0u32, 1u32, 2u32, 3u32, 4u32]
+    let last = if killed { 2u64 } else { 5u64 }
+    w.threads_at(index[0u64..2u64], threads[0u64..2u64])?
+    w.threads_at(index[1u64..last], threads[1u64..last])?
     let procs = [bh_runlog.Process { pid: 100u32, ppid: 1u32, name: "p", exe: "/bin/p0", args: ["p", "-v"], start_ns: 0u64, end_ns: from }]
-    w.processes(procs[..])?
+    w.processes_at([0u32][..], procs[..])?
     let reductions = [bh_runlog.Reduction { t_ns: 5u64, end_ns: 9u64, what: "sample_rate", detail: "500 a second" }]
     w.reductions(reductions[..])?
     let losses = [bh_runlog.Loss { t_ns: 7u64, records: 3u64 }]

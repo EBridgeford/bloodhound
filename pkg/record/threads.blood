@@ -1,7 +1,7 @@
 namespace bh_record
 
-// The live threads and the record of every thread of the run. A thread that ended frees its live state; a reused
-// thread id is a new thread.
+// The live threads, their state and their record. A thread that ended frees both once its record is written, so
+// that memory follows the threads there are and not those there were; a reused thread id is a new thread.
 
 @derive(Copy)
 pub struct Th {
@@ -31,7 +31,12 @@ pub struct Threads {
     live: Vec<Th>
     free: Vec<u32>
     by_tid: Map<u32, u32>
-    list: Vec<bh_runlog.Thread>
+    recs: Vec<bh_runlog.Thread>   // of the thread in each slot of `live`
+    count: u32                    // threads so far: the next one's index
+    born: Vec<(u32, u32, u32)>    // index, tid, pid of those the writer has not been told of
+    gone: Vec<u32>                // indexes of those that ended since the writer was last told
+    ended: Vec<bh_runlog.Thread>  // records not yet written, and their indexes
+    ended_ids: Vec<u32>
     // for the CPU time of the whole tree so far: finished intervals, and the running threads' starts
     ran: u64
     running: u64
@@ -39,7 +44,10 @@ pub struct Threads {
 }
 
 pub fn Threads.new() -> Threads {
-    Threads { live: [], free: [], by_tid: Map.new(), list: [], ran: 0u64, running: 0u64, since_sum: 0u64 }
+    Threads {
+        live: [], free: [], by_tid: Map.new(), recs: [], count: 0u32, born: [], gone: [], ended: [], ended_ids: [],
+        ran: 0u64, running: 0u64, since_sum: 0u64
+    }
 }
 
 pub fn Threads.find(t: Threads, tid: u32) -> Option<u32> { t.by_tid.lookup(tid) }
@@ -48,11 +56,13 @@ pub fn Threads.live_count(t: Threads) -> u64 { t.by_tid.len() }
 
 /// a thread that starts at `now`, on a CPU unless `off`
 pub fn Threads.add(mut t: Threads, tid: u32, pid: u32, proc: u32, name: str, now: u64, off: bool) -> u32 {
-    let id = t.list.len().to_u32()
-    t.list.push(bh_runlog.Thread {
+    let id = t.count
+    t.count += 1u32
+    t.born.push((id, tid, pid))
+    let rec = bh_runlog.Thread {
         tid, pid, name: name.clone(), start_ns: now, end_ns: 0u64, run_ns: 0u64, blocked_ns: 0u64, pushed_ns: 0u64,
         samples: 0u64, stops: 0u64
-    })
+    }
     let th = Th {
         id, tid, pid, proc, off, preempted: true, since: now, call: bh_runlog.NO_CALL, call_t: 0u64, call_blocked: 0u64,
         call_ok: false, call_stack: NO_STACK, last: NO_STACK, out_off: std.u64.MAX, out_end: 0u64, out_ok: false,
@@ -63,9 +73,11 @@ pub fn Threads.add(mut t: Threads, tid: u32, pid: u32, proc: u32, name: str, now
         slot = t.free[t.free.len() - 1u64]
         t.free.truncate(t.free.len() - 1u64)
         t.live[slot.to_u64()] = th
+        t.recs[slot.to_u64()] = rec
     } else {
         slot = t.live.len().to_u32()
         t.live.push(th)
+        t.recs.push(rec)
     }
     t.by_tid.insert(tid, slot)
     if !off {
@@ -80,7 +92,7 @@ pub fn Threads.go_off(mut t: Threads, slot: u32, now: u64, preempted: bool) {
     let s = slot.to_u64()
     if t.live[s].off { return }
     let dur = now.saturating_sub(t.live[s].since)
-    t.list[t.live[s].id.to_u64()].run_ns += dur
+    t.recs[s].run_ns += dur
     t.ran += dur
     t.running = t.running.saturating_sub(1u64)
     t.since_sum = t.since_sum.saturating_sub(t.live[s].since)
@@ -109,7 +121,11 @@ pub fn Threads.restart(mut t: Threads, slot: u32, now: u64) {
 pub fn Threads.remove(mut t: Threads, slot: u32, now: u64) {
     let s = slot.to_u64()
     t.go_off(slot, now, false)
-    t.list[t.live[s].id.to_u64()].end_ns = now
+    t.recs[s].end_ns = now
+    t.ended.push(t.recs[s].clone())
+    t.ended_ids.push(t.live[s].id)
+    t.gone.push(t.live[s].id)
+    t.recs[s].name = ""
     let _ = t.by_tid.remove(t.live[s].tid)
     t.live[s].tid = 0u32
     t.free.push(slot)
@@ -120,8 +136,28 @@ pub fn Threads.cpu_ns(t: Threads, now: u64) -> u64 {
     t.ran + (t.running * now).saturating_sub(t.since_sum)
 }
 
+/// the records of the live threads as of `now`, and their indexes
+pub fn Threads.snapshot(t: Threads, now: u64) -> (Vec<u32>, Vec<bh_runlog.Thread>) {
+    let ids: Vec<u32> = []
+    let out: Vec<bh_runlog.Thread> = []
+    for s in 0u64..t.live.len() {
+        if t.live[s].tid == 0u32 { continue }
+        let rec = t.recs[s].clone()
+        rec.end_ns = std.num.max(now, rec.start_ns)
+        ids.push(t.live[s].id)
+        out.push(rec)
+    }
+    (ids, out)
+}
+
+/// the records of the threads that ended have been written
+pub fn Threads.written(mut t: Threads) {
+    t.ended.clear()
+    t.ended_ids.clear()
+}
+
 pub fn Threads.bytes(t: Threads) -> u64 {
-    let n = t.list.len() * 120u64 + t.live.len() * 128u64 + t.by_tid.len() * 24u64
-    for x in t.list { n += if x.name.len() > 23u64 { x.name.len() } else { 0u64 } }
+    let n = (t.recs.len() + t.ended.len()) * 120u64 + t.live.len() * 128u64 + t.by_tid.len() * 24u64
+    for x in t.recs { n += if x.name.len() > 23u64 { x.name.len() } else { 0u64 } }
     n
 }

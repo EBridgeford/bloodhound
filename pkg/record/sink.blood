@@ -2,18 +2,20 @@ namespace bh_record
 
 // Passing what the state machine made to the run's writer, and keeping within the disk budget.
 
+/// records of what ended are written once this many wait
+pub const ENDED_PIECE: u64 = 512u64
+
 /// how much of the state machine's tables the writer has
 pub struct Told {
     files: u64
     nodes: u64     // the next node to add; 0 is the root and never is
     sites: u64
-    threads: u64
     events: bool   // false once event blocks have stopped
     failed: str
 }
 
 pub fn Told.new() -> Told {
-    Told { files: 0u64, nodes: 1u64, sites: 0u64, threads: 0u64, events: true, failed: "" }
+    Told { files: 0u64, nodes: 1u64, sites: 0u64, events: true, failed: "" }
 }
 
 /// size and modification time of `path`, zero when it cannot be seen
@@ -50,11 +52,11 @@ pub fn pass(mut w: bh_runlog.Writer, mut told: Told, mut core: Core)
         told.sites += 1u64
         let _ = w.add_site(s)?
     }
-    while told.threads < core.threads.list.len() {
-        let id = told.threads
-        w.add_thread(id.to_u32(), core.threads.list[id].tid, core.threads.list[id].pid)
-        told.threads += 1u64
+    for born in core.threads.born {
+        let (index, tid, pid) = born
+        w.add_thread(index, tid, pid)
     }
+    core.threads.born.clear()
     if told.events {
         for i in 0u64..core.out.len() {
             let o = core.out[i]
@@ -67,6 +69,27 @@ pub fn pass(mut w: bh_runlog.Writer, mut told: Told, mut core: Core)
         }
     }
     core.out.clear()
+    for index in core.threads.gone { w.end_thread(index) }
+    core.threads.gone.clear()
+    if core.threads.ended.len() >= ENDED_PIECE || core.procs.ended.len() >= ENDED_PIECE || core.losses.len() >= ENDED_PIECE {
+        save_ended(mut w, mut core)?
+    }
+}
+
+/// write the threads and processes that ended and the losses since the last time, and let go of them
+pub fn save_ended(mut w: bh_runlog.Writer, mut core: Core) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !core.threads.ended.is_empty() {
+        w.threads_at(core.threads.ended_ids.view_of(), core.threads.ended.view_of())?
+        core.threads.written()
+    }
+    if !core.procs.ended.is_empty() {
+        w.processes_at(core.procs.ended_ids.view_of(), core.procs.ended.view_of())?
+        core.procs.written()
+    }
+    if !core.losses.is_empty() {
+        w.losses(core.losses.view_of())?
+        core.losses.clear()
+    }
 }
 
 /// The stack table is full: write its totals and start the next epoch.

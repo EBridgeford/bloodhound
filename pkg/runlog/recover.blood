@@ -32,13 +32,18 @@ fn Reading.tally(mut r: Reading, e: Event) {
 
 /// Add what `pending` holds to what was read. Its table entries may already be in `stacks`, and its events
 /// in a block, when the writer was killed between writing them and emptying `pending`.
-fn Reading.pending(mut r: Reading, move l: Left) {
+fn Reading.pending(mut r: Reading, move l: Left, take: |Epoch| -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
     if l.files.is_empty() && l.nodes.is_empty() && l.sites.is_empty() && l.events.is_empty() { return }
-    let e = try { r.epoch(l.epoch)? } catch { Bad {} => {
+    // a run being written moved on while it was read: what `pending` held is in the files
+    if r.done.contains(l.epoch) { return }
+    let turned = try {
+        r.turn_to(l.epoch, take)?
+        true
+    } catch { Bad {} => false, e => fail e }
+    if !turned {
         r.notes.push("pending: damaged")
         return
-    } }
-    let slot = l.epoch.to_u64()
+    }
     let fits = true
     for i in 0u64..l.files.len() {
         let number = l.first_file + i
@@ -49,25 +54,29 @@ fn Reading.pending(mut r: Reading, move l: Left) {
             fits = false
         }
     }
-    for i in 0u64..l.nodes.len() {
-        let number = l.first_node + i
-        let have = r.epochs[e].node_map.len()
-        if number < have { continue }
-        if number > have || l.nodes[i].parent.to_u64() >= have {
-            fits = false
-            break
+    if std.mem.replace(mut r.open, .None) is .Some(open) {
+        let o = open
+        for i in 0u64..l.nodes.len() {
+            let number = l.first_node + i
+            let have = o.nodes.len()
+            if number < have { continue }
+            if number > have || l.nodes[i].parent.to_u64() >= have {
+                fits = false
+                break
+            }
+            o.nodes.push(l.nodes[i])
         }
-        r.node(slot, l.nodes[i])
-    }
-    for i in 0u64..l.sites.len() {
-        let number = l.first_site + i
-        let have = r.run.site_map[slot].len()
-        if number < have { continue }
-        if number > have || l.sites[i].node.to_u64() >= r.epochs[e].node_map.len() {
-            fits = false
-            break
+        for i in 0u64..l.sites.len() {
+            let number = l.first_site + i
+            let have = o.sites.len()
+            if number < have { continue }
+            if number > have || l.sites[i].node.to_u64() >= o.nodes.len() {
+                fits = false
+                break
+            }
+            o.sites.push(l.sites[i])
         }
-        r.site(slot, l.sites[i])
+        r.open = .Some(o)
     }
     if !fits { r.notes.push("pending: its table does not follow the one in stacks") }
 
@@ -90,8 +99,15 @@ fn Reading.pending(mut r: Reading, move l: Left) {
     r.seqs.push(l.seq + 1u32)
 }
 
-/// give every thread index the events use a thread, and every thread a process, when the lists are older
+/// give every thread index the lists or the events name a thread, and every thread a process, when the lists are
+/// older than the events
 priv fn Reading.recover_processes(mut r: Reading) {
+    let numbers: Vec<u32> = []
+    for k in r.processes.keys() { numbers.push(k) }
+    numbers.sort()
+    for k in numbers {
+        if r.processes.remove(k) is .Some(p) { r.run.processes.push(p) }
+    }
     let listed = Set.new<u32>()
     for i in 0u64..r.run.processes.len() { let _ = listed.insert(r.run.processes[i].pid) }
     let extra: Vec<Process> = []
@@ -113,13 +129,15 @@ priv fn Reading.recover_processes(mut r: Reading) {
 }
 
 fn Reading.recover_threads(mut r: Reading) {
-    let have = r.run.threads.len()
-    let top = have
-    let seen: Vec<u32> = []
-    for k in r.seen.keys() { seen.push(k) }
-    for k in seen { top = std.num.max(top, k.to_u64() + 1u64) }
+    let top = 0u64
+    for k in r.threads.keys() { top = std.num.max(top, k.to_u64() + 1u64) }
+    for k in r.seen.keys() { top = std.num.max(top, k.to_u64() + 1u64) }
     let found = 0u64
-    for i in have..top {
+    for i in 0u64..top {
+        if r.threads.remove(i.to_u32()) is .Some(t) {
+            r.run.threads.push(t)
+            continue
+        }
         let none = Seen { tid: 0u32, pid: 0u32, lo_ns: 0u64, hi_ns: 0u64, blocked_ns: 0u64, pushed_ns: 0u64, samples: 0u64, stops: 0u64 }
         let s = r.seen.lookup(i.to_u32()) ?? none
         if s.tid != 0u32 { found += 1u64 }

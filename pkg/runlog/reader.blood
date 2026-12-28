@@ -1,33 +1,47 @@
 namespace bh_runlog
 
-// Reading a run: every epoch is joined into one tree, and totals that were never written are rebuilt from the
-// event blocks and `pending`. Damage to `stacks` or to a block's head stops that file there; a block whose
-// events are damaged is left out alone. What was left out is said in `cut`.
+// Reading a run. `scan` goes through `stacks` once, a section at a time, and hands on one epoch's table with
+// its counts as soon as the next begins, so that a long run is never held whole; counts that were never written
+// are rebuilt from the event blocks and `pending`. `read` joins the epochs into one tree. Damage to `stacks` or
+// to a block's head stops that file there; a block whose events are damaged is left out alone. What was left
+// out is said in `cut`.
 
-priv struct Epoch {
+/// One epoch's table, numbered as the recorder numbered it. `counts[i]` belongs to `sites[i]`, and `nodes[0]`
+/// is the root.
+pub struct Epoch {
+    pub number: u32
+    pub nodes: Vec<Node>
+    /// each node's address as a small number that stands for it in every epoch; 0 where there is none
+    pub node_addr_ids: Vec<u32>
+    pub sites: Vec<Site>
+    pub counts: Vec<Counts>
+    pub buckets: Vec<Bucket>   // of a site and a length there may be two
+    pub waits: Vec<Event>      // those that may be among the run's slowest
+}
+
+/// an epoch whose sections are being read
+priv struct Open {
     number: u32
-    node_map: Vec<u32>          // its node numbers -> nodes of the run
+    nodes: Vec<Node>
+    sites: Vec<Site> = []
     totals: Vec<u8> = []        // the last totals section, uncompressed
     upto: u32 = 0u32            // the last block those totals count
 }
 
-@derive(Copy, Eq, Hash)
-priv struct NodeKey { parent: u32, addr: u64 }
-
-@derive(Copy, Eq, Hash)
-priv struct SiteKey { node: u32, leaf: u64, what: u8, call: u16 }
-
 struct Reading {
     run: Run
-    epochs: Vec<Epoch> = []
-    node_ids: Map<NodeKey, u32>
-    site_ids: Map<SiteKey, u32>
-    bucket_heads: Vec<u32> = []  // site -> its first histogram row plus one, rows chained in bucket order
-    bucket_next: Vec<u32> = []
-    slow: Vec<SlowWait> = []
+    book: Book = Book {}
+    open: Option<Open> = .None
+    done: Set<u32>
+    threads: Map<u32, Thread>
+    processes: Map<u32, Process>
+    listed: Vec<SlowWait> = []   // the last list of slowest waits
+    late: Vec<SlowWait> = []     // waits counted from blocks
     notes: Vec<str> = []
     seqs: Vec<u32> = []          // of `run.blocks`
     seen: Map<u32, Seen>         // thread index -> what the blocks say of it
+    unknown: u64 = 0u64
+    rebuilt: bool = false        // some counts were made again from blocks
 }
 
 priv const EPOCH_MAX: u32 = 1048576u32
@@ -36,132 +50,133 @@ priv const HEAD_GUESS: u64 = 512u64
 
 priv fn no_count() -> Counts { Counts { n: 0u64, ns: 0u64, max_ns: 0u64, blocked_ns: 0u64 } }
 
-fn Reading.epoch(mut r: Reading, number: u32) -> u64 fails { Bad } {
-    for i in 0u64..r.epochs.len() {
-        let k = r.epochs.len() - 1u64 - i
-        if r.epochs[k].number == number { return k }
+priv fn one_more(old: Counts, c: Counts) -> Counts {
+    Counts {
+        n: old.n.saturating_add(c.n), ns: old.ns.saturating_add(c.ns)
+        max_ns: if c.max_ns > old.max_ns { c.max_ns } else { old.max_ns }
+        blocked_ns: old.blocked_ns.saturating_add(c.blocked_ns)
     }
-    if number >= EPOCH_MAX { fail Bad {} }
-    while r.run.site_map.len() <= number.to_u64() { r.run.site_map.push([]) }
-    r.epochs.push(Epoch { number, node_map: [0u32] })
-    r.epochs.len() - 1u64
+}
+
+/// Count what the open epoch holds and hand it on.
+fn Reading.complete(mut r: Reading, take: |Epoch| -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(open) = std.mem.replace(mut r.open, .None) else { return }
+    let Open { number, nodes, sites, totals, upto } = move open
+    let _ = r.done.insert(number)
+    let counts: Vec<Counts> = []
+    let buckets: Vec<Bucket> = []
+    if !totals.is_empty() {
+        let got = try get_totals(mut Cur { b: totals }, sites.len())
+        match move got {
+            .Ok(found) => {
+                let (c, b) = found
+                counts = c
+                buckets = b
+            }
+            .Err(_) => r.notes.push("totals of epoch $number do not fit its table")
+        }
+    }
+    while counts.len() < sites.len() { counts.push(no_count()) }
+    let waits: Vec<Event> = []
+    for w in r.listed {
+        if w.epoch == number && w.event.site.to_u64() < sites.len() { waits.push(w.event) }
+    }
+
+    // the events that came after the last totals
+    let late: Vec<BlockInfo> = []
+    for i in 0u64..r.run.blocks.len() {
+        if r.run.blocks[i].epoch == number && r.seqs[i] > upto { late.push(r.run.blocks[i]) }
+    }
+    if !late.is_empty() {
+        r.rebuilt = true
+        let dir = r.run.dir.clone()
+        let notes = each_block(dir, late.view_of()) { _, events, blocked =>
+            for i in 0u64..events.len() {
+                let e = events[i]
+                r.tally(e)
+                if e.kind > CALL || e.site == NO_SITE { continue }
+                let s = e.site.to_u64()
+                if s >= sites.len() {
+                    r.unknown += 1u64
+                    continue
+                }
+                counts[s] = one_more(counts[s], Counts { n: 1u64, ns: e.dur_ns, max_ns: e.dur_ns, blocked_ns: blocked[i] })
+                if is_wait(e.kind) {
+                    buckets.push(Bucket { site: e.site, bucket: bucket_of(e.dur_ns), n: 1u64, ns: e.dur_ns })
+                    waits.push(e)
+                    r.late.push(SlowWait { epoch: number, event: e })
+                    if r.late.len() >= 4096u64 { keep_slowest(mut r.late) }
+                }
+            }
+        }?
+        for note in move notes { r.notes.push(note) }
+    }
+    let ids = r.book.nodes.clone()
+    while ids.len() < nodes.len() { ids.push(0u32) }
+    take(Epoch { number, nodes, node_addr_ids: ids, sites, counts, buckets, waits })
+}
+
+/// make `number` the open epoch, handing on the one before
+fn Reading.turn_to(mut r: Reading, number: u32, take: |Epoch| -> ()) needs { std.sys.Fs } fails { std.sys.IoError, Bad } {
+    if r.open is .Some(o) {
+        if o.number == number { return }
+    }
+    if number >= EPOCH_MAX || r.done.contains(number) { fail Bad {} }
+    r.complete(take)?
+    r.book.next_epoch()
+    r.open = .Some(Open { number, nodes: [Node { parent: 0u32, addr: 0u64 }] })
 }
 
 /// add a table section. It is checked as a whole before any of it is taken.
 priv fn Reading.table(mut r: Reading, mut c: Cur) fails { Bad } {
-    let number = c.int32()?
-    let e = r.epoch(number)?
-    let slot = number.to_u64()
-    let files: Vec<File> = []
-    for _ in 0u64..c.count()? {
-        let path = c.text()?
-        let build_id = c.text()?
-        let size = c.int()?
-        let mtime_ns = c.int()?
-        files.push(File { path, build_id, size, mtime_ns })
+    let .Some(open) = std.mem.replace(mut r.open, .None) else { return }
+    let o = open
+    let nodes = o.nodes.len()
+    let sites = o.sites.len()
+    let got = try get_table(mut c, mut r.book, mut r.run.files, mut o.nodes, mut o.sites)
+    if got is .Err(_) {
+        o.nodes.truncate(nodes)
+        o.sites.truncate(sites)
+        r.book.nodes.truncate(nodes)
     }
-    let first_node = c.int()?
-    if first_node != r.epochs[e].node_map.len() { fail Bad {} }
-    let n = c.count()?
-    let nodes: Vec<Node> = Vec.with_capacity(n)
-    for i in 0u64..n {
-        let own = first_node + i
-        let parent = undelta(own, c.int()?)
-        if parent >= own { fail Bad {} }
-        nodes.push(Node { parent: parent.to_u32(), addr: 0u64 })
-    }
-    let last = 0u64
-    for i in 0u64..n {
-        last = undelta(last, c.int()?)
-        nodes[i].addr = last
-    }
-    let first_site = c.int()?
-    if first_site != r.run.site_map[slot].len() { fail Bad {} }
-    let m = c.count()?
-    let sites: Vec<Site> = Vec.with_capacity(m)
-    for _ in 0u64..m {
-        let node = c.int32()?
-        if node.to_u64() >= first_node + n { fail Bad {} }
-        sites.push(Site { node, leaf: 0u64, what: 0u8, call: 0u16 })
-    }
-    last = 0u64
-    for i in 0u64..m {
-        last = undelta(last, c.int()?)
-        sites[i].leaf = last
-    }
-    for i in 0u64..m { sites[i].what = c.byte()? }
-    for i in 0u64..m { sites[i].call = c.int16()? }
-    c.done()?
-
-    for f in move files { r.run.files.push(f) }
-    for i in 0u64..n { r.node(slot, nodes[i]) }
-    for i in 0u64..m { r.site(slot, sites[i]) }
-}
-
-/// join an epoch's next node to the run's tree; its parent is one the epoch already has
-fn Reading.node(mut r: Reading, slot: u64, n: Node) {
-    let e = r.epoch_at(slot)
-    let parent = r.epochs[e].node_map[n.parent.to_u64()]
-    let key = NodeKey { parent, addr: n.addr }
-    let id = r.run.nodes.len().to_u32()
-    if r.node_ids.lookup(key) is .Some(known) {
-        id = known
-    } else {
-        r.node_ids.insert(key, id)
-        r.run.nodes.push(Node { parent, addr: key.addr })
-    }
-    r.epochs[e].node_map.push(id)
-}
-
-fn Reading.site(mut r: Reading, slot: u64, s: Site) {
-    let e = r.epoch_at(slot)
-    let node = r.epochs[e].node_map[s.node.to_u64()]
-    let key = SiteKey { node, leaf: s.leaf, what: s.what, call: s.call }
-    let id = r.run.sites.len().to_u32()
-    if r.site_ids.lookup(key) is .Some(known) {
-        id = known
-    } else {
-        r.site_ids.insert(key, id)
-        r.run.sites.push(Site { node, leaf: s.leaf, what: s.what, call: s.call })
-        r.run.counts.push(no_count())
-    }
-    r.run.site_map[slot].push(id)
-}
-
-/// where the epoch numbered `slot`, which is known, is in `epochs`
-priv fn Reading.epoch_at(r: Reading, slot: u64) -> u64 {
-    let k = r.epochs.len() - 1u64
-    while k > 0u64 && r.epochs[k].number.to_u64() != slot { k -= 1u64 }
-    k
+    r.open = .Some(o)
+    if got is .Err(_) { fail Bad {} }
 }
 
 /// one section of `stacks`
-priv fn Reading.section(mut r: Reading, kind: u8, move raw: Vec<u8>) fails { Bad } {
+priv fn Reading.section(mut r: Reading, kind: u8, move raw: Vec<u8>, take: |Epoch| -> ())
+    needs { std.sys.Fs } fails { std.sys.IoError, Bad }
+{
     let c = Cur { b: raw }
     if kind == TABLE {
+        r.turn_to(c.int32()?, take)?
         r.table(mut c)?
         return
     }
     if kind == TOTALS {
-        let number = c.int32()?
-        let e = r.epoch(number)?
+        r.turn_to(c.int32()?, take)?
         let upto = c.int32()?
-        r.epochs[e].upto = upto
-        r.epochs[e].totals = c.b
+        if std.mem.replace(mut r.open, .None) is .Some(open) {
+            let o = open
+            o.upto = upto
+            o.totals = c.b[c.at..c.b.len()].to_vec()
+            r.open = .Some(o)
+        }
         return
     }
     if kind == META {
         r.run.meta = get_meta(mut c)?
     } else if kind == THREADS {
-        r.run.threads = get_threads(mut c)?
+        get_threads(mut c, mut r.threads)?
     } else if kind == PROCESSES {
-        r.run.processes = get_processes(mut c)?
+        get_processes(mut c, mut r.processes)?
     } else if kind == REDUCTIONS {
         r.run.reductions = get_reductions(mut c)?
     } else if kind == LOSSES {
-        r.run.losses = get_losses(mut c)?
+        get_losses(mut c, mut r.run.losses)?
     } else if kind == SLOWEST {
-        r.slow = get_slowest(mut c)?
+        // taken before the tables were read
+        return
     } else if kind == FINAL {
         r.run.end = .Some(get_final(mut c)?)
     } else {
@@ -170,26 +185,78 @@ priv fn Reading.section(mut r: Reading, kind: u8, move raw: Vec<u8>) fails { Bad
     c.done()?
 }
 
-priv fn Reading.stacks(mut r: Reading, b: [u8]) {
+/// the header of the section at `at`, with all of it in `buf`; none when it is not whole
+priv fn section_from(fd: std.os.Fd, size: u64, at: u64, mut buf: std.bytes.Bytes) -> Option<Head>
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    buf.clear()
+    read_span(fd, at, std.num.min(HEADER, size - at), mut buf)?
+    let .Some(h) = header_at(buf.view_of(), 0u64) else { return .None }
+    if h.stored > size - at - HEADER { return .None }
+    read_span(fd, at + HEADER, h.stored, mut buf)?
+    section_at(buf.view_of(), 0u64)
+}
+
+/// Before the tables are read: the last list of slowest waits, which says of which epochs they are. A run of
+/// another format is refused.
+priv fn Reading.survey(mut r: Reading, fd: std.os.Fd, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
     let at = 0u64
-    while at < b.len() {
-        if section_at(b, at) is .Some(h) {
-            let ok = try {
-                let raw = inflate(b[at + HEADER..at + HEADER + h.stored], h.raw)?
+    let last: Vec<u8> = []
+    let raw_len = 0u64
+    while at < size {
+        let .Some(h) = section_from(fd, size, at, mut buf)? else { break }
+        if h.kind == SLOWEST {
+            last = buf.view_of()[HEADER..HEADER + h.stored].to_vec()
+            raw_len = h.raw
+        } else if h.kind == META && at == 0u64 {
+            let version = try {
+                let c = Cur { b: inflate(buf.view_of()[HEADER..HEADER + h.stored], h.raw)? }
+                c.int()?
+            } catch { Bad {} => VERSION }
+            if version != VERSION {
+                fail std.sys.IoError {
+                    kind: .Invalid
+                    path: "${r.run.dir} was recorded by another version of bloodhound (format $version, this one reads $VERSION)"
+                }
+            }
+        }
+        at += HEADER + h.stored
+    }
+    if !last.is_empty() {
+        try {
+            let c = Cur { b: inflate(last.view_of(), raw_len)? }
+            r.listed = get_slowest(mut c)?
+        } catch { Bad {} => {} }
+    }
+}
+
+priv fn Reading.stacks(mut r: Reading, take: |Epoch| -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = stacks_name(r.run.dir)
+    let size = std.sys.Fs.stat(path)?.len
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    r.survey(fd, size)?
+    let buf = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < size {
+        if section_from(fd, size, at, mut buf)? is .Some(h) {
+            let got = try {
+                let raw = inflate(buf.view_of()[HEADER..HEADER + h.stored], h.raw)?
                 if raw.len() != h.raw { fail Bad {} }
-                r.section(h.kind, move raw)?
+                r.section(h.kind, move raw, take)?
                 true
-            } catch { Bad {} => false }
-            if ok {
+            } catch { Bad {} => false, e => fail e }
+            if got {
                 at += HEADER + h.stored
                 continue
             }
         }
-        let left = b.len() - at
+        let left = size - at
         r.notes.push("stacks: cut or damaged at byte $at, $left bytes left out")
         break
     }
-    if b.is_empty() { r.notes.push("stacks: empty") }
+    if size == 0u64 { r.notes.push("stacks: empty") }
 }
 
 /// note the blocks of one events file from their heads, without reading their events
@@ -228,118 +295,15 @@ priv fn Reading.blocks(mut r: Reading, dir: str, number: u32) needs { std.sys.Fs
     }
 }
 
-/// add one count to a site of the run
-priv fn Reading.add(mut r: Reading, site: u32, c: Counts) {
-    let s = site.to_u64()
-    let old = r.run.counts[s]
-    r.run.counts[s] = Counts {
-        n: old.n.saturating_add(c.n), ns: old.ns.saturating_add(c.ns)
-        max_ns: if c.max_ns > old.max_ns { c.max_ns } else { old.max_ns }
-        blocked_ns: old.blocked_ns.saturating_add(c.blocked_ns)
-    }
-}
-
-priv fn Reading.add_bucket(mut r: Reading, site: u32, bucket: u8, n: u64, ns: u64) {
-    let s = site.to_u64()
-    while r.bucket_heads.len() <= s { r.bucket_heads.push(0u32) }
-    let before = 0u64          // row plus one of the entry to link after; 0 is the head
-    let at = r.bucket_heads[s].to_u64()
-    while at != 0u64 && r.run.buckets[at - 1u64].bucket < bucket {
-        before = at
-        at = r.bucket_next[at - 1u64].to_u64()
-    }
-    if at != 0u64 && r.run.buckets[at - 1u64].bucket == bucket {
-        r.run.buckets[at - 1u64].n = r.run.buckets[at - 1u64].n.saturating_add(n)
-        r.run.buckets[at - 1u64].ns = r.run.buckets[at - 1u64].ns.saturating_add(ns)
-        return
-    }
-    r.run.buckets.push(Bucket { site, bucket, n, ns })
-    r.bucket_next.push(at.to_u32())
-    let row = r.run.buckets.len().to_u32()
-    if before == 0u64 { r.bucket_heads[s] = row } else { r.bucket_next[before - 1u64] = row }
-}
-
-/// the run's site for an epoch's, if the epoch's table has it
-priv fn site_of(map: Vec<Vec<u32>>, epoch: u32, site: u32) -> u32 {
-    let e = epoch.to_u64()
-    if e < map.len() && site.to_u64() < map[e].len() { map[e][site.to_u64()] } else { NO_SITE }
-}
-
-/// add an epoch's last totals to the run's
-priv fn Reading.totals(mut r: Reading, number: u32, move raw: Vec<u8>) fails { Bad } {
-    let c = Cur { b: raw }
-    let _ = c.int32()?
-    let _ = c.int32()?
-    let next = 0u64
-    for _ in 0u64..c.count()? {
-        let local = next.saturating_add(c.int()?)
-        next = local.saturating_add(1u64)
-        let n = c.int()?
-        let ns = c.int()?
-        let max_ns = c.int()?
-        let blocked_ns = c.int()?
-        if local >= 0xFFFF_FFFFu64 { fail Bad {} }
-        let site = site_of(r.run.site_map, number, local.to_u32())
-        if site == NO_SITE { fail Bad {} }
-        r.add(site, Counts { n, ns, max_ns, blocked_ns })
-    }
-    for _ in 0u64..c.count()? {
-        let local = c.int32()?
-        let bucket = c.byte()?
-        let n = c.int()?
-        let ns = c.int()?
-        let site = site_of(r.run.site_map, number, local)
-        if site == NO_SITE { fail Bad {} }
-        r.add_bucket(site, bucket, n, ns)
-    }
-    c.done()?
-}
-
-/// count the events that came after their epoch's last totals: later blocks, and `pending`
-priv fn Reading.rebuild(mut r: Reading) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let upto: Map<u32, u32> = Map.new()
-    for i in 0u64..r.epochs.len() { upto.insert(r.epochs[i].number, r.epochs[i].upto) }
-    let late: Vec<BlockInfo> = []
-    for i in 0u64..r.run.blocks.len() {
-        if r.seqs[i] > (upto.lookup(r.run.blocks[i].epoch) ?? 0u32) { late.push(r.run.blocks[i]) }
-    }
-    if late.is_empty() { return }
-    let dir = r.run.dir.clone()
-    let unknown = 0u64
-    let notes = each_block(dir, late.view_of()) { b, events, blocked =>
-        for i in 0u64..events.len() {
-            let e = events[i]
-            r.tally(e)
-            if e.kind > CALL || e.site == NO_SITE { continue }
-            let site = site_of(r.run.site_map, b.epoch, e.site)
-            if site == NO_SITE {
-                unknown += 1u64
-                continue
-            }
-            r.add(site, Counts { n: 1u64, ns: e.dur_ns, max_ns: e.dur_ns, blocked_ns: blocked[i] })
-            if is_wait(e.kind) {
-                r.add_bucket(site, bucket_of(e.dur_ns), 1u64, e.dur_ns)
-                r.slow.push(SlowWait { epoch: b.epoch, event: e })
-                if r.slow.len() >= 4096u64 { keep_slowest(mut r.slow) }
-            }
-        }
-    }?
-    for note in move notes { r.notes.push(note) }
-    if r.seqs.len() > 0u64 && r.seqs[r.seqs.len() - 1u64].to_u64() > r.seqs.len() {
-        r.notes.push("event blocks are missing, and what they held is not in the rebuilt totals")
-    }
-    if unknown > 0u64 { r.notes.push("$unknown events refer to sites that were not read") }
-}
-
-/// Read the run in `dir`. Fails only when the files cannot be read at all.
-pub fn read(dir: str) -> Run needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Read the run, handing on each epoch. Also the slowest waits with their epochs.
+priv fn walk(dir: str, take: |Epoch| -> ()) -> (Run, Vec<SlowWait>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let r = Reading {
         run: Run {
             dir: dir.clone(), meta: empty_meta(), files: [], nodes: [Node { parent: 0u32, addr: 0u64 }], sites: [], counts: []
             buckets: [], slowest: [], threads: [], processes: [], reductions: [], losses: [], blocks: [], site_map: []
             end: .None, cut: ""
         }
-        node_ids: Map.new(), site_ids: Map.new(), seen: Map.new()
+        done: Set.new(), threads: Map.new(), processes: Map.new(), seen: Map.new()
     }
     // a run still being written moves things from `pending` to the events files and `stacks`, so they are
     // read in that order: what moved in between is then found twice, and told apart, rather than missed
@@ -360,22 +324,25 @@ pub fn read(dir: str) -> Run needs { std.sys.Fs } fails { std.sys.IoError } {
     numbers.sort()
     for n in numbers { r.blocks(dir, n.to_u32())? }
     r.order_blocks()
-    let buf = std.bytes.Bytes.new()
-    std.sys.Fs.read_into(stacks_name(dir), mut buf)?
-    r.stacks(buf.view_of())
-    if move left is .Some(l) { r.pending(move l) }
-
-    for i in 0u64..r.epochs.len() {
-        let number = r.epochs[i].number
-        let raw = std.mem.replace(mut r.epochs[i].totals, [])
-        if raw.is_empty() { continue }
-        try { r.totals(number, move raw)? } catch { Bad {} => {
-            r.notes.push("totals of epoch $number do not fit its table")
-        } }
+    r.stacks(take)?
+    if move left is .Some(l) { r.pending(move l, take)? }
+    r.complete(take)?
+    // blocks of an epoch whose table never reached `stacks`
+    for i in 0u64..r.run.blocks.len() {
+        let number = r.run.blocks[i].epoch
+        if r.done.contains(number) { continue }
+        r.open = .Some(Open { number, nodes: [Node { parent: 0u32, addr: 0u64 }] })
+        r.book.next_epoch()
+        r.complete(take)?
     }
-    r.rebuild()?
-    r.recover_threads()
     r.finish()
+}
+
+/// Read the run in `dir` one epoch at a time. The run it returns has no stack table: no nodes, sites, counts or
+/// histograms, and no site for the slowest waits.
+pub fn scan(dir: str, take: |Epoch| -> ()) -> Run needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (run, _) = walk(dir, take)?
+    run
 }
 
 /// blocks in the order they were written, which is time order
@@ -391,19 +358,6 @@ priv fn Reading.order_blocks(mut r: Reading) {
     }
     r.run.blocks = blocks
     r.seqs = seqs
-}
-
-/// by site and bucket
-priv fn Reading.sort_buckets(mut r: Reading) {
-    let sorted: Vec<Bucket> = Vec.with_capacity(r.run.buckets.len())
-    for s in 0u64..r.bucket_heads.len() {
-        let at = r.bucket_heads[s].to_u64()
-        while at != 0u64 {
-            sorted.push(r.run.buckets[at - 1u64])
-            at = r.bucket_next[at - 1u64].to_u64()
-        }
-    }
-    r.run.buckets = sorted
 }
 
 /// the 100 longest, longest first, each once
@@ -435,15 +389,20 @@ priv fn keep_slowest(mut slow: Vec<SlowWait>) {
     slow.truncate(n)
 }
 
-priv fn Reading.finish(move r: Reading) -> Run {
-    keep_slowest(mut r.slow)
-    let slow: Vec<Event> = []
-    for i in 0u64..r.slow.len() {
-        let e = r.slow[i].event
-        slow.push(Event { site: site_of(r.run.site_map, r.slow[i].epoch, e.site), ..e })
+priv fn Reading.finish(move r: Reading) -> (Run, Vec<SlowWait>) {
+    r.recover_threads()
+    if r.rebuilt && r.seqs.len() > 0u64 && r.seqs[r.seqs.len() - 1u64].to_u64() > r.seqs.len() {
+        r.notes.push("event blocks are missing, and what they held is not in the rebuilt totals")
     }
-    r.sort_buckets()
+    if r.unknown > 0u64 {
+        let n = r.unknown
+        r.notes.push("$n events refer to sites that were not read")
+    }
     let cut = std.text.join(r.notes, "; ")
-    let Reading { run, .. } = move r
-    Run { slowest: slow, cut, ..run }
+    let Reading { run, listed, late, .. } = move r
+    let slow = listed
+    for w in late { slow.push(w) }
+    keep_slowest(mut slow)
+    let waits: Vec<Event> = [Event { site: NO_SITE, ..w.event } for w in slow]
+    (Run { slowest: waits, cut, ..run }, slow)
 }
