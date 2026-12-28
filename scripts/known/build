@@ -20,6 +20,8 @@ cc_() { clang "${CFLAGS[@]}" "$@"; }
 
 cc_ -o "$OUT/split-c" split.c
 cc_ -o "$OUT/tiny" tiny.c tiny.S
+# small leaf functions without a frame
+cc_ -momit-leaf-frame-pointer -o "$OUT/leaf-c" leaf.c
 for p in waits crowd pingpong memory recurse shorts deaths io tree; do
     cc_ -o "$OUT/$p" "$p.c"
 done
@@ -35,6 +37,7 @@ clang "${NOFP[@]}" -g -o "$OUT/frameless" frameless.c
 clang++ "${NOFP[@]}" -g -o "$OUT/frameless-cpp" frameless.cpp
 
 rustc --edition 2021 -C opt-level=3 -C debuginfo=2 -C force-frame-pointers=yes -o "$OUT/split-rs" split.rs
+rustc --edition 2021 -C opt-level=3 -C debuginfo=2 -C force-frame-pointers=yes -o "$OUT/leaf-rs" leaf.rs
 # a release build as cargo makes it, without frame pointers
 rustc --edition 2021 -C opt-level=3 -C debuginfo=2 -C force-frame-pointers=no -o "$OUT/split-rs-nofp" split.rs
 

@@ -1,0 +1,183 @@
+namespace bh_record
+
+// The callers a frame pointer chain skips, on made-up stacks, rules and code. The code is an ELF image in memory,
+// mapped at CODE, with a call before each return address.
+
+const AT: u64 = 0x10000u64
+const STACK: u64 = 0x7000000u64
+const BODY: u64 = 0x1000u64
+
+/// return addresses: in `caller`, in `grand`, in `main`
+const IN_C: u64 = AT + 0x205u64
+const IN_G: u64 = AT + 0x305u64
+const IN_M: u64 = AT + 0x405u64
+/// the leaf's entry and an instruction of it
+const LEAF: u64 = AT + 0x100u64
+const IN_LEAF: u64 = AT + 0x110u64
+
+priv fn put_call(mut image: std.bytes.Bytes, ra: u64, to: u64) {
+    let at = BODY + (ra - AT) - 5u64
+    image.put_u32_le(at, 0xe8u32)
+    image.put_u32_le(at + 1u64, (to.wrapping_sub(ra) & 0xffff_ffffu64).to_u32())
+}
+
+priv fn image() -> Vec<u8> {
+    let b = std.bytes.Bytes.zeroed(BODY * 2u64)
+    b.put_u32_le(0u64, 0x464c457fu32)
+    b.put_u32_le(4u64, 2u32)
+    b.put_u16_le(18u64, 62u16)
+    b.put_u64_le(32u64, 64u64)    // program headers
+    b.put_u16_le(56u64, 1u16)
+    b.put_u32_le(64u64, 1u32)     // PT_LOAD, executable
+    b.put_u32_le(68u64, 5u32)
+    b.put_u64_le(72u64, BODY)
+    b.put_u64_le(80u64, BODY)
+    b.put_u64_le(96u64, BODY)
+    for i in 0x100u64..0x200u64 { b.put_u32_le(BODY + i - (i % 4u64), 0x90909090u32) }
+    put_call(mut b, IN_C, LEAF)
+    put_call(mut b, IN_G, AT + 0x200u64)
+    put_call(mut b, IN_M, AT + 0x300u64)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// the rules of a function [lo, lo + 0x100) with a frame of `size` bytes above rsp, or one found from rbp
+priv fn rules(lo: u64, size: u64, by_rbp: bool, slot: u64) -> Rule {
+    let reg = if by_rbp { bh_unwind.REG_RBP } else { bh_unwind.REG_RSP }
+    Rule {
+        step: bh_remote.Step {
+            lo: BODY + (lo - AT), hi: BODY + (lo - AT) + 0x100u64, cfa: .Reg { reg, off: size.to_i64() }, rbp: .Same,
+            ra: .At { off: -8i64 }, signal: false
+        },
+        slot
+    }
+}
+
+priv fn set_up() -> (Procs, u32, Deep) needs { bh_remote.Files } {
+    let p = Procs.new()
+    let proc = p.add(1u32, 0u32, 0u64)
+    let file = p.file("/x", "")
+    p.map(proc, AT, BODY, file, BODY)
+    let d = Deep.new(true)
+    let slot = bh_remote.Tables.from_image(mut d.tables, image(), "/x")
+    d.files.push(Opened { slot, serial: d.tables.files[slot].serial })
+    d.learn(p.norm(proc, IN_LEAF), .Some(rules(LEAF, 8u64, false, slot)))
+    d.learn(p.norm(proc, IN_C - 1u64), .Some(rules(AT + 0x200u64, 16u64, true, slot)))
+    d.learn(p.norm(proc, IN_G - 1u64), .Some(rules(AT + 0x300u64, 16u64, true, slot)))
+    (p, proc, d)
+}
+
+priv fn words(w: [u64]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.zeroed(w.len() * 8u64)
+    for i in 0u64..w.len() { b.put_u64_le(i * 8u64, w[i]) }
+    b
+}
+
+priv fn regs() -> Regs { Regs { ip: IN_LEAF, sp: STACK, bp: STACK + 64u64 } }
+
+test "a call instruction is told by the bytes that end with it" {
+    assert after_call(b"\xe8\x01\x02\x03\x04")
+    assert after_call(b"\x90\xff\xd0")
+    assert after_call(b"\x41\xff\xd2")
+    assert after_call(b"\xff\x50\x10")
+    assert after_call(b"\xff\x15\x01\x02\x03\x04")
+    assert after_call(b"\xff\x14\x24")
+    assert !after_call(b"\x90\x90\x90\x90\x90")
+    assert !after_call(b"\xff\xe0")    // a jump
+    assert !after_call(b"")
+}
+
+test "the call that entered a function is found in the interrupted one" {
+    let b = b"\x90\xe8\x0a\x00\x00\x00\x90\x90"
+    // at 0x100 the call ends at 0x106 and goes to 0x110: found after it, and before it as in a loop
+    assert call_into(b, 0x100u64, 0x110u64, 7u64, true) == .Some(6u64)
+    assert call_into(b, 0x100u64, 0x110u64, 0u64, true) == .Some(6u64)
+    assert call_into(b, 0x100u64, 0x111u64, 7u64, true) == .None
+    // an indirect call just before may go anywhere, where one is allowed
+    assert call_into(b"\xff\xd0\x90", 0x100u64, 0x999u64, 2u64, false) == .None
+    assert call_into(b"\xff\xd0\x90", 0x100u64, 0x999u64, 2u64, true) == .Some(2u64)
+}
+
+test "a function with a jump out of it may have left without returning" {
+    assert !may_jump_out(b"\x90\xc3", 0x100u64)
+    assert !may_jump_out(b"\xeb\x01\x90\xc3", 0x100u64)    // a jump inside
+    assert may_jump_out(b"\xe9\x00\x10\x00\x00", 0x100u64)
+    assert may_jump_out(b"\xff\xe0", 0x100u64)
+}
+
+test "the caller of a function without a frame is taken from the stack" {
+    provide { bh_remote.Files } {
+    let (procs, proc, d) = set_up()
+    let ips: Vec<u64> = [IN_LEAF, IN_G, IN_M]
+    let stack = words([IN_C, 0u64])
+    assert d.callers(procs, proc, regs(), stack.view_of(), mut ips) == .Proved
+    assert ips.len() == 4u64 && ips[1u64] == IN_C && ips[2u64] == IN_G
+    // already there: nothing is added
+    assert d.callers(procs, proc, regs(), stack.view_of(), mut ips) == .Proved
+    assert ips.len() == 4u64
+    }
+}
+
+test "a return address that cannot be read or does not follow a call is not used" {
+    provide { bh_remote.Files } {
+    let (procs, proc, d) = set_up()
+    let ips: Vec<u64> = [IN_LEAF, IN_G]
+    assert d.callers(procs, proc, regs(), b"", mut ips) == .Unproved
+    let junk = words([IN_C + 1u64])
+    assert d.callers(procs, proc, regs(), junk.view_of(), mut ips) == .Unproved
+    let outside = words([0x7777_0000u64])
+    assert d.callers(procs, proc, regs(), outside.view_of(), mut ips) == .Unproved
+    assert ips.len() == 2u64
+    d.learn(procs.norm(proc, IN_LEAF), .None)
+    let good = words([IN_C])
+    assert d.callers(procs, proc, regs(), good.view_of(), mut ips) == .Unproved
+    assert ips.len() == 2u64
+    }
+}
+
+test "a frame found from rbp is complete, and a saved and reused rbp ends the chain" {
+    provide { bh_remote.Files } {
+    let (procs, proc, d) = set_up()
+    let ips: Vec<u64> = [IN_C - 1u64, IN_G]
+    let stack = words([IN_M, IN_M])
+    d.learn(procs.norm(proc, IN_C - 1u64), .Some(rules(AT + 0x200u64, 16u64, true, 0u64)))
+    assert d.callers(procs, proc, regs(), stack.view_of(), mut ips) == .Proved
+    assert ips.len() == 2u64
+    // the leaf pushed rbp and uses it: what the kernel followed from it is nonsense
+    let saving = rules(LEAF, 16u64, false, 0u64)
+    saving.step.rbp = .At { off: -16i64 }
+    d.learn(procs.norm(proc, IN_LEAF), .Some(saving))
+    let chain: Vec<u64> = [IN_LEAF, 12345u64, 67890u64]
+    let used = words([STACK + 640u64, IN_C])
+    assert d.callers(procs, proc, regs(), used.view_of(), mut chain) == .Proved
+    assert chain.len() == 2u64 && chain[1u64] == IN_C
+    // pushed and still the same: the chain stands
+    let kept: Vec<u64> = [IN_LEAF, IN_G]
+    let same = words([regs().bp, IN_C])
+    assert d.callers(procs, proc, regs(), same.view_of(), mut kept) == .Proved
+    assert kept.len() == 3u64
+    }
+}
+
+test "a sample from before a call or a return is placed in its function" {
+    provide { bh_remote.Files } {
+    let (procs, proc, d) = set_up()
+    // taken in the caller, interrupted in the leaf
+    let inside: Vec<u64> = [IN_LEAF, IN_C, IN_G]
+    let _ = d.sampled_in(procs, proc, IN_C - 1u64, mut inside)
+    assert inside.len() == 2u64 && inside[0u64] == IN_C - 1u64 && inside[1u64] == IN_G
+    // taken in the leaf, interrupted after it returned: the call's return address stands for the caller
+    let back: Vec<u64> = [IN_C + 3u64, IN_G]
+    d.learn(procs.norm(proc, IN_C + 3u64), .Some(rules(AT + 0x200u64, 16u64, true, 0u64)))
+    let _ = d.sampled_in(procs, proc, IN_LEAF, mut back)
+    assert back.len() == 3u64 && back[0u64] == IN_LEAF && back[1u64] == IN_C && back[2u64] == IN_G
+    // returned, and its caller has since called something else: the frame above has the call
+    let sibling: Vec<u64> = [IN_G + 3u64, IN_C, IN_M]
+    d.learn(procs.norm(proc, IN_G + 3u64), .Some(rules(AT + 0x300u64, 16u64, true, 0u64)))
+    let _ = d.sampled_in(procs, proc, IN_LEAF, mut sibling)
+    assert sibling.len() == 3u64 && sibling[1u64] == IN_C && sibling[2u64] == IN_M
+    // the interrupted function does not call it: the chain is not this sample's
+    let other: Vec<u64> = [IN_G + 3u64, IN_M]
+    let _ = d.sampled_in(procs, proc, IN_LEAF, mut other)
+    assert other.len() == 1u64 && other[0u64] == IN_LEAF
+    }
+}

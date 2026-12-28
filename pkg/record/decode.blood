@@ -28,6 +28,10 @@ pub struct Decoder {
     partial: u64
     /// decoding stacks from copies, when the program keeps no frame pointers
     deep: Deep
+    /// finding the callers a frame pointer chain skips
+    leaf: Deep
+    /// samples whose caller could not be proved
+    unproved: u64
     /// samples whose stack was cut, and those whose upper part comes from an earlier one
     cut: u64
     joined: u64
@@ -39,7 +43,8 @@ pub struct Decoder {
 pub fn Decoder.new(move kinds: Map<u64, u32>, move calls: Vec<u16>, start_ns: u64) -> Decoder {
     Decoder {
         kinds, calls, wrappers: Wrappers.new(), start_ns, weight_times: 1u64, ips: Vec.with_capacity(HEADROOM),
-        records: 0u64, throttle: Throttle.new(), execed: [], partial: 0u64, deep: Deep.new(false), cut: 0u64,
+        records: 0u64, throttle: Throttle.new(), execed: [], partial: 0u64, deep: Deep.new(false), leaf: Deep.new(false), unproved: 0u64,
+        cut: 0u64,
         joined: 0u64, unframed: [], judged: 0u64
     }
 }
@@ -108,6 +113,13 @@ fn Decoder.sample(mut d: Decoder, mut core: Core, b: [u8], at: u64, end: u64, t:
                 .Cut => d.cut += 1u64,
             }
             d.deep.sampled_at(core.procs, proc, ip, mut d.ips)
+        } else if !d.deep.on && d.ips.len() > 0u64 && copied(b, after, end) is .Some(c) {
+            let proc = core.proc_for(pid, t)
+            // the chain starts at the interrupted instruction, whose registers these are
+            let now = Regs { ip: d.ips[0u64], sp: c.regs.sp, bp: c.regs.bp }
+            let found = d.leaf.callers(core.procs, proc, now, b[c.from..c.from + c.len], mut d.ips)
+            let placed = d.leaf.sampled_in(core.procs, proc, ip, mut d.ips)
+            if found == .Unproved || placed == .Unproved { d.unproved += 1u64 }
         } else {
             if d.ips.len() == 0u64 { d.ips.push(ip) } else { d.ips[0u64] = ip }
         }
@@ -135,7 +147,16 @@ fn Decoder.sample(mut d: Decoder, mut core: Core, b: [u8], at: u64, end: u64, t:
         if size > 0u64 && size <= end - after - 8u64 && after + 16u64 + size <= end {
             let got = std.num.min(u64_at(b, after + 8u64 + size), size)
             let proc = core.proc_for(pid, t)
-            whole = d.wrappers.fix(core.procs, proc, mut d.ips, b[after + 8u64..after + 8u64 + got])
+            let stack = b[after + 8u64..after + 8u64 + got]
+            whole = d.wrappers.fix(core.procs, proc, mut d.ips, stack)
+            // a call made by the program's own code, in a function that may have no frame; the copy starts at rsp
+            if d.ips.len() > 0u64 && !d.wrappers.covers(core.procs, proc, d.ips[0u64]) {
+                let now = Regs { ip: d.ips[0u64], sp: 0u64, bp: 0u64 }
+                if d.leaf.callers(core.procs, proc, now, stack, mut d.ips) is .Unproved {
+                    d.unproved += 1u64
+                    whole = false
+                }
+            }
         }
     }
     if !whole { d.partial += 1u64 }

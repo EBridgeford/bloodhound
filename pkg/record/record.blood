@@ -326,6 +326,7 @@ priv fn watch(
     let start_ns = bh_sys.mono_ns()
     let d = Decoder.new(s.kinds.clone(), nrs, start_ns)
     if s.deep { d.deep = Deep.new(true) }
+    if !s.deep { d.leaf = Deep.new(true) }
     let names = Names.new()
     let outside = Outside.new()
     let told = Told.new()
@@ -446,6 +447,7 @@ priv fn watch(
     counters.push(bh_runlog.Counter { name: "stored_bytes", value: most_stored })
     if core.lost > 0u64 { counters.push(bh_runlog.Counter { name: "lost_call_records", value: core.lost_calls }) }
     if left > 0u64 { counters.push(bh_runlog.Counter { name: "left_running", value: left }) }
+    if !s.deep { counters.push(bh_runlog.Counter { name: "callers_unproved", value: d.unproved }) }
     if s.deep {
         counters.push(bh_runlog.Counter { name: "cut_stacks", value: d.cut })
         counters.push(bh_runlog.Counter { name: "joined_stacks", value: d.joined })

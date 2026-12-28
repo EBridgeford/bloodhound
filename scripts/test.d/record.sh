@@ -257,6 +257,53 @@ path = os.path.join(known, "split-rs-nofp")
 check(under(r, path, "main") >= 0.97, f"rust release: main is on {under(r, path, 'main'):.3f} of the sampled stacks")
 note(f"rust release: main on {under(r, path, 'main'):.3f} of the sampled stacks")
 
+# a small leaf without a frame: its caller is on the stack, not in the frame pointer chain
+def frames_of(r, site, program):
+    """the function of each frame, innermost first, inlined ones folded into it"""
+    out = []
+    for f in r["sites"][site]["stack"]:
+        inside = names(program, [f["offset"]]) if f["file"] and r["files"][f["file"] - 1] == program else []
+        inside = [n for n in inside if n]
+        out.append(inside[-1] if inside else "")
+    return out
+
+def base(name):
+    return name.split("::")[-1]
+
+for program in ("leaf-c", "leaf-rs"):
+    path = os.path.join(known, program)
+    r = record(program, [path], truth=True)
+    check(r["exit"] == 0 and r["stdout"] == "leaf done\n", f"{program}: exit {r['exit']}, output {r['stdout']!r}")
+    sound(r, program)
+    callers = {}
+    for i, s in enumerate(r["sites"]):
+        if s["what"] != SAMPLE:
+            continue
+        f = [base(x) for x in frames_of(r, i, path)]
+        if len(f) > 1 and f[0] == "leaf":
+            callers[f[1]] = callers.get(f[1], 0) + s["ns"]
+    total = sum(callers.values()) or 1
+    under_truth = r["truth"][0]["under"]
+    check(set(callers) == set(under_truth), f"{program}: direct callers of leaf {sorted(callers)}")
+    for f, ns in under_truth.items():
+        truth = ns / sum(under_truth.values())
+        check(abs(callers.get(f, 0) / total - truth) <= 0.02, f"{program}: {f} calls {callers.get(f, 0) / total:.3f} of leaf, truth {truth:.3f}")
+    note(f"{program}: " + ", ".join(f"{f} {v / total:.3f}" for f, v in sorted(callers.items()))
+         + f", {r['samples']} samples, callers_unproved {counter(r, 'callers_unproved')}")
+
+# the same for a system call made by a leaf itself
+path = os.path.join(known, "leaf-c")
+r = record("leaf-waits", [path, "waits"])
+sound(r, "leaf waits")
+waits = {}
+for w in r["waits"]:
+    f = frames_of(r, w["site"], path)
+    if w["kind"] == TRACED and f[:1] == ["raw_wait"]:
+        waits[f[1]] = waits.get(f[1], 0) + 1
+# on a busy machine a few waits are read from outside instead and have another kind
+check(set(waits) == {"wait_a", "wait_b"} and sum(waits.values()) >= 95, f"leaf waits: direct callers of the traced call {waits}")
+note(f"traced calls made in a function without a frame: {waits}")
+
 # a frame larger than the copy: cut, counted, never guessed
 r = record("big", [os.path.join(known, "frameless"), "big"], truth=True)
 sound(r, "big frame")

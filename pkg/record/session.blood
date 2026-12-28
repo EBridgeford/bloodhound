@@ -185,7 +185,7 @@ priv fn Session.sampler_attr(s: Session, kind: (u64, u64)) -> std.bytes.Bytes {
     } else {
         ibs_attr(kind.0, kind.1)
     }
-    if s.deep { with_stack(mut a, SAMPLE_COPY) }
+    with_stack(mut a, if s.deep { SAMPLE_COPY } else { LEAF_COPY })
     a
 }
 

@@ -49,6 +49,11 @@ priv fn Wrappers.find(w: Wrappers, file: u64) -> Option<u64> {
     .None
 }
 
+/// whether `pc` is in one of the libraries read here
+fn Wrappers.covers(w: Wrappers, procs: Procs, proc: u32, pc: u64) -> bool {
+    w.find(bh_runlog.addr_file(procs.norm(proc, pc))).is_some()
+}
+
 /// the CFA offset from rsp at `addr` (file form) and whether rbp was left alone there
 priv fn Wrappers.frame_at(mut w: Wrappers, addr: u64) -> Option<(u64, bool)> {
     let .Some(i) = w.find(bh_runlog.addr_file(addr)) else { return .None }
