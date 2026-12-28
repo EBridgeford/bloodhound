@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Stands in for bloodhound while testing the harness: fixed text, and `run` only starts the program.
+set -eu
+[[ ${1:-} == --json ]] && shift
+case ${1:-} in
+run)
+    shift
+    mkdir -p "$BLOODHOUND_HOME"
+    echo "$*" >>"$BLOODHOUND_HOME/stub-runs"
+    exec "$@"
+    ;;
+show) printf 'r1  1.00 s wall  1 threads  exit 0\n  f1  60.0%% alpha\n  f2  40.0%% beta\n' ;;
+around | diff | query) printf 'stub %s: home=%s\n' "$*" "${BLOODHOUND_HOME##*/}" ;;
+*)
+    echo "stub: unknown command" >&2
+    exit 2
+    ;;
+esac

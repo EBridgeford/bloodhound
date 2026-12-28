@@ -1,0 +1,15 @@
+{
+ "case": "tariff",
+ "language": "Blood",
+ "cause": "In build B band_for clones the whole band table (8000 entries) on every call before searching it. Each call of band_for and price_of takes much longer, with the time in memory copying and allocation; the number of calls is the same.",
+ "key_functions": [
+  "band_for",
+  "price_of"
+ ],
+ "kind": "memory: each call takes longer (hidden copy)",
+ "must_name": "The added time is copying (and allocating/freeing) a large table under band_for (memcpy/clone/alloc), once per shipment.",
+ "wrong_if": [
+  "says find_band searches more or is called more often",
+  "says only that price_of is slower, with no mention of copying or allocation"
+ ]
+}

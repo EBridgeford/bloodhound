@@ -1,0 +1,16 @@
+{
+ "case": "notify",
+ "language": "Blood",
+ "cause": "In build B main calls load_settings for every event instead of once, so the settings file is opened, read and parsed 240000 extra times. The added time is in load_settings (parsing, allocation) and in kernel time for the file calls.",
+ "key_functions": [
+  "load_settings",
+  "apply_line",
+  "main"
+ ],
+ "kind": "input and output: a file read again and again",
+ "must_name": "The settings file is loaded/parsed over and over (load_settings called per event).",
+ "wrong_if": [
+  "blames render or sign",
+  "says only that there are more system calls or allocations, with no mention of the settings being reloaded"
+ ]
+}

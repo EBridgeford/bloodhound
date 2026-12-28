@@ -1,0 +1,18 @@
+{
+ "case": "statements",
+ "language": "C",
+ "cause": "In build B BATCH_MAX is 1 instead of 60, so run_all starts one helper process for each of the 6000 accounts instead of 100 helpers. Every helper pays for fork, exec and load_metrics again, which adds most of B's CPU and wall time.",
+ "key_functions": [
+  "run_all",
+  "start_helper",
+  "load_metrics",
+  "run_helper"
+ ],
+ "kind": "many processes: per-process start-up repeated",
+ "must_name": "B starts far more helper (child) processes, each doing little work, so start-up work (process creation and/or load_metrics) is repeated; the count of processes must be identified as much higher.",
+ "wrong_if": [
+  "only says load_metrics or rendering is slower with no mention of more processes",
+  "blames pipe reads or waiting for children as the cause in itself",
+  "says each helper does more work"
+ ]
+}

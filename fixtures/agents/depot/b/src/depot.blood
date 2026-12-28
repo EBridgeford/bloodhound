@@ -1,0 +1,211 @@
+namespace depot
+
+@derive(Copy)
+priv struct Stop { x: u64, y: u64, parcels: u64, opens: u64, closes: u64 }
+
+@derive(Copy)
+priv struct Load { minutes: u64, late: u64, share: u64 }
+
+priv struct Fleet { distance: u64, late: u64, shares: u64, worst: u64, worst_route: u64 }
+
+@overflow(wrap)
+priv fn hash(x: u64) -> u64 {
+    let a = (x ^ (x >> 33)) * 0xFF51AFD7ED558CCDu64
+    let b = (a ^ (a >> 33)) * 0xC4CEB9FE1A85EC53u64
+    b ^ (b >> 33)
+}
+
+priv fn stops_per_route() -> u64 {
+    600
+}
+
+priv fn route_count() -> u64 {
+    12000
+}
+
+priv fn make_route(route: u64, mut stops: Vec<Stop>) {
+    stops.clear()
+    for i in 0..stops_per_route() {
+        let h = hash(route * 10007 + i)
+        let opens = 420 + (h >> 40) % 480
+        stops.push(Stop {
+            x: h % 1000,
+            y: (h >> 16) % 1000,
+            parcels: 1 + (h >> 32) % 6,
+            opens: opens,
+            closes: opens + 120 + (h >> 52) % 240,
+        })
+    }
+}
+
+priv fn gap(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { b - a }
+}
+
+priv fn leg(a: Stop, b: Stop) -> u64 {
+    gap(a.x, b.x) + gap(a.y, b.y)
+}
+
+// Orders stops in strips, alternating direction, so consecutive stops are near each other.
+priv fn sweep_key(s: Stop) -> u64 {
+    let strip = s.x / 100
+    let along = if strip % 2 == 0 { s.y } else { 999 - s.y }
+    strip * 1000 + along
+}
+
+priv fn order_stops(mut stops: Vec<Stop>) {
+    stops.sort_by { (a: Stop, b: Stop) -> std.Ordering => sweep_key(a).cmp(sweep_key(b)) }
+}
+
+@inline(never)
+priv fn parcels_on(stops: Vec<Stop>) -> u64 {
+    let total: u64 = 0
+    for i in 0..stops.len() {
+        total += stops[i].parcels
+    }
+    total
+}
+
+@inline(never)
+priv fn walk_route(stops: Vec<Stop>, mut loads: Vec<Load>) -> u64 {
+    loads.clear()
+    let clock: u64 = 420
+    let distance: u64 = 0
+    for i in 0..stops.len() {
+        let s = stops[i]
+        if i > 0 {
+            let d = leg(stops[i - 1], s)
+            distance += d
+            clock += d / 40
+        }
+        if clock < s.opens {
+            clock = s.opens
+        }
+        let late = if clock > s.closes { clock - s.closes } else { 0u64 }
+        let total = parcels_on(stops)
+        loads.push(Load { minutes: clock, late: late, share: s.parcels * 100000 / total })
+        clock += 2 + s.parcels
+    }
+    distance
+}
+
+// Sums the plan's lateness and load shares.
+priv fn tally(loads: Vec<Load>, mut fleet: Fleet, route: u64, distance: u64) {
+    let late: u64 = 0
+    for i in 0..loads.len() {
+        late += loads[i].late
+        fleet.shares += loads[i].share
+    }
+    fleet.distance += distance
+    fleet.late += late
+    if late > fleet.worst {
+        fleet.worst = late
+        fleet.worst_route = route
+    }
+}
+
+// Seals the printed run sheet of a route.
+@inline(never)
+@overflow(wrap)
+priv fn seal_sheet(loads: Vec<Load>, previous: u64) -> u64 {
+    let h = previous
+    for pass in 0..12000u64 {
+        h = (h ^ loads[pass % loads.len()].minutes) * 0x100000001B3u64 + pass
+        h ^= h >> 31
+        h = h * 0x9E3779B97F4A7C15u64
+        h ^= h >> 29
+    }
+    for i in 0..loads.len() {
+        for k in 0..6u64 {
+            h = (h ^ (loads[i].share + k)) * 0xBF58476D1CE4E5B9u64
+            h ^= h >> 27
+        }
+    }
+    h
+}
+
+@derive(Copy)
+priv struct Spread { left: u64, right: u64, top: u64, bottom: u64, parcels: u64, urgent: u64 }
+
+priv fn spread_of(stops: Vec<Stop>) -> Spread {
+    let spread = Spread { left: 1000, right: 0, top: 1000, bottom: 0, parcels: 0, urgent: 0 }
+    for i in 0..stops.len() {
+        let s = stops[i]
+        if s.x < spread.left {
+            spread.left = s.x
+        }
+        if s.x > spread.right {
+            spread.right = s.x
+        }
+        if s.y < spread.top {
+            spread.top = s.y
+        }
+        if s.y > spread.bottom {
+            spread.bottom = s.y
+        }
+        spread.parcels += s.parcels
+        if s.closes - s.opens < 180 {
+            spread.urgent += 1
+        }
+    }
+    spread
+}
+
+priv fn route_header(mut out: str, route: u64, stops: Vec<Stop>) {
+    let spread = spread_of(stops)
+    let width = spread.right - spread.left
+    let height = spread.bottom - spread.top
+    let parcels = spread.parcels
+    let urgent = spread.urgent
+    out.push("route=$route area=$width x $height parcels=$parcels urgent=$urgent\n")
+}
+
+priv fn hour_histogram(loads: Vec<Load>, mut hours: Vec<u64>) {
+    for i in 0..loads.len() {
+        let hour = loads[i].minutes / 60
+        let slot = if hour < hours.len() { hour } else { hours.len() - 1 }
+        hours[slot] += 1
+    }
+}
+
+priv fn hour_lines(mut out: str, hours: Vec<u64>) {
+    for hour in 0..hours.len() {
+        let visits = hours[hour]
+        if visits > 0 {
+            out.push("hour=$hour visits=$visits\n")
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let stops: Vec<Stop> = []
+        let loads: Vec<Load> = []
+        let fleet = Fleet { distance: 0, late: 0, shares: 0, worst: 0, worst_route: 0 }
+        let seal: u64 = 1
+        let out: str = ""
+        let hours: Vec<u64> = Vec.filled<u64>(48, 0)
+        for route in 0..route_count() {
+            make_route(route, mut stops)
+            order_stops(mut stops)
+            let distance = walk_route(stops, mut loads)
+            tally(loads, mut fleet, route, distance)
+            seal = seal_sheet(loads, seal)
+            if route % 2000 == 1999 {
+                route_header(mut out, route, stops)
+                hour_histogram(loads, mut hours)
+                let parcels = parcels_on(stops)
+                let so_far = fleet.distance
+                out.push("route=$route parcels=$parcels distance_so_far=$so_far\n")
+            }
+        }
+        hour_lines(mut out, hours)
+        let routes = route_count()
+        let distance = fleet.distance
+        let late = fleet.late
+        let shares = fleet.shares
+        let worst = fleet.worst_route
+        out.push("routes=$routes distance=$distance late=$late shares=$shares worst=$worst seal=$seal\n")
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    }
+}

@@ -1,0 +1,17 @@
+{
+ "case": "gateway",
+ "language": "Rust",
+ "cause": "In build B send_request writes the 12-byte header and the body with two separate writes on a TCP socket with Nagle's algorithm on. The second write is held until the server's delayed acknowledgement, so each request waits about 40 ms in read_reply (and the server in its body read) with no extra CPU.",
+ "key_functions": [
+  "send_request",
+  "read_reply",
+  "serve"
+ ],
+ "kind": "waiting: each wait takes longer (split socket writes)",
+ "must_name": "B is slower because of much longer waiting on the socket for each request/reply (read_reply / serve), with CPU unchanged; naming the two writes in send_request or the Nagle/delayed-ACK stall is the full cause, and locating the longer waits at the socket reads is enough.",
+ "wrong_if": [
+  "says CPU work (risk_score, price) is slower",
+  "says there are more requests or more data",
+  "blames lock or thread contention"
+ ]
+}

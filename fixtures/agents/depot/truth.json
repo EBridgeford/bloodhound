@@ -1,0 +1,15 @@
+{
+ "case": "depot",
+ "language": "Blood",
+ "cause": "In build B walk_route calls parcels_on (a sum over all 600 stops) inside the loop over the stops instead of once before it. parcels_on runs about 600 times as often, making walk_route quadratic.",
+ "key_functions": [
+  "walk_route",
+  "parcels_on"
+ ],
+ "kind": "CPU: a function called far more often (work inside a loop)",
+ "must_name": "B spends the added time summing parcels (parcels_on, possibly inlined into walk_route) repeatedly for each stop.",
+ "wrong_if": [
+  "says sorting or seal_sheet is slower",
+  "says there are more routes or stops"
+ ]
+}

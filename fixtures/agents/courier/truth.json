@@ -1,0 +1,16 @@
+{
+ "case": "courier",
+ "language": "Rust",
+ "cause": "In build B next_message polls with try_recv and sleeps 2 ms when the channel is empty, instead of blocking in recv. Both the planner and the main thread then notice each message late, adding up to 2 ms or more to each of the 700 round trips; CPU work is about the same.",
+ "key_functions": [
+  "next_message",
+  "planner"
+ ],
+ "kind": "waiting: polling with sleeps",
+ "must_name": "B waits in next_message by sleeping (polling) instead of blocking until the message arrives, so hand-offs between the two threads are delayed.",
+ "wrong_if": [
+  "says shortest or manifest is slower",
+  "says only that threads are blocked longer, without sleep or polling",
+  "blames lock contention"
+ ]
+}

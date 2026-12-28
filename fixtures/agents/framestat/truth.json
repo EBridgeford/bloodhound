@@ -1,0 +1,16 @@
+{
+ "case": "framestat",
+ "language": "C",
+ "cause": "In build B arena_reset calls madvise(MADV_DONTNEED) on the scratch arena after every frame, so the kernel takes the pages away and each next frame faults them all in again. Most of B's added time is kernel time for page faults and zeroing pages; program code does the same work.",
+ "key_functions": [
+  "arena_reset",
+  "process_frame"
+ ],
+ "kind": "memory: page faults, most time in the kernel",
+ "must_name": "The added time is in the kernel from page faults (memory released and faulted in again every frame), tied to arena_reset/madvise or to the reuse of the scratch buffers each frame.",
+ "wrong_if": [
+  "blames a slower filter or function without page faults",
+  "says only that kernel time grew, with no mention of page faults or memory being released",
+  "says the program allocates more memory in total"
+ ]
+}

@@ -1,0 +1,223 @@
+namespace tariff
+
+@derive(Copy)
+priv struct Band { zone: u64, limit: u64, base: u64, per_unit: u64, fuel: u64 }
+
+@derive(Copy)
+priv struct Shipment { id: u64, zone: u64, weight: u64, volume: u64, express: bool }
+
+priv struct Card { bands: Vec<Band>, surcharge: Vec<u64>, revision: u64 }
+
+priv struct Book { count: Vec<u64>, revenue: Vec<u64>, largest: Vec<u64>, heavy: u64, digest: u64 }
+
+@overflow(wrap)
+priv fn scatter(x: u64) -> u64 {
+    let a = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9u64
+    let b = (a ^ (a >> 27)) * 0x94D049BB133111EBu64
+    b ^ (b >> 31)
+}
+
+priv fn zone_count() -> u64 {
+    40
+}
+
+priv fn bands_per_zone() -> u64 {
+    200
+}
+
+priv fn load_card() -> Card {
+    let bands: Vec<Band> = Vec.with_capacity<Band>(zone_count() * bands_per_zone())
+    for zone in 0..zone_count() {
+        let base = 250 + scatter(zone) % 400
+        for step in 0..bands_per_zone() {
+            let limit = (step + 1) * 50
+            let per_unit = 12 + scatter(zone * 1000 + step) % 30
+            bands.push(Band { zone: zone, limit: limit, base: base + step * 35, per_unit: per_unit, fuel: 3 + zone % 5 })
+        }
+    }
+    let surcharge: Vec<u64> = Vec.with_capacity<u64>(zone_count())
+    for zone in 0..zone_count() {
+        surcharge.push(scatter(zone + 77) % 90)
+    }
+    Card { bands: move bands, surcharge: move surcharge, revision: 7 }
+}
+
+priv fn shipment(id: u64) -> Shipment {
+    let h = scatter(id + 1)
+    Shipment {
+        id: id,
+        zone: h % zone_count(),
+        weight: 1 + (h >> 8) % 4900,
+        volume: 1 + (h >> 24) % 9000,
+        express: (h >> 40) % 8 == 0,
+    }
+}
+
+// Carriers bill the larger of the measured and the volumetric weight.
+priv fn billable(s: Shipment) -> u64 {
+    let by_volume = s.volume / 5
+    if by_volume > s.weight { by_volume } else { s.weight }
+}
+
+@inline(never)
+priv fn find_band(bands: Vec<Band>, zone: u64, weight: u64) -> Band {
+    let first = zone * bands_per_zone()
+    loop (low: u64 = 0, high: u64 = bands_per_zone() - 1) {
+        if low >= high {
+            break bands[first + low]
+        }
+        let mid = (low + high) / 2
+        if bands[first + mid].limit < weight {
+            continue(mid + 1, high)
+        } else {
+            continue(low, mid)
+        }
+    }
+}
+
+@inline(never)
+priv fn band_for(card: Card, s: Shipment) -> Band {
+    let bands = card.bands.clone()
+    find_band(bands, s.zone, billable(s))
+}
+
+@inline(never)
+priv fn price_of(card: Card, s: Shipment) -> u64 {
+    let band = band_for(card, s)
+    let weight = billable(s)
+    let charge = band.base + weight * band.per_unit / 10
+    charge += charge * band.fuel / 100
+    if s.express {
+        charge += charge / 2
+    }
+    charge + card.surcharge[s.zone]
+}
+
+// The signature printed on each label.
+@inline(never)
+@overflow(wrap)
+priv fn sign_label(id: u64, price: u64, previous: u64) -> u64 {
+    let h = previous ^ (id * 31 + price)
+    for i in 0..4200u64 {
+        h = (h ^ (h >> 29)) * 0xC4CEB9FE1A85EC53u64 + i
+    }
+    h
+}
+
+priv fn enter(mut book: Book, s: Shipment, price: u64) {
+    book.count[s.zone] += 1
+    book.revenue[s.zone] += price
+    if price > book.largest[s.zone] {
+        book.largest[s.zone] = price
+    }
+    if billable(s) > 2500 {
+        book.heavy += 1
+    }
+    book.digest = sign_label(s.id, price, book.digest)
+}
+
+priv fn top_zone(revenue: Vec<u64>) -> u64 {
+    let best: u64 = 0
+    for zone in 1..revenue.len() {
+        if revenue[zone] > revenue[best] {
+            best = zone
+        }
+    }
+    best
+}
+
+priv fn zone_line(mut out: str, book: Book, zone: u64) {
+    let count = book.count[zone]
+    let revenue = book.revenue[zone]
+    let mean = if count == 0 { 0u64 } else { revenue / count }
+    let largest = book.largest[zone]
+    out.push("zone=$zone shipments=$count revenue=$revenue mean=$mean largest=$largest\n")
+}
+
+@derive(Copy)
+priv struct Audit { cheapest: u64, dearest: u64, express: u64, bulky: u64, sampled: u64 }
+
+priv fn check_card(card: Card) -> u64 {
+    let faults: u64 = 0
+    for zone in 0..zone_count() {
+        let first = zone * bands_per_zone()
+        for step in 1..bands_per_zone() {
+            let lower = card.bands[first + step - 1]
+            let upper = card.bands[first + step]
+            if upper.limit <= lower.limit {
+                faults += 1
+            }
+            if upper.zone != zone || lower.zone != zone {
+                faults += 1
+            }
+        }
+        if card.surcharge[zone] >= 90 {
+            faults += 1
+        }
+    }
+    faults
+}
+
+priv fn audit_one(mut audit: Audit, s: Shipment, price: u64) {
+    if price < audit.cheapest {
+        audit.cheapest = price
+    }
+    if price > audit.dearest {
+        audit.dearest = price
+    }
+    if s.express {
+        audit.express += 1
+    }
+    if s.volume / 5 > s.weight {
+        audit.bulky += 1
+    }
+    audit.sampled += 1
+}
+
+// Reprices a sample of the day's shipments as a consistency check.
+priv fn audit_sample(card: Card, total: u64) -> Audit {
+    let audit = Audit { cheapest: 1000000000, dearest: 0, express: 0, bulky: 0, sampled: 0 }
+    for i in 0..total / 1000 {
+        let s = shipment(i * 997 % total)
+        audit_one(mut audit, s, price_of(card, s))
+    }
+    audit
+}
+
+priv fn audit_line(mut out: str, audit: Audit, faults: u64) {
+    let sampled = audit.sampled
+    let cheapest = audit.cheapest
+    let dearest = audit.dearest
+    let express = audit.express
+    let bulky = audit.bulky
+    out.push("sampled=$sampled cheapest=$cheapest dearest=$dearest express=$express bulky=$bulky\n")
+    out.push("card_faults=$faults\n")
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let card = load_card()
+        let book = Book {
+            count: Vec.filled<u64>(zone_count(), 0),
+            revenue: Vec.filled<u64>(zone_count(), 0),
+            largest: Vec.filled<u64>(zone_count(), 0),
+            heavy: 0,
+            digest: card.revision,
+        }
+        let total: u64 = 200000
+        for id in 0..total {
+            let s = shipment(id)
+            enter(mut book, s, price_of(card, s))
+        }
+        let out: str = ""
+        for zone in 0..zone_count() {
+            zone_line(mut out, book, zone)
+        }
+        let best = top_zone(book.revenue)
+        audit_line(mut out, audit_sample(card, total), check_card(card))
+        let heavy = book.heavy
+        let digest = book.digest
+        out.push("shipments=$total top_zone=$best heavy=$heavy digest=$digest\n")
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    }
+}

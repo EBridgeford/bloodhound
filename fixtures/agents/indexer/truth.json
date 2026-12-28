@@ -1,0 +1,11 @@
+{
+ "case": "indexer",
+ "language": "Rust",
+ "cause": "No change in behaviour: B moves the counting of one word into a new function tally_token and uses for_each in count_words. The work and time are the same; a new function name shows up in B.",
+ "key_functions": [],
+ "kind": "no change (harmless code difference)",
+ "must_name": "Says B is not slower (the new function name may be mentioned, without claiming a slowdown).",
+ "wrong_if": [
+  "reports a slowdown or blames tally_token"
+ ]
+}

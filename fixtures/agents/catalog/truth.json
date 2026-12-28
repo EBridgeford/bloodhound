@@ -1,0 +1,17 @@
+{
+ "case": "catalog",
+ "language": "Rust",
+ "cause": "In build B CodeHasher::write hashes only the first 8 bytes of a key. Stock codes share their first 8 bytes within a warehouse, so only a handful of distinct hashes exist and each lookup compares a long run of keys; apply takes much longer per call with the same number of calls.",
+ "key_functions": [
+  "CodeHasher::write",
+  "apply",
+  "load_index"
+ ],
+ "kind": "CPU: each call takes longer (hash collisions)",
+ "must_name": "Map lookups/inserts in B take much longer (time in apply/hash table probing and key comparison, e.g. memcmp/bcmp), ideally because of the weak hash (CodeHasher) causing collisions.",
+ "wrong_if": [
+  "says apply or movement is called more often",
+  "says the hash function itself costs more CPU",
+  "blames audit_stamp or string formatting"
+ ]
+}

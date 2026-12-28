@@ -1,0 +1,17 @@
+{
+ "case": "thermal",
+ "language": "C",
+ "cause": "In build B place_worker computes the CPU as (index / NWORKERS) % count, which pins all three worker threads to the same CPU. They take turns instead of running in parallel: CPU time is about the same, and the threads spend much of their time ready but waiting for that CPU.",
+ "key_functions": [
+  "place_worker",
+  "worker",
+  "diffuse_band"
+ ],
+ "kind": "threads pushed off the CPU (no parallelism)",
+ "must_name": "The workers are not running in parallel: they wait for a CPU / are pushed off it / share one CPU (affinity), rather than doing more work.",
+ "wrong_if": [
+  "blames the barrier or a lock as the cause, as if waits there were due to uneven work",
+  "says diffuse_band does more work or has more cache misses",
+  "says the threads sleep or block on I/O"
+ ]
+}
