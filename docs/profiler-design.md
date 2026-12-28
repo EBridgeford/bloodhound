@@ -33,6 +33,12 @@ reader stops at the first section that is cut short or fails its checksum and re
 every half second. Until then its events, and the files, nodes and sites it added, are in `pending`, a file mapped into the recorder's
 memory, so they survive the profiler being killed. The reader takes them from there. `pending` is removed when a run ends normally.
 
+**Long runs.** The recorder holds the threads and processes there are, not those there were: the record of one that ended is written to
+`stacks` and let go, as are the losses. Each entry is written with its index, the last one for an index stands, and the live ones are
+written again now and then, so a run cut short has those written so far. Code addresses that come back in every table are written once.
+`totals.db` is built from one epoch of the stack table at a time. `stacks` says which version of its format it is; a run written in
+another is refused in one sentence.
+
 `bh_runlog/types.blood` defines the types. The rules that matter:
 
 - **Address:** the file number (from 1) in the top 16 bits and the offset in that file in the low 48. File 0 means no file is known.
