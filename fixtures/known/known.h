@@ -1,7 +1,9 @@
 // Shared by the C programs with known answers: clocks, fixed work, and the truth line.
 #ifndef KNOWN_H
 #define KNOWN_H
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include <fcntl.h>
 #include <pthread.h>
 #include <sched.h>
@@ -65,7 +67,7 @@ static __attribute__((format(printf, 1, 2))) void truth_add(const char *fmt, ...
         va_end(ap);
         if (truth_len + (size_t)n < truth_cap) { truth_len += (size_t)n; return; }
         truth_cap = truth_cap * 2 + (size_t)n + 4096;
-        truth_buf = realloc(truth_buf, truth_cap);
+        truth_buf = (char *)realloc(truth_buf, truth_cap);
         if (!truth_buf) exit(1);
     }
 }

@@ -139,6 +139,50 @@ priv fn count_file(mut tables: bh_remote.Tables, slot: u64, most: u64, mut t: Ta
     }
 }
 
+/// where the file's `main` is: what its entry code puts in the first argument before it calls into libc
+priv fn main_of(f: bh_remote.File) -> Option<u64> needs { bh_remote.Files } {
+    let head = bh_remote.File.bytes(f, 0u64, 64u64)
+    if head.len() < 64u64 { return .None }
+    let entry = load(head.view_of(), 24u64)
+    let code = bh_remote.File.at_vaddr(f, entry, 64u64)
+    let v = code.view_of()
+    let i = 0u64
+    while i + 7u64 <= v.len() {
+        // lea d(%rip), %rdi    or, in a program at a fixed address, mov $main, %rdi
+        if v[i] == 0x48u8 && v[i + 1u64] == 0x8du8 && v[i + 2u64] == 0x3du8 {
+            return .Some(wrapping_offset(entry + i + 7u64, u32_at(v, i + 3u64)))
+        }
+        if v[i] == 0x48u8 && v[i + 1u64] == 0xc7u8 && v[i + 2u64] == 0xc7u8 { return .Some(u32_at(v, i + 3u64).to_u64()) }
+        i += 1u64
+    }
+    .None
+}
+
+/// `at` moved by the signed 32-bit `by`
+@overflow(wrap)
+priv fn wrapping_offset(at: u64, by: u32) -> u64 {
+    let d = by.to_u64()
+    if d < 0x8000_0000u64 { at + d } else { at - (0x1_0000_0000u64 - d) }
+}
+
+/// whether `main`, which is of the program's own code, sets the frame address from something else than rbp
+/// wherever it is looked at. A program linked against a runtime built with frame pointers is mostly the runtime.
+priv fn main_lacks(mut tables: bh_remote.Tables, slot: u64) -> bool needs { bh_remote.Files } {
+    let .Some(at) = main_of(tables.files[slot]) else { return false }
+    let .Some(first) = bh_remote.File.step(mut tables.files[slot], at) else { return false }
+    if first.lo != at { return false }
+    let size = first.hi.saturating_sub(first.lo)
+    let seen = false
+    for quarter in 1u64..4u64 {
+        let .Some(s) = bh_remote.File.step(mut tables.files[slot], at + size * quarter / 4u64) else { continue }
+        if s.cfa is .Reg { reg, off } {
+            if reg == bh_unwind.REG_RBP { return false }
+            seen = true
+        }
+    }
+    seen
+}
+
 /// whether the program at `path` (or the interpreter of a script) keeps frame pointers in its own code. What
 /// cannot be told counts as keeping them, so that nothing is added to a run on a guess.
 pub fn keeps_frame_pointers(path: str, search: str) -> bool needs { std.sys.Fs, bh_remote.Files } {
@@ -168,11 +212,13 @@ pub fn keeps_frame_pointers(path: str, search: str) -> bool needs { std.sys.Fs, 
         }
     }
     let t = Tally { bytes: 0u64, without: 0u64 }
+    // the first file opened is the program
+    let own = slots.len() > 0u64 && main_lacks(mut tables, slots[0u64])
     for slot in slots {
         let n = bh_remote.File.entries(tables.files[slot])
         let share = if functions == 0u64 { 0u64 } else { SAMPLED * n / functions }
         count_file(mut tables, slot, std.num.max(share, 16u64), mut t)
     }
     bh_remote.Tables.close(mut tables)
-    !lacks_frame_pointers(t)
+    !own && !lacks_frame_pointers(t)
 }

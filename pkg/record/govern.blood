@@ -143,6 +143,12 @@ pub fn Governor.check(
     }
 }
 
+/// say which later programs of the run have callers that follow frame pointers only
+pub fn Governor.unframed(mut g: Governor, t: u64, mut names: Vec<str>) {
+    for name in names { g.begin(t, "frame_pointers_only", "callers in $name follow frame pointers only") }
+    names.clear()
+}
+
 /// how long tracing has been on up to `t`
 pub fn Governor.traced(mut g: Governor, t: u64) -> u64 {
     g.account(t)

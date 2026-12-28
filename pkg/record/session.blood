@@ -11,8 +11,9 @@ const CLOEXEC: u64 = 8u64
 const PAGE: u64 = 4096u64
 const RING_PAGES: u64 = 64u64
 const CALL_PAGES: u64 = 64u64
-/// with copies of the stack, records are many times larger
-const DEEP_PAGES: u64 = 128u64
+/// with copies of the stack, records of traced calls are many times larger; together with the others this still
+/// leaves room under the usual limit on locked memory
+const DEEP_CALL_PAGES: u64 = 128u64
 const EXEC_PAGES: u64 = 2u64
 
 /// what a sample record stands for: 1 a CPU sample, 2 + 2k entry of traced call k, 3 + 2k its exit
@@ -212,8 +213,7 @@ pub fn Session.open(pid: i32, move calls: Vec<bh_traceid.Found>, deep: bool) -> 
         rings: [], execs: [], samplers: [], traces: [], kinds: Map.new(), counters: [], fds: [], sampler: "", period: 0u64,
         missing: [], calls, deep
     }
-    let ring_pages = if deep { DEEP_PAGES } else { RING_PAGES }
-    let call_pages = if deep { DEEP_PAGES } else { CALL_PAGES }
+    let call_pages = if deep { DEEP_CALL_PAGES } else { CALL_PAGES }
     raise_fd_limit()
     let cpus = online_cpus()
     let at = scratch()
@@ -226,10 +226,10 @@ pub fn Session.open(pid: i32, move calls: Vec<bh_traceid.Found>, deep: bool) -> 
     let refused: Set<str> = Set.new()
     let led = 0u64
     for cpu in cpus {
-        let lead = open_event(side_attr(ring_pages * PAGE / 4u64), pid, cpu)
+        let lead = open_event(side_attr(RING_PAGES * PAGE / 4u64), pid, cpu)
         if lead < 0i64 { continue }
         let l = lead.to_i32()
-        if map_ring(l, ring_pages) is .Some(r) {
+        if map_ring(l, RING_PAGES) is .Some(r) {
             s.rings.push(r)
             s.fds.push(l)
             led += 1u64

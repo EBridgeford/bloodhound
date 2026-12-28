@@ -361,6 +361,7 @@ priv fn watch(
         merge(mut s, mut heads, now - LAG_NS, mut d, mut core, mut w, mut told, mut g)
         hand_on(mut w, mut told, mut g, mut core, t)
         forget_gone(mut outside, mut d, mut core)
+        g.unframed(t, mut d.unframed)
         let reads = 0u64
         while reads < READS_EACH_ROUND {
             let .Some(want) = core.next_want(t, age) else { break }
@@ -405,6 +406,7 @@ priv fn watch(
     }
     merge(mut s, mut heads, std.u64.MAX, mut d, mut core, mut w, mut told, mut g)
     let ended = reap(pid)
+    g.unframed(ended_at, mut d.unframed)
     if exit_fd >= 0i32 { let _ = bh_sys.Sys.close(exit_fd) }
     let left = core.finish(ended_at)
     hand_on(mut w, mut told, mut g, mut core, ended_at)

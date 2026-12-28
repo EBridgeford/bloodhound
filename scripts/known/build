@@ -31,8 +31,12 @@ NOFP=(-O2 -Wall -Wextra -Wno-unused-function -pthread -fomit-frame-pointer -fno-
 clang "${NOFP[@]}" -g -o "$OUT/nofp" nofp.c
 clang "${NOFP[@]}" -o "$OUT/noline" nofp.c
 clang "${NOFP[@]}" -s -o "$OUT/stripped" nofp.c
+clang "${NOFP[@]}" -g -o "$OUT/frameless" frameless.c
+clang++ "${NOFP[@]}" -g -o "$OUT/frameless-cpp" frameless.cpp
 
 rustc --edition 2021 -C opt-level=3 -C debuginfo=2 -C force-frame-pointers=yes -o "$OUT/split-rs" split.rs
+# a release build as cargo makes it, without frame pointers
+rustc --edition 2021 -C opt-level=3 -C debuginfo=2 -C force-frame-pointers=no -o "$OUT/split-rs-nofp" split.rs
 
 (cd blood && blood build known.main --release --symbols -o "$OUT/known-blood")
 
