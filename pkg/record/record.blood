@@ -8,11 +8,14 @@ const LAG_NS: u64 = 1000000u64
 const CHECK_EVERY: u64 = 50000000u64
 const BLOCK_NS: u64 = 500000000u64
 const CHECK_AFTER_NS: u64 = 100000u64
+/// the longest sleep: a stop is seen this late at most, so that its stack is read in time
+const TICK_NS: u64 = 3000000u64
 const LISTS_EVERY: u64 = 10000000000u64
 const READS_EACH_ROUND: u64 = 64u64
 const MEMORY_OF_WRITER: u64 = 4194304u64
 const SYS_PIDFD_OPEN: i64 = 434i64
 const PROCESS_CPU_CLOCK: i32 = 2i32
+const SIGXFSZ: i32 = 25i32
 const REALTIME_CLOCK: i32 = 0i32
 const POLL_IN: u64 = 1u64
 const POLL_GONE: u64 = 56u64
@@ -45,6 +48,7 @@ fn start(o: Options, exe: str, args: Vec<str>, signals: i32) -> Outcome
         .Ok(h) => h,
         .Err(e) => { fail NotStarted { program: exe.clone(), reason: "cannot be started (error ${e.errno})" } },
     }
+    ignore_file_limit()
     let wanted: Vec<str> = if o.calls { bh_traceid.call_names() } else { ["futex"] }
     let ids = bh_traceid.find(o.home.clone(), wanted.view_of())
     let search = std.sys.Env.var("LD_LIBRARY_PATH") ?? ""
@@ -71,6 +75,19 @@ fn start(o: Options, exe: str, args: Vec<str>, signals: i32) -> Outcome
     // closing a trace event nobody else holds is slow, so this comes last
     bh_traceid.Ids.release(move ids)
     out
+}
+
+/// A limit on file size must not end the profiler: writes fail instead. Called once the program is forked, which
+/// keeps the signal as it was.
+priv fn ignore_file_limit() needs { bh_sys.Sys, bh_sys.Raw } {
+    let at = bh_sys.Sys.map_anon(4096u64)
+    if at <= 0i64 { return }
+    let ignore = std.bytes.Bytes.zeroed(152u64)
+    ignore.put_u64_le(0u64, 1u64)
+    let _ = bh_sys.Sys.poke(at.to_u64(), ignore.view_of())
+    let old = std.bytes.Bytes.zeroed(152u64)
+    match try bh_sys.Raw.c_sigaction(SIGXFSZ, at.to_u64(), mut old.slice_mut(0u64, 152u64)) { .Ok(_) => {}, .Err(_) => {} }
+    let _ = bh_sys.Sys.munmap(at.to_u64(), 4096u64)
 }
 
 priv fn now_unix() -> u64 needs { bh_sys.Sys } {
@@ -313,6 +330,7 @@ priv fn watch(
     let outside = Outside.new()
     let told = Told.new()
     let g = Governor.new(start_ns)
+    g.limit.asked = o.calls
     let heads: Vec<u64> = Vec.with_capacity(s.rings.len())
     let exit_fd = pidfd(pid)
 
@@ -392,6 +410,7 @@ priv fn watch(
 
         // sleep until the next thing to do; a ring a quarter full wakes us before that
         let wait = std.num.min(std.num.min(next_check, next_flush), next_lists).saturating_sub(t)
+        wait = std.num.min(wait, TICK_NS)
         if core.next_due(age) is .Some(due) { wait = std.num.min(wait, due.saturating_sub(t)) }
         for i in 0u64..s.rings.len() {
             if s.rings[i].hi > s.rings[i].lo { wait = std.num.min(wait, LAG_NS) }

@@ -90,7 +90,7 @@ Without a run the latest is used. Times are ns. Columns are exact unless marked.
 
 | Table | Columns | Kind |
 |---|---|---|
-| `runs` | `run, command, wall_ns, exit_code, signal, processes, threads, running_ns, program_ns, kernel_ns, pushed_off_ns, blocked_ns, samples, sampler, instructions, cycles, cache_misses, branch_misses, page_faults, read_calls, read_bytes, write_calls, write_bytes, futex_traced, short_threads, short_threads_ns, short_threads_samples, lost_records, lost_call_records, own_cpu_ns, complete` | Exact, except `program_ns` and `kernel_ns` (kernel's clock tick). NULL means not recorded. `futex_traced` is the share of the run it was on |
+| `runs` | `run, command, wall_ns, exit_code, signal, processes, threads, running_ns, program_ns, kernel_ns, pushed_off_ns, blocked_ns, samples, sampler, instructions, cycles, cache_misses, branch_misses, page_faults, read_calls, read_bytes, write_calls, write_bytes, futex_traced, short_threads, short_threads_ns, short_threads_samples, lost_records, lost_call_records, own_cpu_ns, est_cost_ns, complete` | Exact, except `program_ns` and `kernel_ns` (kernel's clock tick). NULL means not recorded. `futex_traced` is the share of the run it was on |
 | `functions` | `id, name, file, line, module` | |
 | `cpu` | `run, function, self_samples, total_samples, self_share, total_share, self_ns, total_ns` | Sampled. Shares and ns are of program code |
 | `lines` | `run, function, file, line, samples, share` | Sampled |
