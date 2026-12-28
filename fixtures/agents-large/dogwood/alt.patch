@@ -1,0 +1,25 @@
+--- a/Makefile
++++ b/Makefile
+@@ -3037,6 +3037,7 @@
+ 
+ $(LIB_FILE): $(LIB_OBJS)
+ 	$(QUIET_AR)$(RM) $@ && $(AR) $(ARFLAGS) $@ $^
++	$(QUIET_GEN)$(SHELL_PATH) tools/check-duplicate-symbols.sh $^
+ 
+ ifndef NO_RUST
+ ifeq ($(RUST_TARGETS),)
+--- /dev/null
++++ b/tools/check-duplicate-symbols.sh
+@@ -0,0 +1,12 @@
++#!/bin/sh
++# Fails if two library objects define the same global symbol, naming the first object that repeats one.
++# usage: check-duplicate-symbols.sh OBJECT...
++set -e
++list=$(mktemp)
++trap 'rm -f "$list" "$list.sorted"' EXIT
++for object
++do
++	nm -g --defined-only "$object" | awk -v from="$object" 'NF == 3 && $2 ~ /^[TDBR]$/ { print $3, from }' >>"$list"
++	sort -k1,1 "$list" >"$list.sorted"
++	awk 'seen == $1 { print "duplicate symbol: " $0; bad = 1 } { seen = $1 } END { exit bad }' "$list.sorted" >&2
++done

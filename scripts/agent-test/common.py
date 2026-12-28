@@ -8,6 +8,8 @@ from pathlib import Path
 HARNESS = Path(__file__).resolve().parent
 REPO = HARNESS.parent.parent
 CASES = REPO / "fixtures" / "agents"
+# Cases on large programs, built and recorded by large.py. They are used only when named.
+LARGE = REPO / "fixtures" / "agents-large"
 
 
 def workdir() -> Path:
@@ -17,14 +19,18 @@ def workdir() -> Path:
 
 def names(wanted=None):
     every = sorted(p.parent.name for p in CASES.glob("*/truth.json"))
-    unknown = [n for n in wanted or [] if n not in every]
+    unknown = [n for n in wanted or [] if n not in every + large_names()]
     if unknown:
         raise SystemExit("unknown case: " + " ".join(unknown))
     return list(wanted) if wanted else every
 
 
+def large_names():
+    return sorted(p.parent.name for p in LARGE.glob("*/truth.json"))
+
+
 def truth(name):
-    return json.loads((CASES / name / "truth.json").read_text())
+    return json.loads(((LARGE if name in large_names() else CASES) / name / "truth.json").read_text())
 
 
 def case_dir(name) -> Path:

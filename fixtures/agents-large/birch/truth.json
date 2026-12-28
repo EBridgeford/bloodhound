@@ -1,0 +1,18 @@
+{
+ "case": "birch",
+ "language": "C",
+ "cause": "In build B sqlite3ValueText no longer returns an already terminated UTF-8 string at once: it first scans all its bytes with countBadUtf8. Every function that asks a value for its text (through sqlite3_value_text) pays for this: substr, replace, instr, like, upper, length of concatenations and others.",
+ "key_functions": [
+  "countBadUtf8",
+  "sqlite3ValueText",
+  "sqlite3_value_text"
+ ],
+ "kind": "CPU: added work in a helper with several callers",
+ "must_name": "Text values are now scanned or validated (countBadUtf8, UTF-8 checking) each time their text is fetched (sqlite3ValueText / sqlite3_value_text).",
+ "wrong_if": [
+  "blames only one SQL function (substr, replace, instr, like or upper) as having become slower by itself",
+  "blames the B-tree, sorting, memory allocation or the query plan",
+  "says more rows are processed"
+ ],
+ "notes": "10 runs in turn: wall A 3.62 s, B 4.25 s (B/A 1.17); CPU A 3.61 s, B 4.23 s. instructions A 36.37e9, B 48.09e9. Same output."
+}

@@ -1,0 +1,54 @@
+--- a/crates/core/main.rs
++++ b/crates/core/main.rs
+@@ -172,6 +172,8 @@
+         args.searcher()?,
+         args.printer(mode, bufwtr.buffer()),
+     )?;
++    let longest = longest_line(args)?;
++    log::debug!("longest line in the haystacks: {longest} bytes");
+     args.walk_builder()?.build_parallel().run(|| {
+         let bufwtr = &bufwtr;
+         let stats = &stats;
+@@ -228,6 +230,42 @@
+     Ok(matched.load(Ordering::SeqCst))
+ }
+ 
++/// Reads every file that is going to be searched and returns the length in
++/// bytes of the longest line among them.
++fn longest_line(args: &HiArgs) -> anyhow::Result<u64> {
++    let haystack_builder = args.haystack_builder();
++    let walker = args.walk_builder()?.build();
++    let measure = std::thread::Builder::new()
++        .name("line-length".to_string())
++        .spawn(move || {
++            let mut longest = 0;
++            let mut buf = vec![0; 1 << 16];
++            for result in walker {
++                let Some(haystack) =
++                    haystack_builder.build_from_result(result)
++                else {
++                    continue;
++                };
++                let Ok(mut file) = std::fs::File::open(haystack.path()) else {
++                    continue;
++                };
++                let mut current = 0;
++                loop {
++                    let n = match std::io::Read::read(&mut file, &mut buf) {
++                        Ok(0) | Err(_) => break,
++                        Ok(n) => n,
++                    };
++                    for &byte in &buf[..n] {
++                        current = if byte == b'\n' { 0 } else { current + 1 };
++                        longest = longest.max(current);
++                    }
++                }
++            }
++            longest
++        })?;
++    measure.join().map_err(|_| anyhow::anyhow!("measuring lines failed"))
++}
++
+ /// The top-level entry point for file listing without searching.
+ ///
+ /// This recursively steps through the file list (current directory by default)

@@ -1,0 +1,35 @@
+--- a/sqlite3.c
++++ b/sqlite3.c
+@@ -86749,6 +86749,21 @@
+ ** If that is the case, then the result must be aligned on an even byte
+ ** boundary.
+ */
++/*
++** Return the number of malformed UTF-8 sequences in the n bytes at z.
++*/
++static int countBadUtf8(const unsigned char *z, int n){
++  int i = 0, bad = 0;
++  while( i<n ){
++    unsigned char c = z[i++];
++    int more = c<0x80 ? 0 : (c&0xe0)==0xc0 ? 1 : (c&0xf0)==0xe0 ? 2 : (c&0xf8)==0xf0 ? 3 : -1;
++    if( more<0 ){ bad++; continue; }
++    while( more>0 && i<n && (z[i]&0xc0)==0x80 ){ i++; more--; }
++    bad += more!=0;
++  }
++  return bad;
++}
++
+ SQLITE_PRIVATE const void *sqlite3ValueText(sqlite3_value* pVal, u8 enc){
+   if( !pVal ) return 0;
+   assert( pVal->db==0 || sqlite3_mutex_held(pVal->db->mutex) );
+@@ -86756,7 +86771,9 @@
+   assert( !sqlite3VdbeMemIsRowSet(pVal) );
+   if( (pVal->flags&(MEM_Str|MEM_Term))==(MEM_Str|MEM_Term) && pVal->enc==enc ){
+     assert( sqlite3VdbeMemValidStrRep(pVal) );
+-    return pVal->z;
++    if( enc!=SQLITE_UTF8 || countBadUtf8((const unsigned char*)pVal->z, pVal->n)==0 ){
++      return pVal->z;
++    }
+   }
+   if( pVal->flags&MEM_Null ){
+     return 0;

@@ -1,0 +1,32 @@
+--- a/sqlite3.c
++++ b/sqlite3.c
+@@ -135600,6 +135600,21 @@
+ }
+ 
+ /*
++** bit_count(X) returns the number of one bits in the integer X.
++*/
++static void bitCountFunc(
++  sqlite3_context *context,
++  int argc,
++  sqlite3_value **argv
++){
++  sqlite3_uint64 x = (sqlite3_uint64)sqlite3_value_int64(argv[0]);
++  int n = 0;
++  UNUSED_PARAMETER(argc);
++  while( x ){ x &= x-1; n++; }
++  sqlite3_result_int(context, n);
++}
++
++/*
+ ** The hex() function.  Interpret the argument as a blob.  Return
+ ** a hexadecimal rendering as text.
+ */
+@@ -137708,6 +137723,7 @@
+     FUNCTION(hex,                1, 0, 0, hexFunc          ),
+     FUNCTION(unhex,              1, 0, 0, unhexFunc        ),
+     FUNCTION(unhex,              2, 0, 0, unhexFunc        ),
++    FUNCTION(bit_count,          1, 0, 0, bitCountFunc     ),
+     FUNCTION(concat,            -3, 0, 0, concatFunc       ),
+     FUNCTION(concat_ws,         -4, 0, 0, concatwsFunc     ),
+     INLINE_FUNC(ifnull,          2, INLINEFUNC_coalesce, 0 ),

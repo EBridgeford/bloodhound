@@ -1,0 +1,16 @@
+{
+ "case": "elm",
+ "language": "Rust",
+ "cause": "Before the parallel walk, search_parallel calls longest_line, which starts a thread named line-length and joins it. That thread walks the tree alone, reads every file and looks at each byte to find the longest line.",
+ "key_functions": [
+  "longest_line",
+  "search_parallel"
+ ],
+ "kind": "waiting: the main thread joins one serial thread",
+ "must_name": "The main thread waits (join) for one thread that reads all the files in turn and scans them for line length (longest_line / line-length), before the parallel search begins.",
+ "wrong_if": [
+  "says the main thread waits for the parallel search workers, a lock, or the output",
+  "says it waits only for disk or the directory walk, with no mention of the one thread that reads or scans every file before the search"
+ ],
+ "notes": "10 runs: wall 2.14 s, CPU 20.2 s. Under strace (seccomp filter, 3.6 s), 5 runs, the line-length thread lived 1.55 to 1.58 s."
+}

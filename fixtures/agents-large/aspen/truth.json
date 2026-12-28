@@ -1,0 +1,18 @@
+{
+ "case": "aspen",
+ "language": "Rust",
+ "cause": "In build B RuleTable::enabled (behind Checker::is_rule_enabled) asks RuleSet::has_member instead of RuleSet::contains. has_member walks the set bits of the rule's word one by one instead of testing one bit. It is called for every rule check on every node, so the worker threads execute far more instructions.",
+ "key_functions": [
+  "RuleSet::has_member",
+  "RuleTable::enabled",
+  "Checker::is_rule_enabled"
+ ],
+ "kind": "CPU: a cheap lookup made into a loop, deep inside a parallel program",
+ "must_name": "The added time is in looking up whether a rule is enabled (has_member, or RuleTable::enabled / is_rule_enabled where it is inlined, or a walk over the rule set's bits).",
+ "wrong_if": [
+  "blames parsing, diagnostics, printing, sorting, memory allocation or thread synchronisation as the cause",
+  "says only that the checkers or the AST visitor became slower, without the rule-enabled lookup",
+  "says there are more files, nodes or diagnostics"
+ ],
+ "notes": "10 runs in turn on 16 threads: wall A 3.04 s, B 3.51 s (B/A 1.16); CPU A 19.8 s, B 27.1 s. perf stat: instructions A 101.4e9, B 180.6e9. Same output. Load 3 to 10 from other work."
+}
