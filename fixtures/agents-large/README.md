@@ -15,8 +15,8 @@ so whoever works on the profiler must not read them.
 | elm | ripgrep 15.2.0 on generated text files | `nixpkgs#ripgrep.src`, `.cargoDeps` | one |
 
 Sizes (source lines; functions are text symbols of the program): aspen about 1.9 million lines of compiled Rust sources
-and 30,000 functions; birch and cedar 311,000 lines, 2,000 functions; dogwood 443,000 lines in the git tree, about
-600 processes of compilers and tools; elm 431,000 lines, 5,600 functions.
+and 30,000 functions; birch and cedar 311,000 lines, 2,000 functions; dogwood 443,000 lines in the git tree, 13,900 functions
+in the git program, about 1,700 program executions per build; elm 431,000 lines, 5,600 functions.
 
 The versions are those of the nixpkgs revision that `flake.lock` pins.
 
