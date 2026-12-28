@@ -16,7 +16,7 @@ fn report(what: str, since: u64) needs { std.sys.Fs, std.sys.Stdio } {
     std.sys.Stdio.eprintln("cpu ${(cpu_us() - since) / 1000u64} ms  $what")
 }
 
-fn timed_query(store: Store, runs: Vec<str>, to_ns: Option<u64>, what: str, sql: str) needs { std.sys.Fs, std.sys.Stdio, RunSource } fails { Error } {
+fn timed_query(store: Store, runs: Vec<str>, to_ns: Option<u64>, what: str, sql: str) needs { std.sys.Fs, std.sys.Stdio, RunSource, Resolver } fails { Error } {
     let since = cpu_us()
     let t = store.query(runs, .None, to_ns, sql, 20)?
     report(what, since)
@@ -43,7 +43,7 @@ fn measure(home: str) needs { std.sys.Fs, std.sys.Stdio } fails { Error, std.sys
         report("save and first join, in memory", since)
         assert t.rows.len() == 10
     }
-    provide { RunSource.Fake(run, big_events()) } {
+    provide { RunSource.Fake(run, big_events()), Resolver.Big } {
         let store = Store.open(home)
         timed_query(store, ["r1"], .None, "query one table", "SELECT * FROM runs")?
         timed_query(store, ["r1"], .None, "query top functions", "SELECT function, self_share FROM cpu ORDER BY self_samples DESC LIMIT 10")?
@@ -51,6 +51,7 @@ fn measure(home: str) needs { std.sys.Fs, std.sys.Stdio } fails { Error, std.sys
         timed_query(store, ["r1"], .None, "query waits", "SELECT w.place, t.total_ns FROM waits w JOIN wait_times t ON t.wait = w.id ORDER BY t.total_ns DESC LIMIT 10")?
         timed_query(store, ["r1"], .Some(1_000_000_000u64), "query events, 1 s window", "SELECT kind, count(*) FROM events GROUP BY kind")?
         timed_query(store, ["r1"], .Some(1_000_000_000u64), "query stacks", "SELECT path, total_ns FROM stacks ORDER BY total_ns DESC LIMIT 10")?
+        timed_query(store, ["r1"], .None, "query stacks by path text", "SELECT count(*) FROM stacks WHERE path LIKE '%number_1%'")?
         timed_query(store, ["r1", "r2", "r3"], .None, "query join, 3 runs", "SELECT c.run, f.name, c.self_share FROM cpu c JOIN functions f ON f.id = c.function ORDER BY c.self_samples DESC LIMIT 10")?
         timed_query(store, ["r1", "r2", "r3"], .Some(1_000_000_000u64), "query events, 3 runs", "SELECT run, count(*) FROM events GROUP BY run")?
     }

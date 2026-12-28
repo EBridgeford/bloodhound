@@ -94,12 +94,12 @@ priv fn by_start(start: Vec<u64>, number: Vec<u32>) -> Vec<u32> {
     order
 }
 
-/// Threads (`t1`...) and processes (`p1`...) by number. A pid or tid can be used twice, so
-/// both are found by time as well.
+/// Threads (`t1`...) and processes (`p1`...) by number. A pid can be used twice, so a process
+/// is found by time as well.
 struct Ids {
     threads: Vec<u32>, processes: Vec<u32>          // positions, in ID order
+    of_position: Vec<u32> = []                      // thread position -> ID number
     by_pid: Map<u32, Vec<u32>> = Map.new()          // ID numbers, by start
-    by_tid: Map<u32, Vec<u32>> = Map.new()
 }
 
 priv fn number_ids(run: bh_runlog.Run) -> Ids {
@@ -107,7 +107,8 @@ priv fn number_ids(run: bh_runlog.Run) -> Ids {
         threads: by_start([t.start_ns for t in run.threads], [t.tid for t in run.threads])
         processes: by_start([p.start_ns for p in run.processes], [p.pid for p in run.processes])
     }
-    for k in 0..ids.threads.len() { note(mut ids.by_tid, run.threads[ids.threads[k].to_u64()].tid, (k + 1).to_u32()) }
+    ids.of_position = Vec.filled(run.threads.len(), NONE)
+    for k in 0..ids.threads.len() { ids.of_position[ids.threads[k].to_u64()] = (k + 1).to_u32() }
     for k in 0..ids.processes.len() { note(mut ids.by_pid, run.processes[ids.processes[k].to_u64()].pid, (k + 1).to_u32()) }
     ids
 }
@@ -128,8 +129,9 @@ priv fn found_at(m: Map<u32, Vec<u32>>, key: u32, at: u64, order: Vec<u32>, star
     .Some(best)
 }
 
-pub fn Ids.thread_at(ids: Ids, run: bh_runlog.Run, tid: u32, at: u64) -> Option<u32> {
-    found_at(ids.by_tid, tid, at, ids.threads) { i => run.threads[i].start_ns }
+/// The ID number of the thread at `index` of the run's thread list, NONE when there is none.
+pub fn Ids.of_thread(ids: Ids, index: u32) -> u32 {
+    if index.to_u64() < ids.of_position.len() { ids.of_position[index.to_u64()] } else { NONE }
 }
 
 pub fn Ids.process_at(ids: Ids, run: bh_runlog.Run, pid: u32, at: u64) -> Option<u32> {

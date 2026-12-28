@@ -4,14 +4,19 @@ namespace bh_main
 
 pub enum Value { Null, Int(i64), Real(f64), Text(str) }
 
-pub struct Table { pub columns: Vec<str>, pub rows: Vec<Vec<Value>> }
+pub struct Table { pub columns: Vec<str>, pub rows: Vec<Vec<Value>>, pub left_out: u64 }
+
+pub const ALL_ROWS: u64 = 18446744073709551615u64
 
 pub struct QueryError { pub msg: str }
 
 pub service Store {
     /// `runs` names the runs the query is about; empty means every saved run. `from_ns` and `to_ns`
-    /// limit `events` to those that overlap the range; 0 and 0 mean the whole run.
-    fn query(runs: [str], from_ns: u64, to_ns: u64, sql: str) -> Table fails { QueryError };
+    /// limit `events` to those that overlap the range; 0 and 0 mean the whole run. At most `limit`
+    /// rows are given and the rest counted.
+    fn query(runs: [str], from_ns: u64, to_ns: u64, sql: str, limit: u64) -> Table fails { QueryError };
+    /// The names of the saved runs, oldest first.
+    fn runs() -> Vec<str> fails { QueryError };
 }
 
 pub fn Table.len(t: Table) -> u64 { t.rows.len() }
@@ -48,5 +53,5 @@ pub fn quote(s: str) -> str { "'${s.replace("'", "''")}'" }
 
 /// The rows of `sql` for one run.
 pub fn ask(run: str, sql: str) -> Table needs { Store } fails { QueryError } {
-    Store.query([run.clone()], 0u64, 0u64, sql)?
+    Store.query([run.clone()], 0u64, 0u64, sql, ALL_ROWS)?
 }

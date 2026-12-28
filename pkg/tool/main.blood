@@ -24,17 +24,18 @@ fn dispatch(argv: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, s
             return 2u8
         },
     }
-    let path = "${home_dir()}/stand-in.db"
-    provide { Store.File(move path), Recorder.Plain } {
-        match line.command {
-            .Run { options, args } => pass_on(run_program(options, args.view_of(), line.json)),
-            _ => try {
-                say(answer(move line)?)
-                0u8
-            } catch {
-                QueryError { msg } => refuse(name(msg, 400u64)),
-                UsageError { msg } => refuse(msg),
-            },
+    provide { bh_store.RunSource.Disk, bh_store.Resolver.Symbols } {
+        provide { Store.Home(home_dir()), Recorder.Plain } {
+            match line.command {
+                .Run { options, args } => pass_on(run_program(options, args.view_of(), line.json)),
+                _ => try {
+                    say(answer(move line)?)
+                    0u8
+                } catch {
+                    QueryError { msg } => refuse(name(msg, 400u64)),
+                    UsageError { msg } => refuse(msg),
+                },
+            }
         }
     }
 }
