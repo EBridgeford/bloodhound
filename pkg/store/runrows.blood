@@ -1,0 +1,167 @@
+namespace bh_store
+
+// The rows that describe the run, its threads and its processes.
+
+priv fn lost_records(losses: Vec<bh_runlog.Loss>) -> u64 {
+    let n = 0u64
+    for l in losses { n += l.records }
+    n
+}
+
+@derive(Copy)
+priv struct Totals { running_ns: u64, pushed_ns: u64, blocked_ns: u64, program_ns: Option<u64>, kernel_ns: Option<u64> }
+
+/// Running time is the threads'; rusage only gives the ratio of program to kernel time.
+priv fn run_totals(run: bh_runlog.Run) -> Totals {
+    let running = 0u64
+    let pushed = 0u64
+    let blocked = 0u64
+    for t in run.threads {
+        running += t.run_ns
+        pushed += t.pushed_ns
+        blocked += t.blocked_ns
+    }
+    let program: Option<u64> = .None
+    let kernel: Option<u64> = .None
+    if run.end is .Some(e) {
+        let ticks = e.user_ns + e.kernel_ns
+        let p = if ticks == 0 { running } else { (running.to_f64() * (e.user_ns.to_f64() / ticks.to_f64())).to_u64() }
+        program = .Some(std.num.min(p, running))
+        kernel = .Some(running - std.num.min(p, running))
+    }
+    Totals { running_ns: running, pushed_ns: pushed, blocked_ns: blocked, program_ns: program, kernel_ns: kernel }
+}
+
+priv fn counter(run: bh_runlog.Run, name: str) -> bsqlite.OwnedVal {
+    if run.end is .Some(e) {
+        for c in e.counters {
+            if c.name == name { return int(c.value) }
+        }
+    }
+    .Null
+}
+
+priv fn command(args: Vec<str>) -> bsqlite.OwnedVal { some_text(std.text.join(args, " ")) }
+
+priv fn run_row(name: str, run: bh_runlog.Run, totals: Totals, samples: u64, mut rows: Rows) {
+    let wall: Option<u64> = .None
+    let own: Option<u64> = .None
+    let code: bsqlite.OwnedVal = .Null
+    let signal: bsqlite.OwnedVal = .Null
+    let futex: bsqlite.OwnedVal = .Null
+    if run.end is .Some(e) {
+        wall = .Some(e.wall_ns)
+        own = .Some(e.own_cpu_ns)
+        let status = std.num.max(e.status, 0i32).to_u64()
+        if status & 0x7Fu64 == 0 { code = int((status >> 8u64) & 0xFFu64) } else { signal = int(status & 0x7Fu64) }
+        if !run.meta.traced.contains(FUTEX) {
+            futex = bsqlite.OwnedVal.Real(0.0)
+        } else if e.wall_ns > 0 {
+            futex = share(std.num.min(e.traced_ns, e.wall_ns), e.wall_ns)
+        }
+    }
+    let short = 0u64
+    let short_ns = 0u64
+    let short_samples = 0u64
+    for t in run.threads {
+        if t.run_ns >= SHORT_NS { continue }
+        short += 1
+        short_ns += t.run_ns
+        short_samples += t.samples
+    }
+    let complete = run.cut.is_empty() && run.end.is_some()
+    rows.add(RUNS, [
+        text(name), command(run.meta.args), opt_int(wall), code, signal
+        int(run.processes.len()), int(run.threads.len())
+        int(totals.running_ns), opt_int(totals.program_ns), opt_int(totals.kernel_ns)
+        int(totals.pushed_ns), int(totals.blocked_ns), int(samples), some_text(run.meta.sampler)
+        counter(run, "instructions"), counter(run, "cycles"), counter(run, "cache_misses"), counter(run, "branch_misses")
+        counter(run, "page_faults"), counter(run, "read_calls"), counter(run, "read_bytes"), counter(run, "write_calls")
+        counter(run, "write_bytes"), futex, int(short), int(short_ns), int(short_samples)
+        int(lost_records(run.losses)), opt_int(own), int(if complete { 1u64 } else { 0u64 })
+    ])
+}
+
+/// Positions in the order their IDs are given: by start, then number.
+priv fn by_start(start: Vec<u64>, number: Vec<u32>) -> Vec<u32> {
+    let order: Vec<u32> = [i.to_u32() for i in 0..start.len()]
+    order.sort_by { (x: u32, y: u32) -> std.Ordering =>
+        match start[x.to_u64()].cmp(start[y.to_u64()]) {
+            .Equal => number[x.to_u64()].cmp(number[y.to_u64()])
+            o => o
+        }
+    }
+    order
+}
+
+/// Threads (`t1`...) and processes (`p1`...) by number. A pid or tid can be used twice, so
+/// both are found by time as well.
+struct Ids {
+    threads: Vec<u32>, processes: Vec<u32>          // positions, in ID order
+    by_pid: Map<u32, Vec<u32>> = Map.new()          // ID numbers, by start
+    by_tid: Map<u32, Vec<u32>> = Map.new()
+}
+
+priv fn number_ids(run: bh_runlog.Run) -> Ids {
+    let ids = Ids {
+        threads: by_start([t.start_ns for t in run.threads], [t.tid for t in run.threads])
+        processes: by_start([p.start_ns for p in run.processes], [p.pid for p in run.processes])
+    }
+    for k in 0..ids.threads.len() { note(mut ids.by_tid, run.threads[ids.threads[k].to_u64()].tid, (k + 1).to_u32()) }
+    for k in 0..ids.processes.len() { note(mut ids.by_pid, run.processes[ids.processes[k].to_u64()].pid, (k + 1).to_u32()) }
+    ids
+}
+
+priv fn note(mut m: Map<u32, Vec<u32>>, key: u32, id: u32) {
+    let list = m.lookup(key) ?? []
+    list.push(id)
+    m.insert(key, list)
+}
+
+/// The last of `key`'s IDs that had started at `at`, else its first.
+priv fn found_at(m: Map<u32, Vec<u32>>, key: u32, at: u64, order: Vec<u32>, start: |u64| -> u64) -> Option<u32> {
+    let .Some(list) = m.get_view(key) else { return .None }
+    let best = list[0]
+    for id in list {
+        if start(order[id.to_u64() - 1].to_u64()) <= at { best = id }
+    }
+    .Some(best)
+}
+
+pub fn Ids.thread_at(ids: Ids, run: bh_runlog.Run, tid: u32, at: u64) -> Option<u32> {
+    found_at(ids.by_tid, tid, at, ids.threads) { i => run.threads[i].start_ns }
+}
+
+pub fn Ids.process_at(ids: Ids, run: bh_runlog.Run, pid: u32, at: u64) -> Option<u32> {
+    found_at(ids.by_pid, pid, at, ids.processes) { i => run.processes[i].start_ns }
+}
+
+priv fn thread_rows(name: str, run: bh_runlog.Run, mut rows: Rows) {
+    let ids = number_ids(run)
+    let count: Vec<u64> = Vec.filled(run.processes.len(), 0u64)
+    let ran: Vec<u64> = Vec.filled(run.processes.len(), 0u64)
+    for k in 0..ids.threads.len() {
+        let i = ids.threads[k].to_u64()
+        let owner = ids.process_at(run, run.threads[i].pid, run.threads[i].start_ns)
+        let t = run.threads[i]
+        if owner is .Some(p) {
+            count[p.to_u64() - 1] += 1
+            ran[p.to_u64() - 1] += t.run_ns
+        }
+        rows.add(THREADS, [
+            text(name), id_text("t", k + 1), int(t.tid.to_u64())
+            if owner is .Some(p) { id_text("p", p.to_u64()) } else { .Null }
+            text(t.name), int(t.start_ns), int(t.end_ns), int(t.run_ns), int(t.pushed_ns), int(t.blocked_ns), int(t.samples)
+        ])
+    }
+    for k in 0..ids.processes.len() {
+        let i = ids.processes[k].to_u64()
+        let parent = ids.process_at(run, run.processes[i].ppid, run.processes[i].start_ns)
+        let p = run.processes[i]
+        rows.add(PROCESSES, [
+            text(name), id_text("p", k + 1), int(p.pid.to_u64())
+            if parent is .Some(q) && q.to_u64() != k + 1 { id_text("p", q.to_u64()) } else { .Null }
+            text(p.name), command(p.args), int(p.start_ns), int(p.end_ns), int(count[k]), int(ran[k])
+        ])
+    }
+}

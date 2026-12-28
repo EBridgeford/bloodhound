@@ -1,0 +1,200 @@
+namespace bh_store
+
+// Saved runs and queries over them.
+
+priv const MAX_EVENTS: u64 = 1_000_000
+
+pub struct Store { home: str }
+
+pub fn Store.open(home: str) -> Store { Store { home: home.clone() } }
+
+priv fn run_number(name: str) -> Option<u64> {
+    if name.len() < 2 || name.byte(0) != 'r' { return .None }
+    for i in 1..name.len() {
+        if name.byte(i) < '0' || name.byte(i) > '9' { return .None }
+    }
+    let n = std.num.parse_u64(name[1..name.len()].clone()) ?? 0u64
+    if n == 0 { .None } else { .Some(n) }
+}
+
+priv fn io_error(e: std.sys.IoError) -> Error { .Io { message: "$e" } }
+
+/// Run names, oldest first.
+pub fn Store.runs(s: Store) -> Vec<str> needs { std.sys.Fs } fails { Error } {
+    let dir = "${s.home}/runs"
+    let found: Vec<(u64, str)> = []
+    try {
+        if std.sys.Fs.exists(dir)? {
+            for entry in std.sys.Fs.list(dir)? {
+                if run_number(entry.name) is .Some(n) { found.push((n, entry.name.clone())) }
+            }
+        }
+    } catch {
+        e => fail io_error(e)
+    }
+    found.sort_by { (a: (u64, str), b: (u64, str)) -> std.Ordering => a.0.cmp(b.0) }
+    [f.1.clone() for f in found]
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.exists(path)? } catch {
+        e => fail io_error(e)
+    }
+}
+
+/// The path of a run's totals.db, which must be there.
+priv fn Store.totals(s: Store, run: str) -> str needs { std.sys.Fs } fails { Error } {
+    if run_number(run).is_none() { fail Error.NoRun { run: run.clone() } }
+    let dir = "${s.home}/runs/$run"
+    let path = "$dir/totals.db"
+    if !exists(dir)? { fail Error.NoRun { run: run.clone() } }
+    if !exists(path)? { fail Error.NoTotals { run: run.clone() } }
+    path
+}
+
+priv fn damaged(path: str, message: str) -> Error { .Damaged { path: path.clone(), message: message.clone() } }
+
+priv fn open_totals(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { Error } {
+    try { bsqlite.Database.open(path)? } catch {
+        e => fail damaged(path, bsqlite.error_text(e))
+    }
+}
+
+priv fn read_table(path: str, mut db: bsqlite.Database, t: u64) -> bsqlite.RowSet needs { std.sys.Fs } fails { Error } {
+    let name = table_name(t)
+    try { db.query("SELECT * FROM $name")? } catch {
+        e => fail damaged(path, bsqlite.error_text(e))
+    }
+}
+
+priv fn value_text(v: bsqlite.OwnedVal) -> str {
+    if v is .Text(t) { std.text.from_utf8_lossy(t.view_of()) } else { "" }
+}
+
+priv fn value_number(v: bsqlite.OwnedVal) -> u32 {
+    let s = value_text(v)
+    if s.len() < 2 { return NONE }
+    (std.num.parse_u64(s[1..s.len()].clone()) ?? NONE.to_u64()).to_u32()
+}
+
+/// Copies table `t` of one run's file. A function or wait already there is not repeated.
+priv fn copy_table(path: str, mut db: bsqlite.Database, t: u64, mut seen: Set<str>, mut rows: Rows) needs { std.sys.Fs } fails { Error } {
+    let set = read_table(path, mut db, t)?
+    for row in set.rows {
+        if (t == FUNCTIONS || t == WAITS) && !row.vals.is_empty() {
+            let key = value_text(row.vals[0])
+            if !seen.insert(key) { continue }
+        }
+        rows.add(t, row.vals.clone())
+    }
+}
+
+priv fn read_stored(path: str, mut db: bsqlite.Database) -> Stored needs { std.sys.Fs } fails { Error } {
+    let names: Map<u32, str> = Map.new()
+    let functions = read_table(path, mut db, FUNCTIONS)?
+    for row in functions.rows {
+        if row.vals.len() >= 2 { names.insert(value_number(row.vals[0]), value_text(row.vals[1])) }
+    }
+    let waits: Map<str, u32> = Map.new()
+    let places = read_table(path, mut db, WAITS)?
+    for row in places.rows {
+        if row.vals.len() >= 3 { waits.insert(id_key(value_text(row.vals[1]), value_text(row.vals[2])), value_number(row.vals[0])) }
+    }
+    let program_ns: Option<u64> = .None
+    let program = try { db.query("SELECT program_ns FROM runs")? } catch {
+        e => fail damaged(path, bsqlite.error_text(e))
+    }
+    for row in program.rows {
+        if !row.vals.is_empty() && row.vals[0] is .Int(x) { program_ns = .Some(std.num.max(x, 0i64).to_u64()) }
+    }
+    let data = read_table(path, mut db, FRAMES)?
+    if data.rows.is_empty() || data.rows[0].vals.is_empty() { fail damaged(path, "no address names") }
+    let frames = if data.rows[0].vals[0] is .Blob(b) {
+        try { decode_frames(b.view_of())? } catch { _ => fail damaged(path, "address names cut short") }
+    } else {
+        fail damaged(path, "no address names")
+    }
+    Stored { frames, names, waits, program_ns }
+}
+
+@derive(Copy)
+priv struct Window { from_ns: Option<u64>, to_ns: Option<u64> }
+
+priv fn events_of(run: bh_runlog.Run, window: Window) -> Vec<bh_runlog.Event> needs { RunSource } fails { Error, LoadError } {
+    let from = window.from_ns ?? 0u64
+    let to = window.to_ns ?? std.u64.MAX
+    if window.from_ns.is_none() && window.to_ns.is_none() {
+        let all = 0u64
+        for b in run.blocks { all += b.events.to_u64() }
+        if all > MAX_EVENTS { fail Error.RangeNeeded { events: all } }
+    }
+    let events = RunSource.events(run, from, to)?
+    if events.len() > MAX_EVENTS { fail Error.RangeNeeded { events: events.len() } }
+    events
+}
+
+/// stacks and events of one run.
+priv fn derive(dir: str, name: str, stored: Stored, named: Vec<bool>, window: Window, mut rows: Rows) needs { RunSource } fails { Error } {
+    try {
+        let run = RunSource.run(dir)?
+        let (stacks, of_site) = stacks_of(run, stored.frames)
+        if named[STACKS] { stack_rows(name, run, stored, stacks, mut rows) }
+        if named[EVENTS] {
+            let events = events_of(run, window)?
+            event_rows(name, run, stored, events, of_site, mut rows)
+        }
+    } catch {
+        LoadError { message } => fail damaged(dir, message)
+        e => fail e
+    }
+}
+
+/// A private database holding the named tables.
+priv fn query_rows(rows: Rows, named: Vec<bool>, sql: str, limit: u64) -> Table needs { std.sys.Fs } fails { Error } {
+    let which: Vec<u64> = [t for t in 0..TABLES if named[t]]
+    let image = sqlite_image(rows, which)
+    let db: bsqlite.Database = try { bsqlite.Database.open_memory(image.view_of(), .Reader)? } catch {
+        e => fail Error.BadSql { message: bsqlite.error_text(e) }
+    }
+    defer bsqlite.Database.close(move db)
+    run_select(mut db, sql, limit)?
+}
+
+/// Runs one read-only statement over `runs` (none means the latest). `from_ns` and
+/// `to_ns` limit `events`. `stacks` and `events` are read through `RunSource`.
+pub fn Store.query(
+    s: Store, runs: Vec<str>, from_ns: Option<u64>, to_ns: Option<u64>, sql: str, limit: u64,
+) -> Table needs { std.sys.Fs, RunSource } fails { Error } {
+    let words = tokens(sql)
+    check_read_only(words)?
+    let named = named_tables(words)
+    let chosen: Vec<str> = runs.clone()
+    if chosen.is_empty() {
+        let all = s.runs()?
+        if all.is_empty() { fail Error.NoRun { run: "" } }
+        chosen.push(all[all.len() - 1].clone())
+    }
+    let derived = named[STACKS] || named[EVENTS]
+    if chosen.len() == 1 && !derived {
+        let db: bsqlite.Database = open_totals(s.totals(chosen[0])?)?
+        defer bsqlite.Database.close(move db)
+        return run_select(mut db, sql, limit)?
+    }
+    let rows = Rows.new()
+    let seen: Vec<Set<str>> = [Set.new(), Set.new()]
+    for run in chosen {
+        let path = s.totals(run)?
+        let db: bsqlite.Database = open_totals(path)?
+        defer bsqlite.Database.close(move db)
+        for t in 0..STORED {
+            if !named[t] { continue }
+            let which = if t == WAITS { 1u64 } else { 0u64 }
+            copy_table(path, mut db, t, mut seen[which], mut rows)?
+        }
+        if derived {
+            let stored = read_stored(path, mut db)?
+            derive("${s.home}/runs/$run", run, stored, named, Window { from_ns, to_ns }, mut rows)?
+        }
+    }
+    query_rows(rows, named, sql, limit)?
+}

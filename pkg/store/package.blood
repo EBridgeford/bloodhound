@@ -1,0 +1,11 @@
+/// totals.db: tables of a run, IDs that stay the same across runs, read-only SQL.
+Package {
+    name: "bh_store"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Stdio]
+    test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "bh_runlog", source: .Path { path: "../runlog" }, caps: [.Fs] }
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+    ]
+}

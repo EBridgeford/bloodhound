@@ -1,0 +1,31 @@
+namespace bh_store
+
+// Running a statement and reading cells out.
+
+priv fn cell(v: bsqlite.OwnedVal) -> Cell {
+    match v {
+        .Null => .Null
+        .Int(x) => .Int(x)
+        .Real(x) => .Real(x)
+        .Text(t) => .Text(std.text.from_utf8_lossy(t.view_of()))
+        .Blob(b) => .Text(std.text.from_utf8_lossy(b.view_of()))
+    }
+}
+
+priv fn run_select(mut db: bsqlite.Database, sql: str, limit: u64) -> Table needs { std.sys.Fs } fails { Error } {
+    let set = try { db.query(sql)? } catch {
+        e => fail Error.BadSql { message: sql_message(e) }
+    }
+    let columns: Vec<str> = [c.name.clone() for c in set.columns]
+    let rows: Vec<Vec<Cell>> = []
+    let shown = std.num.min(set.rows.len(), limit)
+    for i in 0..shown { rows.push([cell(v) for v in set.rows[i].vals]) }
+    Table { columns, rows, left_out: set.rows.len() - shown }
+}
+
+priv fn sql_message(e: bsqlite.Error) -> str {
+    match e {
+        .NotFound => "no such table or column"
+        _ => bsqlite.error_text(e)
+    }
+}

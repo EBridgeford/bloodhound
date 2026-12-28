@@ -1,0 +1,34 @@
+namespace bh_store
+
+// Which frames are the program's own code, as opposed to system libraries and the language's
+// standard library.
+
+priv fn base_name(path: str) -> str {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '/' { i -= 1 }
+    path[i..path.len()].clone()
+}
+
+priv fn is_system_module(path: str, main: str) -> bool {
+    if path == main { return false }
+    if path.is_empty() || path.starts_with("[") { return true }
+    if path.starts_with("/lib/") || path.starts_with("/lib64/") || path.starts_with("/usr/lib") || path.starts_with("/usr/local/lib") {
+        return true
+    }
+    path.starts_with("/nix/store/") && base_name(path).contains(".so")
+}
+
+priv fn is_std_source(file: str) -> bool {
+    if file.contains("rust/library/") || file.starts_with("rustc/") || file.contains("/rustc/") { return true }
+    file.ends_with(".blood") && (file.starts_with("std/") || file.contains("/std/"))
+}
+
+/// The path of the first process's program.
+priv fn main_program(run: bh_runlog.Run) -> str {
+    if run.processes.is_empty() { return "" }
+    let first = 0u64
+    for i in 1..run.processes.len() {
+        if run.processes[i].start_ns < run.processes[first].start_ns { first = i }
+    }
+    run.processes[first].exe.clone()
+}

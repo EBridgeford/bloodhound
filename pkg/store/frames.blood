@@ -1,0 +1,115 @@
+namespace bh_store
+
+/// Resolved addresses. Functions are numbers: local ones while a run is being saved, IDs after.
+struct Frames {
+    at: Map<u64, u32> = Map.new()   // address -> index into `ends`
+    ends: Vec<u32> = []             // end of each address's frames in `func`
+    addrs: Vec<u64> = []
+    func: Vec<u32> = []             // innermost first
+    own: Vec<bool> = []             // part of the program itself
+}
+
+pub fn Frames.add(mut f: Frames, addr: u64) -> u32 {
+    let i = f.ends.len().to_u32()
+    f.at.insert(addr, i)
+    f.addrs.push(addr)
+    f.ends.push(f.func.len().to_u32())
+    i
+}
+
+pub fn Frames.push(mut f: Frames, func: u32, own: bool) {
+    f.func.push(func)
+    f.own.push(own)
+    let last = f.ends.len() - 1
+    f.ends[last] = f.func.len().to_u32()
+}
+
+pub fn Frames.start(f: Frames, i: u32) -> u64 {
+    if i == 0u32 { 0u64 } else { f.ends[i.to_u64() - 1].to_u64() }
+}
+
+priv const MAX_DEPTH: u64 = 512
+
+/// The frame positions of a site's stack, innermost first: the leaf, then the call sites above it.
+pub fn Frames.stack(f: Frames, run: bh_runlog.Run, site: bh_runlog.Site, mut out: Vec<u32>) {
+    out.clear()
+    f.append(site.leaf, mut out)
+    let n = site.node.to_u64()
+    let steps = 0u64
+    while n != 0 && n < run.nodes.len() && steps < MAX_DEPTH {
+        f.append(run.nodes[n].addr, mut out)
+        n = run.nodes[n].parent.to_u64()
+        steps += 1
+    }
+}
+
+pub fn Frames.append(f: Frames, addr: u64, mut out: Vec<u32>) {
+    let .Some(i) = f.at.lookup(addr) else { return }
+    for k in f.start(i)..f.ends[i.to_u64()].to_u64() { out.push(k.to_u32()) }
+}
+
+/// Up to three distinct functions, innermost first: the program's own, or any when none is.
+pub fn Frames.place(f: Frames, stack: Vec<u32>) -> Vec<u32> {
+    let own: Vec<u32> = []
+    for k in stack {
+        let g = f.func[k.to_u64()]
+        if f.own[k.to_u64()] && !own.contains(g) { own.push(g) }
+        if own.len() == 3 { break }
+    }
+    if !own.is_empty() { return own }
+    for k in stack {
+        let g = f.func[k.to_u64()]
+        if !own.contains(g) { own.push(g) }
+        if own.len() == 3 { break }
+    }
+    own
+}
+
+/// The function a call is counted for: the innermost own one, else the innermost.
+pub fn Frames.caller(f: Frames, stack: Vec<u32>) -> Option<u32> {
+    for k in stack {
+        if f.own[k.to_u64()] { return .Some(f.func[k.to_u64()]) }
+    }
+    if stack.is_empty() { .None } else { .Some(f.func[stack[0].to_u64()]) }
+}
+
+priv fn place_text(place: Vec<u32>, names: Map<u32, str>) -> str {
+    let s = ""
+    for i in 0..place.len() {
+        if i > 0 { s.push(" < ") }
+        if names.get_view(place[i]) is .Some(n) { s.push(n) }
+    }
+    s
+}
+
+// _frames.data: for each address u64 address, u32 count, then count times u32 function, u8 own.
+pub fn Frames.encode(f: Frames) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(f.addrs.len() * 12 + f.func.len() * 5)
+    for i in 0..f.addrs.len() {
+        let from = f.start(i.to_u32())
+        let to = f.ends[i].to_u64()
+        b.push_u64_le(f.addrs[i])
+        b.push_u32_le((to - from).to_u32())
+        for k in from..to {
+            b.push_u32_le(f.func[k])
+            b.push_byte(if f.own[k] { 1u8 } else { 0u8 })
+        }
+    }
+    b.into_vec()
+}
+
+priv fn decode_frames(data: [u8]) -> Frames fails { std.Malformed } {
+    let f = Frames {}
+    let r = std.bytes.Reader.new(data)
+    while r.remaining() > 0 {
+        let .Some(addr) = r.u64_le() else { fail std.Malformed { at: r.pos() } }
+        let .Some(n) = r.u32_le() else { fail std.Malformed { at: r.pos() } }
+        let _ = f.add(addr)
+        for k in 0..n.to_u64() {
+            let .Some(g) = r.u32_le() else { fail std.Malformed { at: r.pos() } }
+            let .Some(own) = r.u8() else { fail std.Malformed { at: r.pos() } }
+            f.push(g, own != 0u8)
+        }
+    }
+    f
+}

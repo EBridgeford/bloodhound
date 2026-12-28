@@ -1,0 +1,109 @@
+namespace bh_store
+
+// Enough of SQL's words to refuse anything that is not a read and to see which tables are named.
+
+@derive(Copy, Eq)
+priv enum Kind { Word, Name, Text, Punct }
+
+priv struct Token { kind: Kind, text: str }
+
+priv fn is_word_byte(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128u8
+}
+
+/// Words are lower-cased; quoted names keep their text, lower-cased too; strings are dropped.
+priv fn tokens(sql: str) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let n = sql.len()
+    let i = 0u64
+    while i < n {
+        let c = sql.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12u8 {
+            i += 1
+        } else if c == '-' && i + 1 < n && sql.byte(i + 1) == '-' {
+            while i < n && sql.byte(i) != '\n' { i += 1 }
+        } else if c == '/' && i + 1 < n && sql.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(sql.byte(i) == '*' && sql.byte(i + 1) == '/') { i += 1 }
+            i += 2
+        } else if c == '\'' || c == '"' || c == '`' || c == '[' {
+            let close = if c == '[' { ']' } else { c }
+            let from = i + 1
+            i += 1
+            while i < n && sql.byte(i) != close { i += 1 }
+            let kind = if c == '\'' { Kind.Text } else { Kind.Name }
+            out.push(Token { kind, text: std.text.ascii_lower_str(sql[from..std.num.min(i, n)].clone()) })
+            i += 1
+        } else if is_word_byte(c) {
+            let from = i
+            while i < n && is_word_byte(sql.byte(i)) { i += 1 }
+            out.push(Token { kind: .Word, text: std.text.ascii_lower_str(sql[from..i].clone()) })
+        } else {
+            out.push(Token { kind: .Punct, text: sql[i..i + 1].clone() })
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn is_punct(t: Token, p: str) -> bool { t.kind == .Punct && t.text == p }
+
+/// One SELECT, WITH or EXPLAIN statement that changes nothing.
+priv fn check_read_only(t: Vec<Token>) fails { Error } {
+    if t.is_empty() { fail Error.BadSql { message: "no statement" } }
+    if !(t[0].kind == .Word && (t[0].text == "select" || t[0].text == "with" || t[0].text == "explain")) {
+        fail Error.NotReadOnly
+    }
+    for i in 0..t.len() {
+        if is_punct(t[i], ";") && i + 1 < t.len() { fail Error.NotReadOnly }
+        if t[i].kind != .Word { continue }
+        let w = t[i].text
+        if w == "insert" || w == "update" || w == "delete" || w == "attach" || w == "pragma" { fail Error.NotReadOnly }
+        if w == "replace" && i + 1 < t.len() && t[i + 1].text == "into" { fail Error.NotReadOnly }
+    }
+}
+
+priv fn ends_from_list(w: str) -> bool {
+    w == "where" || w == "group" || w == "order" || w == "limit" || w == "having" || w == "window" ||
+        w == "union" || w == "except" || w == "intersect" || w == "select" || w == "values"
+}
+
+/// Which tables stand where a table is read: after FROM, JOIN or IN, or in a FROM list.
+priv fn named_tables(t: Vec<Token>) -> Vec<bool> {
+    let named: Vec<bool> = Vec.filled(TABLES, false)
+    let lists: Vec<bool> = [false]     // per parenthesis depth: inside a FROM list
+    let expect = false
+    let i = 0u64
+    while i < t.len() {
+        let tok = t[i]
+        let top = lists.len() - 1
+        if is_punct(tok, "(") {
+            // "FROM (a JOIN b)" still expects a table inside
+            lists.push(expect)
+        } else if is_punct(tok, ")") {
+            if lists.len() > 1 { let _ = lists.pop() ?? false }
+            expect = false
+        } else if is_punct(tok, ",") {
+            expect = lists[top]
+        } else if tok.kind == .Word && (tok.text == "from" || tok.text == "join") {
+            lists[top] = true
+            expect = true
+        } else if tok.kind == .Word && tok.text == "in" {
+            expect = true
+        } else if tok.kind == .Word && ends_from_list(tok.text) {
+            lists[top] = false
+            expect = false
+        } else if expect && (tok.kind == .Word || tok.kind == .Name || tok.kind == .Text) {
+            if i + 2 < t.len() && is_punct(t[i + 1], ".") {
+                i += 2          // schema.table
+                continue
+            }
+            for k in 0..TABLES {
+                if tok.text == table_name(k) { named[k] = true }
+            }
+            expect = false
+        }
+        i += 1
+    }
+    named
+}

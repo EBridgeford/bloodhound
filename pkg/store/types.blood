@@ -1,0 +1,17 @@
+namespace bh_store
+
+@derive(Show)
+pub enum Cell { Null, Int(i64), Real(f64), Text(str) }
+
+pub struct Table { pub columns: Vec<str>, pub rows: Vec<Vec<Cell>>, pub left_out: u64 }
+
+@derive(Show)
+pub enum Error {
+    NoRun { run: str }
+    NoTotals { run: str }          // the run is there, its totals.db is not
+    NotReadOnly
+    BadSql { message: str }
+    RangeNeeded { events: u64 }
+    Damaged { path: str, message: str }
+    Io { message: str }
+}

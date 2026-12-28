@@ -1,0 +1,78 @@
+namespace bh_store
+
+// The tables. Numbers index `Rows`.
+
+priv const RUNS: u64 = 0
+priv const FUNCTIONS: u64 = 1
+priv const CPU: u64 = 2
+priv const LINES: u64 = 3
+priv const WAITS: u64 = 4
+priv const WAIT_TIMES: u64 = 5
+priv const WAIT_LENGTHS: u64 = 6
+priv const CALLS: u64 = 7
+priv const THREADS: u64 = 8
+priv const PROCESSES: u64 = 9
+priv const REDUCTIONS: u64 = 10
+priv const FRAMES: u64 = 11          // hidden: names of addresses, for stacks and events
+priv const STORED: u64 = 12
+priv const STACKS: u64 = 12          // made from the run's files when a query names them
+priv const EVENTS: u64 = 13
+priv const TABLES: u64 = 14
+
+priv fn table_name(t: u64) -> str {
+    match t {
+        0 => "runs", 1 => "functions", 2 => "cpu", 3 => "lines", 4 => "waits"
+        5 => "wait_times", 6 => "wait_lengths", 7 => "calls", 8 => "threads"
+        9 => "processes", 10 => "reductions", 11 => "_frames", 12 => "stacks", _ => "events"
+    }
+}
+
+priv fn table_columns(t: u64) -> str {
+    match t {
+        0 => "run TEXT, command TEXT, wall_ns INTEGER, exit_code INTEGER, signal INTEGER, processes INTEGER, threads INTEGER, running_ns INTEGER, program_ns INTEGER, kernel_ns INTEGER, pushed_off_ns INTEGER, blocked_ns INTEGER, samples INTEGER, sampler TEXT, instructions INTEGER, cycles INTEGER, cache_misses INTEGER, branch_misses INTEGER, page_faults INTEGER, read_calls INTEGER, read_bytes INTEGER, write_calls INTEGER, write_bytes INTEGER, futex_traced REAL, short_threads INTEGER, short_threads_ns INTEGER, short_threads_samples INTEGER, lost_records INTEGER, own_cpu_ns INTEGER, complete INTEGER"
+        1 => "id TEXT, name TEXT, file TEXT, line INTEGER, module TEXT"
+        2 => "run TEXT, function TEXT, self_samples INTEGER, total_samples INTEGER, self_share REAL, total_share REAL, self_ns INTEGER, total_ns INTEGER"
+        3 => "run TEXT, function TEXT, file TEXT, line INTEGER, samples INTEGER, share REAL"
+        4 => "id TEXT, call TEXT, place TEXT"
+        5 => "run TEXT, wait TEXT, count INTEGER, total_ns INTEGER, max_ns INTEGER, stack_is TEXT"
+        6 => "run TEXT, wait TEXT, from_ns INTEGER, to_ns INTEGER, count INTEGER, total_ns INTEGER"
+        7 => "run TEXT, call TEXT, function TEXT, count INTEGER, total_ns INTEGER, blocked_ns INTEGER, counted TEXT"
+        8 => "run TEXT, id TEXT, tid INTEGER, process TEXT, name TEXT, start_ns INTEGER, end_ns INTEGER, running_ns INTEGER, pushed_off_ns INTEGER, blocked_ns INTEGER, samples INTEGER"
+        9 => "run TEXT, id TEXT, pid INTEGER, parent TEXT, name TEXT, command TEXT, start_ns INTEGER, end_ns INTEGER, threads INTEGER, running_ns INTEGER"
+        10 => "run TEXT, from_ns INTEGER, to_ns INTEGER, what TEXT, detail TEXT"
+        11 => "data BLOB"
+        12 => "run TEXT, id TEXT, function TEXT, kind TEXT, call TEXT, count INTEGER, total_ns INTEGER, path TEXT"
+        _ => "run TEXT, t_ns INTEGER, thread TEXT, kind TEXT, dur_ns INTEGER, function TEXT, wait TEXT, stack TEXT"
+    }
+}
+
+/// Rows not yet in a database, by table.
+struct Rows { tables: Vec<Vec<Vec<bsqlite.OwnedVal>>> }
+
+pub fn Rows.new() -> Rows {
+    let tables: Vec<Vec<Vec<bsqlite.OwnedVal>>> = []
+    for t in 0..TABLES { tables.push([]) }
+    Rows { tables }
+}
+
+pub fn Rows.add(mut r: Rows, t: u64, move row: Vec<bsqlite.OwnedVal>) { r.tables[t].push(row) }
+
+priv fn int(v: u64) -> bsqlite.OwnedVal { bsqlite.OwnedVal.Int(std.num.min(v, 0x7FFF_FFFF_FFFF_FFFFu64).to_i64()) }
+priv fn opt_int(v: Option<u64>) -> bsqlite.OwnedVal { if v is .Some(x) { int(x) } else { .Null } }
+priv fn text(s: str) -> bsqlite.OwnedVal { bsqlite.OwnedVal.text(s) }
+/// NULL for "".
+priv fn some_text(s: str) -> bsqlite.OwnedVal { if s.is_empty() { .Null } else { bsqlite.OwnedVal.text(s) } }
+priv fn id_text(letter: str, n: u64) -> bsqlite.OwnedVal {
+    let s = letter.clone()
+    s.push_u64(n)
+    bsqlite.OwnedVal.text(s)
+}
+priv fn share(part: u64, whole: u64) -> bsqlite.OwnedVal {
+    if whole == 0 { .Null } else { bsqlite.OwnedVal.Real(part.to_f64() / whole.to_f64()) }
+}
+/// `part / whole` of `of` nanoseconds.
+priv fn part_ns(part: u64, whole: u64, of: Option<u64>) -> Option<u64> {
+    let .Some(t) = of else { return .None }
+    if whole == 0 { return .None }
+    .Some((part.to_f64() / whole.to_f64() * t.to_f64()).to_u64())
+}

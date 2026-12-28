@@ -1,0 +1,26 @@
+namespace bh_store
+
+/// The text of `query --schema`.
+pub fn schema() -> str {
+    r#"Every time is in ns. NULL means not recorded. Queries only read.
+f12 (function) and w3 (wait) are the same in every run; t1 (thread), p1 (process) and s1 (stack) count within one run.
+
+runs  one row for each run. Exact, except program_ns and kernel_ns: running_ns (the sum over threads) split in the ratio of the kernel clock tick's user and kernel time.
+  run, command, wall_ns, exit_code, signal, processes, threads, running_ns, program_ns, kernel_ns, pushed_off_ns, blocked_ns, samples, sampler, instructions, cycles, cache_misses, branch_misses, page_faults, read_calls, read_bytes, write_calls, write_bytes, futex_traced (share of the run), short_threads (ran under 10 ms), short_threads_ns, short_threads_samples, lost_records, own_cpu_ns, complete (0: cut)
+functions  id, name, file, line, module
+cpu  SAMPLED; shares (0..1) and ns are of program code. Inlined frames count as functions.
+  run, function, self_samples, total_samples, self_share, total_share, self_ns, total_ns
+lines  SAMPLED, innermost frame.  run, function, file, line, samples, share
+waits  id, call, place (up to 3 of the program's own functions, innermost first)
+wait_times  times exact.  run, wait, count, total_ns, max_ns, stack_is ('exact' or 'last sample before')
+wait_lengths  exact.  run, wait, from_ns, to_ns, count, total_ns
+calls  run, call, function, count, total_ns, blocked_ns, counted ('exact' or 'partial')
+threads  exact.  run, id, tid, process, name, start_ns, end_ns, running_ns, pushed_off_ns, blocked_ns, samples
+processes  exact.  run, id, pid, parent, name, command, start_ns, end_ns, threads, running_ns
+reductions  run, from_ns, to_ns, what, detail
+stacks  read from the run's files.  run, id, function, kind, call, count, total_ns, path (outermost first, ' > ')
+  kind: sample, pushed, wait_traced, wait_outside, wait_last, call. total_ns of a sample is SAMPLED.
+events  every event in order, read from the run's files; --from and --to limit it, and past 1000000 events a range is needed.
+  run, t_ns, thread, kind (those of stacks, and start, end, exec), dur_ns, function, wait, stack
+"#
+}

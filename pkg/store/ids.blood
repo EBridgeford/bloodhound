@@ -1,0 +1,94 @@
+namespace bh_store
+
+// $BLOODHOUND_HOME/ids: one line for each ID, "f12<TAB>module<TAB>name<TAB>." or
+// "w3<TAB>call<TAB>place<TAB>.". Lines are only appended, under a lock. A line without the
+// closing mark was cut off and is ignored.
+
+struct IdBook {
+    functions: Map<str, u32> = Map.new()
+    waits: Map<str, u32> = Map.new()
+    last_function: u32 = 0u32
+    last_wait: u32 = 0u32
+    fresh: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv fn escape(s: str) -> str {
+    if !s.contains("\t") && !s.contains("\n") && !s.contains("\\") { return s.clone() }
+    s.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n")
+}
+
+/// Keys are two escaped fields joined by a tab.
+priv fn id_key(a: str, b: str) -> str {
+    let k = escape(a)
+    k.push("\t")
+    k.push(escape(b))
+    k
+}
+
+pub fn IdBook.read_line(mut book: IdBook, line: str) {
+    if line.len() < 4 || !line.ends_with("\t.") { return }
+    let tab = line.find("\t") ?? 0u64
+    if tab < 2 || tab + 2 >= line.len() { return }
+    let number = (std.num.parse_u64(line[1..tab].clone()) ?? 0).to_u32()
+    if number == 0u32 { return }
+    let key = line[tab + 1..line.len() - 2].clone()
+    if line.byte(0) == 'f' {
+        book.functions.insert(key, number)
+        book.last_function = std.num.max(book.last_function, number)
+    } else if line.byte(0) == 'w' {
+        book.waits.insert(key, number)
+        book.last_wait = std.num.max(book.last_wait, number)
+    }
+}
+
+pub fn IdBook.note(mut book: IdBook, kind: str, number: u32, key: str) {
+    book.fresh.push_str(kind)
+    book.fresh.push_u64(number.to_u64())
+    book.fresh.push_str("\t")
+    book.fresh.push_str(key)
+    book.fresh.push_str("\t.\n")
+}
+
+pub fn IdBook.function(mut book: IdBook, key: str) -> u32 {
+    if book.functions.lookup(key.clone()) is .Some(n) { return n }
+    book.last_function += 1u32
+    book.note("f", book.last_function, key)
+    book.functions.insert(key.clone(), book.last_function)
+    book.last_function
+}
+
+pub fn IdBook.wait(mut book: IdBook, key: str) -> u32 {
+    if book.waits.lookup(key.clone()) is .Some(n) { return n }
+    book.last_wait += 1u32
+    book.note("w", book.last_wait, key)
+    book.waits.insert(key.clone(), book.last_wait)
+    book.last_wait
+}
+
+/// Reads the file into a book. Bytes that are not UTF-8 spoil only their own line.
+priv fn load_ids(path: str) -> (IdBook, bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let book = IdBook {}
+    let data = std.sys.Fs.read(path)?
+    let text = std.text.from_utf8_lossy(data.view_of())
+    for line in text.split("\n") { book.read_line(line) }
+    let torn = !data.is_empty() && data[data.len() - 1] != '\n'
+    (book, torn)
+}
+
+/// Gives every key its ID, in the order given, and appends the new ones.
+priv fn assign_ids(home: str, functions: Vec<str>, waits: Vec<str>) -> (Vec<u32>, Vec<u32>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(home)?
+    let path = "$home/ids"
+    std.sys.Fs.with_lock(path.clone(), std.os.FlockMode.Exclusive) {
+        let (book, torn) = load_ids(path.clone())?
+        if torn { book.fresh.push_str("\n") }
+        let f: Vec<u32> = [book.function(k.clone()) for k in functions]
+        let w: Vec<u32> = [book.wait(k.clone()) for k in waits]
+        if !book.fresh.is_empty() {
+            let fd: std.os.Fd = std.sys.Fs.open(path.clone(), std.sys.OpenHow.Append)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, book.fresh.view_of())?
+        }
+        (f, w)
+    }?
+}

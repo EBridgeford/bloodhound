@@ -1,0 +1,182 @@
+namespace bh_store
+
+// stacks and events: made from a run's own files and the names kept in its totals.db.
+
+priv struct Stored {
+    frames: Frames
+    names: Map<u32, str>             // function number -> display name
+    waits: Map<str, u32>             // id_key(call, place) -> wait number
+    program_ns: Option<u64>
+}
+
+priv const NONE: u32 = 4294967295u32
+
+priv fn kind_name(what: u8) -> str {
+    match what {
+        0u8 => "sample", 1u8 => "pushed", 2u8 => "wait_traced", 3u8 => "wait_outside", 4u8 => "wait_last"
+        5u8 => "call", 6u8 => "start", 7u8 => "end", 8u8 => "exec", _ => "unknown"
+    }
+}
+
+/// A stack: sites with the same functions, kind and call. `s1` is the first seen.
+@derive(Copy)
+priv struct Stack { site: u64, what: u8, call: u16, n: u64, ns: u64 }
+
+/// Function paths, outermost first, interned one function at a time, so that two sites are
+/// compared without writing their paths out. Path 0 is empty.
+priv struct Paths {
+    at: Map<u64, u32> = Map.new()       // parent path << 32 | function
+    parent: Vec<u32> = [0u32]
+    func: Vec<u32> = [0u32]
+    of_node: Vec<u32>                   // NONE until asked for
+}
+
+fn Paths.extend(mut p: Paths, path: u32, func: u32) -> u32 {
+    let key = (path.to_u64() << 32u64) | func.to_u64()
+    if p.at.lookup(key) is .Some(i) { return i }
+    let i = p.parent.len().to_u32()
+    p.at.insert(key, i)
+    p.parent.push(path)
+    p.func.push(func)
+    i
+}
+
+/// Adds the functions of one address, which are kept innermost first.
+fn Paths.through(mut p: Paths, frames: Frames, addr: u64, path: u32) -> u32 {
+    let .Some(i) = frames.at.lookup(addr) else { return path }
+    let out = path
+    let k = frames.ends[i.to_u64()].to_u64()
+    let from = frames.start(i)
+    while k > from {
+        k -= 1
+        out = p.extend(out, frames.func[k])
+    }
+    out
+}
+
+fn Paths.node(mut p: Paths, frames: Frames, run: bh_runlog.Run, node: u64) -> u32 {
+    let above: Vec<u64> = []
+    let n = node
+    while n != 0 && n < run.nodes.len() && p.of_node[n] == NONE && above.len() < MAX_DEPTH {
+        above.push(n)
+        n = run.nodes[n].parent.to_u64()
+    }
+    let path = if n != 0 && n < run.nodes.len() && p.of_node[n] != NONE { p.of_node[n] } else { 0u32 }
+    let k = above.len()
+    while k > 0 {
+        k -= 1
+        path = p.through(frames, run.nodes[above[k]].addr, path)
+        p.of_node[above[k]] = path
+    }
+    path
+}
+
+/// The stack of every site, numbered from 0.
+priv fn stacks_of(run: bh_runlog.Run, frames: Frames) -> (Vec<Stack>, Vec<u32>) {
+    let paths = Paths { of_node: Vec.filled(run.nodes.len(), NONE) }
+    let out: Vec<Stack> = []
+    let at: Map<u64, u32> = Map.new()
+    let of_site: Vec<u32> = Vec.filled(run.sites.len(), NONE)
+    for i in 0..run.sites.len() {
+        let site = run.sites[i]
+        let above = paths.node(frames, run, site.node.to_u64())
+        let path = paths.through(frames, site.leaf, above)
+        let key = (path.to_u64() << 32u64) | (site.what.to_u64() << 16u64) | site.call.to_u64()
+        let s = match at.lookup(key) {
+            .Some(s) => s.to_u64()
+            .None => {
+                at.insert(key, out.len().to_u32())
+                out.push(Stack { site: i, what: site.what, call: site.call, n: 0, ns: 0 })
+                out.len() - 1
+            }
+        }
+        of_site[i] = s.to_u32()
+        if i < run.counts.len() {
+            out[s].n += run.counts[i].n
+            out[s].ns += run.counts[i].ns
+        }
+    }
+    (out, of_site)
+}
+
+priv fn number_or_null(letter: str, n: u32) -> bsqlite.OwnedVal {
+    if n == NONE { .Null } else { id_text(letter, n.to_u64()) }
+}
+
+priv fn path_text(stored: Stored, run: bh_runlog.Run, site: bh_runlog.Site, mut stack: Vec<u32>) -> str {
+    stored.frames.stack(run, site, mut stack)
+    let text = ""
+    let k = stack.len()
+    while k > 0 {
+        k -= 1
+        if stored.names.get_view(stored.frames.func[stack[k].to_u64()]) is .Some(name) {
+            if !text.is_empty() { text.push(" > ") }
+            text.push(name)
+        }
+    }
+    text
+}
+
+/// The innermost function of a site.
+priv fn function_of(frames: Frames, site: bh_runlog.Site) -> u32 {
+    let .Some(i) = frames.at.lookup(site.leaf) else { return NONE }
+    let k = frames.start(i)
+    if k < frames.ends[i.to_u64()].to_u64() { frames.func[k] } else { NONE }
+}
+
+priv fn stack_rows(name: str, run: bh_runlog.Run, stored: Stored, stacks: Vec<Stack>, mut rows: Rows) {
+    let weight = 0u64
+    for s in stacks {
+        if s.what == bh_runlog.SAMPLE { weight += s.ns }
+    }
+    let scratch: Vec<u32> = []
+    for i in 0..stacks.len() {
+        let s = stacks[i]
+        let site = run.sites[s.site]
+        // a sample's `ns` is cycles: give its share of the program's time
+        let total = if s.what == bh_runlog.SAMPLE { opt_int(part_ns(s.ns, weight, stored.program_ns)) } else { int(s.ns) }
+        rows.add(STACKS, [
+            text(name), id_text("s", i + 1), number_or_null("f", function_of(stored.frames, site)), text(kind_name(s.what))
+            some_text(call_name(s.call)), int(s.n), total, text(path_text(stored, run, site, mut scratch))
+        ])
+    }
+}
+
+priv fn event_rows(name: str, run: bh_runlog.Run, stored: Stored, events: Vec<bh_runlog.Event>, of_site: Vec<u32>, mut rows: Rows) {
+    let ids = number_ids(run)
+    let wait: Map<u64, u32> = Map.new()      // worked out once for each waiting site
+    let scratch: Vec<u32> = []
+    for e in events {
+        let i = e.site.to_u64()
+        let known = e.site != bh_runlog.NO_SITE && i < run.sites.len()
+        let function: bsqlite.OwnedVal = .Null
+        let place: bsqlite.OwnedVal = .Null
+        let stack: bsqlite.OwnedVal = .Null
+        if known {
+            let site = run.sites[i]
+            function = number_or_null("f", function_of(stored.frames, site))
+            stack = id_text("s", of_site[i].to_u64() + 1)
+            if is_wait(site.what) {
+                let w = match wait.lookup(i) {
+                    .Some(w) => w
+                    .None => {
+                        stored.frames.stack(run, site, mut scratch)
+                        let key = id_key(call_name(site.call), place_text(stored.frames.place(scratch), stored.names))
+                        let w = stored.waits.lookup(key) ?? NONE
+                        wait.insert(i, w)
+                        w
+                    }
+                }
+                place = number_or_null("w", w)
+            }
+        }
+        let thread = ids.thread_at(run, e.thread, e.t_ns)
+        let timed = e.kind == bh_runlog.PUSHED || is_wait(e.kind) || e.kind == bh_runlog.CALL
+        rows.add(EVENTS, [
+            text(name), int(e.t_ns)
+            if thread is .Some(t) { id_text("t", t.to_u64()) } else { .Null }
+            text(kind_name(e.kind)), if timed { int(e.dur_ns) } else { .Null }
+            function, place, stack
+        ])
+    }
+}
