@@ -1,0 +1,68 @@
+namespace bh_disasm
+
+// Whether an instruction is part of a loop, from the decoded function alone.
+
+/// A jump back: from `from` to `to`, both addresses.
+@derive(Copy)
+pub struct Back { pub to: u64, pub from: u64 }
+
+// The index of the instruction that holds address `at`, or the count of instructions when none does.
+priv fn holding(insns: [Insn], base: u64, at: u64) -> u64 {
+    if at < base { return insns.len() }
+    let x = at - base
+    let lo: u64 = 0u64
+    let hi: u64 = insns.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if insns[mid].offset <= x { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 || x >= insns[lo - 1u64].offset + insns[lo - 1u64].len { insns.len() } else { lo - 1u64 }
+}
+
+/// The backward jumps of the function at `base` that `at` lies between: the target, `at` and the jump.
+pub fn jumps_around(insns: [Insn], base: u64, at: u64) -> Vec<Back> {
+    let out = Vec.new<Back>()
+    let i = holding(insns, base, at)
+    if i >= insns.len() { return out }
+    let here = base + insns[i].offset
+    for n in insns {
+        let from = base + n.offset
+        let jumps = (n.flow == "jmp" || n.flow == "jcc") && n.target_kind == "branch"
+        if jumps && n.target >= base && n.target <= here && from >= here { out.push(Back { to: n.target, from }) }
+    }
+    out
+}
+
+/// Whether execution can come from the instruction at `at` back to it without leaving the function. A jump
+/// through a register or memory between `lo` and `hi` could go anywhere, so it counts as yes. A backward jump
+/// out of line code alone (which returns to where it came from, not around) is answered no.
+pub fn comes_back(insns: [Insn], base: u64, at: u64, lo: u64, hi: u64) -> bool {
+    let start = holding(insns, base, at)
+    if start >= insns.len() { return false }
+    for n in insns {
+        let a = base + n.offset
+        if n.flow == "jmp" && n.target_kind != "branch" && a >= lo && a <= hi { return true }
+    }
+    let seen: Vec<bool> = Vec.filled(insns.len(), false)
+    let todo = Vec.new<u64>()
+    todo.push(start)
+    while !todo.is_empty() {
+        let i = todo.pop() ?? start
+        let n = insns[i]
+        let ends = n.flow == "ret" || n.mnemonic == "ud2" || n.mnemonic == "hlt" || n.mnemonic == "int3"
+        let next = Vec.new<u64>()
+        if (n.flow == "jmp" || n.flow == "jcc") && n.target_kind == "branch" {
+            let k = holding(insns, base, n.target)
+            if k < insns.len() { next.push(k) }
+        }
+        if !ends && n.flow != "jmp" && i + 1u64 < insns.len() { next.push(i + 1u64) }
+        for k in next {
+            if k == start { return true }
+            if !seen[k] {
+                seen[k] = true
+                todo.push(k)
+            }
+        }
+    }
+    false
+}

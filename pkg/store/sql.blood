@@ -5,7 +5,8 @@ namespace bh_store
 @derive(Copy, Eq)
 priv enum Kind { Word, Name, Text, Punct }
 
-priv struct Token { kind: Kind, text: str }
+/// `at` is where the token starts in the statement.
+priv struct Token { kind: Kind, text: str, at: u64 }
 
 priv fn is_word_byte(c: u8) -> bool {
     (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 128u8
@@ -18,6 +19,7 @@ priv fn tokens(sql: str) -> Vec<Token> {
     let i = 0u64
     while i < n {
         let c = sql.byte(i)
+        let at = i
         if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 12u8 {
             i += 1
         } else if c == '-' && i + 1 < n && sql.byte(i + 1) == '-' {
@@ -40,17 +42,17 @@ priv fn tokens(sql: str) -> Vec<Token> {
             }
             let raw = sql[from..std.num.min(i, n)].clone()
             if c == '\'' {
-                out.push(Token { kind: .Text, text: raw.replace("''", "'") })
+                out.push(Token { kind: .Text, text: raw.replace("''", "'"), at })
             } else {
-                out.push(Token { kind: .Name, text: std.text.ascii_lower_str(raw) })
+                out.push(Token { kind: .Name, text: std.text.ascii_lower_str(raw), at })
             }
             i += 1
         } else if is_word_byte(c) {
             let from = i
             while i < n && is_word_byte(sql.byte(i)) { i += 1 }
-            out.push(Token { kind: .Word, text: std.text.ascii_lower_str(sql[from..i].clone()) })
+            out.push(Token { kind: .Word, text: std.text.ascii_lower_str(sql[from..i].clone()), at })
         } else {
-            out.push(Token { kind: .Punct, text: sql[i..i + 1].clone() })
+            out.push(Token { kind: .Punct, text: sql[i..i + 1].clone(), at })
             i += 1
         }
     }
@@ -58,6 +60,26 @@ priv fn tokens(sql: str) -> Vec<Token> {
 }
 
 priv fn is_punct(t: Token, p: str) -> bool { t.kind == .Punct && t.text == p }
+
+/// The statements of `sql`, cut at each ";" outside quotes and comments. An empty one is dropped; text with
+/// none in it is given as it is, so that it is refused for what it is.
+pub fn statements(sql: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from = 0u64
+    let words = 0u64
+    for t in tokens(sql) {
+        if is_punct(t, ";") {
+            if words > 0 { out.push(sql[from..t.at].trim().clone()) }
+            from = t.at + 1
+            words = 0
+        } else {
+            words += 1
+        }
+    }
+    if words > 0 { out.push(sql[from..sql.len()].trim().clone()) }
+    if out.is_empty() { out.push(sql.clone()) }
+    out
+}
 
 /// One SELECT, WITH or EXPLAIN statement that changes nothing.
 priv fn check_read_only(t: Vec<Token>) fails { Error } {

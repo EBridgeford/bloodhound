@@ -1,0 +1,22 @@
+namespace bh_disasm
+
+// call; jne back to it; ret
+const LOOP: [u8; 8] = [0xE8u8, 0u8, 0u8, 0u8, 0u8, 0x75u8, 0xF9u8, 0xC3u8]
+
+// jne +6 (to the cold code); call; ret; cold: jmp back to the call
+const COLD: [u8; 10] = [0x75u8, 0x06u8, 0xE8u8, 0u8, 0u8, 0u8, 0u8, 0xC3u8, 0xEBu8, 0xF8u8]
+
+test "a call between a backward jump and its target, which comes back to it" {
+    let code = disassemble(LOOP, 4096u64)
+    let around = jumps_around(code.view_of(), 4096u64, 4100u64)
+    assert around.len() == 1u64
+    assert comes_back(code.view_of(), 4096u64, 4100u64, around[0].to, around[0].from)
+    assert jumps_around(code.view_of(), 4096u64, 4103u64).is_empty()
+}
+
+test "out of line code that jumps back is not a loop" {
+    let code = disassemble(COLD, 4096u64)
+    let around = jumps_around(code.view_of(), 4096u64, 4099u64)
+    assert around.len() == 1u64
+    assert !comes_back(code.view_of(), 4096u64, 4099u64, around[0].to, around[0].from)
+}

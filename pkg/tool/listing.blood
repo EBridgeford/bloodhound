@@ -1,0 +1,133 @@
+namespace bloodhound
+
+// `show fN --code`: the function's instructions with the samples on each, in at most CODE_LIMIT bytes.
+
+pub const CODE_LIMIT: u64 = 3000u64
+
+/// `skipped` instructions before this one are left out, which had `skipped_samples` samples.
+@derive(std.Json)
+pub struct CodeRow {
+    pub offset: str, pub samples: u64, pub instruction: str, pub source: str
+    pub skipped: u64, pub skipped_samples: u64
+}
+
+@derive(std.Json)
+pub struct CodeFacts {
+    pub id: str, pub run: str, pub name: str
+    /// The function whose code holds this one, "" when it has its own.
+    pub inlined_into: str
+    pub sampler: str, pub samples: u64
+    pub instructions: Vec<CodeRow>
+    pub left_out: u64, pub left_out_samples: u64
+    /// Why there is no code.
+    pub missing: str
+}
+
+fn jumps(i: bh_store.Instruction) -> bool { i.flow == "jmp" || i.flow == "jcc" }
+
+// Which instructions are shown. Level 0 shows those with samples, calls, jumps and jump targets; each higher
+// level leaves out more, those with the fewest samples last.
+fn chosen_at(code: bh_store.Code, level: u64) -> Vec<bool> {
+    let targets = Set.new<u64>()
+    for i in code.instructions {
+        if i.to is .Some(t) && (level == 0u64 || t <= i.at) { targets.insert(t) }
+    }
+    let least = if level < 3u64 { 1u64 } else { 1u64 << std.num.min(level - 2u64, 62u64) }
+    let out = Vec.new<bool>()
+    for i in code.instructions {
+        let back = i.to is .Some(t) && t <= i.at
+        // calls outlast jump targets and the lesser samples
+        let structure = if level == 0u64 {
+            jumps(i) || i.flow == "call" || targets.contains(i.at)
+        } else if level == 1u64 {
+            back || i.flow == "call" || targets.contains(i.at)
+        } else {
+            back || (i.flow == "call" && level < 8u64)
+        }
+        out.push(i.samples >= least || structure)
+    }
+    // a line saying one instruction is left out is as long as the instruction
+    if level == 0u64 {
+        for k in 1u64..std.num.max(out.len(), 1u64) - 1u64 {
+            if !out[k] && out[k - 1u64] && out[k + 1u64] { out[k] = true }
+        }
+    }
+    out
+}
+
+fn rows_at(code: bh_store.Code, level: u64, most: u64) -> (Vec<CodeRow>, u64, u64) {
+    let keep = chosen_at(code, level)
+    let rows = Vec.new<CodeRow>()
+    let skipped = 0u64
+    let skipped_samples = 0u64
+    let said = ""
+    for k in 0u64..code.instructions.len() {
+        let i = code.instructions[k].clone()
+        if !keep[k] || rows.len() >= most {
+            skipped = skipped + 1u64
+            skipped_samples = skipped_samples + i.samples
+            continue
+        }
+        let at = source(i.file, i.line.to_u64())
+        if !i.inner.is_empty() { at = "${at} in ${name(i.inner, 40u64)}" }
+        let new_place = at != said
+        said = at.clone()
+        rows.push(CodeRow {
+            offset: "+0x${std.text.fmt_hex_u64(i.at, 1u64)}", samples: i.samples
+            instruction: if i.operands.is_empty() { i.mnemonic.clone() } else { "${i.mnemonic} ${name(i.operands, 70u64)}" }
+            source: if new_place { at } else { "" }
+            skipped, skipped_samples
+        })
+        skipped = 0u64
+        skipped_samples = 0u64
+    }
+    (rows, skipped, skipped_samples)
+}
+
+fn skipped_text(n: u64, samples: u64) -> str {
+    let had = if samples == 0u64 { "" } else { " with ${count(samples)} samples" }
+    let many = if n == 1u64 { "instruction" } else { "instructions" }
+    "        .. ${count(n)} ${many}${had}"
+}
+
+pub fn listing_text(c: CodeFacts) -> str {
+    let out = Vec.new<str>()
+    let head = "${c.id} in ${c.run}: ${c.name}"
+    if !c.missing.is_empty() {
+        out.push("${head}  code not shown: ${c.missing}")
+        return lines_text(out)
+    }
+    out.push("${head}  ${count(c.samples)} samples on its instructions (sampler: ${c.sampler})")
+    if !c.inlined_into.is_empty() { out.push("inlined into ${c.inlined_into}: only its instructions there are shown") }
+    out.push("samples  offset  instruction  ; source, where it changes")
+    for r in c.instructions {
+        if r.skipped > 0u64 { out.push(skipped_text(r.skipped, r.skipped_samples)) }
+        let n = if r.samples == 0u64 { "" } else { count(r.samples) }
+        let pad = if n.len() < 7u64 { " ".repeat(7u64 - n.len()) } else { "" }
+        let at = if r.source.is_empty() { "" } else { "  ; ${r.source}" }
+        out.push("${pad}${n}  ${r.offset}  ${r.instruction}${at}")
+    }
+    if c.left_out > 0u64 { out.push(skipped_text(c.left_out, c.left_out_samples)) }
+    lines_text(out)
+}
+
+/// The listing of function `id` of `run` as text or JSON.
+pub fn code_output(run: str, id: str, json: bool) -> str needs { Store } fails { QueryError } {
+    let f = ask(run, "SELECT name FROM functions WHERE id=${quote(id)}")?
+    let code = Store.code(run, id_number(id))?
+    let level = 0u64
+    let most = code.instructions.len()
+    loop {
+        let (rows, left_out, left_out_samples) = rows_at(code, level, most)
+        let shown = rows.len()
+        let facts = CodeFacts {
+            id: id.clone(), run: run.clone(), name: if f.len() > 0u64 { name(f.str_at(0u64, 0u64), 100u64) } else { "" }
+            inlined_into: name(code.within, 80u64), sampler: name(code.sampler, 40u64), samples: code.samples
+            instructions: rows, left_out, left_out_samples, missing: code.missing.clone()
+        }
+        let out = if json { std.json.encode(facts) } else { listing_text(facts) }
+        if out.len() <= CODE_LIMIT || shown == 0u64 { break out }
+        if level < 16u64 { level = level + 1u64 } else { most = shown * 9u64 / 10u64 }
+        continue()
+    }
+}
