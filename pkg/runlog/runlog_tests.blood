@@ -2,6 +2,7 @@ namespace bh_runlog
 
 priv const MAX: u64 = 18446744073709551615u64
 
+@derive(Copy)
 priv struct Rng { s: u64 }
 
 @overflow(wrap)

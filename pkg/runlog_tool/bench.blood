@@ -1,0 +1,75 @@
+namespace bh_runlog_tool
+
+// The sizes of the targets: 40,000 nodes, 60,000 sites and 100 blocks of half a second at 15,000 events a second.
+
+priv const BLOCKS: u64 = 100u64
+priv const PER_BLOCK: u64 = 7500u64
+priv const HALF_SECOND: u64 = 500000000u64
+
+/// CPU time of this thread, in ns
+priv fn cpu_ns() -> u64 needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("/proc/thread-self/schedstat")? } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => "0 0 0"
+    }
+    let fields = text.split(" ")
+    std.num.parse_u64(fields[0u64]) ?? 0u64
+}
+
+priv fn ms(ns: u64) -> str {
+    let whole = ns / 1000000u64
+    let frac = (ns % 1000000u64) / 100000u64
+    "$whole.$frac ms"
+}
+
+pub fn bench(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let w = bh_runlog.Writer.create(dir, meta())?
+    let result = try bench_write(mut w)
+    w.close()
+    result?
+
+    // the best of several, as other work on the machine only adds
+    let read_ns = 18446744073709551615u64
+    let window_ns = 18446744073709551615u64
+    let count = 0u64
+    for _ in 0u64..7u64 {
+        let t0 = cpu_ns()
+        let run = bh_runlog.read(dir)?
+        let t1 = cpu_ns()
+        let got = bh_runlog.events(run, 20000000000u64, 21000000000u64)?
+        let t2 = cpu_ns()
+        read_ns = std.num.min(read_ns, t1 - t0)
+        window_ns = std.num.min(window_ns, t2 - t1)
+        count = got.len()
+        if run.nodes.len() < 40001u64 || run.sites.len() < 60000u64 || run.blocks.len() != BLOCKS || run.cut != "" {
+            std.sys.Stdio.eprintln("unexpected run: ${run.nodes.len()} nodes, ${run.sites.len()} sites, ${run.blocks.len()} blocks, ${run.cut}")
+        }
+    }
+    let line = "read: ${ms(read_ns)} CPU; events of a 1 s window: ${ms(window_ns)} CPU, $count events\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+}
+
+priv fn bench_write(mut w: bh_runlog.Writer) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let r = rng(42u64)
+    let t = table(mut r, 40000u64, 60000u64, 1000000u64)
+    let files = [bh_runlog.File { path: "/usr/lib/x${i}.so", build_id: "0123456789abcdef0123", size: 1u64, mtime_ns: 1u64 } for i in 0u64..4u64]
+    let t0 = cpu_ns()
+    w.table(0u32, files.view_of(), t.nodes.view_of(), t.sites.view_of())?
+    let table_ns = cpu_ns() - t0
+    let c = columns()
+    let block_ns = 0u64
+    let bytes = 0u64
+    for k in 0u64..BLOCKS {
+        c.fill(mut r, mut t, k * HALF_SECOND, HALF_SECOND, PER_BLOCK, 16u64)
+        let t1 = cpu_ns()
+        bytes += c.write(mut w, 0u32, k * HALF_SECOND, (k + 1u64) * HALF_SECOND)?
+        block_ns += cpu_ns() - t1
+    }
+    let t2 = cpu_ns()
+    w.totals(0u32, t.counts.view_of(), t.buckets.view_of())?
+    let totals_ns = cpu_ns() - t2
+    w.record_final(last_record())?
+    let events = BLOCKS * PER_BLOCK
+    let permille = block_ns * 100000u64 / (BLOCKS * HALF_SECOND)
+    let line = "write: ${ms(block_ns)} CPU for $events events in $BLOCKS blocks (${bytes / events}.${bytes * 10u64 / events % 10u64} bytes an event, 0.${permille / 100u64}${permille / 10u64 % 10u64}${permille % 10u64} % of a core at 15,000 a second); table ${ms(table_ns)}; totals ${ms(totals_ns)}\n"
+    std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+}

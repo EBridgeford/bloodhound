@@ -49,7 +49,7 @@ pub fn Writer.create(dir: str, meta: Meta) -> Writer needs { std.sys.Fs } fails 
     let pack = Packer.new()
     pack.begin()
     put_meta(mut pack.raw, meta)
-    pack.one(META)
+    pack.seal(META)
     let stacks = std.sys.Fs.open(stacks_name(dir), .CreateNew)?
     errdefer std.sys.Fs.close_quiet(move stacks)
     let stacks_len = append(stacks, 0u64, pack.out.view_of())?
@@ -61,7 +61,7 @@ pub fn Writer.create(dir: str, meta: Meta) -> Writer needs { std.sys.Fs } fails 
 
 /// seal what was put in the packer and add it to `stacks`
 priv fn Writer.keep(mut w: Writer, kind: u8) needs { std.sys.Fs } fails { std.sys.IoError } {
-    w.pack.one(kind)
+    w.pack.seal(kind)
     w.stacks_len = append(w.stacks, w.stacks_len, w.pack.out.view_of())?
 }
 
@@ -86,7 +86,7 @@ pub fn Writer.table(mut w: Writer, epoch: u32, files: [File], nodes: [Node], sit
     }
     put_int(mut w.pack.raw, first_node.to_u64())
     put_int(mut w.pack.raw, nodes.len())
-    for i in 0u64..nodes.len() { put_int(mut w.pack.raw, delta(nodes[i].parent.to_u64(), first_node.to_u64() + i)) }
+    for i in 0u64..nodes.len() { put_int(mut w.pack.raw, delta(first_node.to_u64() + i, nodes[i].parent.to_u64())) }
     let last = 0u64
     for i in 0u64..nodes.len() {
         put_int(mut w.pack.raw, delta(last, nodes[i].addr))
@@ -154,18 +154,10 @@ pub fn Writer.block(
         last = end
     }
     for k in 0u64..n { put_site(mut w.pack.raw, site[w.order[k] & 0xFFFF_FFFFu64]) }
-    let body_raw = w.pack.raw.len()
-
-    // the head frame goes first in the section, but knows the size of the body: build the body, then both
-    let body = std.mem.replace(mut w.pack.raw, move std.bytes.Bytes.with_capacity(64u64))
     let seq = w.seq + 1u32
-    put_block_head(mut w.pack.raw, BlockHead { seq, epoch, from_ns, to_ns, lo_ns: lo, hi_ns: hi, events: n.to_u32(), body_raw })
-    w.pack.frame()
-    let head_raw = w.pack.raw.len()
-    let head = std.mem.replace(mut w.pack.raw, move body)
-    w.pack.frame()
-    w.pack.seal(BLOCK, head_raw + body_raw)
-    drop_value(move head)
+    let body_raw = w.pack.raw.len()
+    put_block_head(mut w.pack.head, BlockHead { seq, epoch, from_ns, to_ns, lo_ns: lo, hi_ns: hi, events: n.to_u32(), body_raw })
+    w.pack.seal(BLOCK)
 
     let size = w.pack.out.len()
     w.room(size)?
@@ -177,8 +169,6 @@ pub fn Writer.block(
     w.seq = seq
     size
 }
-
-priv fn drop_value<T>(move x: T) {}
 
 /// have an events file open with room for `size` more bytes
 priv fn Writer.room(mut w: Writer, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {

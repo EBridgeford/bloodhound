@@ -23,6 +23,7 @@ priv const VERSION: u64 = 1u64
 /// buffers reused for every section written, so that writing does not allocate once they have grown
 struct Packer {
     raw: std.bytes.Bytes
+    head: std.bytes.Bytes      // the small first frame of an event block
     out: Vec<u8>
     scratch: std.compress.zstd.CompressScratch
 }
@@ -30,6 +31,7 @@ struct Packer {
 fn Packer.new() -> Packer {
     Packer {
         raw: std.bytes.Bytes.with_capacity(65536u64)
+        head: std.bytes.Bytes.with_capacity(64u64)
         out: Vec.with_capacity(65536u64)
         scratch: std.compress.zstd.CompressScratch.new()
     }
@@ -38,12 +40,16 @@ fn Packer.new() -> Packer {
 /// start a section: room for the header, nothing encoded yet
 fn Packer.begin(mut p: Packer) {
     p.raw.clear()
+    p.head.clear()
     p.out.clear()
     for _ in 0u64..HEADER { p.out.push(0u8) }
 }
 
-/// compress what is in `raw` as one more zstd frame of this section
-fn Packer.frame(mut p: Packer) {
+/// compress what is in `head`, then `raw`, as the zstd frames of this section
+fn Packer.frames(mut p: Packer) {
+    if !p.head.is_empty() {
+        let _ = std.compress.zstd.compress_with_scratch_into(p.head.view_of(), mut p.scratch, mut p.out)
+    }
     let _ = std.compress.zstd.compress_with_scratch_into(p.raw.view_of(), mut p.scratch, mut p.out)
 }
 
@@ -51,8 +57,10 @@ priv fn put_le(mut out: Vec<u8>, at: u64, v: u64) {
     for i in 0u64..4u64 { out[at + i] = ((v >> (i * 8u64)) & 255u64).to_u8() }
 }
 
-/// fill in the header; `out` is then the whole section
-fn Packer.seal(mut p: Packer, kind: u8, raw_len: u64) {
+/// compress and fill in the header; `out` is then the whole section
+fn Packer.seal(mut p: Packer, kind: u8) {
+    p.frames()
+    let raw_len = p.head.len() + p.raw.len()
     let stored = p.out.len() - HEADER
     let crc = std.hash.crc32c(p.out.view_of()[HEADER..p.out.len()])
     p.out[0u64] = 66u8
@@ -61,12 +69,6 @@ fn Packer.seal(mut p: Packer, kind: u8, raw_len: u64) {
     put_le(mut p.out, 4u64, stored)
     put_le(mut p.out, 8u64, raw_len)
     put_le(mut p.out, 12u64, crc.to_u64())
-}
-
-fn Packer.one(mut p: Packer, kind: u8) {
-    p.frame()
-    let n = p.raw.len()
-    p.seal(kind, n)
 }
 
 priv fn get_le(b: [u8], at: u64) -> u64 {

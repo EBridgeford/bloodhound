@@ -21,9 +21,9 @@ priv struct Reading {
     epochs: Vec<Epoch> = []
     node_ids: Map<NodeKey, u32>
     site_ids: Map<SiteKey, u32>
-    bucket_ids: Map<u64, u64>
+    bucket_heads: Vec<u32> = []  // site -> its first histogram row plus one, rows chained in bucket order
+    bucket_next: Vec<u32> = []
     slow: Vec<SlowWait> = []
-    saw_slowest: bool = false
     notes: Vec<str> = []
     seqs: Vec<u32> = []          // of `run.blocks`
 }
@@ -62,7 +62,7 @@ priv fn Reading.table(mut r: Reading, mut c: Cur) fails { Bad } {
     let nodes: Vec<Node> = Vec.with_capacity(n)
     for i in 0u64..n {
         let own = first_node + i
-        let parent = undelta(own, negate(c.int()?))
+        let parent = undelta(own, c.int()?)
         if parent >= own { fail Bad {} }
         nodes.push(Node { parent: parent.to_u32(), addr: 0u64 })
     }
@@ -118,10 +118,6 @@ priv fn Reading.table(mut r: Reading, mut c: Cur) fails { Bad } {
     }
 }
 
-/// the zig-zag code of -d, from that of d
-@overflow(wrap)
-priv fn negate(z: u64) -> u64 { delta((z >> 1u64) ^ (0u64 - (z & 1u64)), 0u64) }
-
 /// one section of `stacks`
 priv fn Reading.section(mut r: Reading, kind: u8, move raw: Vec<u8>) fails { Bad } {
     let c = Cur { b: raw }
@@ -149,7 +145,6 @@ priv fn Reading.section(mut r: Reading, kind: u8, move raw: Vec<u8>) fails { Bad
         r.run.losses = get_losses(mut c)?
     } else if kind == SLOWEST {
         r.slow = get_slowest(mut c)?
-        r.saw_slowest = true
     } else if kind == FINAL {
         r.run.end = .Some(get_final(mut c)?)
     } else {
@@ -219,14 +214,23 @@ priv fn Reading.add(mut r: Reading, site: u32, c: Counts) {
 }
 
 priv fn Reading.add_bucket(mut r: Reading, site: u32, bucket: u8, n: u64, ns: u64) {
-    let key = (site.to_u64() << 8u64) | bucket.to_u64()
-    if r.bucket_ids.lookup(key) is .Some(i) {
-        r.run.buckets[i].n = r.run.buckets[i].n.saturating_add(n)
-        r.run.buckets[i].ns = r.run.buckets[i].ns.saturating_add(ns)
-    } else {
-        r.bucket_ids.insert(key, r.run.buckets.len())
-        r.run.buckets.push(Bucket { site, bucket, n, ns })
+    let s = site.to_u64()
+    while r.bucket_heads.len() <= s { r.bucket_heads.push(0u32) }
+    let before = 0u64          // row plus one of the entry to link after; 0 is the head
+    let at = r.bucket_heads[s].to_u64()
+    while at != 0u64 && r.run.buckets[at - 1u64].bucket < bucket {
+        before = at
+        at = r.bucket_next[at - 1u64].to_u64()
     }
+    if at != 0u64 && r.run.buckets[at - 1u64].bucket == bucket {
+        r.run.buckets[at - 1u64].n = r.run.buckets[at - 1u64].n.saturating_add(n)
+        r.run.buckets[at - 1u64].ns = r.run.buckets[at - 1u64].ns.saturating_add(ns)
+        return
+    }
+    r.run.buckets.push(Bucket { site, bucket, n, ns })
+    r.bucket_next.push(at.to_u32())
+    let row = r.run.buckets.len().to_u32()
+    if before == 0u64 { r.bucket_heads[s] = row } else { r.bucket_next[before - 1u64] = row }
 }
 
 /// the run's site for an epoch's, if the epoch's table has it
@@ -289,11 +293,15 @@ priv fn Reading.rebuild(mut r: Reading) needs { std.sys.Fs } fails { std.sys.IoE
             r.add(site, Counts { n: 1u64, ns: e.dur_ns, max_ns: e.dur_ns, blocked_ns: 0u64 })
             if is_wait(e.kind) {
                 r.add_bucket(site, bucket_of(e.dur_ns), 1u64, e.dur_ns)
-                if !r.saw_slowest { r.slow.push(SlowWait { epoch: b.epoch, event: e }) }
+                r.slow.push(SlowWait { epoch: b.epoch, event: e })
+                if r.slow.len() >= 4096u64 { keep_slowest(mut r.slow) }
             }
             if e.kind == CALL { calls = true }
         }
     }?
+    if r.seqs.len() > 0u64 && r.seqs[r.seqs.len() - 1u64].to_u64() > r.seqs.len() {
+        r.notes.push("event blocks are missing, and what they held is not in the rebuilt totals")
+    }
     if calls { r.notes.push("time blocked inside calls is missing for the events after the last totals") }
     if unknown > 0u64 { r.notes.push("$unknown events refer to sites that were not read") }
 }
@@ -306,7 +314,7 @@ pub fn read(dir: str) -> Run needs { std.sys.Fs } fails { std.sys.IoError } {
             buckets: [], slowest: [], threads: [], processes: [], reductions: [], losses: [], blocks: [], site_map: []
             end: .None, cut: ""
         }
-        node_ids: Map.new(), site_ids: Map.new(), bucket_ids: Map.new()
+        node_ids: Map.new(), site_ids: Map.new()
     }
     let buf = std.bytes.Bytes.new()
     std.sys.Fs.read_into(stacks_name(dir), mut buf)?
@@ -315,7 +323,7 @@ pub fn read(dir: str) -> Run needs { std.sys.Fs } fails { std.sys.IoError } {
     for entry in std.sys.Fs.list(dir)? {
         if entry.name.starts_with("events.") {
             let tail: view str = entry.name[7u64..entry.name.len()]
-            let n = try { std.num.parse_u64(tail)? } catch { _ => { continue } }
+            let n = try { std.num.parse_u64(tail)? } catch { std.Malformed { .. } | std.Overflow { .. } => { continue } }
             if n <= 0xFFFF_FFFFu64 { numbers.push(n) }
         }
     }
@@ -354,17 +362,56 @@ priv fn Reading.order_blocks(mut r: Reading) {
     r.seqs = seqs
 }
 
+/// by site and bucket
+priv fn Reading.sort_buckets(mut r: Reading) {
+    let sorted: Vec<Bucket> = Vec.with_capacity(r.run.buckets.len())
+    for s in 0u64..r.bucket_heads.len() {
+        let at = r.bucket_heads[s].to_u64()
+        while at != 0u64 {
+            sorted.push(r.run.buckets[at - 1u64])
+            at = r.bucket_next[at - 1u64].to_u64()
+        }
+    }
+    r.run.buckets = sorted
+}
+
+/// the 100 longest, longest first, each once
+priv fn keep_slowest(mut slow: Vec<SlowWait>) {
+    slow.sort_by { (a: SlowWait, b: SlowWait) -> std.Ordering =>
+        let x = a.event
+        let y = b.event
+        if x.dur_ns != y.dur_ns {
+            y.dur_ns.cmp(x.dur_ns)
+        } else if x.t_ns != y.t_ns {
+            x.t_ns.cmp(y.t_ns)
+        } else if x.thread != y.thread {
+            x.thread.cmp(y.thread)
+        } else {
+            x.kind.cmp(y.kind)
+        }
+    }
+    let n = 0u64
+    for i in 0u64..slow.len() {
+        if n == 100u64 { break }
+        let e = slow[i].event
+        if n > 0u64 {
+            let p = slow[n - 1u64].event
+            if p.t_ns == e.t_ns && p.dur_ns == e.dur_ns && p.thread == e.thread && p.kind == e.kind { continue }
+        }
+        slow[n] = slow[i]
+        n += 1u64
+    }
+    slow.truncate(n)
+}
+
 priv fn Reading.finish(move r: Reading) -> Run {
+    keep_slowest(mut r.slow)
     let slow: Vec<Event> = []
     for i in 0u64..r.slow.len() {
         let e = r.slow[i].event
         slow.push(Event { site: site_of(r.run.site_map, r.slow[i].epoch, e.site), ..e })
     }
-    slow.sort_by { (a: Event, b: Event) -> std.Ordering => b.dur_ns.cmp(a.dur_ns) }
-    while slow.len() > 100u64 { let _ = slow.pop() ?? Event { thread: 0u32, kind: 0u8, t_ns: 0u64, dur_ns: 0u64, site: 0u32 } }
-    r.run.buckets.sort_by { (a: Bucket, b: Bucket) -> std.Ordering =>
-        if a.site != b.site { a.site.cmp(b.site) } else { a.bucket.cmp(b.bucket) }
-    }
+    r.sort_buckets()
     let cut = std.text.join(r.notes, "; ")
     let Reading { run, .. } = move r
     Run { slowest: slow, cut, ..run }
