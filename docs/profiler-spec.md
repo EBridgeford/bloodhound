@@ -229,18 +229,30 @@ From a 23.6-second run of `blood check` (19 threads, 230,003 events, 1,000 sampl
 - Counting syscalls as an ordinary user matched `strace` exactly where the count is fixed: 50,026 reads in one program, and 6,128 reads,
   6 waits and 1 sleep across a shell and its children. Counting cost about 0.3 µs a call; recording time and stack about 1.4 µs.
 
+### Stage A
+
+Full results and method: [profiler-stage-a.md](profiler-stage-a.md). They replace the figures above where they differ.
+
+- Live cost on `blood check`, recorder included: +1.3% for CPU samples, +2.1% with stops and long waits read from outside, +4.3% with
+  `futex` traced as well. The last gave exact stacks for 99.95% of blocked time and lost nothing.
+- Tracing 14 blocking calls cost +12.1%, so the plan in section 5, step 3, is too expensive as a default.
+- Programs that mostly switch threads cost +9.5% and +18.7% with `futex` traced.
+- Queries on an hour of data took under 100 ms. Writing one SQLite file during the run was much slower than a log file with a
+  separate totals file.
+- Agents named the right cause in 33 of 36 trials with no false alarms. About a third of the trials read more than 2,000 tokens.
+
 ## 10. Not known yet
 
 Ordered by how much each could change the design.
 
-1. How to make wait tracing cheap enough. On `blood check` it added about 3% CPU, and on a program that only
-   passes messages it took 4 times the CPU. Whether the IDs can be found reliably on other kernels is also unknown.
-2. The CPU cost of building the tree and compressing the log during the run. This decides whether P4 is possible.
-3. How much worse folding is when it is decided live. The figures above used the whole run.
-4. The cost of decoding stacks without frame pointers.
-5. Whether the stack table levels off over an hour.
-6. Whether `pkg/bsqlite` is fast enough for P10, and whether the file can be written cheaply during a run.
-7. Whether agents read this summary correctly. No study comparing formats was found, and it has not been tried.
+1. How to sample threads that live less than about 10 ms. With a fixed period they are mostly missed, and `perf`'s adaptive rate
+   misjudges them. P2 cannot be met for such programs yet.
+2. Whether the IDs for tracing can be found reliably on other kernels.
+3. How to keep the cost down on programs that mostly switch threads. The cost limiter that was tried did not hold its limit.
+4. How to show that a function is called more often, not that each call is slower. Agents failed the one case that needed this.
+5. Whether memory, disk and the stack table hold over a real hour. Only a synthetic hour was tested.
+6. The cost of decoding stacks without frame pointers during a run.
+7. Whether agents do as well on larger programs, with other models, and without two builds to compare.
 8. How precise sampling behaves on Intel and in virtual machines. Nothing was tested there.
 
 ## 11. Decisions
