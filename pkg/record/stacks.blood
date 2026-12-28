@@ -9,6 +9,9 @@ pub const BUCKET_CAP: u64 = 32768u64
 /// room a table must have left before another record, which may add a whole stack
 pub const HEADROOM: u64 = 256u64
 
+/// words of the bits that say what may be on the path
+const PATH_WORDS: u64 = 8u64
+
 /// a stack: the node holding the call sites and the exact address inside it
 @derive(Copy, Eq, Show)
 pub struct Stack { node: u32, leaf: u64 }
@@ -27,13 +30,16 @@ pub struct Stacks {
     /// call sites from the root to the node being built, and their nodes: recursion folds back to them
     path: Vec<u64>
     path_node: Vec<u32>
+    /// a bit for every call site that was put on the path: most are not there, and need no search
+    on_path: Vec<u64>
 }
 
 pub fn Stacks.new() -> Stacks {
     let s = Stacks {
         epoch: 0u32, nodes: Vec.with_capacity(NODE_CAP), sites: Vec.with_capacity(SITE_CAP), counts: Vec.with_capacity(SITE_CAP)
         buckets: Vec.with_capacity(BUCKET_CAP), node_ids: Tab.new(NODE_CAP * 2u64), site_ids: Tab.new(SITE_CAP * 2u64)
-        bucket_ids: Tab.new(BUCKET_CAP * 2u64), path: Vec.with_capacity(HEADROOM), path_node: Vec.with_capacity(HEADROOM)
+        bucket_ids: Tab.new(BUCKET_CAP * 2u64), path: Vec.with_capacity(HEADROOM), path_node: Vec.with_capacity(HEADROOM),
+        on_path: Vec.filled(PATH_WORDS, 0u64)
     }
     s.nodes.push(bh_runlog.Node { parent: 0u32, addr: 0u64 })
     s
@@ -56,7 +62,11 @@ pub fn Stacks.full(s: Stacks) -> bool {
 }
 
 fn Stacks.step(mut s: Stacks, node: u32, addr: u64) -> u32 {
-    let j = s.path.len()
+    let h = mix(0u64, addr) >> 16u64
+    let word = (h >> 6u64) % PATH_WORDS
+    let bit = 1u64 << (h & 63u64)
+    let j = if (s.on_path[word] & bit) == 0u64 { 0u64 } else { s.path.len() }
+    s.on_path[word] |= bit
     while j > 0u64 {
         j -= 1u64
         if s.path[j] == addr {
@@ -90,6 +100,7 @@ pub fn Stacks.intern(mut s: Stacks, addrs: [u64]) -> Stack {
     if addrs.len() == 0u64 { return NO_STACK }
     s.path.clear()
     s.path_node.clear()
+    for w in 0u64..PATH_WORDS { s.on_path[w] = 0u64 }
     let node = 0u32
     let i = addrs.len()
     while i > 1u64 {

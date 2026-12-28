@@ -58,6 +58,10 @@ under one above it, only where that one's code calls it directly (for the interr
 table, or by an indirect call just before it). Where none does, and the sampled function has no jump out of it, the chain belongs to another moment: the sample keeps its
 own address and no callers, and is counted.
 
+What depends on the mapped files alone is kept from one sample to the next, in fixed room (`cache.blood`): the unwind
+rule of an address, whether a call before a return address can have led to a function, where a function calls
+another, whether it may jump out. The same files are mapped by every process of a build, so this serves all of them.
+
 A traced call made by the program's own code is treated the same way, from its 64 bytes of stack; libc's and the
 loader's frames are read by `wrappers.blood`.
 

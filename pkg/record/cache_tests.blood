@@ -1,0 +1,28 @@
+namespace bh_record
+
+priv fn rule(cfa: bh_remote.Cfa) -> Option<Rule> {
+    .Some(Rule { step: bh_remote.Step { lo: 1u64, hi: 2u64, cfa, rbp: .Same, ra: .At { off: -8i64 }, signal: false }, slot: 0u64 })
+}
+
+test "of the answers of one set, the one used longer ago makes room" {
+    let a = Answers.new(1u64)
+    a.put(1u64, 10u32)
+    a.put(2u64, 20u32)
+    assert a.get(1u64) == .Some(10u32)
+    a.put(3u64, 30u32)
+    assert a.get(2u64).is_none()
+    assert a.get(1u64) == .Some(10u32)
+    assert a.get(3u64) == .Some(30u32)
+}
+
+test "a rule with an expression lasts until the tables are trimmed" {
+    let c = Rules.new(1u64)
+    c.put(1u64, rule(.Expr { id: 0u64 }))
+    c.put(2u64, rule(.Unknown))
+    assert c.get(1u64) is .Some(.Some(_))
+    c.forget_expressions()
+    assert c.get(1u64).is_none()
+    assert c.get(2u64) is .Some(.Some(_))
+    c.put(1u64, .None)
+    assert c.get(1u64) is .Some(.None)
+}

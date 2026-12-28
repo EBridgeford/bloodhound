@@ -49,11 +49,33 @@ pub fn hdr_search(h: [u8], hdr_addr: u64, info: HdrInfo, pc: u64) -> Option<(u64
     }
 }
 
+// `hdr_addr` moved by a signed 32-bit offset
+@overflow(wrap)
+fn from_header(hdr_addr: u64, raw: u32) -> u64 {
+    let v = raw.to_u64()
+    hdr_addr + (if v < 0x8000_0000u64 { v } else { v | 0xffff_ffff_0000_0000u64 })
+}
+
 fn search(h: [u8], hdr_addr: u64, info: HdrInfo, pc: u64) -> Option<(u64, u64)> fails { UnwindError } {
     let esz = enc_fixed_size(info.enc)?
     let lo: u64 = 0u64
     let hi: u64 = info.count
     let best = Option<(u64, u64)>.None
+    // what linkers write (datarel, sdata4), read without the general decoder: pairs of signed 4-byte offsets from the header
+    if info.enc == 0x3bu64 && info.tab <= h.len() && info.count <= (h.len() - info.tab) / 8u64 {
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2u64
+            let at = info.tab + mid * 8u64
+            let loc = from_header(hdr_addr, std.bytes.load_u32_le(h, at))
+            if loc <= pc {
+                best = .Some((loc, from_header(hdr_addr, std.bytes.load_u32_le(h, at + 4u64))))
+                lo = mid + 1u64
+            } else {
+                hi = mid
+            }
+        }
+        return best
+    }
     while lo < hi {
         let mid = lo + (hi - lo) / 2u64
         let c = cur(h, info.tab + mid * 2u64 * esz, info.tab + (mid + 1u64) * 2u64 * esz)?

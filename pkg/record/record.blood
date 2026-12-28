@@ -327,19 +327,12 @@ priv fn watch(
     let core = Core.new(pid.to_u64().to_u32(), name, exe.clone(), args.clone(), true, o.check)
     let nrs: Vec<u16> = []
     for c in s.calls { nrs.push(c.nr.to_u16()) }
-    let start_ns = bh_sys.mono_ns()
-    let d = Decoder.new(s.kinds.clone(), nrs, start_ns)
+    let d = Decoder.new(s.kinds.clone(), nrs, 0u64)
     if s.deep { d.deep = Deep.new(true) }
     if !s.deep { d.leaf = Deep.new(true) }
     let names = Names.new()
     let outside = Outside.new()
     let told = Told.new()
-    let g = Governor.new(start_ns)
-    g.limit.asked = o.calls
-    g.limit.off = !o.stops
-    g.limit.copies = s.deep
-    // what could not be opened holds for the whole run
-    for why in odd { g.begin(0u64, "not_opened", why.clone()) }
     let heads: Vec<u64> = Vec.with_capacity(s.rings.len())
     let exit_fd = pidfd(pid)
 
@@ -349,6 +342,15 @@ priv fn watch(
     for r in s.rings { ready.add(r.fd) }
     for r in s.execs { ready.add(r.fd) }
 
+    // the clock starts once everything is set up: the held program counts as running from here
+    let start_ns = bh_sys.mono_ns()
+    d.start_ns = start_ns
+    let g = Governor.new(start_ns)
+    g.limit.asked = o.calls
+    g.limit.off = !o.stops
+    g.limit.copies = s.deep
+    // what could not be opened holds for the whole run
+    for why in odd { g.begin(0u64, "not_opened", why.clone()) }
     let cpu0 = bh_sys.Sys.clock_ns(PROCESS_CPU_CLOCK).to_u64()
     let released = try held.release()
     if released is .Err(_) { told.failed = "The program could not be released." }
