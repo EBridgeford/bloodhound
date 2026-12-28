@@ -2,12 +2,12 @@
 Package {
     name: "bh_store"
     version: "0.1.0"
-    caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
+    caps: [.Clock, .Fs, .Stdio]
     test_caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio]
     deps: [
         Dep { name: "bh_runlog", source: .Path { path: "../runlog" }, caps: [.Fs] }
         Dep { name: "bh_elf", source: .Path { path: "../elf" } }
-        Dep { name: "bh_names", source: .Path { path: "../names" }, caps: [.Env, .Fs, .Scheduler, .Stdio] }
+        Dep { name: "bh_demangle", source: .Path { path: "../demangle" } }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
     ]
 }
