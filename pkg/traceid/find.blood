@@ -1,0 +1,261 @@
+namespace bh_traceid
+
+pub struct Found {
+    name: str
+    nr: u64
+    enter: u64
+    exit: u64
+}
+
+pub struct Missing {
+    name: str
+    // One plain sentence.
+    reason: str
+}
+
+// The result of `find`. It holds the verified counters open: while they are, opening and closing the same events is
+// cheap. Release it after the real events are open, or at the end.
+pub linear struct Ids {
+    found: Vec<Found>
+    missing: Vec<Missing>
+    held: Vec<i32>
+}
+
+pub fn Ids.release(move ids: Ids) needs { Probe } {
+    let Ids { found: _, missing: _, held } = move ids
+    for fd in held { Probe.close_event(fd) }
+}
+
+// What the machine says about itself. `table` is the text of /proc/kallsyms, read only when the cache does not
+// cover every name.
+pub struct Kernel {
+    boot: str
+    version: str
+}
+
+priv struct Resolver {
+    calls: Vec<Call>
+    search: Search = Search {}
+    // This boot's entries: its IDs are the answer, and one count confirms one.
+    cache: Cache
+    // Entries of an earlier boot of the same kernel: first guesses only, checked as fully as any other.
+    old: Cache
+    // Name -> verified pair, for calls confirmed in this run.
+    done: Map<str, Pair> = Map.new<str, Pair>()
+    table: Option<EventTable> = .None
+    table_read: bool = false
+    table_path: str
+    // Call name -> rank of its entry event, for the verified pairs.
+    anchors: Vec<Anchor> = Vec.new<Anchor>()
+}
+
+@derive(Copy)
+priv struct Anchor {
+    rank: u64
+    enter: u64
+}
+
+priv fn Resolver.load_table(mut r: Resolver) needs { std.sys.Fs } {
+    if r.table_read { return }
+    r.table_read = true
+    let .Ok(text) = try std.sys.Fs.read_regular_bounded(r.table_path, 268435456u64) else { return }
+    match try parse_table(text.view_of()) {
+        .Ok(t) => r.table = .Some(t),
+        .Err(_) => {},
+    }
+}
+
+priv fn Resolver.ranks(r: Resolver, c: Call) -> Option<Ranks> {
+    let .Some(t) = r.table else { return .None }
+    t.ranks_of(c.event)
+}
+
+// Where the kernel should have put the entry event: from the nearest verified one, or with none yet from the base
+// seen on Linux 7.4.
+priv fn Resolver.guess(r: Resolver, rank: u64) -> u64 {
+    let base: i64 = 3i64
+    let best: u64 = std.u64.MAX
+    for a in r.anchors {
+        let d = if a.rank > rank { a.rank - rank } else { rank - a.rank }
+        if d < best {
+            best = d
+            base = a.enter.to_i64() - a.rank.to_i64()
+        }
+    }
+    std.num.max(base + rank.to_i64(), 1i64).to_u64()
+}
+
+priv fn Resolver.accept(mut r: Resolver, c: Call, p: Pair) {
+    r.done.insert(c.name.clone(), p)
+    if r.ranks(c) is .Some(k) { r.anchors.push(Anchor { rank: k.enter, enter: p.enter }) }
+    r.cache.put(Entry { name: c.name.clone(), enter: p.enter, exit: p.exit, before: "", after: "" })
+}
+
+// One count against the cached entry ID, only in the boot that wrote it.
+priv fn Resolver.from_cache(mut r: Resolver, c: Call) -> Option<Pair> needs { Probe } {
+    if r.done.lookup(c.name) is .Some(p) { return .Some(p) }
+    let .Some(i) = r.cache.get(c.name) else { return .None }
+    if !r.cache.entries[i].before.is_empty() { return .None }
+    let p = Pair { enter: r.cache.entries[i].enter, exit: r.cache.entries[i].exit }
+    if !r.search.matches(c, p.enter) { return .None }
+    r.accept(c, p)
+    .Some(p)
+}
+
+priv fn Resolver.refusal(r: Resolver) -> str {
+    if !r.search.opened && (r.search.errno == bh_sys.EACCES || r.search.errno == bh_sys.EPERM) {
+        "The kernel does not allow this user to open trace events."
+    } else {
+        "No trace ID near the predicted one counted this call exactly."
+    }
+}
+
+priv fn Resolver.verified(mut r: Resolver, c: Call) -> Pair needs { Probe, std.sys.Fs } fails { NotFound } {
+    if r.from_cache(c) is .Some(p) { return p }
+    r.load_table()
+    let old: Option<u64> = .None
+    let step: i64 = -1i64
+    if r.old.get(c.name) is .Some(i) {
+        old = .Some(r.old.entries[i].enter)
+        step = if r.old.entries[i].exit > r.old.entries[i].enter { 1i64 } else { -1i64 }
+    }
+    let guess: u64 = 0u64
+    if r.ranks(c) is .Some(k) {
+        step = if k.exit > k.enter { 1i64 } else { -1i64 }
+        guess = old ?? r.guess(k.enter)
+    } else if old is .Some(o) {
+        guess = o
+    } else {
+        fail NotFound { reason: if r.table is .None {
+            "The kernel's event table cannot be read from /proc/kallsyms."
+        } else {
+            "The kernel's event table has no events for this call."
+        } }
+    }
+    let .Some(p) = r.search.around(c, guess, step) else { fail NotFound { reason: r.refusal() } }
+    r.accept(c, p)
+    p
+}
+
+priv struct NotFound { reason: str }
+
+// The safe call whose entry event is nearest to `rank` on one side.
+priv fn Resolver.neighbour(r: Resolver, rank: u64, below: bool) -> Option<Call> {
+    let best: Option<Call> = .None
+    let gap: u64 = std.u64.MAX
+    for c in r.calls {
+        if !c.safe { continue }
+        let .Some(k) = r.ranks(c) else { continue }
+        if (k.enter < rank) != below { continue }
+        let d = if below { rank - k.enter } else { k.enter - rank }
+        if d < gap {
+            gap = d
+            best = .Some(c.clone())
+        }
+    }
+    best
+}
+
+// A call that cannot be repeated: placed by two verified neighbours that agree on the base, so that every entry
+// between them is accounted for.
+priv fn Resolver.placed(mut r: Resolver, c: Call) -> Pair needs { Probe, std.sys.Fs } fails { NotFound } {
+    if r.cache.get(c.name) is .Some(i) {
+        let p = Pair { enter: r.cache.entries[i].enter, exit: r.cache.entries[i].exit }
+        let before = r.cache.entries[i].before.clone()
+        let after = r.cache.entries[i].after.clone()
+        if find_call(r.calls, before) is .Some(a) && find_call(r.calls, after) is .Some(b) {
+            if r.from_cache(a) is .Some(_) && r.from_cache(b) is .Some(_) { return p }
+        }
+    }
+    r.load_table()
+    let .Some(k) = r.ranks(c) else {
+        fail NotFound { reason: "This call cannot be repeated harmlessly, and the event table does not place it." }
+    }
+    let .Some(a) = r.neighbour(k.enter, true) else {
+        fail NotFound { reason: "This call cannot be repeated harmlessly, and it has no neighbour to place it." }
+    }
+    let .Some(b) = r.neighbour(k.enter, false) else {
+        fail NotFound { reason: "This call cannot be repeated harmlessly, and it has no neighbour to place it." }
+    }
+    let pa = r.verified(a)?
+    let pb = r.verified(b)?
+    let .Some(ka) = r.ranks(a) else { fail NotFound { reason: "A neighbour of this call left the event table." } }
+    let .Some(kb) = r.ranks(b) else { fail NotFound { reason: "A neighbour of this call left the event table." } }
+    let base = pa.enter.to_i64() - ka.enter.to_i64()
+    if base != pb.enter.to_i64() - kb.enter.to_i64() {
+        fail NotFound { reason: "This call cannot be repeated harmlessly, and its neighbours do not fix its place." }
+    }
+    let p = Pair { enter: (base + k.enter.to_i64()).to_u64(), exit: (base + k.exit.to_i64()).to_u64() }
+    r.cache.put(Entry { name: c.name.clone(), enter: p.enter, exit: p.exit, before: a.name.clone(), after: b.name.clone() })
+    p
+}
+
+// The search itself, with the cache already read and the table file named. Leaves `cache` as it should be written:
+// only IDs of this boot.
+pub fn resolve(mut cache: Cache, kernel: Kernel, table_path: str, names: [str]) -> Ids needs { Probe, std.sys.Fs } {
+    let empty = Cache { boot: kernel.boot.clone(), kernel: kernel.version.clone() }
+    let read = std.mem.replace(mut cache, move empty)
+    let current = !kernel.boot.is_empty() && read.boot == kernel.boot
+    let other = Cache { boot: "", kernel: "" }
+    if !current && read.kernel == kernel.version { other = std.mem.replace(mut read, move other) }
+    if !current { read = Cache { boot: kernel.boot.clone(), kernel: kernel.version.clone() } }
+    let r = Resolver { calls: known_calls(), cache: read, old: other, table_path: table_path.clone() }
+    let found = Vec.new<Found>()
+    let missing = Vec.new<Missing>()
+    for name in names {
+        let .Some(c) = find_call(r.calls, name) else {
+            missing.push(Missing { name: name.clone(), reason: "This name is not a system call that is looked for." })
+            continue
+        }
+        let got: Result<Pair, NotFound> = if c.safe { try r.verified(c) } else { try r.placed(c) }
+        match got {
+            .Ok(p) => found.push(Found { name: name.clone(), nr: c.nr, enter: p.enter, exit: p.exit }),
+            .Err(e) => missing.push(Missing { name: name.clone(), reason: e.reason.clone() }),
+        }
+    }
+    let Resolver {
+        calls: _,
+        search,
+        cache: done_cache,
+        old: _,
+        done: _,
+        table: _,
+        table_read: _,
+        table_path: _,
+        anchors: _,
+    } = move r
+    cache = done_cache
+    let Search { misses: _, held, errno: _, opened: _ } = move search
+    Ids { found, missing, held }
+}
+
+priv fn read_line(path: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_regular_bounded(path, 4096u64) ?? std.bytes.Bytes.new()
+    (text.to_str() ?? "").trim().clone()
+}
+
+// The trace IDs of the named system calls. `home` is $BLOODHOUND_HOME, where `trace-ids` keeps them for this boot.
+// Never fails: what cannot be found is listed with the reason.
+pub fn find(home: str, names: [str]) -> Ids needs { Probe, std.sys.Fs } {
+    let path = std.path.join(home, "trace-ids")
+    let text = std.sys.Fs.read_regular_bounded(path, 1048576u64) ?? std.bytes.Bytes.new()
+    let cache = Cache.parse(text.to_str() ?? "")
+    let kernel = Kernel { boot: read_line("/proc/sys/kernel/random/boot_id"), version: read_line("/proc/version") }
+    let before = cache.text()
+    let ids = resolve(mut cache, kernel, "/proc/kallsyms", names)
+    let after = cache.text()
+    if after != before { let _ = save(home, path, after) }
+    ids
+}
+
+// Written whole and renamed into place, so readers and other writers see one version or the other. A cache that
+// cannot be written only costs the next run a search.
+priv fn save(home: str, path: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(home)?
+        std.sys.Fs.write_atomic(path, text)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}

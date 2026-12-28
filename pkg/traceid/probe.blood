@@ -1,0 +1,73 @@
+namespace bh_traceid
+
+// Opening a trace event as a counter on the calling thread and counting one system call with it. A service, so that
+// the search can be tested against a made-up kernel.
+
+pub service Probe default Probe.Live {
+    // A descriptor, or -errno.
+    fn open_event(id: u64) -> i64
+    // Makes REPEATS calls of `c` and some other calls, and gives what the event counted, or -errno.
+    fn count_calls(fd: i32, c: Call) -> i64
+    fn close_event(fd: i32)
+}
+
+// Odd, so that no pair of events that fire together can add up to it.
+pub const REPEATS: u64 = 7u64
+
+priv const TYPE_TRACEPOINT: u32 = 2u32
+priv const ATTR_SIZE: u64 = 64u64
+// disabled, exclude_kernel, exclude_hv: what an ordinary user is allowed.
+priv const ATTR_FLAGS: u64 = 97u64
+priv const CLOEXEC: u64 = 8u64
+priv const ENABLE: u64 = 9216u64
+priv const DISABLE: u64 = 9217u64
+priv const RESET: u64 = 9219u64
+
+priv fn syscall(nr: u64, a1: i64, a2: i64, a3: i64, a4: i64) needs { bh_sys.Raw } {
+    // Every one of these is expected to fail or to do nothing.
+    match try bh_sys.Raw.c_syscall6(nr.to_i64(), a1, a2, a3, a4, 0i64) {
+        .Ok(_) => {},
+        .Err(_) => {},
+    }
+}
+
+pub layer Probe.Live: Probe needs { bh_sys.Sys, bh_sys.Raw } {
+    fn open_event(id: u64) -> i64 {
+        let a = std.bytes.Bytes.zeroed(ATTR_SIZE)
+        a.put_u32_le(0u64, TYPE_TRACEPOINT)
+        a.put_u32_le(4u64, ATTR_SIZE.to_u32())
+        a.put_u64_le(8u64, id)
+        a.put_u64_le(40u64, ATTR_FLAGS)
+        bh_sys.Sys.perf_event_open(a.view_of(), 0i32, -1i32, -1i32, CLOEXEC)
+    }
+
+    fn count_calls(fd: i32, c: Call) -> i64 {
+        let word: u64 = 0u64
+        if c.word {
+            let r = bh_sys.Sys.map_anon(4096u64)
+            if r < 0i64 { return r }
+            word = r.to_u64()
+        }
+        let a1 = if c.word { word.to_i64() } else { c.a1 }
+        let buf = std.bytes.Bytes.zeroed(8u64)
+        let r = bh_sys.Sys.ioctl(fd, RESET, 0u64)
+        if r >= 0i64 { r = bh_sys.Sys.ioctl(fd, ENABLE, 0u64) }
+        if r >= 0i64 {
+            for _ in 0u64..REPEATS { syscall(c.nr, a1, c.a2, c.a3, c.a4) }
+            // getpid, getuid, getppid: calls nobody asks for, which must not be counted.
+            syscall(39u64, 0i64, 0i64, 0i64, 0i64)
+            syscall(102u64, 0i64, 0i64, 0i64, 0i64)
+            syscall(110u64, 0i64, 0i64, 0i64, 0i64)
+            r = bh_sys.Sys.ioctl(fd, DISABLE, 0u64)
+        }
+        if r >= 0i64 { r = bh_sys.Sys.read(fd, mut buf.slice_mut(0u64, 8u64)) }
+        if word != 0u64 { let _ = bh_sys.Sys.munmap(word, 4096u64) }
+        if r < 0i64 { return r }
+        let rd = std.bytes.Reader.new(buf.view_of())
+        (rd.u64_le() ?? 0u64).to_i64()
+    }
+
+    fn close_event(fd: i32) {
+        let _ = bh_sys.Sys.close(fd)
+    }
+}

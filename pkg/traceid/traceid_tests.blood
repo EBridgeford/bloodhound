@@ -1,0 +1,259 @@
+namespace bh_traceid
+
+// A kernel made up for the tests: trace ID -> number of the call its event counts. IDs that are not listed refuse to
+// open, as other events refuse an ordinary user.
+priv struct Made {
+    events: Map<u64, u64>
+}
+
+priv layer Fake(made: view Made): Probe {
+    fn open_event(id: u64) -> i64 {
+        if made.events.contains(id) { id.to_i64() } else { -13i64 }
+    }
+    fn count_calls(fd: i32, c: Call) -> i64 {
+        if made.events.lookup(fd.to_u64()) is .Some(nr) && nr == c.nr { REPEATS.to_i64() } else { 0i64 }
+    }
+    fn close_event(fd: i32) {}
+}
+
+// Table order as on Linux: exit before entry, later calls after earlier ones. `ftrace` records and calls without an
+// x86-64 number are in the table and get no ID.
+priv const EVENTS: str = "mmap function waitid exit_group rt_sigtimedwait send futex_time32 clone wait4 futex read"
+
+priv fn is_event(name: str) -> bool {
+    name != "function" && name != "kmalloc"
+}
+
+priv fn table_text(exit_first: bool) -> str {
+    let t = "0000000000000000 D __start_ftrace_events\n"
+    for name in EVENTS.split(" ") {
+        if !is_event(name) {
+            t.push("0000000000000000 d __event_${name}\n")
+            continue
+        }
+        let first = if exit_first { "exit" } else { "enter" }
+        let second = if exit_first { "enter" } else { "exit" }
+        t.push("0000000000000000 d __event_${first}__${name}\n")
+        t.push("0000000000000000 d __event_${second}__${name}\n")
+    }
+    t.push("0000000000000000 d __event_kmalloc\n")
+    t.push("0000000000000000 D __stop_ftrace_events\n")
+    t.push("ffffffffc0000000 d __event_module_thing\t[some_module]\n")
+    t
+}
+
+priv fn nr_of(name: str) -> u64 {
+    if find_call(known_calls(), name) is .Some(c) { c.nr } else { 1000u64 }
+}
+
+// The IDs a kernel with this base gives the table above.
+priv fn made_kernel(base: u64) -> Made {
+    let events = Map.new<u64, u64>()
+    let id = base
+    for name in EVENTS.split(" ") {
+        if !gets_id("enter__${name}") || !is_event(name) { continue }
+        events.insert(id + 1u64, nr_of(name))
+        events.insert(id + 2u64, nr_of(name))
+        id = id + 2u64
+    }
+    Made { events }
+}
+
+priv fn kernel(boot: str) -> Kernel {
+    Kernel { boot: boot.clone(), version: "Linux version test" }
+}
+
+priv fn blank() -> Cache {
+    Cache { boot: "", kernel: "" }
+}
+
+priv fn pairs(move ids: Ids) -> str needs { Probe } {
+    let s = ""
+    for f in ids.found { s.push("${f.name} ${f.enter} ${f.exit};") }
+    for m in ids.missing { s.push("missing ${m.name};") }
+    Ids.release(move ids)
+    s
+}
+
+priv fn write_table(dir: str, text: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let path = std.path.join(dir, "kallsyms")
+    std.sys.write_text(path, text)?
+    path
+}
+
+test "entries without an ID do not count" {
+    assert gets_id("enter__futex")
+    assert gets_id("kmalloc")
+    assert !gets_id("function")
+    assert !gets_id("enter__send")
+    assert !gets_id("exit__timer_settime32")
+    assert !gets_id("enter__getuid16")
+}
+
+test "a table is read between its markers only" {
+    let t = parse_table(table_text(true))?
+    let .Some(k) = t.ranks_of("mmap") else { assert false; return }
+    assert k.exit == 1u64 && k.enter == 2u64
+    // send and futex_time32 take no rank.
+    let .Some(c) = t.ranks_of("clone") else { assert false; return }
+    assert c.exit == 9u64
+    assert t.ranks_of("module_thing").is_none()
+    assert t.ranks_of("send").is_none()
+}
+
+test "text without the markers is no table" {
+    let t = try parse_table("0000000000000000 d __event_enter__read\n")
+    assert t.is_err()
+    let cut = try parse_table("0000000000000000 D __start_ftrace_events\n0000000000000000 d __event_kmalloc\n")
+    assert cut.is_err()
+    assert (try parse_table("")).is_err()
+}
+
+test "IDs are found from a right guess, a shifted one and one of the other parity" {
+    provide { std.sys.MemFs } {
+        let path = write_table("/t", table_text(true))?
+        // Base 3 is the first guess; 10 shifts every ID by an odd number.
+        for base in [3u64, 9u64, 10u64] {
+            let made = made_kernel(base)
+            provide { Fake(made) } {
+                let c = blank()
+                let got = pairs(resolve(mut c, kernel("a"), path, ["futex", "read", "mmap"]))
+                assert got == "futex ${base + 14u64} ${base + 13u64};read ${base + 16u64} ${base + 15u64};mmap ${base + 2u64} ${base + 1u64};"
+            }
+        }
+    }
+}
+
+test "a table with entry before exit gives each pair the other way round" {
+    provide { std.sys.MemFs } {
+        let path = write_table("/t", table_text(false))?
+        let made = made_kernel(11u64)
+        provide { Fake(made) } {
+            let c = blank()
+            assert pairs(resolve(mut c, kernel("a"), path, ["futex"])) == "futex 24 25;"
+        }
+    }
+}
+
+test "a call the table lacks is listed, and the others are found" {
+    provide { std.sys.MemFs } {
+        let path = write_table("/t", table_text(true))?
+        let made = made_kernel(20u64)
+        provide { Fake(made) } {
+            let c = blank()
+            let ids = resolve(mut c, kernel("a"), path, ["pipe2", "futex"])
+            assert ids.missing[0u64].reason == "The kernel's event table has no events for this call."
+            assert pairs(move ids) == "futex 34 33;missing pipe2;"
+        }
+    }
+}
+
+test "a call that cannot be repeated is placed between two verified neighbours" {
+    provide { std.sys.MemFs } {
+        let path = write_table("/t", table_text(true))?
+        let made = made_kernel(20u64)
+        provide { Fake(made) } {
+            let c = blank()
+            assert pairs(resolve(mut c, kernel("a"), path, ["exit_group"])) == "exit_group 26 25;"
+            let text = c.text()
+            assert text.contains("exit_group 26 25 waitid rt_sigtimedwait")
+            // From the cache the neighbours are confirmed, and the table is not needed.
+            let again = Cache.parse(text)
+            assert pairs(resolve(mut again, kernel("a"), "/absent", ["exit_group"])) == "exit_group 26 25;"
+        }
+    }
+}
+
+test "neighbours that disagree place nothing" {
+    provide { std.sys.MemFs } {
+        let path = write_table("/t", table_text(true))?
+        let made = made_kernel(20u64)
+        // An ID that the table does not account for, after waitid and exit_group.
+        let skewed = Map.new<u64, u64>()
+        made.events.for_each(|id, nr| skewed.insert(if id > 26u64 { id + 2u64 } else { id }, nr))
+        let other = Made { events: skewed }
+        provide { Fake(other) } {
+            let c = blank()
+            assert pairs(resolve(mut c, kernel("a"), path, ["exit_group"])) == "missing exit_group;"
+        }
+    }
+}
+
+test "a cached ID is confirmed, and searched for again when it is wrong" {
+    provide { std.sys.MemFs } {
+        let path = write_table("/t", table_text(true))?
+        let made = made_kernel(30u64)
+        provide { Fake(made) } {
+            let good = Cache.parse("boot a\nkernel Linux version test\nfutex 44 43\n")
+            assert pairs(resolve(mut good, kernel("a"), "/absent", ["futex"])) == "futex 44 43;"
+            let bad = Cache.parse("boot a\nkernel Linux version test\nfutex 90 89\n")
+            assert pairs(resolve(mut bad, kernel("a"), path, ["futex"])) == "futex 44 43;"
+        }
+    }
+}
+
+test "another boot's cache is a guess, and its other entries are dropped" {
+    provide { std.sys.MemFs } {
+        let made = made_kernel(30u64)
+        provide { Fake(made) } {
+            let c = Cache.parse("boot a\nkernel Linux version test\nfutex 44 43\nread 46 45\n")
+            assert pairs(resolve(mut c, kernel("b"), "/absent", ["futex"])) == "futex 44 43;"
+            assert c.text() == "boot b\nkernel Linux version test\nfutex 44 43\n"
+        }
+    }
+}
+
+test "no table and no cache: every name is listed with a reason" {
+    provide { std.sys.MemFs } {
+        let made = made_kernel(30u64)
+        provide { Fake(made) } {
+            let c = blank()
+            let ids = resolve(mut c, kernel("a"), "/absent", ["futex", "nonsense"])
+            assert ids.found.is_empty()
+            assert ids.missing.len() == 2u64
+            assert ids.missing[0u64].reason == "The kernel's event table cannot be read from /proc/kallsyms."
+            Ids.release(move ids)
+        }
+    }
+}
+
+test "a kernel that refuses every event is reported after a few opens" {
+    provide { std.sys.MemFs } {
+        let path = write_table("/t", table_text(true))?
+        let nothing = Made { events: Map.new<u64, u64>() }
+        provide { Fake(nothing) } {
+            let c = blank()
+            let ids = resolve(mut c, kernel("a"), path, ["futex"])
+            assert ids.missing[0u64].reason == "The kernel does not allow this user to open trace events."
+            Ids.release(move ids)
+        }
+    }
+}
+
+test "wrong guesses are limited, and a right one is still tried afterwards" {
+    provide { std.sys.MemFs } {
+        let path = write_table("/t", table_text(true))?
+        // Far beyond reach: nothing is found, and nothing is scanned.
+        let far = made_kernel(400u64)
+        provide { Fake(far) } {
+            let c = blank()
+            assert pairs(resolve(mut c, kernel("a"), path, ["futex", "read"])) == "missing futex;missing read;"
+        }
+        let s = Search {}
+        let made = made_kernel(20u64)
+        provide { Fake(made) } {
+            let .Some(futex) = find_call(known_calls(), "futex") else { assert false; return }
+            s.misses = MISS_LIMIT
+            assert s.around(futex, 40u64, -1i64).is_none()
+            assert s.around(futex, 34u64, -1i64).is_some()
+            for fd in s.held { Probe.close_event(fd) }
+        }
+    }
+}
+
+test "a damaged cache keeps what can be read" {
+    let c = Cache.parse("boot a\njunk\nfutex x 1\nread 848 847\nshort 1\n")
+    assert c.boot == "a"
+    assert c.entries.len() == 1u64
+}

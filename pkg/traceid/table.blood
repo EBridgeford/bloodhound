@@ -1,0 +1,92 @@
+namespace bh_traceid
+
+// The kernel's event table, as /proc/kallsyms shows it to everyone: names in address order between two markers.
+// Trace IDs are handed out in that order, so an ID is a fixed base plus the entry's rank among the entries that get
+// one. The base is never assumed: it is read off a verified entry.
+
+pub struct EventTable {
+    // Event name without the __event_ prefix -> rank.
+    ranks: Map<str, u64>
+}
+
+@derive(Copy)
+pub struct Ranks {
+    enter: u64
+    exit: u64
+}
+
+// System calls that have an event in the table but no x86-64 number, so their events get no ID.
+priv const NO_NUMBER: str = " ni_syscall get_thread_area set_thread_area waitpid sigsuspend signal ssetmask sgetmask sigprocmask sigpending send recv socketcall nice stime oldumount olduname uname old_getrlimit old_readdir llseek stat fstat lstat sendfile statfs64 fstatfs64 gethostname fadvise64_64 mmap_pgoff sync_file_range2 "
+
+// ftrace's own records, whose type numbers are fixed in the kernel and not taken from the counter.
+priv const STATIC_EVENTS: str = " function funcgraph_entry funcgraph_exit context_switch wakeup kernel_stack user_stack bprint print bputs branch hwlat func_repeats osnoise timerlat raw_data mmiotrace_rw mmiotrace_map "
+
+priv fn listed(list: str, name: str) -> bool {
+    list.contains(" ${name} ")
+}
+
+// Whether the kernel gives this table entry an ID of its own.
+pub fn gets_id(event: str) -> bool {
+    let prefix: u64 = if event.starts_with("enter__") {
+        7u64
+    } else if event.starts_with("exit__") {
+        6u64
+    } else {
+        return !listed(STATIC_EVENTS, event)
+    }
+    let call: view str = event[prefix..event.len()]
+    !(listed(NO_NUMBER, call) || call.ends_with("time32") || call.ends_with("16"))
+}
+
+@derive(Copy)
+pub enum NoTable { Missing }
+
+// Reads the text of /proc/kallsyms ("address type name" lines; module lines have a fourth field and are past the
+// markers anyway).
+pub fn parse_table(text: [u8]) -> EventTable fails { NoTable } {
+    let ranks = Map.new<str, u64>()
+    let at: u64 = 0u64
+    let n = text.len()
+    let begin = std.bytes.find(text, 0u64, n, std.bytes.of_str(" __start_ftrace_events\n"))
+    if begin == n { fail NoTable.Missing }
+    at = begin
+    let _ = std.bytes.next_line(text, mut at)
+    let rank: u64 = 0u64
+    let closed = false
+    while at < n {
+        let start = at
+        let end = std.bytes.next_line(text, mut at)
+        let line = text[start..end]
+        let name_at = after_last_space(line)
+        let name = line[name_at..line.len()]
+        if same(name, "__stop_ftrace_events") {
+            closed = true
+            break
+        }
+        if name.len() <= 8u64 || !same(name[0u64..8u64], "__event_") { continue }
+        let .Ok(event) = try std.text.from_utf8_slice(name[8u64..name.len()]) else { continue }
+        if gets_id(event) {
+            rank = rank + 1u64
+            ranks.insert(move event, rank)
+        }
+    }
+    if !closed || rank == 0u64 { fail NoTable.Missing }
+    EventTable { ranks }
+}
+
+priv fn after_last_space(line: [u8]) -> u64 {
+    let i = line.len()
+    while i > 0u64 && line[i - 1u64] != 32u8 { i = i - 1u64 }
+    i
+}
+
+priv fn same(a: [u8], b: str) -> bool {
+    std.bytes.cmp(a, b) == std.Ordering.Equal
+}
+
+// The ranks of a call's two events, when the table has both.
+pub fn EventTable.ranks_of(t: EventTable, event: str) -> Option<Ranks> {
+    let .Some(enter) = t.ranks.lookup("enter__${event}") else { return .None }
+    let .Some(exit) = t.ranks.lookup("exit__${event}") else { return .None }
+    .Some(Ranks { enter, exit })
+}
