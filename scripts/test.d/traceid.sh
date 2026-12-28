@@ -39,8 +39,8 @@ opens=$(grep -c 'perf_event_open(' "$work/trace")
 [ "$opens" -le "$(wc -l <"$work/ids")" ] || fail "$opens opens for cached names"
 ok "the cache gives the same IDs with $opens opens"
 
-# A list of this kernel's IDs made by other means, if one from this boot is here ("name entry-id").
-known=/tmp/opencode/bh-stage-a/work/tracepoints.txt
+# A list of this kernel's IDs made by other means, if TRACE_IDS_KNOWN names one from this boot ("name entry-id").
+known=${TRACE_IDS_KNOWN:-}
 if [ -f "$known" ] && [ "$(stat -c %Y "$known")" -gt "$(awk '/^btime/ { print $2 }' /proc/stat)" ]; then
     awk 'NR == FNR { enter[$1] = $3; exit_[$1] = $4; next }
          $1 in enter { n++; if (enter[$1] != $2 || exit_[$1] != $2 - 1) { print "differs:", $1, enter[$1], $2; bad = 1 } }
