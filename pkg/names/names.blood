@@ -66,13 +66,13 @@ fn all_missing(n: u64, why: Missing) -> Resolved {
 pub fn Names.resolve(n: Names, path: str, build_id: str, size: u64, mtime_ns: u64, offsets: [u64], is_return: [bool]) -> Resolved needs { std.sys.Fs, std.tasks.Tasks } {
     let count = offsets.len()
     if path.starts_with("[vdso]") || path.starts_with("[vsyscall]") { return all_missing(count, .Vdso) }
-    let st = match try std.sys.Fs.stat(path.clone()) {
+    let st = match try std.sys.Fs.stat(path) {
         .Ok(s) => s,
         .Err(e) => return all_missing(count, if e.kind is .NotFound { Missing.FileGone } else { Missing.Unreadable }),
     }
     if st.len != size || std.num.max(st.modified.ns, 0i64).to_u64() != mtime_ns { return all_missing(count, .Changed) }
     if !(st.kind is .File) { return all_missing(count, .Unreadable) }
-    let map = match try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path.clone())) {
+    let map = match try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) {
         .Ok(m) => m,
         .Err(_) => return all_missing(count, .Unreadable),
     }

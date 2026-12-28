@@ -132,7 +132,7 @@ fn take_chunk(c: [u8], src: Source, mut w: Wanted, spots: [Spot], chunk: u64, mu
 }
 
 fn answer(n: Names, key: str, d: [u8], data: [u8], img: Image, offsets: [u64]) -> Resolved needs { std.sys.Fs, std.tasks.Tasks } {
-    let entry = std.path.join(n.dir.clone(), key.clone())
+    let entry = std.path.join(n.dir, key)
     let src = Source { size: d.len(), stamp: img.stamp, bias: img.bias }
     let spots = Vec.with_capacity<Spot>(offsets.len())
     for off in offsets {
@@ -142,14 +142,14 @@ fn answer(n: Names, key: str, d: [u8], data: [u8], img: Image, offsets: [u64]) -
         }
         spots.push(spot)
     }
-    let wrote = plan(entry.clone(), d, data, img, src, mut spots)
+    let wrote = plan(entry, d, data, img, src, mut spots)
     let w = wanted_by(spots.view_of())
     let strings = Strings.new()
     let memo = Map.new<u64, u64>()
     let found = Vec.with_capacity<Found>(spots.len())
     for i in 0u64..spots.len() { found.push(Found { quality: 0u64, rank: std.u64.MAX, blood: false, frames: Vec.new<Ref>() }) }
 
-    let chunks = chunk_names(entry.clone())
+    let chunks = chunk_names(entry)
     for c in 0u64..chunks.len() {
         if !w.done.contains(false) { break }
         let map = match try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(chunks[c].clone())) {
@@ -168,10 +168,10 @@ fn answer(n: Names, key: str, d: [u8], data: [u8], img: Image, offsets: [u64]) -
     if !missing.is_empty() {
         let bytes = reduce(data, img.spans, src, missing.view_of())
         let _ = take_chunk(bytes.view_of(), src, mut w, spots.view_of(), chunks.len(), mut strings, mut memo, mut found)
-        if put_chunk(entry.clone(), bytes.view_of()) { wrote = true }
+        if put_chunk(entry, bytes.view_of()) { wrote = true }
     }
     touch(entry)
-    if wrote { evict(n.dir.clone(), n.cap, key) }
+    if wrote { evict(n.dir, n.cap, key) }
     let answers = assemble(d, img, spots.view_of(), found.view_of(), strings)
     Resolved { answers, units_cached: cached, units_parsed: missing.len() }
 }
@@ -229,7 +229,7 @@ fn look(base: [u8], head: BaseHead, mut spots: Vec<Spot>) {
 // Fills each spot from the entry's base file, building it first when it is missing or damaged. True when it
 // was built.
 fn plan(entry: str, d: [u8], data: [u8], img: Image, src: Source, mut spots: Vec<Spot>) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
-    let path = std.path.join(entry.clone(), "base")
+    let path = std.path.join(entry, "base")
     let have = match try std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) {
         .Ok(map) => {
             let ok = match check_base(map.view_of(), src) {
@@ -288,14 +288,14 @@ struct Shown { done: Map<str, str> }
 fn Shown.of(mut s: Shown, raw: str, blood: bool) -> str {
     let key = if blood { "b${raw}" } else { "n${raw}" }
     if s.done.lookup(key.clone()) is .Some(x) { return x }
-    let x = display(raw.clone(), blood)
+    let x = display(raw, blood)
     let _ = s.done.insert(key, x.clone())
     x
 }
 
 fn frame(mut shown: Shown, move raw: str, blood: bool, f: Ref, strings: Strings) -> Frame {
     Frame {
-        function: Shown.of(mut shown, raw.clone(), blood),
+        function: Shown.of(mut shown, raw, blood),
         symbol: raw,
         file: strings.all[f.file].clone(),
         line: f.line,

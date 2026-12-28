@@ -193,6 +193,7 @@ fn value_of(d: [u8], sp: Spans, av: Av, b: Bases) -> (u64, bool) {
         .AddrIdx(i) => (addr_index(part(d, sp.addr), b, i) ?? 0u64, true),
         .Num(v) => (v, false),
         .Ref(v) => (v, false),
+        .RngIdx(i) => (i, false),
         _ => (0u64, false),
     }
 }

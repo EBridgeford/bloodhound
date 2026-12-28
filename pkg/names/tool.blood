@@ -51,10 +51,10 @@ pub fn main() fails { std.sys.IoError, std.Malformed, bh_elf.ElfError } {
             let text = std.sys.Fs.read_text(args[2u64].clone())?
             let addrs = Vec.new<u64>()
             for line in text.lines() {
-                if hex_value(line.clone()) is .Some(v) { addrs.push(v) }
+                if hex_value(line) is .Some(v) { addrs.push(v) }
             }
-            let offsets = offsets_of(path.clone(), addrs.view_of())?
-            let st = std.sys.Fs.stat(path.clone())?
+            let offsets = offsets_of(path, addrs.view_of())?
+            let st = std.sys.Fs.stat(path)?
             let returns = Vec.filled<bool>(offsets.len(), false)
             let names = Names.open(args[1u64].clone())
             let start = std.perf.now_ns()

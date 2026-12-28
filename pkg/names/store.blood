@@ -25,12 +25,15 @@ pub fn drop_file(path: str) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove(path)
 }
 
-// Writes a file whole or not at all. A cache that cannot be written only costs time on the next run, so the
+// Writes a file whole or not at all (a temporary file, then a rename). No fsync: a file the machine loses half of
+// fails its checksum and is built again. A cache that cannot be written only costs time on the next run, so the
 // failure is answered, not raised.
 pub fn put(entry: str, leaf: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
     let done = try {
         std.sys.Fs.make_dir_all(entry)?
-        std.sys.Fs.write_atomic(std.path.join(entry, leaf), bytes)?
+        let part = std.path.join(entry, "${leaf}.${std.hash.xxh64(bytes, 0u64)}.part")
+        std.sys.Fs.write(part, bytes.to_vec())?
+        std.sys.Fs.rename(part, std.path.join(entry, leaf))?
     }
     done.is_ok()
 }
@@ -38,7 +41,7 @@ pub fn put(entry: str, leaf: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
 pub fn put_chunk(entry: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
     let old = chunk_names(entry)
     if old.len() >= MAX_CHUNKS {
-        for p in old { drop_file(p.clone()) }
+        for p in old { drop_file(p) }
     }
     let leaf = std.text.fmt_hex_u64(std.hash.xxh64(bytes, 0u64), 16u64)
     leaf.push(CHUNK_SUFFIX)
@@ -67,7 +70,7 @@ pub fn evict(dir: str, cap: u64, keep: str) needs { std.sys.Fs } {
         let path = std.path.join(dir, e.name)
         let bytes: u64 = 0u64
         let used: i64 = 0i64
-        let files = try std.sys.Fs.list(path.clone())
+        let files = try std.sys.Fs.list(path)
         match files {
             .Ok(fs) => for f in fs {
                 let st = try std.sys.Fs.stat(std.path.join(path, f.name))

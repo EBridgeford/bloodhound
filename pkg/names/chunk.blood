@@ -21,7 +21,7 @@ fn Pool.add(mut p: Pool, s: str) -> u32 {
     if p.seen.lookup(s.clone()) is .Some(r) { return r }
     let r = (p.bytes.len() + 1u64).to_u32()
     p.bytes.push_u32_le(s.len().to_u32())
-    p.bytes.push_str(s.clone())
+    p.bytes.push_str(s)
     let _ = p.seen.insert(s.clone(), r)
     r
 }
@@ -65,7 +65,7 @@ fn encode_block(u: bh_dwarf.Unit, mut pool: Pool, mut known: Map<u64, u32>, d: [
         out.push_u32_le(r.file)
         out.push_u32_le(r.line)
     }
-    for f in u.files { out.push_u32_le(Pool.add(mut pool, f.clone())) }
+    for f in u.files { out.push_u32_le(Pool.add(mut pool, f)) }
 }
 
 // A chunk of `units`, whose numbers are `ids`.

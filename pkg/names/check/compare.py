@@ -47,6 +47,7 @@ def main():
     ours = our_frames(ours_file, len(addrs))
     assert len(theirs) == len(addrs), (len(theirs), len(addrs))
     kinds, examples, good, frames, matched = collections.Counter(), {}, 0, 0, collections.Counter()
+    quirks = 0
     for addr, a, b in zip(addrs, theirs, ours):
         # llvm prints one frame of unknowns where nothing is known; names_tool prints none.
         if len(a) == 1 and not a[0]["symbol"] and not a[0]["file"]:
@@ -61,6 +62,11 @@ def main():
                 # says no file there.
                 if x["line"] == 0 and x["dline"] == 0 and not x["file"].startswith("/") and not y["file"]:
                     x = dict(x, file="")
+                # llvm names no declaring file for gcc's DWARF 5 although llvm-dwarfdump shows one; the line still
+                # has to agree.
+                if not x["dfile"] and x["dline"] and x["dline"] == y["dline"] and y["dfile"]:
+                    quirks += 1
+                    x = dict(x, dfile=y["dfile"])
                 for field, what in (("symbol", "function"), ("file", "file"), ("line", "line"), ("dfile", "declaring file"), ("dline", "declaring line")):
                     # llvm gives a file with line 0 and no declaration where there is none; "" is our word for unknown.
                     if x[field] != y[field]:
@@ -74,6 +80,8 @@ def main():
         else:
             good += 1
     total = len(addrs)
+    if quirks:
+        print("frames where llvm names no declaring file and names_tool does (same declaring line): %d" % quirks)
     percent = 100.0 * good / total
     print("addresses %d, llvm frames %d, addresses agreeing in every frame and field: %d (%.3f%%)" % (total, frames, good, percent))
     print("fields equal in addresses with equal frame counts: " + ", ".join("%s %d" % kv for kv in sorted(matched.items())))
