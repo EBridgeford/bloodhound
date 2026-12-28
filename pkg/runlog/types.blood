@@ -54,6 +54,46 @@ pub struct Process {
 @derive(Copy)
 pub struct Event { pub thread: u32, pub kind: u8, pub t_ns: u64, pub dur_ns: u64, pub site: u32 }
 
+/// How the last sleep of a traced futex, wait4 or waitid call ended. Never a guess: `BY_THREAD` only when every call that
+/// could have ended it was seen and all of them are one thread's.
+pub const BY_THREAD: u8 = 0u8        // that thread's call woke it
+pub const BY_THREAD_EXIT: u8 = 1u8   // the kernel did, as that thread ended (pthread_join)
+pub const BY_CHILD_EXIT: u8 = 2u8    // that child process ended; `waker` is its first thread
+pub const BY_TIMEOUT: u8 = 3u8
+pub const BY_SIGNAL: u8 = 4u8        // the call was interrupted
+pub const BY_SEVERAL: u8 = 5u8       // calls of more than one thread could have
+pub const NOT_TRACED: u8 = 6u8       // tracing was off, or records were lost, for some of the wait
+pub const NOT_SEEN: u8 = 7u8         // traced throughout, and no call seen that could have: the kernel, or a process outside the run
+
+pub const NO_THREAD: u32 = 4294967295u32
+pub const NO_LOCK: u32 = 4294967295u32
+
+/// One wait with its end. `thread`, `t_ns` and `dur_ns` are those of its event.
+@derive(Copy)
+pub struct Wake {
+    pub thread: u32, pub t_ns: u64, pub dur_ns: u64
+    pub how: u8
+    pub waker: u32         // thread, or NO_THREAD
+    pub wake_ns: u64       // when the waker's call began, or its exit; 0 without a waker
+    pub lock: u32          // or NO_LOCK
+    pub wait_site: u32
+    pub waker_site: u32    // the CALL site of the waker's call, or NO_SITE
+}
+
+/// All waits of a run that are alike in these four, dropped rows included.
+@derive(Copy)
+pub struct WakeCount { pub wait_site: u32, pub waker_site: u32, pub how: u8, pub lock: u32, pub n: u64, pub ns: u64, pub max_ns: u64 }
+
+/// A word that threads waited on with futex. An address stands for one lock only while the process does not use it for
+/// something else.
+@derive(Copy)
+pub struct Lock {
+    pub process: u32       // index of the process
+    pub addr: u64
+    pub file: u32          // the mapped file whose code lies next below the address, counted from 1; 0 for none
+    pub offset: u64        // the address less the start of that file's image (its address where offset 0 is or would be mapped)
+}
+
 /// something recorded in less detail from t_ns to end_ns.
 /// `what` is one of: sample_rate, futex_partial, futex_closed, events_dropped, events_stopped
 pub struct Reduction { pub t_ns: u64, pub end_ns: u64, pub what: str, pub detail: str }
@@ -97,6 +137,7 @@ pub struct Run {
     pub slowest: Vec<Event>    // up to 100 longest waits, longest first
     pub threads: Vec<Thread>, pub processes: Vec<Process>
     pub reductions: Vec<Reduction>, pub losses: Vec<Loss>
+    pub wake_counts: Vec<WakeCount>, pub locks: Vec<Lock>   // empty in a run of an older version
     pub blocks: Vec<BlockInfo> // event blocks still on disk, in time order; the last may be in `pending` (file PENDING_FILE)
     pub site_map: Vec<Vec<u32>> // epoch -> its own site number -> index in `sites`
     pub end: Option<Final>     // none when the profiler did not finish

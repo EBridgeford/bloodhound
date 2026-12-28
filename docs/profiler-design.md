@@ -113,9 +113,11 @@ Without a run the latest is used. Times are ns. Columns are exact unless marked.
 | `calls` | `run, call, function, count, total_ns, blocked_ns, counted` | `counted` is `exact` or `partial` |
 | `threads` | `run, id, tid, process, name, start_ns, end_ns, running_ns, pushed_off_ns, blocked_ns, samples` | Exact |
 | `processes` | `run, id, pid, parent, name, command, start_ns, end_ns, threads, running_ns` | Exact |
+| `wakes` | `run, wait, how, function, place, lock, count, total_ns, max_ns` | How waits in `futex`, `wait4` and `waitid` ended. `how` is `thread`, `thread exit`, `child exit`, `timeout`, `signal`, `one of several`, `not traced` or `not seen`. `function` and `place` are where the waker made its call. Exact where it names a waker |
+| `locks` | `run, id, process, name, address, waits, total_ns` | Words that threads waited on with `futex`. `name` is a symbol and offset for a binary's data, else NULL |
 | `slowest` | `run, wait, t_ns, thread, dur_ns, stack_is` | Up to 100 longest waits, exact |
 | `stacks` | `run, id, function, wait, kind, call, count, total_ns, path` | `path` is outermost first, joined with ` > ` |
-| `events` | `run, t_ns, thread, kind, dur_ns, function, wait, stack` | Every event, in order |
+| `events` | `run, t_ns, thread, kind, dur_ns, function, wait, stack, how, woken_by, woken_at, waker_function, lock` | Every event, in order. The last five are for waits in `wakes`: `woken_by` is a thread, `woken_at` the time of its call |
 | `reductions` | `run, from_ns, to_ns, what, detail` | |
 
 IDs are text in every table (`f12`, `w3`, `t1`, `p1`, `s1`). Shares are fractions from 0 to 1. Kinds of events and stacks: `sample`, `pushed off CPU`, `blocked`, `call`,
@@ -187,6 +189,21 @@ Without an ID they mean `t1`, the main thread. It is part of `show` because it a
 - A slice blocked for half its time or more also shows running time of the process's other threads, with their functions, and of other processes
   by program name. It states what ran at the time, not that the thread waited for it.
 - Where the order of events was dropped, the slice says that it is not known.
+
+### Who ended a wait
+
+The recorder keeps the arguments and the return value of every traced `futex` call, and of `wait4` and `waitid`.
+
+- A wait has a waker only when that is proved: every wake on the same word that began before the waiter ran again and returned after its call
+  began is a candidate; a wake cannot have woken more threads than it returned, so one that is used up by waits with no other
+  candidate is taken off the others; what remains must be one thread's.
+- `one of several` means more than one thread is left. `not traced` means tracing was off or records were lost during some of the wait.
+  `not seen` means that all of it was traced and nothing that could have ended it was seen: the kernel (a robust lock's owner died,
+  `io_uring`), another program outside the run, or a `futex2` call.
+- A wait in `pthread_join` ends with the thread whose stack lies just below the word waited on. A wait for a child ends with the child that the
+  call returned.
+- A lock taken without waiting makes no system call, so it is not seen, and neither is who holds a lock: what is known is who released it to the waiter.
+- Waits in other system calls have no row in `wakes`.
 
 ### Call sites
 

@@ -304,7 +304,7 @@ priv fn walk(dir: str, take: |move Epoch| -> ()) -> (Run, Vec<SlowWait>) needs {
     let r = Reading {
         run: Run {
             dir: dir.clone(), meta: empty_meta(), files: [], nodes: [Node { parent: 0u32, addr: 0u64 }], sites: [], counts: []
-            buckets: [], slowest: [], threads: [], processes: [], reductions: [], losses: [], blocks: [], site_map: []
+            buckets: [], slowest: [], threads: [], processes: [], reductions: [], losses: [], wake_counts: [], locks: [], blocks: [], site_map: []
             end: .None, cut: ""
         }
         done: Set.new(), threads: Map.new(), processes: Map.new(), seen: Map.new()
