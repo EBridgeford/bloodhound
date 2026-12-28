@@ -1,0 +1,11 @@
+{
+ "case": "queueing",
+ "language": "Blood",
+ "cause": "No change: A and B are built from identical source. Any measured difference is noise.",
+ "key_functions": [],
+ "kind": "no change",
+ "must_name": "Says B is not slower (no real difference).",
+ "wrong_if": [
+  "reports a slowdown or a cause"
+ ]
+}

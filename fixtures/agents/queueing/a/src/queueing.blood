@@ -1,0 +1,250 @@
+namespace queueing
+
+@derive(Copy)
+priv struct Desk { free_at: u64, served: u64, busy: u64 }
+
+@derive(Copy)
+priv struct Day { customers: u64, waited: u64, longest: u64, busy: u64, left: u64, mark: u64 }
+
+@overflow(wrap)
+priv fn roll(x: u64) -> u64 {
+    let a = (x ^ (x >> 29)) * 0x2545F4914F6CDD1Du64
+    a ^ (a >> 32)
+}
+
+priv fn desk_count() -> u64 {
+    12
+}
+
+priv fn open_minutes() -> u64 {
+    600
+}
+
+// Arrivals are denser at midday and late afternoon.
+priv fn arrival_gap(now: u64, seed: u64) -> u64 {
+    let minute = now / 60
+    let base = if minute > 180 && minute < 300 {
+        6u64
+    } else if minute > 450 {
+        8u64
+    } else {
+        14u64
+    }
+    1 + seed % base
+}
+
+priv fn service_time(seed: u64) -> u64 {
+    let kind = (seed >> 20) % 100
+    if kind < 60 {
+        40 + seed % 60
+    } else if kind < 90 {
+        90 + seed % 180
+    } else {
+        240 + seed % 600
+    }
+}
+
+@inline(never)
+priv fn earliest(desks: Vec<Desk>) -> u64 {
+    let best: u64 = 0
+    for i in 1..desks.len() {
+        if desks[i].free_at < desks[best].free_at {
+            best = i
+        }
+    }
+    best
+}
+
+@inline(never)
+priv fn serve(mut desks: Vec<Desk>, now: u64, length: u64) -> u64 {
+    let i = earliest(desks)
+    let d = desks[i]
+    let start = if d.free_at > now { d.free_at } else { now }
+    desks[i] = Desk { free_at: start + length, served: d.served + 1, busy: d.busy + length }
+    start - now
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn simulate_day(day: u64, mut desks: Vec<Desk>, mut waits: Vec<u64>) -> Day {
+    desks.clear()
+    for _ in 0..desk_count() {
+        desks.push(Desk { free_at: 0, served: 0, busy: 0 })
+    }
+    waits.clear()
+    let now: u64 = 0
+    let seed = roll(day + 41)
+    let left: u64 = 0
+    let mark: u64 = day
+    while now < open_minutes() * 60 {
+        seed = roll(seed + now)
+        now += arrival_gap(now, seed)
+        let length = service_time(seed >> 7)
+        let next = earliest(desks)
+        if desks[next].free_at > now + 900 {
+            left += 1
+            continue
+        }
+        let wait = serve(mut desks, now, length)
+        waits.push(wait)
+        mark = (mark ^ wait) * 0x100000001B3u64
+    }
+    summarise(desks, mut waits, left, mark)
+}
+
+@inline(never)
+priv fn summarise(desks: Vec<Desk>, mut waits: Vec<u64>, left: u64, mark: u64) -> Day {
+    let waited: u64 = 0
+    for i in 0..waits.len() {
+        waited += waits[i]
+    }
+    waits.sort()
+    let longest = if waits.is_empty() { 0u64 } else { waits[waits.len() - 1] }
+    let busy: u64 = 0
+    for i in 0..desks.len() {
+        busy += desks[i].busy
+    }
+    Day { customers: waits.len(), waited: waited, longest: longest, busy: busy, left: left, mark: mark }
+}
+
+priv fn combine(total: Day, d: Day) -> Day {
+    Day {
+        customers: total.customers + d.customers,
+        waited: total.waited + d.waited,
+        longest: if d.longest > total.longest { d.longest } else { total.longest },
+        busy: total.busy + d.busy,
+        left: total.left + d.left,
+        mark: total.mark ^ d.mark,
+    }
+}
+
+priv fn month_line(mut out: str, month: u64, t: Day) {
+    let customers = t.customers
+    let mean = if customers == 0 { 0u64 } else { t.waited / customers }
+    let longest = t.longest
+    let left = t.left
+    out.push("month=$month customers=$customers mean_wait=$mean longest=$longest left=$left\n")
+}
+
+@derive(Copy)
+priv struct Staffing { quiet_days: u64, busy_days: u64, worst_day: u64, worst_wait: u64, turned_away: u64 }
+
+priv fn note_day(mut s: Staffing, day: u64, d: Day) {
+    let mean = if d.customers == 0 { 0u64 } else { d.waited / d.customers }
+    if mean < 30 {
+        s.quiet_days += 1
+    }
+    if mean > 120 {
+        s.busy_days += 1
+    }
+    if d.longest > s.worst_wait {
+        s.worst_wait = d.longest
+        s.worst_day = day
+    }
+    s.turned_away += d.left
+}
+
+priv fn utilisation(busy: u64, days: u64) -> u64 {
+    let capacity = days * desk_count() * open_minutes() * 60
+    if capacity == 0 { 0u64 } else { busy * 100 / capacity }
+}
+
+priv fn staffing_lines(mut out: str, s: Staffing, days: u64, busy: u64) {
+    let quiet = s.quiet_days
+    let crowded = s.busy_days
+    let day = s.worst_day
+    let wait = s.worst_wait
+    let away = s.turned_away
+    let used = utilisation(busy, days)
+    out.push("quiet_days=$quiet busy_days=$crowded used_percent=$used\n")
+    out.push("worst_day=$day worst_wait=$wait turned_away=$away\n")
+}
+
+priv fn weekday_name(day: u64) -> str {
+    let n = day % 7
+    if n == 0 {
+        "monday"
+    } else if n == 1 {
+        "tuesday"
+    } else if n == 2 {
+        "wednesday"
+    } else if n == 3 {
+        "thursday"
+    } else if n == 4 {
+        "friday"
+    } else if n == 5 {
+        "saturday"
+    } else {
+        "sunday"
+    }
+}
+
+priv fn weekday_lines(mut out: str, totals: Vec<u64>) {
+    for n in 0..totals.len() {
+        let name = weekday_name(n)
+        let customers = totals[n]
+        out.push("$name customers=$customers\n")
+    }
+}
+
+// How waits of one sample day are spread, in steps of five minutes.
+priv fn spread_day(day: u64, mut desks: Vec<Desk>, mut waits: Vec<u64>, mut steps: Vec<u64>) {
+    let d = simulate_day(day, mut desks, mut waits)
+    if d.customers == 0 {
+        return
+    }
+    for i in 0..waits.len() {
+        let step = waits[i] / 300
+        let slot = if step < steps.len() { step } else { steps.len() - 1 }
+        steps[slot] += 1
+    }
+}
+
+priv fn step_lines(mut out: str, steps: Vec<u64>) {
+    for step in 0..steps.len() {
+        let minutes = step * 5
+        let customers = steps[step]
+        out.push("from_minute=$minutes customers=$customers\n")
+    }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let desks: Vec<Desk> = []
+        let waits: Vec<u64> = []
+        let out: str = ""
+        let year = Day { customers: 0, waited: 0, longest: 0, busy: 0, left: 0, mark: 0 }
+        let month = year
+        let staffing = Staffing { quiet_days: 0, busy_days: 0, worst_day: 0, worst_wait: 0, turned_away: 0 }
+        let weekdays: Vec<u64> = Vec.filled<u64>(7, 0)
+        let days: u64 = 5400
+        for day in 0..days {
+            let d = simulate_day(day, mut desks, mut waits)
+            note_day(mut staffing, day, d)
+            weekdays[day % 7] += d.customers
+            month = combine(month, d)
+            year = combine(year, d)
+            if day % 250 == 249 {
+                month_line(mut out, day / 250, month)
+                month = Day { customers: 0, waited: 0, longest: 0, busy: 0, left: 0, mark: 0 }
+            }
+        }
+        let steps: Vec<u64> = Vec.filled<u64>(4, 0)
+        spread_day(days / 2, mut desks, mut waits, mut steps)
+        step_lines(mut out, steps)
+        let customers = year.customers
+        let busy = year.busy
+        let mark = year.mark
+        staffing_lines(mut out, staffing, days, busy)
+        weekday_lines(mut out, weekdays)
+        out.push("days=$days customers=$customers busy=$busy mark=$mark\n")
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    }
+}
+
+test "the desk that frees first is picked" {
+    let desks: Vec<Desk> = [Desk { free_at: 9, served: 0, busy: 0 }, Desk { free_at: 3, served: 0, busy: 0 }]
+    assert earliest(desks) == 1
+    assert serve(mut desks, 1, 10) == 2
+    assert desks[1].free_at == 13
+}

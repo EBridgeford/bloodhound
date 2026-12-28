@@ -1,0 +1,16 @@
+{
+ "case": "mailroute",
+ "language": "C",
+ "cause": "In build B rule_applies lower-cases each rule's domain and user patterns again (two fold_bytes calls) every time a rule is tried against a message, instead of using the copies folded once at load. fold_bytes is therefore called hundreds of millions of times instead of about a million; the number of messages and glob_match calls is the same.",
+ "key_functions": [
+  "rule_applies",
+  "fold_bytes"
+ ],
+ "kind": "CPU: work repeated, a function called far more often",
+ "must_name": "B spends the added CPU lower-casing/folding strings (fold_bytes, or tolower in it) during rule matching (rule_applies / route), where it was not done for each rule before.",
+ "wrong_if": [
+  "only names glob_match or route as slower",
+  "says there are more messages or more rules",
+  "blames cache misses or the sorting of rules"
+ ]
+}

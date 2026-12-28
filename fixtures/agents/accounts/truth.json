@@ -1,0 +1,16 @@
+{
+ "case": "accounts",
+ "language": "Rust",
+ "cause": "In build B Account::post takes a checkpoint only when the history length is a multiple of 4096 instead of every 64 events. current() then replays thousands of events on each withdrawal and inquiry, so apply is called far more often.",
+ "key_functions": [
+  "apply",
+  "Account::current",
+  "Account::post"
+ ],
+ "kind": "CPU: a function called far more often",
+ "must_name": "The added time is in replaying account events (apply inside current), and it happens many more times (longer replays because checkpoints are rare or missing).",
+ "wrong_if": [
+  "says apply itself became more expensive per event",
+  "blames verify, memory allocation of the history, or more requests"
+ ]
+}
