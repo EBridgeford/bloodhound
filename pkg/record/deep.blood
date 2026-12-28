@@ -281,48 +281,61 @@ pub fn Deep.unwind(mut d: Deep, procs: Procs, proc: u32, tid: u32, start: Regs, 
     if d.join(tid, ended.next, mut ips) { .Joined } else { .Cut }
 }
 
-/// The sample was taken at `pc`, a little before the interrupt whose registers started the walk. Where a call or
-/// a return lies between the two, keep what is above the function of `pc`.
-pub fn Deep.sampled_at(mut d: Deep, procs: Procs, proc: u32, pc: u64, mut ips: Vec<u64>) needs { bh_remote.Files } {
+/// put `x` into `v` before index `k`
+pub fn put_at(mut v: Vec<u64>, k: u64, x: u64) requires k <= v.len() {
+    v.push(x)
+    let j = v.len() - 1u64
+    while j > k {
+        v[j] = v[j - 1u64]
+        j -= 1u64
+    }
+    v[k] = x
+}
+
+/// the function of a sample that is in none of the frames of the chain: the file it is in and its entry's link
+/// address
+@derive(Copy)
+pub struct Gone { file: u64, entry: u64 }
+
+/// The sample was taken at `pc`, a little before the interrupt where the chain starts. Make `pc` the chain's
+/// first entry, dropping the frames of what was called in between. When the function of `pc` is in no frame, it has
+/// returned: that is said, and the chain is left as it was.
+@overflow(wrap)
+pub fn Deep.place(mut d: Deep, procs: Procs, proc: u32, pc: u64, mut ips: Vec<u64>) -> Option<Gone> needs { bh_remote.Files } {
     if ips.len() == 0u64 {
         ips.push(pc)
-        return
+        return .None
     }
-    if ips[0u64] == pc { return }
+    if ips[0u64] == pc { return .None }
     let addr = procs.norm(proc, pc)
     let .Some(rule) = d.rule(procs, addr) else {
         ips[0u64] = pc
-        return
+        return .None
     }
-    let .Some(vaddr) = bh_remote.File.code_address(d.tables.files[rule.slot], bh_runlog.addr_offset(addr)) else {
+    let .Some((_, vaddr)) = d.code_at(procs, addr) else {
         ips[0u64] = pc
-        return
+        return .None
     }
     // the function's bounds in the addresses the run uses
     let lo = addr - (vaddr - rule.step.lo)
     let hi = lo + (rule.step.hi - rule.step.lo)
-    let keep = 0u64    // the first frame above the sampled function
     for k in 0u64..ips.len() {
         let at = procs.norm(proc, if k == 0u64 { ips[k] } else { ips[k] - 1u64 })
         if at >= lo && at < hi {
-            keep = k + 1u64
-            break
+            for j in 1u64..(ips.len() - k) { ips[j] = ips[k + j] }
+            ips.truncate(ips.len() - k)
+            ips[0u64] = pc
+            return .None
         }
     }
-    if keep == 0u64 {
-        // it has returned: the interrupted frame is its caller
-        ips.push(0u64)
-        let j = ips.len() - 1u64
-        while j > 0u64 {
-            ips[j] = ips[j - 1u64]
-            j -= 1u64
-        }
+    .Some(Gone { file: bh_runlog.addr_file(addr), entry: rule.step.lo })
+}
+
+/// As `place`, for a chain the unwind tables gave: a function that has returned was called by the interrupted one.
+pub fn Deep.sampled_at(mut d: Deep, procs: Procs, proc: u32, pc: u64, mut ips: Vec<u64>) needs { bh_remote.Files } {
+    if d.place(procs, proc, pc, mut ips) is .Some(_) {
         // a frame after the first is looked up one byte back, as a return address
-        ips[1u64] += 1u64
-    } else {
-        let n = ips.len() - keep
-        for k in 0u64..n { ips[k + 1u64] = ips[keep + k] }
-        ips.truncate(n + 1u64)
+        put_at(mut ips, 1u64, ips[0u64] + 1u64)
+        ips[0u64] = pc
     }
-    ips[0u64] = pc
 }

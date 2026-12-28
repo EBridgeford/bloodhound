@@ -20,6 +20,7 @@ says why; `dir` is then "". The caller provides `bh_sys.Sys.Live`, `bh_sys.Raw`,
 | `stacks.blood`, `threads.blood`, `procs.blood`, `gaps.blood`, `block.blood` | Its parts |
 | `attrs.blood`, `session.blood`, `rings.blood` | Events, rings, time order across rings |
 | `frames.blood`, `deep.blood` | Whether a program keeps frame pointers; callers from copies of the stack |
+| `leaf.blood` | Callers that the frame pointer chain skips |
 | `decode.blood`, `wrappers.blood` | Records to calls on the state machine; frames libc's walk skips |
 | `names.blood`, `outside.blood` | `/proc` of a program just exec'd; stacks read from outside |
 | `limit.blood`, `disk.blood`, `govern.blood` | Cost and disk budgets, and the reductions |
@@ -41,6 +42,29 @@ read with the unwind tables of the mapped files (`bh_remote`'s table cache).
   traced calls not read whole from the copy.
 - The way of reading is fixed for the run. A later program without frame pointers in a run that follows them is
   named in a `frame_pointers_only` reduction.
+
+## Callers the frame pointer chain skips
+
+A function with no frame set up (a small leaf in code built without leaf frame pointers, any function in its first
+and last instructions, a linkage table entry) leaves rbp at its caller's frame, so the kernel's chain misses the
+caller. Each CPU sample also carries rbp, rsp, rip and 64 bytes of the stack. Where the unwind row of the
+interrupted instruction finds the frame from rsp, the return address is read from the copy and put into the chain,
+if the chain does not have it already, and the same is done for the frame above, up to 8. It is used only when it
+lies in mapped code right after a call. A saved rbp that no longer equals the register ends the chain there.
+
+A sample is taken a few instructions before the interrupt whose chain this is. A function that was called in
+between is dropped from the chain. A function that returned in between is put back under the interrupted one, or
+under one above it, only where that one's code calls it directly (for the interrupted one also through the linkage
+table, or by an indirect call just before it). Where none does, and the sampled function has no jump out of it, the chain belongs to another moment: the sample keeps its
+own address and no callers, and is counted.
+
+A traced call made by the program's own code is treated the same way, from its 64 bytes of stack; libc's and the
+loader's frames are read by `wrappers.blood`.
+
+`Final.counters` holds `callers_unproved`: samples and traced calls whose chain was left as it was because no
+unwind row is known, the return address is past the copy, what is there does not follow a call, or the sampled
+function had returned and no call of it is found. Such a traced
+call is not exact. Every measured first frame needed 8 or 16 bytes.
 
 ## What differs from a plain reading of the design
 
@@ -69,5 +93,5 @@ read with the unwind tables of the mapped files (`bh_remote`'s table cache).
 
 ## Checks
 
-`blood test pkg/record` (the state machine, limiter and disk rules on made-up records) and
+`blood test pkg/record` (the state machine, limiter, disk rules and caller finding on made-up data) and
 `scripts/test.d/record.sh` (the programs of `fixtures/known` through `bh_record_tool`).

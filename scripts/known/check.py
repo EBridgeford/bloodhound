@@ -848,11 +848,30 @@ def case_missing():
         line("no such program: stderr names it", "named", p.stderr.strip()[:80], "-", f"<= {SUMMARY} B", said)
 
 
+def case_leaf():
+    def check(res):
+        under = res.truth[0]["under"]
+        by_caller = collections.Counter()
+        for r in res.tables["stacks"]:
+            path = str(r["path"]).split(" > ")
+            at = next((i for i, f in enumerate(path) if is_function(f, "leaf")), 0)
+            if r["kind"] == "sample" and at:
+                by_caller[next((c for c in (*under, "grand") if is_function(path[at - 1], c)), path[at - 1])] += r["total_ns"]
+        total = sum(by_caller.values()) or 1
+        for f, ns in under.items():
+            near(f"{label}: {f} share of the calls of leaf", 100 * ns / sum(under.values()), 100 * by_caller[f] / total,
+                 P2, "points")
+        exact(f"{label}: callers of leaf other than the two", [], sorted(set(by_caller) - set(under)))
+
+    for label in ("leaf-c", "leaf-rs"):
+        simple(label, [exe(label)], check, stdout="leaf done\n")
+
+
 CASES = {
     "split": case_split, "tiny": case_tiny, "waits": case_waits, "crowd": case_crowd, "pingpong": case_pingpong,
     "memory": case_memory, "recurse": case_recurse, "shorts": case_shorts, "deaths": case_deaths, "io": case_io,
     "nofp": case_nofp, "tree": case_tree, "calls_more": case_calls_more, "full_disk": case_full_disk,
-    "missing": case_missing,
+    "missing": case_missing, "leaf": case_leaf,
 }
 
 

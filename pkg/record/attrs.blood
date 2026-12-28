@@ -38,6 +38,9 @@ pub const STACK_COPY: u64 = 64u64
 /// what is copied when the program itself keeps no frame pointers, with a sample and with a traced call
 pub const SAMPLE_COPY: u64 = 8192u64
 pub const CALL_COPY: u64 = 1024u64
+/// what is copied with a sample of a program that keeps them, for the callers its chain skips. A leaf without a frame
+/// has its return address at the stack pointer or a few saved registers above; 64 bytes hold seven of those.
+pub const LEAF_COPY: u64 = 64u64
 
 const ST_REGS_USER: u64 = 4096u64
 const ST_STACK_USER: u64 = 8192u64

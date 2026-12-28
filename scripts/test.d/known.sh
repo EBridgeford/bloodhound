@@ -21,7 +21,7 @@ mkdir -p out/bin
 blood build bloodhound.main --release --symbols -o out/bin/bloodhound >/dev/null
 scripts/known/build >/dev/null
 BLOODHOUND=$PWD/out/bin/bloodhound scripts/known/check.py \
-    split waits pingpong memory recurse deaths io nofp tree calls_more full_disk missing
+    split waits pingpong memory recurse deaths io nofp leaf tree calls_more full_disk missing
 
 # A miss that is known and stays shown: AMD's precise sampler, in cycle mode, puts the time of one tight chain of
 # multiplies 8 to 11 points from the answer that instruction latency gives. Any other failure of tiny counts.
