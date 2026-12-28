@@ -23,8 +23,8 @@ With Nix:
 nix develop -c just build        # out/bin/bloodhound
 ```
 
-It needs `perf_event_paranoid` at 2 or lower (the usual default). Call stacks and lines need a program built with symbols
-and frame pointers.
+It needs `perf_event_paranoid` at 2 or lower (the usual default). Names and lines need a program built with symbols.
+Frame pointers are not needed: without them the stack is copied and decoded with the program's unwind tables.
 
 ## First use
 
@@ -81,17 +81,15 @@ lists what that run did not record.
 
 - Linux x86-64 only. No ptrace, no code injected into the target.
 - Threads that run for under about 10 ms get few or no samples. Their CPU time is exact and reported.
-- A program that mostly switches threads costs more to record, and recording may be reduced; the run says so.
+- A program that mostly switches threads, starts very many short threads or processes, or makes very many small calls
+  costs more than 5% to record. Detail is reduced and the run says so, but thread stops and starts are always kept.
+- A storm of `futex` calls can lose some of their records. The summary gives the number; thread times stay exact.
+- Only tried on AMD Zen 4 with Linux 7.4.
 
 ## Cost
 
-The recorder estimates its cost as it goes and reduces detail to hold it down. Before it was built, throwaway
-prototypes measured +1.3% CPU for samples and +4.3% with waits traced on a compiler run, and 9 to 19% on programs that
-mostly switch threads ([docs/profiler-stage-a.md](docs/profiler-stage-a.md)).
-
-## Measured
-
-See docs/profiler-results.md
+The recorder estimates its cost as it goes and reduces detail to hold it under 5% of the program's CPU time. What it
+really cost, how accurate it was and which targets it missed is in [docs/profiler-results.md](docs/profiler-results.md).
 
 ## Development
 
