@@ -26,6 +26,11 @@ d.language(vaddr: u64) -> Option<u64>                    // DW_AT_language of th
 `str_offsets`, `addr`, `ranges`, `rnglists`, `aranges` and `loclists`. Sections a unit does
 not need may be empty.
 
+`compact.blood` is a second reader for `bh_names`: it works on a mapped file, reduces one unit at a time
+(`reduce_unit`) to segments, inlined-call nodes and line rows without a string copied per DIE, and can run on
+several threads. Unlike `Dwarf.lookup` it keeps line 0 as it is and ends the inline chain at the first
+subprogram, as llvm-symbolizer does.
+
 ## Behaviour
 
 - Every DWARF 4 and DWARF 5 form is decoded. Line programs are read for versions 2 to 5.

@@ -51,51 +51,60 @@ pub fn Unit.empty() -> Unit {
 
 const LANG_BLOOD: u64 = 45312u64
 
-// The unit headers of .debug_info with their abbreviation tables, each table parsed once (`tab[u]` is unit u's;
-// a table that does not parse is empty).
+// Where the units with code lie in .debug_info and which abbreviation tables they use (both ascending), with
+// the tables parsed once (a table that does not parse is empty). Unit headers are read as they are needed, so a
+// caller that kept the two offset lists does not walk .debug_info again.
 pub struct Units {
-    pub hdrs: Vec<Hdr>,
+    pub offs: Vec<u64>,
+    pub tab_offs: Vec<u64>,
     pub tabs: Vec<Vec<Abbrev>>,
-    pub tab: Vec<u64>,
 }
 
 pub fn Units.read(d: [u8], sp: Spans) -> Units fails { DwarfError } {
     let info = part(d, sp.info)
-    let hdrs = Vec.new<Hdr>()
-    let tabs = Vec.new<Vec<Abbrev>>()
-    let tab = Vec.new<u64>()
-    let seen = Map.new<u64, u64>()
+    let offs = Vec.new<u64>()
+    let seen = Set.new<u64>()
+    let tab_offs = Vec.new<u64>()
     let pos: u64 = 0u64
     while pos < info.len() {
         let h = read_header(info, pos)?
-        pos = h.end
         // Type units hold no code.
-        if h.unit_type == 2u64 || h.unit_type == 6u64 { continue }
-        let k = match seen.lookup(h.abbrev_off) {
-            .Some(j) => j,
-            .None => {
-                let j = tabs.len()
-                tabs.push(parse_abbrevs(part(d, sp.abbrev), h.abbrev_off) ?? Vec.new<Abbrev>())
-                let _ = seen.insert(h.abbrev_off, j)
-                j
-            },
+        if h.unit_type != 2u64 && h.unit_type != 6u64 {
+            offs.push(pos)
+            if seen.insert(h.abbrev_off) { tab_offs.push(h.abbrev_off) }
         }
-        hdrs.push(h)
-        tab.push(k)
+        pos = h.end
     }
-    Units { hdrs, tabs, tab }
+    tab_offs.sort()
+    Units.load(d, sp, move offs, move tab_offs)
 }
 
-// The index of the unit holding .debug_info offset `off`, or NONE.
-fn Units.holding(u: Units, off: u64) -> u64 {
+// The units at `offs` with the tables at `tab_offs`, as Units.read found them before.
+pub fn Units.load(d: [u8], sp: Spans, move offs: Vec<u64>, move tab_offs: Vec<u64>) -> Units {
+    let tabs = Vec.with_capacity<Vec<Abbrev>>(tab_offs.len())
+    for at in tab_offs { tabs.push(parse_abbrevs(part(d, sp.abbrev), at) ?? Vec.new<Abbrev>()) }
+    Units { offs, tab_offs, tabs }
+}
+
+fn Units.header(u: Units, d: [u8], sp: Spans, i: u64) -> Hdr fails { DwarfError } {
+    read_header(part(d, sp.info), u.offs[i])?
+}
+
+fn Units.table(u: Units, abbrev_off: u64) -> u64 fails { DwarfError } {
+    let k = at_or_before(u.tab_offs.view_of(), abbrev_off)
+    if k == NONE || u.tab_offs[k] != abbrev_off { fail .Malformed { what: "unknown abbreviation table" } }
+    k
+}
+
+// The index of the last element of the ascending `v` that is at most `x`, or NONE.
+fn at_or_before(v: [u64], x: u64) -> u64 {
     let lo: u64 = 0u64
-    let hi: u64 = u.hdrs.len()
+    let hi: u64 = v.len()
     while lo < hi {
         let mid = lo + (hi - lo) / 2u64
-        if u.hdrs[mid].off <= off { lo = mid + 1u64 } else { hi = mid }
+        if v[mid] <= x { lo = mid + 1u64 } else { hi = mid }
     }
-    if lo == 0u64 || off >= u.hdrs[lo - 1u64].end { return NONE }
-    lo - 1u64
+    if lo == 0u64 { NONE } else { lo - 1u64 }
 }
 
 // A string reference: section (1 .debug_str, 2 .debug_line_str, 3 .debug_info) and offset; 0 is no string.
@@ -131,6 +140,7 @@ struct Head {
     comp_dir: u64,
     children: bool,
     next: u64,
+    hdr: Hdr,
 }
 
 // The attributes of one DIE this reader uses. Offsets in origin and spec are absolute .debug_info offsets.
@@ -200,9 +210,9 @@ fn value_of(d: [u8], sp: Spans, av: Av, b: Bases) -> (u64, bool) {
 
 // The root DIE of unit `u`.
 fn head_of(d: [u8], sp: Spans, units: Units, u: u64) -> Head fails { DwarfError } {
-    let h = units.hdrs[u]
+    let h = Units.header(units, d, sp, u)?
     let info = part(d, sp.info)
-    let t = units.tabs[units.tab[u]].view_of()
+    let t = units.tabs[Units.table(units, h.abbrev_off)?].view_of()
     let c = cur(info, h.die_off, h.end)?
     let ai = abbrev_index(t, uleb(info, mut c)?)?
     let tag = t[ai].tag
@@ -221,7 +231,7 @@ fn head_of(d: [u8], sp: Spans, units: Units, u: u64) -> Head fails { DwarfError 
             skip_value(info, mut c, a.form, a.ic, cx)?
         }
     }
-    let out = Head { bases: b, low: 0u64, has_low: false, high: 0u64, has_high: false, ranges_num: 0u64, ranges_form: 0u64, stmt_list: NONE, language: NONE, comp_dir: 0u64, children: t[ai].children, next: c.at }
+    let out = Head { bases: b, low: 0u64, has_low: false, high: 0u64, has_high: false, ranges_num: 0u64, ranges_form: 0u64, stmt_list: NONE, language: NONE, comp_dir: 0u64, children: t[ai].children, next: c.at, hdr: h }
     let high = 0u64
     let high_is_addr = false
     c.at = start
@@ -283,7 +293,7 @@ pub fn unit_ranges(d: [u8], sp: Spans, units: Units, u: u64) -> Vec<PcRange> {
         .Err(_) => return Vec.new<PcRange>(),
     }
     let base = if h.has_low { h.low } else { 0u64 }
-    let out = die_ranges(d, sp, h.bases, units.hdrs[u].version, base, h.ranges_form, h.ranges_num, h.has_low && h.has_high, h.low, h.high)
+    let out = die_ranges(d, sp, h.bases, h.hdr.version, base, h.ranges_form, h.ranges_num, h.has_low && h.has_high, h.low, h.high)
     if out.is_empty() && h.stmt_list != NONE {
         let seqs = sequence_ranges(part(d, sp.line), h.stmt_list) ?? Vec.new<PcRange>()
         for r in seqs {
@@ -345,20 +355,40 @@ struct Work {
     out: Vec<str>,
     interned: Map<str, u32>,
     foreign: Map<u64, Named>,
+    // Other units' roots and line headers, each read once.
+    heads: Map<u64, Head>,
+    lines: Map<u64, LineHeader>,
+}
+
+fn Work.new() -> Work {
+    Work { out: Vec.new<str>(), interned: Map.new<str, u32>(), foreign: Map.new<u64, Named>(), heads: Map.new<u64, Head>(), lines: Map.new<u64, LineHeader>() }
+}
+
+fn Work.head(mut w: Work, d: [u8], sp: Spans, units: Units, t: u64) -> Head fails { DwarfError } {
+    if w.heads.lookup(t) is .Some(h) { return h }
+    let h = head_of(d, sp, units, t)?
+    let _ = w.heads.insert(t, h)
+    h
 }
 
 // The file table index for file `i` of unit `t`'s line program.
 fn Work.foreign_file(mut w: Work, d: [u8], sp: Spans, units: Units, t: u64, i: u64) -> u32 {
-    let h = match try head_of(d, sp, units, t) {
+    let h = match try Work.head(mut w, d, sp, units, t) {
         .Ok(h) => h,
         .Err(_) => return NO_FILE,
     }
     if h.stmt_list == NONE { return NO_FILE }
-    let lh = match try line_header(part(d, sp.line), part(d, sp.str), part(d, sp.line_str), part(d, sp.str_offsets), h.stmt_list) {
-        .Ok(v) => v,
-        .Err(_) => return NO_FILE,
+    if !w.lines.contains(t) {
+        let lh = match try line_header(part(d, sp.line), part(d, sp.str), part(d, sp.line_str), part(d, sp.str_offsets), h.stmt_list) {
+            .Ok(v) => v,
+            .Err(_) => return NO_FILE,
+        }
+        let _ = w.lines.insert(t, lh)
     }
-    let path = LineHeader.path(lh, i, text_of(d, sp, h.comp_dir))
+    let path = match w.lines.get_view(t) {
+        .Some(lh) => LineHeader.path(lh, i, text_of(d, sp, h.comp_dir)),
+        .None => return NO_FILE,
+    }
     if path.len() == 0u64 { return NO_FILE }
     match w.interned.lookup(path.clone()) {
         .Some(k) => k,
@@ -405,9 +435,9 @@ fn Work.name(mut w: Work, d: [u8], sp: Spans, units: Units, own: u64, t: u64, x:
 fn Work.named_at(mut w: Work, d: [u8], sp: Spans, units: Units, own: u64, at: u64, hops: u64) -> Named {
     let none = Named { name: 0u64, linkage: 0u64, decl_file: NO_FILE, decl_line: 0u32 }
     if w.foreign.lookup(at) is .Some(n) { return n }
-    let t = Units.holding(units, at)
+    let t = at_or_before(units.offs.view_of(), at)
     if t == NONE { return none }
-    let x = match try die_at(d, sp, units, t, at) {
+    let x = match try die_at(mut w, d, sp, units, t, at) {
         .Ok(x) => x,
         .Err(_) => return none,
     }
@@ -416,11 +446,11 @@ fn Work.named_at(mut w: Work, d: [u8], sp: Spans, units: Units, own: u64, at: u6
     n
 }
 
-fn die_at(d: [u8], sp: Spans, units: Units, t: u64, at: u64) -> Die fails { DwarfError } {
-    let h = units.hdrs[t]
+fn die_at(mut w: Work, d: [u8], sp: Spans, units: Units, t: u64, at: u64) -> Die fails { DwarfError } {
+    let head = Work.head(mut w, d, sp, units, t)?
+    let h = head.hdr
     let info = part(d, sp.info)
-    let tab = units.tabs[units.tab[t]].view_of()
-    let head = head_of(d, sp, units, t)?
+    let tab = units.tabs[Units.table(units, h.abbrev_off)?].view_of()
     let c = cur(info, at, h.end)?
     let ai = abbrev_index(tab, uleb(info, mut c)?)?
     read_die(d, sp, mut c, tab[ai].attrs, Ctx { version: h.version, addr_size: h.addr_size, cu_off: h.off }, head.bases)?
@@ -524,7 +554,7 @@ pub fn reduce_unit(d: [u8], sp: Spans, units: Units, u: u64) -> Unit {
         .Err(_) => return out,
     }
     out.blood = head.language == LANG_BLOOD
-    let w = Work { out: Vec.new<str>(), interned: Map.new<str, u32>(), foreign: Map.new<u64, Named>() }
+    let w = Work.new()
     if head.stmt_list != NONE {
         let lh = try line_header(part(d, sp.line), part(d, sp.str), part(d, sp.line_str), part(d, sp.str_offsets), head.stmt_list)
         match lh {
@@ -550,9 +580,9 @@ struct Open { node: u32, depth: u64 }
 
 fn walk(d: [u8], sp: Spans, units: Units, u: u64, head: Head, mut w: Work, mut nodes: Vec<Node>, mut ranges: Vec<Range>) fails { DwarfError } {
     if !head.children { return }
-    let h = units.hdrs[u]
+    let h = head.hdr
     let info = part(d, sp.info)
-    let t = units.tabs[units.tab[u]].view_of()
+    let t = units.tabs[Units.table(units, h.abbrev_off)?].view_of()
     let cx = Ctx { version: h.version, addr_size: h.addr_size, cu_off: h.off }
     let base = if head.has_low { head.low } else { 0u64 }
     let stack = Vec.new<Open>()
