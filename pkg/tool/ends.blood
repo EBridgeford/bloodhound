@@ -1,0 +1,291 @@
+namespace bloodhound
+
+// How waits ended, from the tables `wakes` and `locks` and the last columns of `events`: what `show wN`,
+// `around wN` and the summary say of it. Only for how = 'thread' is it said that a thread woke a wait.
+
+pub const END_PLACES: u64 = 5u64
+pub const END_NAMES: u64 = 3u64
+pub const END_LOCKS: u64 = 3u64
+
+/// What stands where nothing says how a wait in `call` ended. Only futex, wait4 and waitid have rows.
+pub fn no_ends(call: str) -> str {
+    if call == "futex" || call == "wait4" || call == "waitid" { "how it ended: not recorded" }
+    else if call.is_empty() || call == "not known" || call == "(call not known)" { "who ended these waits is not recorded: the call is not known" }
+    else { "who ended waits in ${name(call, 20u64)} is not recorded" }
+}
+
+/// Up to END_NAMES of some threads or programs, and how many there are besides.
+@derive(std.Json)
+pub struct Named { pub names: Vec<str>, pub more: u64 }
+
+/// The waits that a thread woke by a call from one place.
+@derive(std.Json)
+pub struct CallerRow { pub function: str, pub place: str, pub waits: u64, pub total_ns: u64, pub threads: Named }
+
+/// The threads that called from a function with several places: the events do not say from which.
+@derive(std.Json)
+pub struct SharedRow { pub function: str, pub threads: Named }
+
+@derive(std.Json)
+pub struct HowRow { pub how: str, pub waits: u64, pub total_ns: u64 }
+
+/// A lock and the waits of one place on it. `name` is "" for a word without a symbol.
+@derive(std.Json)
+pub struct LockRow { pub id: str, pub name: str, pub address: str, pub process: str, pub waits: u64, pub total_ns: u64 }
+
+@derive(std.Json)
+pub struct Ended {
+    /// Why nothing is said; "" when there are rows.
+    pub not_recorded: str
+    pub calls: Vec<CallerRow>, pub more_places: u64, pub more_waits: u64, pub more_ns: u64
+    pub shared: Vec<SharedRow>
+    /// thread exit, child exit, timeout, signal
+    pub others: Vec<HowRow>
+    /// The programs whose exit a wait was for.
+    pub programs: Named
+    /// one of several, not traced, not seen
+    pub unknown: Vec<HowRow>
+    pub without_row: u64
+    pub locks: Vec<LockRow>, pub more_locks: u64
+    /// Why no threads or programs are named; "" when they are.
+    pub events_note: str
+}
+
+fn no_names() -> Named { Named { names: [], more: 0u64 } }
+
+// The most often first.
+fn first_names(all: Map<str, u64>) -> Named {
+    let list = Vec.new<(u64, u64, str)>()
+    for e in all.entries() { list.push((e.1, thread_number(e.0), e.0.clone())) }
+    list.sort_by { a, b => match b.0.cmp(a.0) { .Equal => match a.1.cmp(b.1) { .Equal => a.2.cmp(b.2), o => o }, o => o } }
+    let out = no_names()
+    for i in 0u64..std.num.min(END_NAMES, list.len()) { out.names.push(name(list[i].2, 32u64)) }
+    out.more = list.len() - out.names.len()
+    out
+}
+
+fn add_to(mut m: Map<str, u64>, key: str, n: u64) {
+    let had = m.get(key.clone()) ?? 0u64
+    m.insert(key.clone(), had + n)
+}
+
+// The threads of one function among counts keyed by function and thread.
+fn threads_of(callers: Map<str, u64>, function: str) -> Named {
+    let of = Map.new<str, u64>()
+    for e in callers.entries() {
+        let parts = e.0.split(" ")
+        if parts[0u64] == function { add_to(mut of, parts[1u64].clone(), e.1) }
+    }
+    first_names(of)
+}
+
+/// The locks `ids` of a run by ID, without their waits.
+pub fn locks_of(run: str, ids: [str]) -> Map<str, LockRow> needs { Store } fails { QueryError } {
+    let out = Map.new<str, LockRow>()
+    if ids.is_empty() { return out }
+    let quoted = [quote(i) for i in ids]
+    let t = ask(run, "SELECT id,name,address,process FROM locks WHERE run=${quote(run)} AND id IN (${std.text.join(quoted, ",")})")?
+    for i in 0u64..t.len() {
+        let id = t.str_at(i, 0u64)
+        let row = LockRow { id: name(id, 12u64), name: name(t.str_at(i, 1u64), 80u64), address: name(t.str_at(i, 2u64), 24u64), process: name(t.str_at(i, 3u64), 12u64), waits: 0u64, total_ns: 0u64 }
+        out.insert(id, row)
+    }
+    out
+}
+
+/// A lock that `locks` says nothing more of.
+pub fn bare_lock(id: str) -> LockRow { LockRow { id: name(id, 12u64), name: "", address: "", process: "", waits: 0u64, total_ns: 0u64 } }
+
+/// "k1 jobq::QUEUE+8", or a word without a name by its address and process.
+pub fn lock_text(l: LockRow) -> str {
+    if !l.name.is_empty() { return "${l.id} ${l.name}" }
+    let at = if l.address.is_empty() { "" } else { " ${l.address}" }
+    let of = if l.process.is_empty() { "" } else { " in ${l.process}" }
+    "${l.id}${at}${of}"
+}
+
+/// How the `waits` waits of place `id`, all in `call`, ended.
+pub fn ends_of(run: str, id: str, call: str, waits: u64) -> Ended needs { Store } fails { QueryError } {
+    let at = quote(run)
+    let where_ = "run=${at} AND wait=${quote(id)}"
+    let out = Ended {
+        not_recorded: "", calls: [], more_places: 0u64, more_waits: 0u64, more_ns: 0u64, shared: [], others: [], programs: no_names()
+        unknown: [], without_row: 0u64, locks: [], more_locks: 0u64, events_note: ""
+    }
+    let by_how = ask(run, "SELECT how,sum(count),sum(total_ns) FROM wakes WHERE ${where_} GROUP BY how")?
+    if by_how.len() == 0u64 {
+        out.not_recorded = no_ends(call)
+        return out
+    }
+    let with_row = 0u64
+    let threads_named = false
+    let children = false
+    for how in ["thread", "thread exit", "child exit", "timeout", "signal", "one of several", "not traced", "not seen"] {
+        for i in 0u64..by_how.len() {
+            if by_how.str_at(i, 0u64) != how { continue }
+            let row = HowRow { how: how.clone(), waits: by_how.num(i, 1u64) ?? 0u64, total_ns: by_how.num(i, 2u64) ?? 0u64 }
+            with_row = with_row + row.waits
+            if how == "thread" { threads_named = true }
+            else if how == "one of several" || how == "not traced" || how == "not seen" { out.unknown.push(row) }
+            else {
+                if how == "child exit" { children = true }
+                out.others.push(row)
+            }
+        }
+    }
+    out.without_row = waits.saturating_sub(with_row)
+
+    // the threads of each function that woke, and the programs that exited, from the events
+    let callers = Map.new<str, u64>()                  // by function and thread
+    let programs = Map.new<str, u64>()
+    if threads_named || children {
+        // past a size the recorder keeps only the sums, not how each event's wait ended
+        let cut = ask(run, "SELECT count(*) FROM reductions WHERE run=${at} AND what='wakes_dropped'")?
+        if !events_kept_note(run)?.is_empty() {
+            out.events_note = "some events were dropped"
+        } else if (cut.num(0u64, 0u64) ?? 0u64) > 0u64 {
+            out.events_note = "how each wait ended was not kept for all of the run"
+        } else {
+            let got = try {
+                let e = ask(run, "SELECT how,waker_function,woken_by,count(*) FROM events WHERE ${where_} AND woken_by IS NOT NULL GROUP BY how,waker_function,woken_by")?
+                for i in 0u64..e.len() {
+                    if e.str_at(i, 0u64) != "thread" { continue }
+                    add_to(mut callers, "${e.str_at(i, 1u64)} ${e.str_at(i, 2u64)}", e.num(i, 3u64) ?? 0u64)
+                }
+                if children {
+                    let p = ask(run, "SELECT p.name,count(*) FROM events e JOIN threads t ON t.run=e.run AND t.id=e.woken_by JOIN processes p ON p.run=t.run AND p.id=t.process WHERE e.run=${at} AND e.wait=${quote(id)} AND e.how='child exit' GROUP BY p.name")?
+                    for i in 0u64..p.len() { add_to(mut programs, p.str_at(i, 0u64), p.num(i, 1u64) ?? 0u64) }
+                }
+            }
+            if got is .Err(e) {
+                out.events_note = if e.msg.contains("give a range") { "the run has too many events to read" } else { name(e.msg, 100u64) }
+            }
+        }
+    }
+    out.programs = first_names(programs)
+
+    let p = ask(run, "SELECT function,place,sum(count),sum(total_ns) FROM wakes WHERE ${where_} AND how='thread' GROUP BY function,place ORDER BY sum(total_ns) DESC,function,place")?
+    let places = Map.new<str, u64>()
+    for i in 0u64..p.len() { add_to(mut places, p.str_at(i, 0u64), 1u64) }
+    let shared = Set.new<str>()
+    for i in 0u64..p.len() {
+        let function = p.str_at(i, 0u64)
+        let waits_here = p.num(i, 2u64) ?? 0u64
+        let ns = p.num(i, 3u64) ?? 0u64
+        if i >= END_PLACES {
+            out.more_places = out.more_places + 1u64
+            out.more_waits = out.more_waits + waits_here
+            out.more_ns = out.more_ns + ns
+            continue
+        }
+        let alone = (places.get(function.clone()) ?? 0u64) == 1u64
+        if !alone && shared.insert(function.clone()) {
+            let of = threads_of(callers, function)
+            if !of.names.is_empty() { out.shared.push(SharedRow { function: name(function, 12u64), threads: of }) }
+        }
+        out.calls.push(CallerRow {
+            function: name(function, 12u64), place: name(p.str_at(i, 1u64), 120u64), waits: waits_here, total_ns: ns
+            threads: if alone { threads_of(callers, function) } else { no_names() }
+        })
+    }
+
+    let l = ask(run, "SELECT lock,sum(count),sum(total_ns) FROM wakes WHERE ${where_} AND lock IS NOT NULL GROUP BY lock ORDER BY sum(total_ns) DESC,length(lock),lock")?
+    let ids = Vec.new<str>()
+    for i in 0u64..std.num.min(END_LOCKS, l.len()) { ids.push(l.str_at(i, 0u64)) }
+    let known = locks_of(run, ids.view_of())?
+    for i in 0u64..ids.len() {
+        let row = known.get(ids[i].clone()) ?? bare_lock(ids[i])
+        out.locks.push(LockRow { waits: l.num(i, 1u64) ?? 0u64, total_ns: l.num(i, 2u64) ?? 0u64, ..row })
+    }
+    out.more_locks = l.len() - out.locks.len()
+    out
+}
+
+fn waits_text(n: u64) -> str { if n == 1u64 { "1 wait" } else { "${count(n)} waits" } }
+
+fn named_text(n: Named) -> str {
+    let more = if n.more > 0u64 { " and ${count(n.more)} more" } else { "" }
+    "${std.text.join(n.names, ", ")}${more}"
+}
+
+fn unknown_text(how: str) -> str { if how == "one of several" { "one of several threads" } else { how.clone() } }
+
+pub fn ends_lines(e: Ended, mut out: Vec<str>) {
+    if !e.not_recorded.is_empty() {
+        out.push(e.not_recorded.clone())
+        return
+    }
+    out.push("how its waits ended, with their blocked time:")
+    for c in e.calls {
+        let from = if c.function.is_empty() { "a place not recorded" } else { "${c.function}  ${c.place}" }
+        let threads = if c.threads.names.is_empty() { "" } else { "; threads ${named_text(c.threads)}" }
+        out.push("  woken by a call from ${from}: ${waits_text(c.waits)}, ${dur(c.total_ns)}${threads}")
+    }
+    if e.more_places > 0u64 { out.push("  woken from ${count(e.more_places)} more places: ${waits_text(e.more_waits)}, ${dur(e.more_ns)}") }
+    for s in e.shared {
+        let function = if s.function.is_empty() { "places not recorded" } else { "${s.function}, at any of its places" }
+        out.push("  threads that called from ${function}: ${named_text(s.threads)}")
+    }
+    for r in e.others {
+        let programs = if r.how != "child exit" || e.programs.names.is_empty() { "" } else { "; programs ${named_text(e.programs)}" }
+        out.push("  ${r.how}: ${waits_text(r.waits)}, ${dur(r.total_ns)}${programs}")
+    }
+    if !e.unknown.is_empty() {
+        let n = 0u64
+        let ns = 0u64
+        let why = Vec.new<str>()
+        for r in e.unknown {
+            n = n + r.waits
+            ns = ns + r.total_ns
+            why.push("${count(r.waits)} ${unknown_text(r.how)}")
+        }
+        out.push("  not known for ${waits_text(n)}, ${dur(ns)}: ${std.text.join(why, ", ")}")
+    }
+    if e.without_row > 0u64 { out.push("  how it ended: not recorded for ${waits_text(e.without_row)}") }
+    if !e.events_note.is_empty() { out.push("  threads and programs not named: ${e.events_note}") }
+    if !e.locks.is_empty() {
+        let each = Vec.new<str>()
+        for l in e.locks { each.push("${lock_text(l)}, ${waits_text(l.waits)}, ${dur(l.total_ns)}") }
+        if e.more_locks > 0u64 { each.push("${count(e.more_locks)} more") }
+        out.push("locks waited on here: ${std.text.join(each, "; ")}")
+    }
+}
+
+/// The function that the summary names at the end of a wait's line: it woke `share` of the wait's time.
+@derive(std.Json)
+pub struct WaitEnd { pub wait: str, pub function: str, pub name: str, pub share: f64 }
+
+/// For each place of `places` (ID, blocked time) whose ends are known for half of its time or more, the function
+/// whose calls woke half of the known time or more.
+pub fn main_wakers(run: str, places: Vec<(str, u64)>) -> Vec<WaitEnd> needs { Store } fails { QueryError } {
+    let out = Vec.new<WaitEnd>()
+    if places.is_empty() { return out }
+    let ids = [quote(p.0) for p in places]
+    let t = ask(run, "SELECT w.wait,w.how,w.function,f.name,sum(w.total_ns) FROM wakes w LEFT JOIN functions f ON f.id=w.function WHERE w.run=${quote(run)} AND w.wait IN (${std.text.join(ids, ",")}) GROUP BY w.wait,w.how,w.function,f.name")?
+    for p in places {
+        let known = 0u64
+        let best = 0u64
+        let function = ""
+        let full = ""
+        for i in 0u64..t.len() {
+            if t.str_at(i, 0u64) != p.0 { continue }
+            let how = t.str_at(i, 1u64)
+            let ns = t.num(i, 4u64) ?? 0u64
+            if how == "one of several" || how == "not traced" || how == "not seen" { continue }
+            known = known + ns
+            let f = t.str_at(i, 2u64)
+            if how == "thread" && !f.is_empty() && ns > best {
+                best = ns
+                function = f
+                full = t.str_at(i, 3u64)
+            }
+        }
+        if p.1 > 0u64 && known >= p.1 - p.1 / 2u64 && best > 0u64 && best >= known - known / 2u64 {
+            let share = std.num.min(best.to_f64() / p.1.to_f64(), 1.0)
+            out.push(WaitEnd { wait: name(p.0, 12u64), function: name(function, 12u64), name: function_name(clean(full), 30u64), share })
+        }
+    }
+    out
+}
+
+pub fn wait_end_text(e: WaitEnd) -> str { "  ended from ${e.function} ${e.name} ${(e.share * 100.0 + 0.5).to_u64()} %" }

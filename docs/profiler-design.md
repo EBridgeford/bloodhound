@@ -160,6 +160,8 @@ CPU time, so important ones stay short. `t1` (thread) and `p1` (process) count w
   left out are counted.
 - `query` prints at most 30 rows as text, or as many as the statement's LIMIT. When rows are left out, the first line says how many, and so does a
   line on stderr. `--json` holds every row.
+- `diff` compares no wakes. When the compared runs' totals are of different formats it says in one line, never left out, which were
+  read by an older version of `bloodhound`: one function may then be listed as two.
 - `show` prints what there is for each ID and run, and one line where there is nothing: `f12 in r1: no samples` (threads, processes and
   waits: `not in this run`). An ID that no run knows is named on stderr with exit code 2, after the others are printed.
 - `diff` leaves out a function on over 95 % of the samples on both sides with the same own time (`main` and what calls it), and counts
@@ -212,6 +214,35 @@ The recorder keeps the arguments and the return value of every traced `futex` ca
   call returned.
 - A lock taken without waiting makes no system call, so it is not seen, and neither is who holds a lock: what is known is who released it to the waiter.
 - Waits in other system calls have no row in `wakes`.
+
+### A wait, its end, and the summary
+
+`show wN` says after the totals how the waits of the place ended, from `wakes`: up to 5 waker places (function ID and place) with
+their waits and blocked time, then `thread exit`, `child exit`, `timeout` and `signal`, one line for the waits whose end is not
+known, with how many of each kind, and up to 3 locks with a count of more. A lock is `k1 jobq::QUEUE+8`, or its address and process
+where it has no name. These are whole when rows were dropped. Waits that have no row are counted as not recorded, never as none.
+
+The threads that made the calls (up to 3, the rest counted) and the programs whose exit was waited for come from `events`, which name
+the waker's function and not its place: where one function has several places, its threads are given for all of them together.
+Threads and programs are left out, and the reason said, when events or their ends were dropped or there are too many to read.
+
+A place in another call (`epoll_pwait2`, `nanosleep`, `read`) gets one line: who ended waits in that call is not recorded. A run
+without rows for a `futex`, `wait4` or `waitid` place says `how it ended: not recorded`.
+
+`around wN` takes the longest wait of the place and says first how it ended: the thread, the time of its call, the function and
+place, and the lock; or the exit, timeout or signal; or why it is not known (`one of several`, `not traced`, `not seen`, not
+recorded). The place is given when the rows with that function and lock name one place only. Where a thread is named, its states
+from the start of the wait to its call (or exit) follow, as shares of that time: running, blocked and pushed off the CPU are exact,
+the functions are the innermost ones of up to 3 counts of samples, and the places it blocked at are up to 3. Its line comes right
+after the waiting thread's. `around` takes a wait ID only: no thread and time.
+
+The summary adds to a listed wait `ended from f7 jobq::push 96 %` when the ends of at least half of its time are known (not `one
+of several`, `not traced` or `not seen`) and one function's calls woke at least half of that known time; the share is of the wait's
+whole time. The addition is the first thing given up after long names when the summary is too long. `not recorded` then names
+wake-ups in other calls and uncontended locks; for a run with no rows it says wake-ups.
+
+That a thread woke a wait is said only for `how` = `thread`. A lock taken without waiting is not seen, so nothing here says who
+had a lock at a given time.
 
 ### Call sites
 

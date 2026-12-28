@@ -27,6 +27,11 @@ pub layer Store.Home(move home: str): Store needs { std.sys.Fs, bh_store.RunSour
             e => fail QueryError { msg: refusal(e) }
         }
     }
+    fn format(run: str) -> u32 fails { QueryError } {
+        try { bh_store.Store.open(home).format(run)? } catch {
+            e => fail QueryError { msg: refusal(e) }
+        }
+    }
     fn call_sites(run: str, function: u32) -> bh_store.CallSites fails { QueryError } {
         try { bh_store.Store.open(home.clone()).call_sites(run, function)? } catch {
             e => fail QueryError { msg: refusal(e) }

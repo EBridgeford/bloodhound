@@ -24,8 +24,8 @@ fn addr(n: u64) -> u64 { bh_runlog.addr_of(1u64, n) }
 
 const SECOND: u64 = 1000000000u64
 
-/// Thread 1 waits 400 ms in main > serve > lock > __futex_wait while thread 0 parses. With `finished`
-/// false the profiler was killed: no final record.
+/// Thread 1 waits 400 ms in main > serve > lock > __futex_wait while thread 0 parses, until thread 0's call
+/// from the same place wakes it. With `finished` false the profiler was killed: no final record.
 fn write_run(dir: str, finished: bool) needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError } {
     let meta = bh_runlog.Meta {
         args: ["app"], cwd: "/w", started_unix_ns: 1u64, sampler: "cycles", period: 1000000u64
@@ -47,6 +47,7 @@ fn fill(mut w: bh_runlog.Writer, finished: bool) needs { std.sys.Fs, bh_sys.Sys 
     let sites = [
         bh_runlog.Site { node: 2u32, leaf: addr(4u64), what: bh_runlog.SAMPLE, call: bh_runlog.NO_CALL },
         bh_runlog.Site { node: 3u32, leaf: addr(5u64), what: bh_runlog.WAIT_TRACED, call: 202u16 },
+        bh_runlog.Site { node: 3u32, leaf: addr(5u64), what: bh_runlog.CALL, call: 202u16 },
     ]
     for f in files { let _ = w.add_file(f.clone())? }
     for n in nodes { let _ = w.add_node(n.parent, n.addr)? }
@@ -59,13 +60,20 @@ fn fill(mut w: bh_runlog.Writer, finished: bool) needs { std.sys.Fs, bh_sys.Sys 
     let dur = [3000000u64, 400000000u64, 3000000u64]
     let site = [0u32, 1u32, 0u32]
     for i in 0u64..thread.len() { w.add_event(thread[i], kind[i], t_ns[i], dur[i], site[i])? }
+    let lock = w.add_lock(bh_runlog.Lock { process: 0u32, addr: 28672u64, file: 0u32, offset: 0u64 })
+    w.add_wake(bh_runlog.Wake {
+        thread: 1u32, t_ns: 200000000u64, dur_ns: 400000000u64, how: bh_runlog.BY_THREAD, waker: 0u32
+        wake_ns: 599000000u64, lock, wait_site: 1u32, waker_site: 2u32
+    })?
     let _ = w.flush(0u64, SECOND)?
     let counts = [
         bh_runlog.Counts { n: 2u64, ns: 6000000u64, max_ns: 3000000u64, blocked_ns: 0u64 },
         bh_runlog.Counts { n: 1u64, ns: 400000000u64, max_ns: 400000000u64, blocked_ns: 0u64 },
+        bh_runlog.Counts { n: 1u64, ns: 1000u64, max_ns: 1000u64, blocked_ns: 0u64 },
     ]
     let buckets = [bh_runlog.Bucket { site: 1u32, bucket: 28u8, n: 1u64, ns: 400000000u64 }]
     w.totals(0u32, counts, buckets)?
+    w.wake_counts(0u32, [bh_runlog.WakeCount { wait_site: 1u32, waker_site: 2u32, how: bh_runlog.BY_THREAD, lock: 0u32, n: 1u64, ns: 400000000u64, max_ns: 400000000u64 }])?
     let threads = [
         bh_runlog.Thread { tid: 7u32, pid: 7u32, name: "app", start_ns: 0u64, end_ns: SECOND, run_ns: 900000000u64, blocked_ns: 0u64, pushed_ns: 0u64, samples: 2u64, stops: 0u64 },
         bh_runlog.Thread { tid: 8u32, pid: 7u32, name: "worker", start_ns: 50u64, end_ns: SECOND, run_ns: 500000000u64, blocked_ns: 400000000u64, pushed_ns: 0u64, samples: 0u64, stops: 1u64 },
@@ -135,6 +143,18 @@ test "the commands on runs written by bh_runlog" {
         let j = said(home, ["query", "r1", "--json", "SELECT wait, path FROM stacks WHERE wait='w1'"])
         assert_has(j, "\"left_out\":0")
         assert_has(said(home, ["diff", "r1", "r2"]), "r2: incomplete")
+        assert_has(s, "lock < serve < main  ended from ")
+        assert_has(w, "  woken by a call from ")
+        assert_has(w, "lock < serve < main: 1 wait, 400.0 ms; threads t1\n")
+        assert_has(w, "locks waited on here: k1 0x7000 in p1, 1 wait, 400.0 ms\n")
+        assert_has(a, "end: t1 woke it, by a call at 599.0 ms from ")
+        assert_has(a, "what t1 did from 200.0 ms to 599.0 ms: running 100%")
+        assert_has(a, "  running, 1 samples: 1 in f")
+        // the totals saved before there was a format number
+        assert_lacks(said(home, ["diff", "r1", "r2"]), "older bloodhound")
+        // the statement that names the programs of a child's exit runs on the store's own tables
+        let programs = said(home, ["query", "r1", "SELECT p.name,count(*) FROM events e JOIN threads t ON t.run=e.run AND t.id=e.woken_by JOIN processes p ON p.run=t.run AND p.id=t.process WHERE e.how='thread' GROUP BY p.name"])
+        assert programs.contains("app | 1")
         for t in [s, cut, w, f, a] { assert_no_judging(t) }
     }
 }

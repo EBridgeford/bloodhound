@@ -49,6 +49,8 @@ pub struct CallDiff { pub call: str, pub function: str, pub name: str, pub count
 @derive(std.Json)
 pub struct DiffFacts {
     pub a_runs: Vec<str>, pub b_runs: Vec<str>
+    /// Said when the compared runs' totals are of different formats; "" otherwise. Never left out.
+    pub versions: str
     pub whole: Vec<Metric>
     /// What is known of the range from run to run; it is empty when each side has several runs.
     pub run_range: str
@@ -525,6 +527,24 @@ fn load_all(runs: [str]) -> Vec<RunData> needs { Store } fails { QueryError } {
     out
 }
 
+// Totals of an older format had their names read by an older bloodhound.
+fn versions_of(a: [str], b: [str]) -> str needs { Store } fails { QueryError } {
+    let formats = Vec.new<(str, u32)>()
+    let newest = 0u32
+    for group in [a, b] {
+        for r in group {
+            if formats.any({ x => x.0 == r }) { continue }
+            let v = Store.format(r)?
+            newest = std.num.max(newest, v)
+            formats.push((r.clone(), v))
+        }
+    }
+    let older: Vec<str> = [f.0.clone() for f in formats if f.1 < newest]
+    if older.is_empty() { return "" }
+    let newer: Vec<str> = [f.0.clone() for f in formats if f.1 == newest]
+    "names of ${group_text(older.view_of())} read by an older bloodhound, of ${group_text(newer.view_of())} by a newer one: they can differ, so one function may be listed as two"
+}
+
 fn diff_facts(a: [str], b: [str], left: [RunData], right: [RunData], changes: FnChanges, caps: DiffCaps) -> DiffFacts needs { Store } fails { QueryError } {
     let whole = Vec.new<Metric>()
     let alike = Vec.new<str>()
@@ -555,7 +575,7 @@ fn diff_facts(a: [str], b: [str], left: [RunData], right: [RunData], changes: Fn
     let b_runs = Vec.new<str>()
     for r in b { b_runs.push(r.clone()) }
     DiffFacts {
-        a_runs, b_runs, whole, run_range: run_range(a.len(), b.len()), within: alike, basis: basis(a.len(), b.len()), not_recorded: missing
+        a_runs, b_runs, versions: versions_of(a, b)?, whole, run_range: run_range(a.len(), b.len()), within: alike, basis: basis(a.len(), b.len()), not_recorded: missing
         functions, own_code, more_functions, spanning: changes.spanning, waits, more_waits, calls, more_calls
         calls_not_compared: not_compared(left, right), notes
     }
@@ -655,6 +675,7 @@ pub fn diff_text(d: DiffFacts) -> str {
     let how = if na > 1u64 || nb > 1u64 { "medians; [lowest-highest]" } else { "values; ± sampling range" }
     out.push("A ${group_text(d.a_runs.view_of())}, B ${group_text(d.b_runs.view_of())}: A -> B (B-A), ${how}")
     if !d.run_range.is_empty() { out.push(d.run_range.clone()) }
+    if !d.versions.is_empty() { out.push(d.versions.clone()) }
     for m in d.whole {
         match (m.a, m.b) {
             (.Some(a), .Some(b)) => out.push("  ${m.name}: ${change(a, b, m.kind, na, nb)}"),

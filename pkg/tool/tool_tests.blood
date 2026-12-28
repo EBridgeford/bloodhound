@@ -27,6 +27,10 @@ layer Store.File(move path: str): Store needs { std.sys.Fs } {
         for i in 0u64..t.len() { out.push(t.str_at(i, 0u64)) }
         out
     }
+    fn format(run: str) -> u32 fails { QueryError } {
+        let t = query_file(path, "SELECT v FROM formats WHERE run=${quote(run)}", ALL_ROWS)?
+        if t.len() == 0u64 { 1u32 } else { (t.num(0u64, 0u64) ?? 1u64).to_u32() }
+    }
     fn call_sites(run: str, function: u32) -> bh_store.CallSites fails { QueryError } { made_sites(function) }
     fn tree(run: str) -> bh_store.CallTree fails { QueryError } { made_tree(query_file(path, "SELECT function,self_samples,self_ns FROM cpu WHERE run=${quote(run)}", ALL_ROWS)?) }
     fn timeline(run: str, thread: u32, from_ns: u64, to_ns: u64, slices: u64) -> bh_store.Timeline fails { QueryError } { made_timeline() }
@@ -210,9 +214,10 @@ test "summary of the latest run and of a named one" {
             assert_has(s, "futex 600 times, 3.0 ms in the kernel, 6.0 ms blocked  in f5 jobq::pop")
             assert_lacks(s, "processes with")
             assert_lacks(s, "too short")
-            assert_has(s, "not recorded: counts and places of other system calls that did not block, wake-ups")
+            assert_has(s, "not recorded: counts and places of other system calls that did not block, wake-ups in other calls, uncontended locks")
             let partial = ran(path, ["show", "r3"])
             assert_has(partial, "futex calls by place, counted for 62 % of the run:")
+            assert_has(partial, "did not block, wake-ups, kernel code")
             assert_has(partial, "threads too short to sample well: 2, running 3.0 ms in all, 0 samples")
             assert s.len() <= SUMMARY_LIMIT
             assert_no_judging(latest)
@@ -436,6 +441,152 @@ test "around a wait" {
                 assert_has(b, "  t2  blocked")
                 assert_has(b, "  t10  no events")
             assert_has(ran(path, ["around", "w9", "r1"]), "error: no event of w9 in r1")
+    }
+}
+
+// Waits of one place each: a thread that joins, a parent that waits for two children, and calls that have no rows.
+const OTHER_ENDS: str = "INSERT INTO events VALUES ('r1',70000000,'t3','blocked',4000000,'f3','w2','s4',NULL,NULL,NULL,NULL,NULL); INSERT INTO waits VALUES ('w3','futex','jobq::main'),('w4','wait4','jobq::main'),('w5','epoll_pwait2','jobq::serve'); INSERT INTO wait_times VALUES ('r1','w3',2,40000000,30000000,'exact'),('r1','w4',3,70000000,40000000,'exact'),('r1','w5',1,5000000,5000000,'exact'); INSERT INTO slowest VALUES ('r1','w3',100000000,'t1',30000000,'exact'),('r1','w4',200000000,'t1',40000000,'exact'),('r1','w5',300000000,'t1',5000000,'exact'); INSERT INTO processes VALUES ('r1','p2',200,'p1','sh','sh -c true',0,1,1,1),('r1','p3',201,'p1','cc1','cc1',0,1,1,1); INSERT INTO threads VALUES ('r1','t4',200,'p2','sh',220000000,241000000,0,0,0,0),('r1','t5',201,'p3','cc1',0,1,0,0,0,0); INSERT INTO wakes VALUES ('r1','w3','thread exit',NULL,NULL,NULL,2,40000000,30000000),('r1','w4','child exit',NULL,NULL,NULL,3,70000000,40000000); INSERT INTO events VALUES ('r1',100000000,'t1','blocked',30000000,'f3','w3','s4','thread exit','t3',129000000,NULL,NULL),('r1',200000000,'t1','blocked',40000000,'f3','w4','s4','child exit','t4',239000000,NULL,NULL),('r1',260000000,'t1','blocked',20000000,'f3','w4','s4','child exit','t4',279000000,NULL,NULL),('r1',290000000,'t1','blocked',10000000,'f3','w4','s4','child exit','t5',299000000,NULL,NULL),('r1',300000000,'t1','blocked',5000000,'f3','w5','s4',NULL,NULL,NULL,NULL,NULL)"
+
+test "how the waits of a place ended" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = made(dir.path(), OTHER_ENDS)?
+        let w = ran(path, ["show", "r1", "w1"])
+        assert_has(w, "how its waits ended, with their blocked time:\n  woken by a call from f7  jobq::push < jobq::main: 200 waits, 600.0 ms\n  woken by a call from f7  jobq::push < jobq::worker: 10 waits, 20.0 ms\n  woken by a call from f6  jobq::worker: 8 waits, 10.0 ms\n  threads that called from f7, at any of its places: t3\n")
+        assert_has(w, "  timeout: 5 waits, 50.0 ms\n  signal: 1 wait, 1.0 ms\n  not known for 70 waits, 90.0 ms: 50 one of several threads, 20 not traced\n  how it ended: not recorded for 6 waits\n")
+        assert_has(w, "locks waited on here: k1 jobq::QUEUE+8, 255 waits, 710.0 ms; k2 0x7f3a00001000 in p1, 10 waits, 20.0 ms; k3 jobq::DONE, 8 waits, 10.0 ms; 1 more\n")
+        assert_has(ran(path, ["show", "r1", "w3"]), "  thread exit: 2 waits, 40.0 ms\n")
+        assert_has(ran(path, ["show", "r1", "w4"]), "  child exit: 3 waits, 70.0 ms; programs sh, cc1\n")
+        assert_has(ran(path, ["show", "r1", "w5"]), "who ended waits in epoll_pwait2 is not recorded\n")
+        assert_has(ran(path, ["show", "r1", "w2"]), "who ended these waits is not recorded: the call is not known\n")
+        // saved without the rows
+        let old = ran(path, ["show", "r3", "w1"])
+        assert_has(old, "how it ended: not recorded\n")
+        assert_lacks(old, "woken")
+        assert_lacks(old, "locks waited on")
+        assert_lacks(old, "timeout")
+        for word in ["released", "holder", "because"] { assert_lacks(w, word) }
+        for out in [w, old] { assert_no_judging(out) }
+        assert_json(ran(path, ["show", "r1", "w1", "--json"]))
+        assert_has(ran(path, ["show", "r1", "w1", "--json"]), "\"one of several\"")
+    }
+}
+
+test "waking threads are named up to three, and not at all when events were dropped" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir)?
+        let more = std.bytes.Bytes.new()
+        more.push_str("DELETE FROM wakes WHERE place='jobq::push < jobq::worker';")
+        for i in 4u64..9u64 { more.push_str("INSERT INTO events VALUES ('r1',${i}00000000,'t2','blocked',1,'f5','w1','s3','thread','t${i}',1,'f7','k1');") }
+        let path = made(dir.path(), more.to_str() ?? "")?
+        assert_has(ran(path, ["show", "r1", "w1"]), "600.0 ms; threads t3, t4, t5 and 3 more\n")
+        let lost = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move lost)?
+        let dropped = made(lost.path(), "INSERT INTO reductions VALUES('r1',1,2,'events_dropped','x')")?
+        let w = ran(dropped, ["show", "r1", "w1"])
+        assert_has(w, "  threads and programs not named: some events were dropped\n")
+        assert_has(w, "200 waits, 600.0 ms\n")
+        assert_lacks(w, "threads t3")
+        assert_lacks(w, "threads that called")
+        assert_has(ran(dropped, ["around", "w1", "r1"]), "what t3 did meanwhile: not known, some events were dropped\n")
+        let full = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move full)?
+        let rows = made(full.path(), "INSERT INTO reductions VALUES('r1',1,2,'wakes_dropped','x')")?
+        assert_has(ran(rows, ["show", "r1", "w1"]), "  threads and programs not named: how each wait ended was not kept for all of the run\n")
+    }
+}
+
+test "around a wait: its end, and what the waking thread did" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = made(dir.path(), OTHER_ENDS)?
+        let a = ran(path, ["around", "w1", "r1"])
+        assert_has(a, "end: t3 woke it, by a call at 79.0 ms from f7  jobq::push < jobq::main, on k1 jobq::QUEUE+8; the wait was over at 80.0 ms\n")
+        // two places of f7 woke waits on k1: which of them this wait's call was at is not stored
+        assert_has(ran(path, ["around", "w1", "r1"]), "from f7  jobq::push < jobq::main")
+        let two = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move two)?
+        let both = made(two.path(), "UPDATE wakes SET lock='k1' WHERE place='jobq::push < jobq::worker'")?
+        assert_has(ran(both, ["around", "w1", "r1"]), "at 79.0 ms from f7 jobq::push, one of 2 places, on k1")
+        assert_has(a, "what t3 did from 50.0 ms to 79.0 ms: running 79%, blocked 14%, pushed off CPU 7%\n  running, 1 samples: 1 in f1 jobq::parse_row\n  blocked 14% at w2  not known  jobq::main\nall threads:\n")
+        assert_has(a, "all threads:\n  t1  ")
+        assert (a.find("\n  t2  ") ?? 0u64) < (a.find("\n  t3  ") ?? 0u64)
+        assert_no_judging(a)
+        assert_json(ran(path, ["around", "w1", "r1", "--json"]))
+        assert_has(ran(path, ["around", "w3", "r1"]), "end: the wait was for t3 to exit, which it did at 129.0 ms\n")
+        let child = ran(path, ["around", "w4", "r1"])
+        assert_has(child, "end: the wait was for child process p2 sh to exit, which it did at 239.0 ms; its first thread is t4\nwhat t4 did from 200.0 ms to 239.0 ms: running 49%, blocked 0%, pushed off CPU 0%, not alive 51%\n  running: no samples\n")
+        assert_has(ran(path, ["around", "w5", "r1"]), "end: who ended waits in epoll_pwait2 is not recorded\n")
+        assert_has(ran(path, ["around", "w2", "r1"]), "end: who ended these waits is not recorded")
+    }
+    for (change, says) in [
+        ("how='timeout', woken_by=NULL, woken_at=NULL, waker_function=NULL", "end: its timeout, at 80.0 ms, on k1 jobq::QUEUE+8\n"),
+        ("how='signal', woken_by=NULL, woken_at=NULL, waker_function=NULL, lock=NULL", "end: a signal interrupted it, at 80.0 ms\n"),
+        ("how='one of several', woken_by=NULL, woken_at=NULL, waker_function=NULL", "end: who woke it is not known, recorded as one of several (calls of more than one thread could have), on k1"),
+        ("how='not traced', woken_by=NULL, woken_at=NULL, waker_function=NULL", "recorded as not traced ("),
+        ("how='not seen', woken_by=NULL, woken_at=NULL, waker_function=NULL", "recorded as not seen (nothing traced could have"),
+        ("how=NULL, woken_by=NULL, woken_at=NULL, waker_function=NULL, lock=NULL", "end: how it ended: not recorded\n"),
+        ("woken_at=50000000", "t3 did so as the wait began"),
+    ] {
+        provide { std.sys.Host } {
+            let dir = std.r#test.TempDir.with_prefix("bh-tool")?
+            defer std.r#test.TempDir.close(move dir)?
+            let path = made(dir.path(), "UPDATE events SET ${change} WHERE run='r1' AND t_ns=50000000")?
+            let a = ran(path, ["around", "w1", "r1"])
+            assert_has(a, says)
+            assert_lacks(a, "woke it, by a call at 79")
+            assert_no_judging(a)
+        }
+    }
+}
+
+test "the summary names a function whose calls mostly ended a wait" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = made(dir.path(), "")?
+        let s = ran(path, ["show", "r1"])
+        assert_has(s, "futex  jobq::pop < jobq::worker  ended from f7 jobq::push 78 %\n")
+        assert_has(s, "jobq::main (last sample before)\n")
+        assert_has(s, "wake-ups in other calls, uncontended locks, kernel code")
+        assert s.len() <= SUMMARY_LIMIT
+        assert_no_judging(s)
+        assert_json(ran(path, ["show", "r1", "--json"]))
+    }
+    // too little of the time is known, or no one function has half of what is
+    for change in ["UPDATE wakes SET how='not traced', function=NULL WHERE function='f7'", "UPDATE wakes SET function='f6' WHERE place='jobq::push < jobq::main'; UPDATE wakes SET total_ns=400000000 WHERE how='timeout'"] {
+        provide { std.sys.Host } {
+            let dir = std.r#test.TempDir.with_prefix("bh-tool")?
+            defer std.r#test.TempDir.close(move dir)?
+            let path = made(dir.path(), change)?
+            let s = ran(path, ["show", "r1"])
+            assert_lacks(s, "ended from f7")
+            if change.contains("not traced") { assert_lacks(s, "ended from") }
+        }
+    }
+}
+
+test "what is added to a summary's rows is given up before any row is" {
+    let caps = SUMMARY_CAPS
+    while caps.smaller() is .Some(c) {
+        if c.rows < SUMMARY_CAPS.rows || c.waits < SUMMARY_CAPS.waits || c.calls < SUMMARY_CAPS.calls { assert !c.ends }
+        caps = c
+    }
+    assert !caps.ends
+}
+
+test "diff says when the runs' names were read by different versions" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = made(dir.path(), "INSERT INTO formats VALUES ('r1',0),('r2',0)")?
+        assert_has(ran(path, ["diff", "r1,r2", "r3,r4"]), "\nnames of r1,r2 (2 runs) read by an older bloodhound, of r3,r4 (2 runs) by a newer one: they can differ, so one function may be listed as two\n")
+        assert_has(ran(path, ["diff", "r3", "r1"]), "names of r1 read by an older bloodhound, of r3 by a newer one")
+        assert_lacks(ran(path, ["diff", "r3", "r4"]), "older bloodhound")
+        assert_lacks(ran(path, ["diff", "r1", "r2"]), "older bloodhound")
     }
 }
 

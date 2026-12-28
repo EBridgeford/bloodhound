@@ -15,6 +15,7 @@ pub struct AroundFacts {
     pub id: str, pub run: str, pub thread: str, pub t_ns: u64, pub dur_ns: u64
     pub from_ns: u64, pub to_ns: u64
     pub threads: Vec<AroundThread>, pub more_threads: u64
+    pub ended: WaitEnding
     pub events_note: str
 }
 
@@ -96,16 +97,29 @@ pub fn around_facts(run: str, id: str) -> AroundFacts needs { Store } fails { Qu
         let had = weight.get(p.thread.clone()) ?? 0u64
         weight.insert(p.thread.clone(), had + p.events)
     }
-    // The waiting thread first, then those with the most events, when not all fit.
+    let ended = ending_of(run, id, waiter, t, d)?
+    let waker = ended.by.clone()
+    // The waiting thread first, then the one that ended the wait, then those with the most events, when not all fit.
     let order = Vec.new<(u64, u64, str)>()
     for w in weight.entries() {
-        let rank = if w.0 == waiter { std.u64.MAX } else { w.1 }
+        let rank = if w.0 == waiter { std.u64.MAX } else if w.0 == waker { std.u64.MAX - 1u64 } else { w.1 }
         order.push((rank, thread_number(w.0), w.0.clone()))
     }
     order.sort_by { a, b => match b.0.cmp(a.0) { .Equal => a.1.cmp(b.1), o => o } }
     let kept = Vec.new<(u64, str)>()
     for i in 0u64..std.num.min(AROUND_THREADS, order.len()) { kept.push((order[i].1, order[i].2.clone())) }
     kept.sort_by { a, b => a.0.cmp(b.0) }
+    // the waker's line goes right after the waiter's
+    let listed: Vec<str> = [k.1.clone() for k in kept]
+    if waker != waiter && listed.contains(waiter.clone()) && listed.contains(waker.clone()) {
+        let moved: Vec<(u64, str)> = []
+        for k in kept {
+            if k.1 == waker { continue }
+            moved.push((k.0, k.1.clone()))
+            if k.1 == waiter { moved.push((thread_number(waker), waker.clone())) }
+        }
+        kept = moved
+    }
 
     let threads = Vec.new<AroundThread>()
     for k in kept {
@@ -117,7 +131,7 @@ pub fn around_facts(run: str, id: str) -> AroundFacts needs { Store } fails { Qu
     }
     AroundFacts {
         id: id.clone(), run: run.clone(), thread: name(waiter, 12u64), t_ns: t, dur_ns: d, from_ns: lo, to_ns: hi
-        more_threads: order.len() - threads.len(), threads
+        more_threads: order.len() - threads.len(), threads, ended
         events_note: events_kept_note(run)?
     }
 }
@@ -131,6 +145,8 @@ pub fn thread_number(id: str) -> u64 {
 pub fn around_text(a: AroundFacts) -> str {
     let out = Vec.new<str>()
     out.push("${a.id} in ${a.run}: longest wait, on ${a.thread} from ${dur(a.t_ns)} for ${dur(a.dur_ns)}. What every thread did from ${dur(a.from_ns)} to ${dur(a.to_ns)}:")
+    ending_lines(a.ended, mut out)
+    if !a.ended.how.is_empty() { out.push("all threads:") }
     for t in a.threads {
         let did = if t.did.is_empty() { "no events" } else { std.text.join(t.did, "; ") }
         out.push("  ${t.thread}  ${did}")
