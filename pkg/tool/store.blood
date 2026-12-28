@@ -1,0 +1,52 @@
+namespace bh_main
+
+// Everything printed comes from SQL on the tables of docs/profiler-design.md, through this one service.
+
+pub enum Value { Null, Int(i64), Real(f64), Text(str) }
+
+pub struct Table { pub columns: Vec<str>, pub rows: Vec<Vec<Value>> }
+
+pub struct QueryError { pub msg: str }
+
+pub service Store {
+    /// `runs` names the runs the query is about; empty means every saved run. `from_ns` and `to_ns`
+    /// limit `events` to those that overlap the range; 0 and 0 mean the whole run.
+    fn query(runs: [str], from_ns: u64, to_ns: u64, sql: str) -> Table fails { QueryError };
+}
+
+pub fn Table.len(t: Table) -> u64 { t.rows.len() }
+
+/// The cell as a count or a time: .None when NULL, negative or not a number.
+pub fn Table.num(t: Table, row: u64, col: u64) -> Option<u64> {
+    match t.rows[row][col] {
+        .Int(v) => if v < 0i64 { Option.None } else { Option.Some(v.to_u64()) },
+        .Real(v) => if v >= 0.0 { Option.Some(v.to_u64()) } else { Option.None },
+        _ => Option.None,
+    }
+}
+
+pub fn Table.int(t: Table, row: u64, col: u64) -> Option<i64> {
+    match t.rows[row][col] { .Int(v) => Option.Some(v), _ => Option.None }
+}
+
+pub fn Table.real(t: Table, row: u64, col: u64) -> Option<f64> {
+    match t.rows[row][col] { .Int(v) => Option.Some(v.to_f64()), .Real(v) => Option.Some(v), _ => Option.None }
+}
+
+/// The cell as text; a number is written as its digits, NULL is "".
+pub fn Table.str_at(t: Table, row: u64, col: u64) -> str {
+    match t.rows[row][col] {
+        .Text(s) => s.clone(),
+        .Int(v) => "${v}",
+        .Real(v) => "${v}",
+        .Null => "",
+    }
+}
+
+/// A SQL string literal.
+pub fn quote(s: str) -> str { "'${s.replace("'", "''")}'" }
+
+/// The rows of `sql` for one run.
+pub fn ask(run: str, sql: str) -> Table needs { Store } fails { QueryError } {
+    Store.query([run.clone()], 0u64, 0u64, sql)?
+}

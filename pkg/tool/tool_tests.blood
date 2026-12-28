@@ -1,0 +1,393 @@
+namespace bh_main
+
+// The output rules, against the made database of testdata/fixture.sql.
+
+const FIXTURE: str = "pkg/tool/testdata/fixture.sql"
+
+// A database holding the fixture and then `extra`, in `dir`.
+fn made(dir: str, extra: str) -> str needs { std.sys.Fs, std.test.Asserts } fails { bsqlite.Error } {
+    let path = "${dir}/test.db"
+    let script = std.sys.Fs.read_text(FIXTURE) ?? std.sys.Fs.read_text("testdata/fixture.sql") ?? ""
+    assert !script.is_empty()
+    let db = bsqlite.Database.open_rw(path)?
+    let done = try db.exec("BEGIN; ${script} ${extra}; COMMIT;")
+    bsqlite.Database.close(move db)
+    if done is .Err(e) { std.test.fail_msg("fixture: ${e}") }
+    path
+}
+
+fn ran(path: str, argv: [str]) -> str needs { std.sys.Fs, std.test.Asserts } {
+    let line = match try parse(argv) {
+        .Ok(l) => l,
+        .Err(e) => return "usage: ${e.msg}",
+    }
+    provide { Store.File(path.clone()) } {
+        try { answer(move line)? } catch {
+            QueryError { msg } => "error: ${msg}",
+            UsageError { msg } => "usage: ${msg}",
+        }
+    }
+}
+
+fn words(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let word = std.bytes.Bytes.new()
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8) {
+            word.push_byte(if b <= 90u8 { b + 32u8 } else { b })
+        } else if !word.is_empty() {
+            out.push(word.to_str() ?? "")
+            word.clear()
+        }
+    }
+    if !word.is_empty() { out.push(word.to_str() ?? "") }
+    out
+}
+
+const JUDGING: [str; 18] = ["slow", "slower", "slowest", "fast", "faster", "better", "worse", "significant", "bad", "good", "cause", "caused", "hint", "likely", "should", "problem", "bottleneck", "excessive"]
+
+fn assert_no_judging(text: str) needs { std.test.Asserts } {
+    for w in words(text) {
+        for j in JUDGING {
+            if w == j { std.test.fail_msg("judging word '${w}' in: ${text}") }
+        }
+    }
+}
+
+fn assert_has(text: str, part: str) needs { std.test.Asserts } {
+    if !text.contains(part) { std.test.fail_msg("missing '${part}' in:\n${text}") }
+}
+
+fn assert_lacks(text: str, part: str) needs { std.test.Asserts } {
+    if text.contains(part) { std.test.fail_msg("unwanted '${part}' in:\n${text}") }
+}
+
+fn assert_json(text: str) needs { std.test.Asserts } {
+    if (try std.json.format_pretty(text)) is .Err(_) { std.test.fail_msg("not JSON: ${text}") }
+}
+
+
+test "summary of the latest run and of a named one" {
+    provide { std.sys.Host } {
+        let dir0 = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir0)?
+        let path = made(dir0.path(), "")?
+            let latest = ran(path, ["show"])
+            assert_has(latest, "r4  1.95 s wall  3 threads  exit 0  jobq 8")
+            let s = ran(path, ["show", "r1"])
+            assert_has(s, "thread time, exact: running 2.00 s, pushed off CPU 10.0 ms, blocked 900.0 ms")
+            assert_has(s, "1.50 s in program code, 500.0 ms in the kernel")
+            assert_has(s, "5,000,000,000 instructions")
+            assert_has(s, "read calls 120 (48.0 KB), write calls 30 (2.0 KB)")
+            assert_has(s, "sampled (1,500 samples, precise (AMD IBS))")
+            assert_has(s, "f1  60.0% ±2.5  60.0%  jobq::parse_row  jobq/src/csv.rs:210")
+            assert_has(s, "w1  800.0 ms  300 times  longest 30.0 ms  futex  jobq::pop < jobq::worker")
+            assert_has(s, "(call not known)  jobq::main (last sample before)")
+            assert_has(s, "futex calls by place, exact:")
+            assert_has(s, "futex 600 times, 3.0 ms in the kernel, 6.0 ms blocked  in f5 jobq::pop")
+            assert_lacks(s, "processes with")
+            assert_lacks(s, "too short")
+            assert_has(s, "not recorded: counts and places of other system calls that did not block, wake-ups")
+            let partial = ran(path, ["show", "r3"])
+            assert_has(partial, "futex calls by place, counted for 62 % of the run:")
+            assert_has(partial, "threads too short to sample well: 2, running 3.0 ms in all, 0 samples")
+            assert s.len() <= SUMMARY_LIMIT
+            assert_no_judging(latest)
+            assert_no_judging(s)
+            assert_no_judging(partial)
+    }
+}
+
+test "what was not recorded is never a zero" {
+    provide { std.sys.Host } {
+        let dir1 = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir1)?
+        let path = made(dir1.path(), "UPDATE runs SET instructions=NULL, read_calls=NULL, read_bytes=NULL, write_calls=NULL, write_bytes=NULL, futex_traced=NULL, wall_ns=NULL, exit_code=NULL, samples=0, lost_records=12, complete=0; DELETE FROM calls; INSERT INTO reductions VALUES('r1',5000000,900000000,'sample_rate','500 a second')")?
+            let s = ran(path, ["show", "r1"])
+            assert_has(s, "not recorded wall  3 threads  exit not recorded")
+            assert_has(s, "counted, exact: 3,000,000,000 cycles")
+            assert_lacks(s, "read calls 1")
+            assert_lacks(s, "read calls 0")
+            assert_has(s, "not recorded: wall time, instructions, read calls, read bytes, write calls, write bytes, CPU time by function, futex calls by place")
+            assert_has(s, "program code by function: no samples")
+            assert_has(s, "reduced: sample_rate from 5.0 ms to 900.0 ms")
+            assert_has(s, "lost: 12 kernel records")
+            assert_has(s, "the profiler did not finish")
+            let d = ran(path, ["diff", "r1", "r3"])
+            assert_has(d, "not recorded: wall")
+            assert_has(d, "r1: lost 12 kernel records")
+            assert_has(d, "A: futex calls by place not recorded")
+            assert_no_judging(s)
+            assert_no_judging(d)
+            let j = ran(path, ["show", "r1", "--json"])
+            assert_json(j)
+            assert_has(j, "\"instructions\":null")
+    }
+}
+
+// 300 character names, 1,300 processes, control characters, invalid UTF-8 and empty names.
+fn hostile() -> str {
+    let long = "x".repeat(300u64)
+    let sql = std.bytes.Bytes.new()
+    sql.push_str("UPDATE runs SET processes=1300, command='${long}'||char(10)||char(27)||CAST(x'ff80fe' AS TEXT) WHERE run='r1';")
+    sql.push_str("UPDATE functions SET name='crate::${long}'||char(10)||'é'||char(8238), file='/a/${long}/${long}.rs';")
+    sql.push_str("UPDATE functions SET name='', file='', module='' WHERE id='f2';")
+    sql.push_str("UPDATE waits SET place='${long} < '||char(0x9b)||CAST(x'c3' AS TEXT), call=CAST(x'ffff' AS TEXT);")
+    sql.push_str("UPDATE threads SET name='${long}'||char(7);")
+    for i in 10u64..1310u64 {
+        sql.push_str("INSERT INTO processes VALUES('r1','p${i}',${i},'p1','${long}'||char(10),'${long}',0,1,1,${i});")
+    }
+    for i in 10u64..60u64 {
+        let id = "f${i}"
+        sql.push_str("INSERT INTO functions VALUES('${id}','ééééééé::${long}${i}','/s/${long}.rs',${i},'m');")
+        sql.push_str("INSERT INTO cpu VALUES('r1','${id}',10,10,0.02,0.02,30000000,30000000);")
+        sql.push_str("INSERT INTO waits VALUES('w${i}','futex','${long}');")
+        sql.push_str("INSERT INTO wait_times VALUES('r1','w${i}',1,100000000,100000000,'last sample before');")
+        sql.push_str("INSERT INTO calls VALUES('r1','futex','${id}',5,1000,500,'exact');")
+        sql.push_str("INSERT INTO reductions VALUES('r1',${i},${i},'${long}${i}','x');")
+    }
+    sql.to_str() ?? ""
+}
+
+test "hostile data stays within the limits, one item a line" {
+    provide { std.sys.Host } {
+        let dir2 = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir2)?
+        let path = made(dir2.path(), hostile())?
+            let s = ran(path, ["show", "r1"])
+            assert s.len() <= SUMMARY_LIMIT
+            assert s.ends_with("\n")
+            assert_has(s, "1,300 processes")
+            assert_has(s, "more processes")
+            assert_has(s, "more functions")
+            assert_has(s, "more places")
+            for l in s.lines() {
+                assert l.len() < 400u64
+                for i in 0u64..l.len() { assert l.byte(i) >= 32u8 && l.byte(i) != 127u8 }
+            }
+            assert_lacks(s, "lines left out")
+            let j = ran(path, ["show", "r1", "--json"])
+            assert j.len() <= SUMMARY_LIMIT
+            assert_json(j)
+            let d = ran(path, ["diff", "r1", "r3"])
+            assert d.len() <= DIFF_LIMIT
+            assert_lacks(d, "lines left out")
+            assert_has(d, "more")
+            let dj = ran(path, ["diff", "r1", "r3", "--json"])
+            assert dj.len() <= DIFF_LIMIT
+            assert_json(dj)
+            for argv in [["show", "f1"], ["show", "w1"], ["show", "t2"], ["show", "p10"], ["around", "w1"]] {
+                let out = ran(path, [argv[0].clone(), "r1", argv[1].clone()])
+                assert_lacks(out, "\u{1b}")
+                assert_lacks(out, "error:")
+            }
+    }
+}
+
+test "show a function, a wait, a thread and a process" {
+    provide { std.sys.Host } {
+        let dir3 = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir3)?
+        let path = made(dir3.path(), "")?
+            let f = ran(path, ["show", "r1", "f1"])
+            assert_has(f, "f1 in r1: jobq::parse_row  jobq/src/csv.rs:210")
+            assert_has(f, "own code 60.0% ±2.5 = 900.0 ms; with callees 60.0% ±2.5 = 900.0 ms")
+            assert_has(f, "600  66.7%  jobq/src/csv.rs:212")
+            assert_has(f, "called from, samples:\n  900  jobq::worker")
+            assert_lacks(f, "parse_row_helper")
+            let w6 = ran(path, ["show", "r1", "f6"])
+            assert_has(w6, "calls, samples:\n  900  jobq::parse_row\n  450  jobq::parse_row_helper")
+            assert_has(w6, "blocked inside it (with callees), exact times:\n  w1  35.0 ms  2 times  futex")
+            let p = ran(path, ["show", "r1", "f5"])
+            assert_has(p, "system calls made in it, exact")
+            assert_has(p, "futex  600  3.0 ms  6.0 ms")
+            let w = ran(path, ["show", "r1", "w1"])
+            assert_has(w, "blocked 800.0 ms in 300 waits, exact; longest 30.0 ms; stack: exact")
+            assert_has(w, "innermost first:\n  jobq::pop\n  jobq::worker\n  jobq::main")
+            assert_has(w, "1.0 ms to 2.1 ms: 280 waits, 400.0 ms")
+            assert_has(w, "t2 worker: 1 waits, 30.0 ms")
+            assert_has(w, "at 50.0 ms  t2  30.0 ms")
+            let t = ran(path, ["show", "r1", "t2"])
+            assert_has(t, "t2 in r1: thread 101 worker  process p1")
+            assert_has(t, "2  f1  jobq::parse_row")
+            assert_has(t, "w1  30.0 ms  1 times")
+            let q = ran(path, ["show", "r1", "p1"])
+            assert_has(q, "p1 in r1: process 100 jobq")
+            assert_has(q, "command: jobq 8")
+            let several = ran(path, ["show", "r1,r3", "f1", "w1"])
+            assert_has(several, "f1 in r1")
+            assert_has(several, "f1 in r3")
+            assert_has(several, "w1 in r3")
+            assert_has(ran(path, ["show", "r1..r2"]), "r2  1.22 s")
+            assert_has(ran(path, ["show", "r1", "f99"]), "error: no such id in r1: f99")
+            assert_has(ran(path, ["show", "r9"]), "error: no such run: r9 (saved: r1..r4)")
+            for out in [f, w6, p, w, t, q, several] { assert_no_judging(out) }
+            for id in ["f1", "w1", "t2", "p1"] { assert_json(ran(path, ["show", "r1", id.clone(), "--json"])) }
+            assert_json(ran(path, ["show", "r1,r3", "f1", "--json"]))
+            assert_json(ran(path, ["show", "r1,r3", "--json"]))
+    }
+}
+
+test "around a wait" {
+    provide { std.sys.Host } {
+        let dir4 = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir4)?
+        let path = made(dir4.path(), "")?
+            let a = ran(path, ["around", "w1", "r1"])
+            assert_has(a, "w1 in r1: longest wait, on t2 from 50.0 ms for 30.0 ms. What every thread did from 35.0 ms to 95.0 ms:")
+            assert_has(a, "  t2  blocked 30.0 ms at w1")
+            assert_has(a, "1 samples in f1 jobq::parse_row")
+            assert_has(a, "pushed off CPU 2.0 ms")
+            assert_has(a, "blocked 30.0 ms at w2")
+            assert_no_judging(a)
+            assert_json(ran(path, ["around", "w1", "r1", "--json"]))
+            let more = std.bytes.Bytes.new()
+            for i in 10u64..50u64 { more.push_str("INSERT INTO threads VALUES('r1','t${i}',${i},'p1','n',0,1000000000,0,0,0,0);") }
+            let dir5 = std.r#test.TempDir.with_prefix("bh-tool")?
+            defer std.r#test.TempDir.close(move dir5)?
+            let full = made(dir5.path(), more.to_str() ?? "")?
+                let b = ran(full, ["around", "w1", "r1"])
+                assert_has(b, "19 more threads left out")
+                assert_has(b, "  t2  blocked")
+                assert_has(b, "  t10  no events")
+            assert_has(ran(path, ["around", "w9", "r1"]), "error: no event of w9 in r1")
+    }
+}
+
+test "diff of two groups" {
+    provide { std.sys.Host } {
+        let dir6 = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir6)?
+        let path = made(dir6.path(), "")?
+            let d = ran(path, ["diff", "r1..r2", "r3,r4"])
+            assert_has(d, "A r1,r2 (2 runs), B r3,r4 (2 runs): A -> B (B-A), medians; [lowest-highest]")
+            assert_has(d, "wall: 1.21 s -> 1.93 s [1.90-1.95] (+715.0 ms)")
+            assert_has(d, "same within the spread: threads, processes")
+            assert_has(d, "page faults")
+            assert_has(d, "f1 jobq::parse_row")
+            assert_lacks(d, "f2 jobq::hash_key")
+        assert_lacks(d, "f4 core")
+            assert_has(d, "w1 802.5 ms")
+            assert_lacks(d, "w2 ")
+            assert_has(d, "futex in f5 jobq::pop: 602 -> 1,810")
+            assert_has(d, "B: futex calls counted for 62 % of the run")
+            assert d.len() <= 2000u64
+            assert_no_judging(d)
+            let one = ran(path, ["diff", "r1", "r3"])
+            assert_has(one, "values; ± sampling range")
+            assert_no_judging(one)
+            let none = ran(path, ["diff", "r1", "r1"])
+            assert_has(none, "same within the spread: wall")
+            assert_lacks(none, "->  ")
+            assert_lacks(none, "functions, sampled")
+            assert_json(ran(path, ["diff", "r1,r2", "r3,r4", "--json"]))
+    }
+}
+
+test "query and schema" {
+    provide { std.sys.Host } {
+        let dir7 = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir7)?
+        let path = made(dir7.path(), "")?
+            let q = ran(path, ["query", "SELECT run, wall_ns, signal FROM runs WHERE run='r1'"])
+            assert q == "run | wall_ns | signal\nr1 | 1200000000 | not recorded\n"
+            let many = ran(path, ["query", "r1", "SELECT a.run FROM events a, events b"])
+            assert_has(many, "51 more rows left out")
+            assert_has(ran(path, ["query", "SELECT nothing FROM nowhere"]), "error: ")
+            let j = ran(path, ["query", "--json", "SELECT run, signal, 1.5 FROM runs WHERE run='r1'"])
+            assert_json(j)
+            assert_has(j, "[\"r1\",null,1.5]")
+            let s = ran(path, ["query", "--schema"])
+            for t in ["runs(", "functions(", "cpu(", "lines(", "waits(", "wait_times(", "wait_lengths(", "calls(", "threads(", "processes(", "stacks(", "events(", "reductions("] { assert_has(s, t) }
+            assert_no_judging(s)
+            assert_no_judging(USAGE)
+    }
+}
+
+test "arguments" {
+    let run = parsed(["run", "--calls", "ls", "--json", "-l"])?
+    assert run.json == false
+    match move run.command {
+        .Run { options, args } => {
+            assert options.calls
+            assert std.text.join(args, " ") == "ls --json -l"
+        },
+        _ => std.test.fail_msg("not run"),
+    }
+    let dashed = parsed(["--json", "run", "--", "--calls"])?
+    assert dashed.json
+    match move dashed.command {
+        .Run { options, args } => {
+            assert !options.calls
+            assert std.text.join(args, " ") == "--calls"
+        },
+        _ => std.test.fail_msg("not run"),
+    }
+    match move parsed(["show", "r1,r3", "f1,w2", "r5..r6"])?.command {
+        .Show { runs, ids } => {
+            assert std.text.join(runs, " ") == "r1 r3 r5 r6"
+            assert std.text.join(ids, " ") == "f1 w2"
+        },
+        _ => std.test.fail_msg("not show"),
+    }
+    match move parsed(["query", "r1..r2", "--from", "1.5", "--to", "2", "SELECT 1", "--json"])?.command {
+        .Query { runs, from_ns, to_ns, sql } => {
+            assert runs.len() == 2u64
+            assert from_ns == 1500000000u64 && to_ns == 2000000000u64
+            assert sql == "SELECT 1"
+        },
+        _ => std.test.fail_msg("not query"),
+    }
+    for argv in [["", ""], ["run", "--hz"], ["run", "--"], ["diff", "r1"], ["around", "f1"], ["show", "x"], ["show", "r2..r1"], ["show", "r1..r999999999"], ["query", "r1"], ["frob", "1"]] {
+        assert (try parse([argv[0].clone(), argv[1].clone()])) is .Err(_)
+    }
+    assert (try parse(["query", "a", "b"])) is .Err(_)
+}
+
+fn parsed(argv: [str]) -> Line fails { UsageError } {
+    parse(argv)?
+}
+
+test "text is escaped, shortened on character boundaries and formatted" {
+    assert clean("a\nb\u{1b}c\u{9b}d\u{202e}e") == "a\\nb\\x1bc\\x9bd?e"
+    for max in 8u64..40u64 {
+        let m = middle("ééééé日本語日本語::function_name_é", max)
+        assert m.len() <= max
+        assert m.contains("..")
+    }
+    assert middle("short", 8u64) == "short"
+    assert count(1234567u64) == "1,234,567" && count(1005u64) == "1,005"
+    assert dur(999u64) == "999 ns" && dur(1500u64) == "1.5 us" && dur(2050000000u64) == "2.05 s"
+    assert partial_note(Option.Some(0.9999)) == "counted for 99 % of the run"
+}
+
+layer Recorder.Fixed: Recorder {
+    fn record(options: RecordOptions, args: [str]) -> Recorded fails { RecordError } {
+        if args[0u64] == "missing" { fail RecordError.NotStarted { why: "cannot run missing" } }
+        if args[0u64] == "unprofiled" { fail RecordError.NotSaved { why: "no events for this user", status: 3i32 * 256i32 } }
+        Recorded { run: "r1", status: 9i32 }
+    }
+}
+
+test "run passes the status on and prints the summary on stderr" {
+    provide { std.sys.Host } {
+        let dir8 = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir8)?
+        let path = made(dir8.path(), "")?
+            provide { std.sys.Stdio.Capture } {
+                provide { Store.File(path.clone()), Recorder.Fixed } {
+                    assert run_program(RecordOptions { calls: false }, ["jobq"], false) == 9i32
+                    assert run_program(RecordOptions { calls: false }, ["unprofiled"], false) == 768i32
+                    assert run_program(RecordOptions { calls: false }, ["missing"], false) == 127i32 * 256i32
+                }
+                let out = std.sys.Stdio.Capture.stdout_bytes()
+                assert out.is_empty()
+                let err = std.text.from_utf8_lossy(std.sys.Stdio.Capture.stderr_bytes().view_of())
+                assert_has(err, "r1  1.20 s wall")
+                assert_has(err, "bloodhound: no events for this user")
+                assert_has(err, "bloodhound: cannot run missing")
+                assert_no_judging(err)
+            }
+    }
+}

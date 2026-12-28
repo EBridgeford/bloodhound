@@ -1,0 +1,459 @@
+namespace bh_main
+
+// `diff A B`: the same numbers of two groups of runs, with their difference.
+
+pub const DIFF_LIMIT: u64 = 3000u64
+
+/// The median, lowest and highest of one side. `recorded` runs of the side have the value; `noise` is the
+/// 95 % sampling range of one run's value, 0 for an exact number.
+@derive(Copy, std.Json)
+pub struct Side { pub median: f64, pub low: f64, pub high: f64, pub noise: f64, pub recorded: u64 }
+
+@derive(Copy, Eq)
+pub enum Kind { Time, Count, Bytes }
+
+/// A value of each run of one side; .None where it was not recorded.
+priv struct Values { v: Vec<Option<f64>>, noise: f64 }
+
+fn side(x: Values) -> Option<Side> {
+    let got = Vec.new<f64>()
+    for v in x.v {
+        if v is .Some(n) { got.push(n) }
+    }
+    if got.is_empty() { return .None }
+    got.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let n = got.len()
+    let median = if n % 2u64 == 1u64 { got[n / 2u64] } else { (got[n / 2u64 - 1u64] + got[n / 2u64]) / 2.0 }
+    .Some(Side { median, low: got[0u64], high: got[n - 1u64], noise: x.noise, recorded: n })
+}
+
+// Within the lowest and highest of a side, widened by its sampling range.
+fn within(v: f64, s: Side) -> bool { v >= s.low - s.noise && v <= s.high + s.noise }
+
+/// Each median lies within the other side's spread.
+pub fn same(a: Side, b: Side) -> bool { within(b.median, a) && within(a.median, b) }
+
+@derive(std.Json)
+pub struct Metric { pub name: str, pub kind: str, pub a: Option<Side>, pub b: Option<Side> }
+
+@derive(std.Json)
+pub struct FnDiff { pub id: str, pub name: str, pub at: str, pub own_a: Side, pub own_b: Side, pub with_a: Side, pub with_b: Side }
+
+@derive(std.Json)
+pub struct WaitDiff { pub id: str, pub call: str, pub place: str, pub stack_is: str, pub a: Side, pub b: Side }
+
+@derive(std.Json)
+pub struct CallDiff { pub call: str, pub function: str, pub name: str, pub count_a: Side, pub count_b: Side, pub kernel_a: Side, pub kernel_b: Side }
+
+@derive(std.Json)
+pub struct DiffFacts {
+    pub a_runs: Vec<str>, pub b_runs: Vec<str>
+    pub whole: Vec<Metric>
+    pub same: Vec<str>
+    pub not_recorded: Vec<str>
+    pub functions: Vec<FnDiff>, pub more_functions: u64
+    pub waits: Vec<WaitDiff>, pub more_waits: u64
+    pub calls: Vec<CallDiff>, pub more_calls: u64
+    pub notes: Vec<str>
+}
+
+@derive(Copy)
+pub struct DiffCaps { pub width: u64, pub rows: u64, pub notes: u64 }
+
+priv const METRICS: [(str, str, Kind); 17] = [
+    ("wall", "wall_ns", Kind.Time), ("threads", "threads", Kind.Count), ("processes", "processes", Kind.Count),
+    ("running", "running_ns", Kind.Time), ("in program code (clock tick)", "program_ns", Kind.Time),
+    ("in the kernel (clock tick)", "kernel_ns", Kind.Time), ("pushed off CPU", "pushed_off_ns", Kind.Time),
+    ("blocked", "blocked_ns", Kind.Time), ("instructions", "instructions", Kind.Count), ("cycles", "cycles", Kind.Count),
+    ("cache misses", "cache_misses", Kind.Count), ("branch misses", "branch_misses", Kind.Count),
+    ("page faults", "page_faults", Kind.Count), ("read calls", "read_calls", Kind.Count),
+    ("read bytes", "read_bytes", Kind.Bytes), ("write calls", "write_calls", Kind.Count),
+    ("write bytes", "write_bytes", Kind.Bytes),
+]
+
+// What one run holds, keyed by the IDs that stay the same across runs.
+priv struct RunData {
+    run: str
+    totals: Vec<Option<f64>>
+    samples: u64
+    program_ns: f64
+    own: Map<str, f64>
+    with: Map<str, f64>
+    own_share: Map<str, f64>
+    with_share: Map<str, f64>
+    waits: Map<str, f64>
+    counts: Map<str, f64>
+    kernel: Map<str, f64>
+    traced: Option<f64>
+}
+
+fn load(run: str) -> RunData needs { Store } fails { QueryError } {
+    let at = quote(run)
+    let columns = ""
+    for i in 0u64..17u64 { columns = "${columns}${METRICS[i].1}," }
+    let r = ask(run, "SELECT ${columns}samples,futex_traced FROM runs WHERE run=${at}")?
+    if r.len() == 0u64 { fail QueryError { msg: "no such run: ${run}" } }
+    let totals = Vec.new<Option<f64>>()
+    for i in 0u64..17u64 { totals.push(r.real(0u64, i)) }
+    let d = RunData {
+        run: run.clone(), samples: r.num(0u64, 17u64) ?? 0u64, program_ns: r.real(0u64, 4u64) ?? 0.0, totals
+        own: Map.new(), with: Map.new(), own_share: Map.new(), with_share: Map.new()
+        waits: Map.new(), counts: Map.new(), kernel: Map.new(), traced: r.real(0u64, 18u64)
+    }
+    let c = ask(run, "SELECT function,self_ns,total_ns,self_share,total_share FROM cpu WHERE run=${at}")?
+    for i in 0u64..c.len() {
+        let id = c.str_at(i, 0u64)
+        d.own.insert(id.clone(), c.real(i, 1u64) ?? 0.0)
+        d.with.insert(id.clone(), c.real(i, 2u64) ?? 0.0)
+        d.own_share.insert(id.clone(), c.real(i, 3u64) ?? 0.0)
+        d.with_share.insert(id, c.real(i, 4u64) ?? 0.0)
+    }
+    let w = ask(run, "SELECT wait,total_ns FROM wait_times WHERE run=${at}")?
+    for i in 0u64..w.len() { d.waits.insert(w.str_at(i, 0u64), w.real(i, 1u64) ?? 0.0) }
+    let k = ask(run, "SELECT call,function,sum(count),sum(total_ns-blocked_ns) FROM calls WHERE run=${at} GROUP BY call,function")?
+    for i in 0u64..k.len() {
+        let key = "${k.str_at(i, 0u64)}\n${k.str_at(i, 1u64)}"
+        d.counts.insert(key.clone(), k.real(i, 2u64) ?? 0.0)
+        d.kernel.insert(key, k.real(i, 3u64) ?? 0.0)
+    }
+    d
+}
+
+// The value of `key` in each run, 0 where the run has none.
+fn each(runs: [RunData], pick: (RunData) -> f64) -> Vec<Option<f64>> {
+    let out = Vec.new<Option<f64>>()
+    for r in runs { out.push(Option.Some(pick(r))) }
+    out
+}
+
+// The sampled time of a function on one side. A run with no samples did not record it.
+fn sampled(runs: [RunData], id: str, with: bool) -> Option<Side> {
+    let v = Vec.new<Option<f64>>()
+    let noise = 0.0
+    for r in runs {
+        if r.samples == 0u64 {
+            v.push(Option.None)
+            continue
+        }
+        let ns = if with { r.with.get(id.clone()) ?? 0.0 } else { r.own.get(id.clone()) ?? 0.0 }
+        let share = if with { r.with_share.get(id.clone()) ?? 0.0 } else { r.own_share.get(id.clone()) ?? 0.0 }
+        noise = std.num.max(noise, spread_of(share, r.samples) * r.program_ns)
+        v.push(Option.Some(ns))
+    }
+    side(Values { v, noise })
+}
+
+fn keys_of(a: [RunData], b: [RunData], pick: (RunData) -> Vec<str>) -> Vec<str> {
+    let seen = Set.new<str>()
+    let out = Vec.new<str>()
+    for group in [a, b] {
+        for r in group {
+            for k in pick(r) {
+                if seen.insert(k.clone()) { out.push(k.clone()) }
+            }
+        }
+    }
+    out
+}
+
+fn gap(a: Side, b: Side) -> f64 {
+    if b.median > a.median { b.median - a.median } else { a.median - b.median }
+}
+
+fn library(f: str) -> bool {
+    f.starts_with("_") || f.starts_with("std::") || f.starts_with("core::") || f.starts_with("alloc::")
+}
+
+priv struct Ranked { weight: f64, key: str }
+
+fn rank(mut rows: Vec<Ranked>) {
+    rows.sort_by { a, b => if a.weight > b.weight { .Less } else if a.weight < b.weight { .Greater } else { a.key.cmp(b.key) } }
+}
+
+fn function_diffs(a: [RunData], b: [RunData], caps: DiffCaps) -> (Vec<FnDiff>, u64) needs { Store } fails { QueryError } {
+    let ids = keys_of(a, b) { r => r.own.keys_view().to_vec() }
+    let f = Store.query(Vec.new<str>().view_of(), 0u64, 0u64, "SELECT id,name,file,line,module FROM functions")?
+    let row = Map.new<str, u64>()
+    for i in 0u64..f.len() { row.insert(f.str_at(i, 0u64), i) }
+    let ranked = Vec.new<Ranked>()
+    for id in ids {
+        let .Some(oa) = sampled(a, id, false) else { continue }
+        let .Some(ob) = sampled(b, id, false) else { continue }
+        let .Some(wa) = sampled(a, id, true) else { continue }
+        let .Some(wb) = sampled(b, id, true) else { continue }
+        let i = row.get(id.clone()) ?? f.len()
+        let lib = i < f.len() && library(f.str_at(i, 1u64))
+        let own = if same(oa, ob) { 0.0 } else { gap(oa, ob) }
+        let with = if lib || same(wa, wb) { 0.0 } else { gap(wa, wb) }
+        // Own code counts first: a caller's time with callees repeats what a row below it shows.
+        let weight = own * 2.0 + with
+        if weight > 0.0 { ranked.push(Ranked { weight, key: id.clone() }) }
+    }
+    rank(mut ranked)
+    let out = Vec.new<FnDiff>()
+    for k in 0u64..std.num.min(caps.rows, ranked.len()) {
+        let id = ranked[k].key.clone()
+        let i = row.get(id.clone()) ?? f.len()
+        let known = i < f.len()
+        let .Some(own_a) = sampled(a, id, false) else { continue }
+        let .Some(own_b) = sampled(b, id, false) else { continue }
+        let .Some(with_a) = sampled(a, id, true) else { continue }
+        let .Some(with_b) = sampled(b, id, true) else { continue }
+        out.push(FnDiff {
+            id: name(id, 12u64)
+            name: if known { name(f.str_at(i, 1u64), caps.width) } else { "" }
+            at: if known { location(f.str_at(i, 2u64), f.num(i, 3u64), f.str_at(i, 4u64), std.num.min(caps.width, 32u64)) } else { "" }
+            own_a, own_b, with_a, with_b
+        })
+    }
+    let more = ranked.len() - out.len()
+    (out, more)
+}
+
+fn wait_diffs(a: [RunData], b: [RunData], caps: DiffCaps) -> (Vec<WaitDiff>, u64) needs { Store } fails { QueryError } {
+    let ids = keys_of(a, b) { r => r.waits.keys_view().to_vec() }
+    let w = Store.query(Vec.new<str>().view_of(), 0u64, 0u64, "SELECT w.id,w.call,w.place,t.stack_is FROM waits w LEFT JOIN wait_times t ON t.wait=w.id GROUP BY w.id,w.call,w.place")?
+    let row = Map.new<str, u64>()
+    for i in 0u64..w.len() { row.insert(w.str_at(i, 0u64), i) }
+    let ranked = Vec.new<Ranked>()
+    for id in ids {
+        let .Some(x) = side(Values { v: each(a) { r => r.waits.get(id.clone()) ?? 0.0 }, noise: 0.0 }) else { continue }
+        let .Some(y) = side(Values { v: each(b) { r => r.waits.get(id.clone()) ?? 0.0 }, noise: 0.0 }) else { continue }
+        if !same(x, y) { ranked.push(Ranked { weight: gap(x, y), key: id.clone() }) }
+    }
+    rank(mut ranked)
+    let out = Vec.new<WaitDiff>()
+    for k in 0u64..std.num.min(caps.rows, ranked.len()) {
+        let id = ranked[k].key.clone()
+        let i = row.get(id.clone()) ?? w.len()
+        let known = i < w.len()
+        let .Some(x) = side(Values { v: each(a) { r => r.waits.get(id.clone()) ?? 0.0 }, noise: 0.0 }) else { continue }
+        let .Some(y) = side(Values { v: each(b) { r => r.waits.get(id.clone()) ?? 0.0 }, noise: 0.0 }) else { continue }
+        out.push(WaitDiff {
+            id: name(id, 12u64)
+            call: if known { name(w.str_at(i, 1u64), 20u64) } else { "" }
+            place: if known { name(w.str_at(i, 2u64), caps.width + 10u64) } else { "" }
+            stack_is: if known { name(w.str_at(i, 3u64), 24u64) } else { "" }
+            a: x, b: y
+        })
+    }
+    let more = ranked.len() - out.len()
+    (out, more)
+}
+
+fn count_of(runs: [RunData], key: str) -> Option<Side> {
+    side(Values { v: each(runs) { r => r.counts.get(key.clone()) ?? 0.0 }, noise: 0.0 })
+}
+
+fn kernel_of(runs: [RunData], key: str) -> Option<Side> {
+    side(Values { v: each(runs) { r => r.kernel.get(key.clone()) ?? 0.0 }, noise: 0.0 })
+}
+
+fn call_diffs(a: [RunData], b: [RunData], caps: DiffCaps) -> (Vec<CallDiff>, u64) needs { Store } fails { QueryError } {
+    // A run that did not record the calls has no count of 0 to compare with.
+    if a.any({ r => r.traced.is_none() }) || b.any({ r => r.traced.is_none() }) { return (Vec.new<CallDiff>(), 0u64) }
+    let keys = keys_of(a, b) { r => r.counts.keys_view().to_vec() }
+    let ranked = Vec.new<Ranked>()
+    for key in keys {
+        let .Some(x) = count_of(a, key) else { continue }
+        let .Some(y) = count_of(b, key) else { continue }
+        let .Some(kx) = kernel_of(a, key) else { continue }
+        let .Some(ky) = kernel_of(b, key) else { continue }
+        if !same(x, y) || !same(kx, ky) {
+            ranked.push(Ranked { weight: if same(kx, ky) { 0.0 } else { gap(kx, ky) }, key: key.clone() })
+        }
+    }
+    rank(mut ranked)
+    let f = Store.query(Vec.new<str>().view_of(), 0u64, 0u64, "SELECT id,name FROM functions")?
+    let names = Map.new<str, str>()
+    for i in 0u64..f.len() { names.insert(f.str_at(i, 0u64), f.str_at(i, 1u64)) }
+    let out = Vec.new<CallDiff>()
+    for k in 0u64..std.num.min(caps.rows, ranked.len()) {
+        let key = ranked[k].key.clone()
+        let parts = key.split("\n")
+        let call = parts[0u64].clone()
+        let function = if parts.len() > 1u64 { parts[1u64].clone() } else { "" }
+        let .Some(count_a) = count_of(a, key) else { continue }
+        let .Some(count_b) = count_of(b, key) else { continue }
+        let .Some(kernel_a) = kernel_of(a, key) else { continue }
+        let .Some(kernel_b) = kernel_of(b, key) else { continue }
+        let full = names.get(function.clone()) ?? ""
+        out.push(CallDiff { call: name(call, 20u64), function: name(function, 12u64), name: name(full, caps.width), count_a, count_b, kernel_a, kernel_b })
+    }
+    let more = ranked.len() - out.len()
+    (out, more)
+}
+
+// What limits the comparison: partial counts, reductions, losses and unfinished runs.
+fn notes_of(runs: [str], label: str, data: [RunData]) -> Vec<str> needs { Store } fails { QueryError } {
+    let out = Vec.new<str>()
+    let low = 1.0
+    for d in data {
+        low = std.num.min(low, d.traced ?? 1.0)
+    }
+    if data.any({ d => d.traced.is_none() }) { out.push("${label}: futex calls by place not recorded") }
+    if data.any({ d => d.samples == 0u64 }) { out.push("${label}: a run with no CPU samples: functions not compared there") }
+    if low < 1.0 { out.push("${label}: futex calls ${partial_note(Option.Some(low))} or more: counts are partial") }
+    for run in runs {
+        let at = quote(run)
+        let r = ask(run, "SELECT lost_records,complete FROM runs WHERE run=${at}")?
+        if (r.num(0u64, 0u64) ?? 0u64) > 0u64 { out.push("${run}: lost ${count_or(r.num(0u64, 0u64))} kernel records") }
+        if (r.num(0u64, 1u64) ?? 1u64) == 0u64 { out.push("${run}: incomplete, the profiler did not finish") }
+        let w = ask(run, "SELECT what FROM reductions WHERE run=${at} GROUP BY what ORDER BY what LIMIT 6")?
+        if w.len() > 0u64 {
+            let kinds = Vec.new<str>()
+            for i in 0u64..w.len() { kinds.push(name(w.str_at(i, 0u64), 24u64)) }
+            out.push("${run}: reduced: ${std.text.join(kinds, ", ")}")
+        }
+    }
+    out
+}
+
+pub fn diff_facts(a: [str], b: [str], caps: DiffCaps) -> DiffFacts needs { Store } fails { QueryError } {
+    let left = Vec.new<RunData>()
+    for r in a { left.push(load(r)?) }
+    let right = Vec.new<RunData>()
+    for r in b { right.push(load(r)?) }
+
+    let whole = Vec.new<Metric>()
+    let alike = Vec.new<str>()
+    let missing = Vec.new<str>()
+    for i in 0u64..17u64 {
+        let label = METRICS[i].0.clone()
+        let x = side(Values { v: each_total(left.view_of(), i), noise: 0.0 })
+        let y = side(Values { v: each_total(right.view_of(), i), noise: 0.0 })
+        match (x, y) {
+            (.Some(p), .Some(q)) if same(p, q) => alike.push(label),
+            (.None, .None) => missing.push(label),
+            _ => whole.push(Metric { name: label, kind: kind_name(METRICS[i].2), a: x, b: y }),
+        }
+    }
+    let (functions, more_functions) = function_diffs(left.view_of(), right.view_of(), caps)?
+    let (waits, more_waits) = wait_diffs(left.view_of(), right.view_of(), caps)?
+    let (calls, more_calls) = call_diffs(left.view_of(), right.view_of(), caps)?
+    let notes = notes_of(a, "A", left.view_of())?
+    for n in notes_of(b, "B", right.view_of())? { notes.push(n.clone()) }
+    if notes.len() > caps.notes {
+        let over = notes.len() - caps.notes
+        notes.truncate(caps.notes)
+        notes.push("${over} more notes left out")
+    }
+    let a_runs = Vec.new<str>()
+    for r in a { a_runs.push(r.clone()) }
+    let b_runs = Vec.new<str>()
+    for r in b { b_runs.push(r.clone()) }
+    DiffFacts {
+        a_runs, b_runs, whole, same: alike, not_recorded: missing
+        functions, more_functions, waits, more_waits, calls, more_calls, notes
+    }
+}
+
+fn each_total(runs: [RunData], i: u64) -> Vec<Option<f64>> {
+    let out = Vec.new<Option<f64>>()
+    for r in runs { out.push(r.totals[i]) }
+    out
+}
+
+fn kind_name(k: Kind) -> str {
+    match k { .Time => "ns", .Count => "count", .Bytes => "bytes" }
+}
+
+fn plain(v: f64, kind: str) -> str {
+    if kind == "ns" { dur_f(v) } else if kind == "bytes" { size((v + 0.5).to_u64()) } else { count((v + 0.5).to_u64()) }
+}
+
+// The range is worth its bytes when it is over 2 % of the median.
+fn wide(s: Side) -> bool { s.high - s.low > s.median * 0.02 }
+
+fn side_text(s: Side, kind: str, runs: u64) -> str {
+    let out = plain(s.median, kind)
+    if runs == 1u64 {
+        // A single run has only its sampling range.
+        if s.noise > s.median * 0.02 { out = "${out} ±${plain(s.noise, kind)}" }
+    } else if wide(s) {
+        if kind == "ns" {
+            let u = unit_of(s.median)
+            out = "${out} [${in_unit(s.low, u)}-${in_unit(s.high, u)}]"
+        } else {
+            out = "${out} [${plain(s.low, kind)}-${plain(s.high, kind)}]"
+        }
+    }
+    if s.recorded < runs { out = "${out} (${s.recorded} of ${runs} runs)" }
+    out
+}
+
+fn delta(a: Side, b: Side, kind: str) -> str {
+    if b.median >= a.median { "+${plain(b.median - a.median, kind)}" } else { "-${plain(a.median - b.median, kind)}" }
+}
+
+fn change(a: Side, b: Side, kind: str, na: u64, nb: u64) -> str {
+    "${side_text(a, kind, na)} -> ${side_text(b, kind, nb)} (${delta(a, b, kind)})"
+}
+
+fn group_text(runs: [str]) -> str {
+    if runs.len() == 1u64 { return runs[0u64].clone() }
+    let joined = ""
+    for i in 0u64..runs.len() {
+        if i > 0u64 { joined.push(",") }
+        joined.push(runs[i])
+    }
+    "${middle(joined, 40u64)} (${runs.len()} runs)"
+}
+
+pub fn diff_text(d: DiffFacts) -> str {
+    let na = d.a_runs.len()
+    let nb = d.b_runs.len()
+    let out = Vec.new<str>()
+    let how = if na > 1u64 || nb > 1u64 { "medians; [lowest-highest]" } else { "values; ± sampling range" }
+    out.push("A ${group_text(d.a_runs.view_of())}, B ${group_text(d.b_runs.view_of())}: A -> B (B-A), ${how}")
+    for m in d.whole {
+        match (m.a, m.b) {
+            (.Some(a), .Some(b)) => out.push("  ${m.name}: ${change(a, b, m.kind.clone(), na, nb)}"),
+            (.Some(a), .None) => out.push("  ${m.name}: ${side_text(a, m.kind.clone(), na)} -> not recorded"),
+            (.None, .Some(b)) => out.push("  ${m.name}: not recorded -> ${side_text(b, m.kind.clone(), nb)}"),
+            (.None, .None) => (),
+        }
+    }
+    if !d.same.is_empty() { out.push("same within the spread: ${std.text.join(d.same.clone(), ", ")}") }
+    if !d.not_recorded.is_empty() { out.push("not recorded: ${std.text.join(d.not_recorded.clone(), ", ")}") }
+    if !d.functions.is_empty() || d.more_functions > 0u64 {
+        out.push("functions, sampled: own code; with callees")
+        for f in d.functions {
+            out.push("  ${f.id} ${f.name}  ${f.at}")
+            out.push("    own ${change(f.own_a, f.own_b, "ns", na, nb)}; with ${change(f.with_a, f.with_b, "ns", na, nb)}")
+        }
+        if d.more_functions > 0u64 { out.push("  ${count(d.more_functions)} more functions differ") }
+    }
+    if !d.waits.is_empty() || d.more_waits > 0u64 {
+        out.push("blocked by place, exact:")
+        for w in d.waits {
+            let last = if w.stack_is == "exact" || w.stack_is.is_empty() { "" } else { " (${w.stack_is})" }
+            out.push("  ${w.id} ${change(w.a, w.b, "ns", na, nb)}  ${w.call} ${w.place}${last}")
+        }
+        if d.more_waits > 0u64 { out.push("  ${count(d.more_waits)} more places differ") }
+    }
+    if !d.calls.is_empty() || d.more_calls > 0u64 {
+        out.push("system calls by place: count; time in the kernel")
+        for c in d.calls {
+            out.push("  ${c.call} in ${c.function} ${c.name}: ${change(c.count_a, c.count_b, "count", na, nb)}; ${change(c.kernel_a, c.kernel_b, "ns", na, nb)}")
+        }
+        if d.more_calls > 0u64 { out.push("  ${count(d.more_calls)} more differ") }
+    }
+    for n in d.notes { out.push(n.clone()) }
+    lines_text(out)
+}
+
+/// The comparison as text or JSON, within DIFF_LIMIT bytes.
+pub fn diff_output(a: [str], b: [str], json: bool) -> str needs { Store } fails { QueryError } {
+    let caps = DiffCaps { width: 60u64, rows: 5u64, notes: 6u64 }
+    loop {
+        let d = diff_facts(a, b, caps)?
+        let out = if json { "${std.json.encode(d)}\n" } else { diff_text(d) }
+        if out.len() <= DIFF_LIMIT { break out }
+        if caps.width > 30u64 { caps = DiffCaps { width: caps.width - 10u64, ..caps } }
+        else if caps.notes > 1u64 { caps = DiffCaps { notes: caps.notes - 1u64, ..caps } }
+        else if caps.rows > 0u64 { caps = DiffCaps { rows: caps.rows - 1u64, ..caps } }
+        else { break whole_lines(out, DIFF_LIMIT) }
+        continue()
+    }
+}

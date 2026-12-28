@@ -1,0 +1,64 @@
+namespace bh_main
+
+pub fn main() -> u8 {
+    provide { bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child, std.sys.Host } {
+        let argv = std.os.args()
+        dispatch(argv.view_of())
+    }
+}
+
+fn say(text: str) needs { std.sys.Stdio } {
+    // A closed pipe (bloodhound show | head) is not an error.
+    let _ = std.sys.Stdio.write_out(std.bytes.of_str(text).view_of()) ?? ()
+}
+
+fn refuse(msg: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bloodhound: ${msg}")
+    2u8
+}
+
+fn dispatch(argv: [str]) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, bh_sys.Sys, bh_sys.Raw } {
+    let line = try { parse(argv)? } catch {
+        UsageError { msg } => {
+            std.sys.Stdio.eprintln("bloodhound: ${msg}\n${USAGE}")
+            return 2u8
+        },
+    }
+    let path = "${home_dir()}/stand-in.db"
+    provide { Store.File(move path), Recorder.Plain } {
+        match line.command {
+            .Run { options, args } => pass_on(run_program(options, args.view_of(), line.json)),
+            _ => try {
+                say(answer(move line)?)
+                0u8
+            } catch {
+                QueryError { msg } => refuse(name(msg, 400u64)),
+                UsageError { msg } => refuse(msg),
+            },
+        }
+    }
+}
+
+// Ends as the target ended: its exit code, or death by its signal.
+fn pass_on(status: i32) -> u8 needs { bh_sys.Sys, bh_sys.Raw } {
+    let signal = status & 127i32
+    if signal != 0i32 {
+        die_by(signal)
+        // Reached only when the signal does not kill.
+        return (128i32 + signal).to_u8()
+    }
+    ((status >> 8i32) & 255i32).to_u8()
+}
+
+fn die_by(signal: i32) needs { bh_sys.Sys, bh_sys.Raw } {
+    // A zeroed struct sigaction is the default action.
+    let zeroed = bh_sys.Sys.map_anon(4096u64)
+    if zeroed > 0i64 {
+        let old = std.bytes.Bytes.zeroed(152u64)
+        let _ = try bh_sys.Raw.c_sigaction(signal, zeroed.to_u64(), mut old.slice_mut(0u64, 152u64))
+    }
+    let set = 1u64 << (signal - 1i32).to_u64()
+    let was = std.bytes.Bytes.zeroed(8u64)
+    let _ = bh_sys.Sys.sigprocmask(bh_sys.SIG_UNBLOCK, set, mut was.slice_mut(0u64, 8u64))
+    let _ = bh_sys.Sys.kill(bh_sys.Sys.getpid().to_i32(), signal)
+}

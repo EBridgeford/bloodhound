@@ -1,0 +1,351 @@
+namespace bh_main
+
+// The summary of one run: the facts, their trimming to a limit, and the text.
+
+pub const SUMMARY_LIMIT: u64 = 2048u64
+
+@derive(std.Json)
+pub struct FnRow {
+    pub id: str, pub name: str, pub at: str
+    pub own_share: f64, pub own_range: f64, pub with_callees_share: f64
+}
+
+@derive(std.Json)
+pub struct WaitRow {
+    pub id: str, pub call: str, pub place: str
+    pub total_ns: u64, pub count: u64, pub max_ns: Option<u64>
+    pub stack_is: str
+}
+
+@derive(std.Json)
+pub struct CallRow {
+    pub call: str, pub function: str, pub name: str
+    pub count: u64, pub kernel_ns: Option<u64>, pub blocked_ns: Option<u64>
+}
+
+@derive(std.Json)
+pub struct ProcRow { pub id: str, pub name: str, pub threads: Option<u64>, pub running_ns: Option<u64> }
+
+@derive(std.Json)
+pub struct Summary {
+    pub run: str, pub command: str
+    pub wall_ns: Option<u64>, pub threads: Option<u64>, pub processes: Option<u64>
+    pub exit_code: Option<i64>, pub signal: Option<i64>
+    pub running_ns: Option<u64>, pub pushed_off_ns: Option<u64>, pub blocked_ns: Option<u64>
+    pub program_ns: Option<u64>, pub kernel_ns: Option<u64>
+    pub instructions: Option<u64>, pub cycles: Option<u64>, pub cache_misses: Option<u64>
+    pub branch_misses: Option<u64>, pub page_faults: Option<u64>
+    pub read_calls: Option<u64>, pub read_bytes: Option<u64>, pub write_calls: Option<u64>, pub write_bytes: Option<u64>
+    pub samples: Option<u64>, pub sampler: Option<str>
+    pub functions: Vec<FnRow>, pub more_functions: u64, pub more_functions_share: f64
+    pub waits: Vec<WaitRow>, pub more_waits: u64, pub more_waits_ns: u64
+    pub calls_are: str
+    pub calls: Vec<CallRow>, pub more_calls: u64, pub futex_traced: Option<f64>
+    pub busiest: Vec<ProcRow>, pub more_processes: u64
+    pub short_threads: Option<u64>, pub short_threads_ns: Option<u64>, pub short_threads_samples: Option<u64>
+    pub reduced: Vec<str>, pub lost_records: Option<u64>, pub unfinished: bool
+    pub not_recorded: Vec<str>
+}
+
+/// How much of each list and name a summary keeps.
+@derive(Copy)
+pub struct Caps { pub width: u64, pub functions: u64, pub waits: u64, pub calls: u64, pub processes: u64 }
+
+pub const SUMMARY_CAPS: Caps = Caps { width: 80u64, functions: 8u64, waits: 6u64, calls: 3u64, processes: 4u64 }
+
+/// The next smaller caps, or .None when there is nothing left to give up.
+pub fn Caps.smaller(c: Caps) -> Option<Caps> {
+    if c.width > 40u64 { return .Some(Caps { width: c.width - 10u64, ..c }) }
+    if c.functions > 3u64 { return .Some(Caps { functions: c.functions - 1u64, ..c }) }
+    if c.waits > 3u64 { return .Some(Caps { waits: c.waits - 1u64, ..c }) }
+    if c.processes > 1u64 { return .Some(Caps { processes: c.processes - 1u64, ..c }) }
+    if c.width > 24u64 { return .Some(Caps { width: c.width - 8u64, ..c }) }
+    if c.functions > 0u64 { return .Some(Caps { functions: c.functions - 1u64, ..c }) }
+    if c.waits > 0u64 { return .Some(Caps { waits: c.waits - 1u64, ..c }) }
+    if c.calls > 0u64 { return .Some(Caps { calls: c.calls - 1u64, ..c }) }
+    if c.processes > 0u64 { return .Some(Caps { processes: 0u64, ..c }) }
+    if c.width > 12u64 { return .Some(Caps { width: c.width - 4u64, ..c }) }
+    .None
+}
+
+priv const RUN_COLUMNS: str = "command,wall_ns,threads,processes,exit_code,signal,running_ns,pushed_off_ns,blocked_ns,program_ns,kernel_ns,instructions,cycles,cache_misses,branch_misses,page_faults,read_calls,read_bytes,write_calls,write_bytes,samples,sampler,futex_traced,short_threads,short_threads_ns,short_threads_samples,lost_records,complete"
+
+/// The summary of `run`, trimmed to `caps`.
+pub fn summary_of(run: str, caps: Caps) -> Summary needs { Store } fails { QueryError } {
+    let at = quote(run)
+    let r = ask(run, "SELECT ${RUN_COLUMNS} FROM runs WHERE run=${at}")?
+    if r.len() == 0u64 { fail QueryError { msg: "no such run: ${run}" } }
+    let w = caps.width
+    let samples = r.num(0u64, 20u64)
+    let n = samples ?? 0u64
+    let sampler = r.str_at(0u64, 21u64)
+    let traced = r.real(0u64, 22u64)
+
+    let shown: u64 = 0u64
+    let functions = Vec.new<FnRow>()
+    let more_functions = 0u64
+    let more_share = 0.0
+    if n > 0u64 {
+        let big = ask(run, "SELECT count(*) FROM cpu WHERE run=${at} AND self_share>=0.005")?
+        let floor = std.num.max(3u64, big.num(0u64, 0u64) ?? 0u64)
+        shown = std.num.min(floor, caps.functions)
+        let f = ask(run, "SELECT c.function,f.name,f.file,f.line,f.module,c.self_share,c.total_share FROM cpu c LEFT JOIN functions f ON f.id=c.function WHERE c.run=${at} ORDER BY c.self_share DESC,c.total_share DESC,c.function LIMIT ${shown}")?
+        let kept = 0.0
+        for i in 0u64..f.len() {
+            let own = f.real(i, 5u64) ?? 0.0
+            kept = kept + own
+            functions.push(FnRow {
+                id: name(f.str_at(i, 0u64), 12u64)
+                name: name(f.str_at(i, 1u64), w)
+                at: location(f.str_at(i, 2u64), f.num(i, 3u64), f.str_at(i, 4u64), std.num.min(w, 40u64))
+                own_share: own
+                own_range: spread_of(own, n)
+                with_callees_share: f.real(i, 6u64) ?? 0.0
+            })
+        }
+        let all = ask(run, "SELECT count(*),sum(self_share) FROM cpu WHERE run=${at}")?
+        more_functions = (all.num(0u64, 0u64) ?? 0u64) - f.len()
+        let total = all.real(0u64, 1u64) ?? 0.0
+        more_share = if total > kept { total - kept } else { 0.0 }
+    }
+
+    let t = ask(run, "SELECT t.wait,w.call,w.place,t.count,t.total_ns,t.max_ns,t.stack_is FROM wait_times t LEFT JOIN waits w ON w.id=t.wait WHERE t.run=${at} ORDER BY t.total_ns DESC,t.wait")?
+    let blocked_sum = 0u64
+    for i in 0u64..t.len() { blocked_sum = blocked_sum + (t.num(i, 4u64) ?? 0u64) }
+    let big = 0u64
+    for i in 0u64..t.len() {
+        if (t.num(i, 4u64) ?? 0u64) * 200u64 >= blocked_sum { big = big + 1u64 }
+    }
+    let keep = std.num.min(std.num.min(std.num.max(1u64, big), caps.waits), t.len())
+    let waits = Vec.new<WaitRow>()
+    let rest_ns = 0u64
+    for i in 0u64..t.len() {
+        if i < keep { waits.push(wait_row(t, i, w)) } else { rest_ns = rest_ns + (t.num(i, 4u64) ?? 0u64) }
+    }
+
+    let c = ask(run, "SELECT c.call,c.function,f.name,sum(c.count),sum(c.total_ns),sum(c.blocked_ns) FROM calls c LEFT JOIN functions f ON f.id=c.function WHERE c.run=${at} GROUP BY c.call,c.function,f.name ORDER BY sum(c.total_ns) DESC,sum(c.count) DESC,c.function")?
+    let calls = Vec.new<CallRow>()
+    let others = false
+    for i in 0u64..c.len() {
+        if c.str_at(i, 0u64) != "futex" { others = true }
+        if i < caps.calls { calls.push(call_row(c, i, w)) }
+    }
+    let more_calls = c.len() - calls.len()
+
+    let processes = r.num(0u64, 3u64)
+    let busiest = Vec.new<ProcRow>()
+    let more_processes = 0u64
+    if (processes ?? 0u64) > 1u64 {
+        let p = ask(run, "SELECT id,name,threads,running_ns FROM processes WHERE run=${at} ORDER BY running_ns DESC,id LIMIT ${caps.processes}")?
+        for i in 0u64..p.len() {
+            busiest.push(ProcRow {
+                id: name(p.str_at(i, 0u64), 12u64), name: name(p.str_at(i, 1u64), w)
+                threads: p.num(i, 2u64), running_ns: p.num(i, 3u64)
+            })
+        }
+        more_processes = (processes ?? 0u64) - std.num.min(processes ?? 0u64, p.len())
+    }
+
+    let missing = Vec.new<str>()
+    let fields = ["wall_ns", "thread count", "process count", "", "", "running time", "pushed off CPU time", "blocked time", "program code time", "kernel time", "instructions", "cycles", "cache misses", "branch misses", "page faults", "read calls", "read bytes", "write calls", "write bytes", "sample count"]
+    for k in 0u64..20u64 {
+        if k == 3u64 || k == 4u64 { continue }
+        if r.num(0u64, k + 1u64).is_none() {
+            missing.push(if k == 0u64 { "wall time" } else { fields[k].clone() })
+        }
+    }
+    if n == 0u64 { missing.push("CPU time by function") }
+    if traced.is_none() { missing.push("futex calls by place") }
+    if !others { missing.push("counts and places of other system calls that did not block") }
+    missing.push("wake-ups")
+    missing.push("kernel code")
+    missing.push("disk and network delays")
+
+    Summary {
+        run: run.clone()
+        command: name(r.str_at(0u64, 0u64), w)
+        wall_ns: r.num(0u64, 1u64), threads: r.num(0u64, 2u64), processes
+        exit_code: r.int(0u64, 4u64), signal: r.int(0u64, 5u64)
+        running_ns: r.num(0u64, 6u64), pushed_off_ns: r.num(0u64, 7u64), blocked_ns: r.num(0u64, 8u64)
+        program_ns: r.num(0u64, 9u64), kernel_ns: r.num(0u64, 10u64)
+        instructions: r.num(0u64, 11u64), cycles: r.num(0u64, 12u64), cache_misses: r.num(0u64, 13u64)
+        branch_misses: r.num(0u64, 14u64), page_faults: r.num(0u64, 15u64)
+        read_calls: r.num(0u64, 16u64), read_bytes: r.num(0u64, 17u64)
+        write_calls: r.num(0u64, 18u64), write_bytes: r.num(0u64, 19u64)
+        samples, sampler: if sampler.is_empty() { Option.None } else { Option.Some(name(sampler, 32u64)) }
+        functions, more_functions, more_functions_share: more_share
+        waits, more_waits: t.len() - keep, more_waits_ns: rest_ns
+        calls_are: if others { "system call" } else { "futex" }
+        calls, more_calls, futex_traced: traced
+        busiest, more_processes
+        short_threads: r.num(0u64, 23u64), short_threads_ns: r.num(0u64, 24u64), short_threads_samples: r.num(0u64, 25u64)
+        reduced: reductions_of(run)?
+        lost_records: r.num(0u64, 26u64)
+        unfinished: (r.num(0u64, 27u64) ?? 1u64) == 0u64
+        not_recorded: missing
+    }
+}
+
+/// A row of `wait, call, place, count, total_ns, max_ns, stack_is`.
+pub fn wait_row(t: Table, i: u64, width: u64) -> WaitRow {
+    let call = t.str_at(i, 1u64)
+    WaitRow {
+        id: name(t.str_at(i, 0u64), 12u64)
+        call: if call.is_empty() || call == "not known" { "(call not known)" } else { name(call, 20u64) }
+        place: name(t.str_at(i, 2u64), width + 20u64)
+        count: t.num(i, 3u64) ?? 0u64
+        total_ns: t.num(i, 4u64) ?? 0u64
+        max_ns: t.num(i, 5u64)
+        stack_is: name(t.str_at(i, 6u64), 24u64)
+    }
+}
+
+/// A row of `call, function, name, count, total_ns, blocked_ns`.
+pub fn call_row(c: Table, i: u64, width: u64) -> CallRow {
+    let total = c.num(i, 4u64)
+    let blocked = c.num(i, 5u64)
+    let kernel: Option<u64> = match (total, blocked) {
+        (.Some(a), .Some(b)) => Option.Some(if a > b { a - b } else { 0u64 }),
+        _ => Option.None,
+    }
+    CallRow {
+        call: name(c.str_at(i, 0u64), 20u64), function: name(c.str_at(i, 1u64), 12u64)
+        name: name(c.str_at(i, 2u64), width)
+        count: c.num(i, 3u64) ?? 0u64, kernel_ns: kernel, blocked_ns: blocked
+    }
+}
+
+/// One line for each kind of reduction: how often and over what time.
+pub fn reductions_of(run: str) -> Vec<str> needs { Store } fails { QueryError } {
+    let t = ask(run, "SELECT what,count(*),min(from_ns),max(to_ns) FROM reductions WHERE run=${quote(run)} GROUP BY what ORDER BY what LIMIT 6")?
+    let out = Vec.new<str>()
+    for i in 0u64..t.len() {
+        let times = if (t.num(i, 1u64) ?? 1u64) > 1u64 { " ${count(t.num(i, 1u64) ?? 0u64)} times," } else { "" }
+        out.push("${name(t.str_at(i, 0u64), 24u64)}${times} from ${dur_or(t.num(i, 2u64))} to ${dur_or(t.num(i, 3u64))}")
+    }
+    out
+}
+
+/// How long futex tracing was on, when that was not the whole run.
+pub fn partial_note(traced: Option<f64>) -> str {
+    let share = traced ?? 1.0
+    if share >= 1.0 { return "" }
+    let percent = std.num.min((share * 100.0 + 0.5).to_u64(), 99u64)
+    "counted for ${percent} % of the run"
+}
+
+pub fn exit_text(code: Option<i64>, signal: Option<i64>) -> str {
+    match (signal, code) {
+        (.Some(s), _) if s > 0i64 => "killed by signal ${s}",
+        (_, .Some(c)) => "exit ${c}",
+        _ => "exit not recorded",
+    }
+}
+
+fn range_text(share: f64, range: f64) -> str {
+    "${pct(share)} ±${fixed(range * 100.0, 1u64)}"
+}
+
+pub fn call_line(c: CallRow) -> str {
+    "  ${c.call} ${count(c.count)} times, ${dur_or(c.kernel_ns)} in the kernel, ${dur_or(c.blocked_ns)} blocked  in ${c.function} ${c.name}"
+}
+
+pub fn wait_line(w: WaitRow) -> str {
+    let last = if w.stack_is == "exact" { "" } else { " (${w.stack_is})" }
+    "  ${w.id}  ${dur(w.total_ns)}  ${count(w.count)} times  longest ${dur_or(w.max_ns)}  ${w.call}  ${w.place}${last}"
+}
+
+pub fn summary_text(s: Summary) -> str {
+    let out = Vec.new<str>()
+    let threads = match s.threads { .Some(n) => "${count(n)} threads", .None => "threads not recorded" }
+    let procs = match s.processes { .Some(n) if n > 1u64 => "  ${count(n)} processes", _ => "" }
+    out.push("${s.run}  ${dur_or(s.wall_ns)} wall  ${threads}${procs}  ${exit_text(s.exit_code, s.signal)}  ${s.command}")
+    out.push("thread time, exact: running ${dur_or(s.running_ns)}, pushed off CPU ${dur_or(s.pushed_off_ns)}, blocked ${dur_or(s.blocked_ns)}")
+    if s.program_ns.is_some() || s.kernel_ns.is_some() {
+        out.push("running, by the kernel's clock tick: ${dur_or(s.program_ns)} in program code, ${dur_or(s.kernel_ns)} in the kernel")
+    }
+    let counted = Vec.new<str>()
+    if s.instructions is .Some(v) { counted.push("${count(v)} instructions") }
+    if s.cycles is .Some(v) { counted.push("${count(v)} cycles") }
+    if s.cache_misses is .Some(v) { counted.push("${count(v)} cache misses") }
+    if s.branch_misses is .Some(v) { counted.push("${count(v)} branch misses") }
+    if s.page_faults is .Some(v) { counted.push("${count(v)} page faults") }
+    if !counted.is_empty() { out.push("counted, exact: ${std.text.join(counted, ", ")}") }
+    if s.read_calls.is_some() || s.write_calls.is_some() {
+        let rb = match s.read_bytes { .Some(v) => size(v), .None => "bytes not recorded" }
+        let wb = match s.write_bytes { .Some(v) => size(v), .None => "bytes not recorded" }
+        out.push("read calls ${count_or(s.read_calls)} (${rb}), write calls ${count_or(s.write_calls)} (${wb}), whole process tree, exact")
+    }
+    if (s.samples ?? 0u64) == 0u64 {
+        out.push("program code by function: no samples")
+    } else {
+        let by = match s.sampler { .Some(v) => ", ${v}", .None => "" }
+        out.push("program code by function, sampled (${count(s.samples ?? 0u64)} samples${by}): own code, with callees")
+        for f in s.functions {
+            out.push("  ${f.id}  ${range_text(f.own_share, f.own_range)}  ${pct(f.with_callees_share)}  ${f.name}  ${f.at}")
+        }
+        if s.more_functions > 0u64 {
+            out.push("  ${count(s.more_functions)} more functions, ${pct(s.more_functions_share)}")
+        }
+    }
+    if !s.waits.is_empty() || s.more_waits > 0u64 {
+        out.push("blocked by place, exact times:")
+        for w in s.waits { out.push(wait_line(w)) }
+        if s.more_waits > 0u64 { out.push("  ${count(s.more_waits)} more places, ${dur(s.more_waits_ns)}") }
+    }
+    if !s.calls.is_empty() || s.more_calls > 0u64 {
+        let part = partial_note(s.futex_traced)
+        let how = if part.is_empty() { "exact" } else { part }
+        out.push("${s.calls_are} calls by place, ${how}:")
+        for c in s.calls { out.push(call_line(c)) }
+        if s.more_calls > 0u64 { out.push("  ${count(s.more_calls)} more") }
+    } else if !partial_note(s.futex_traced).is_empty() {
+        out.push("futex calls: none seen, ${partial_note(s.futex_traced)}")
+    }
+    if !s.busiest.is_empty() || s.more_processes > 0u64 {
+        out.push("processes with the most running time:")
+        for p in s.busiest {
+            out.push("  ${p.id}  ${dur_or(p.running_ns)}  ${count_or(p.threads)} threads  ${p.name}")
+        }
+        if s.more_processes > 0u64 { out.push("  ${count(s.more_processes)} more processes") }
+    }
+    if (s.short_threads ?? 0u64) > 0u64 {
+        out.push("threads too short to sample well: ${count_or(s.short_threads)}, running ${dur_or(s.short_threads_ns)} in all, ${count_or(s.short_threads_samples)} samples")
+    }
+    for r in s.reduced { out.push("reduced: ${r}") }
+    if (s.lost_records ?? 0u64) > 0u64 { out.push("lost: ${count_or(s.lost_records)} kernel records") }
+    if s.unfinished { out.push("the profiler did not finish: the run is incomplete") }
+    out.push("not recorded: ${std.text.join(s.not_recorded.clone(), ", ")}")
+    lines_text(out)
+}
+
+/// The summary of `run` as text or JSON, within SUMMARY_LIMIT bytes.
+pub fn summary_output(run: str, json: bool) -> str needs { Store } fails { QueryError } {
+    let caps = SUMMARY_CAPS
+    loop {
+        let s = summary_of(run, caps)?
+        let out = if json { "${std.json.encode(s)}\n" } else { summary_text(s) }
+        if out.len() <= SUMMARY_LIMIT { break out }
+        match caps.smaller() {
+            .Some(c) => { caps = c; continue() },
+            .None => break whole_lines(out, SUMMARY_LIMIT),
+        }
+    }
+}
+
+/// The leading lines of `out` that fit in `limit` bytes, and a note of how many did not.
+pub fn whole_lines(out: str, limit: u64) -> str {
+    let kept = Vec.new<str>()
+    let used = 0u64
+    let left = 0u64
+    for l in out.lines() {
+        if left == 0u64 && used + l.len() + 1u64 + 40u64 <= limit {
+            used = used + l.len() + 1u64
+            kept.push(l.clone())
+        } else {
+            left = left + 1u64
+        }
+    }
+    if left > 0u64 { kept.push("${left} lines left out") }
+    lines_text(kept)
+}
