@@ -202,3 +202,20 @@ test "random symbols never trap" {
         i = i + 1u64
     }
 }
+
+// Expected names are llvm-cxxfilt's.
+test "itanium vendor and cv qualifiers match llvm-cxxfilt" {
+    assert demangle("_Z4readiPvU17pass_object_size0m").name == "read(int, void*, unsigned long pass_object_size0)"
+    assert demangle("_Z4openPKcU17pass_object_size1i").name == "open(char const*, int pass_object_size1)"
+    assert demangle("_Z4openPKcU17pass_object_size1iz").name == "open(char const*, int pass_object_size1, ...)"
+    assert demangle("_Z1fPU3AS1Ki").name == "f(int const AS1*)"
+    assert demangle("_Z1fPKU3AS1i").name == "f(int AS1 const*)"
+    assert demangle("_Z1fPU3AS1iS_").name == "f(int AS1*, int AS1)"
+    assert demangle("_Z1fPU3AS1iPS0_").name == "f(int AS1*, int AS1**)"
+    assert demangle("_Z1fPvU17pass_object_size0S_").name == "f(void*, void* pass_object_size0)"
+    assert demangle("_Z1fPU3fooIiEi").name == "f(int foo<int>*)"
+    assert demangle("_Z1fU3AS1U3AS2i").name == "f(int AS2 AS1)"
+    assert demangle("_Z1fPrVKi").name == "f(int const volatile restrict*)"
+    assert demangle("_Z1fPVKiS_S0_").name == "f(int const volatile*, int const volatile, int const volatile*)"
+    assert demangle("_Z1fU11objcproto1AP11objc_object").name == "_Z1fU11objcproto1AP11objc_object"
+}
