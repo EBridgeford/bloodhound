@@ -57,7 +57,7 @@ used as their manuals advise, at no higher cost, and it must take fewer steps to
 | Thread stops and starts, pushed off or blocked | Yes | Yes | Exact |
 | Time waiting for a CPU | Thread total | Per wait | Exact |
 | Code at a wait | Exact stack for traced calls, else last sample before it | Exact stack | Exact / sampled |
-| Which thread woke which | No | Yes | Exact |
+| Which thread woke which | Waits in `futex`, `wait4` and `waitid`, and only when proved | Yes | Exact |
 | Syscalls | `futex` by place, with timing; read/write totals for the whole program. With `--calls`, a wider set by place. Any other call is listed as not recorded | Every call, with timing, at lower cost | Exact |
 | Page faults, with address and code | Yes | Yes | Exact |
 | Disk and network delay per request | No | Yes | Exact |
@@ -125,8 +125,8 @@ The recorded facts and the ways to look them up are the product. Collection and 
 | Command | Gives |
 |---|---|
 | `bloodhound run PROGRAM ARGS...` | Runs the program, saves the profile and prints a short summary of it |
-| `bloodhound show [RUN] [ID]` | The summary again, or everything recorded about one function, wait or thread |
-| `bloodhound around ID` | What every thread was doing just before and after one event |
+| `bloodhound show [RUN] [ID]` | The summary again, or everything recorded about one function, wait or thread. A wait's page says how its waits ended and on which locks |
+| `bloodhound around ID` | What every thread was doing just before and after one event, how its wait ended, and what the thread that woke it had been doing |
 | `bloodhound diff A B` | The same numbers from two runs, side by side, with the difference |
 | `bloodhound query "SQL"` | Anything else |
 
@@ -144,7 +144,7 @@ It goes to stderr after the program ends, in at most 2 KB. An invented example:
     blocked, exact times
       w1  2.05 s  311 times  last sample before: flush  src/log.rs:41
       w2  0.90 s    4 times  last sample before: main   src/main.rs:19
-    not recorded: syscalls, wake-ups, kernel code (no admin helper)
+    not recorded: syscalls, wake-ups in other calls, uncontended locks, kernel code
 
 - Rows are sorted by time. The order is not a judgement, and rows left out are counted.
 - Every number carries its precision: exact, or sampled with a range. The range covers sampling only. How much the program

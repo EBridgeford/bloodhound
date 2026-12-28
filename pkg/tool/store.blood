@@ -17,6 +17,8 @@ pub service Store {
     fn query(runs: [str], from_ns: u64, to_ns: u64, sql: str, limit: u64) -> Table fails { QueryError };
     /// The names of the saved runs, oldest first.
     fn runs() -> Vec<str> fails { QueryError };
+    /// The format of the run's saved totals: 0 before there was one. See `bh_store.Store.format`.
+    fn format(run: str) -> u32 fails { QueryError };
     /// The calls samples passed through into and out of function number `function` of `run`.
     fn call_sites(run: str, function: u32) -> bh_store.CallSites fails { QueryError };
     /// The sampled stacks of `run` as a tree of function numbers.

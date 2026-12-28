@@ -208,6 +208,7 @@ pub struct WaitFacts {
     pub lengths: Vec<LengthRow>
     /// Of the run's 100 longest waits, those at this place.
     pub longest: Vec<OneWait>, pub more_longest: u64
+    pub ended: Option<Ended>
 }
 
 pub fn wait_facts(run: str, id: str) -> WaitFacts needs { Store } fails { QueryError } {
@@ -245,10 +246,11 @@ pub fn wait_facts(run: str, id: str) -> WaitFacts needs { Store } fails { QueryE
         more_longest = m.len() - longest.len()
     }
 
+    let row = wait_row(t, 0u64, 100u64)
+    let ended: Option<Ended> = if happened { .Some(ends_of(run, id, row.call, row.count)?) } else { .None }
     WaitFacts {
         id: id.clone(), run: run.clone(), happened
-        row: wait_row(t, 0u64, 100u64)
-        stack, more_frames, lengths, longest, more_longest
+        row, stack, more_frames, lengths, longest, more_longest, ended
     }
 }
 
@@ -260,6 +262,7 @@ pub fn wait_text(w: WaitFacts) -> str {
         return lines_text(out)
     }
     out.push("blocked ${dur(w.row.total_ns)} in ${count(w.row.count)} waits, exact; longest ${dur_or(w.row.max_ns)}; stack: ${w.row.stack_is}")
+    if w.ended is .Some(e) { ends_lines(e, mut out) }
     if !w.stack.is_empty() {
         out.push("stack with the most blocked time, innermost first:")
         for s in w.stack { out.push("  ${s}") }

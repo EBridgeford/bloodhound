@@ -49,6 +49,8 @@ pub struct Summary {
     /// The time with callees cut into parts, see parts.blood; a function already in `functions` is not repeated.
     pub parts: Vec<FnRow>, pub more_parts: u64, pub more_parts_share: f64, pub smaller_parts_share: f64
     pub waits: Vec<WaitRow>, pub more_waits: u64, pub more_waits_ns: u64
+    /// Of the listed waits, those that one function's calls mostly woke.
+    pub wait_ends: Vec<WaitEnd>
     pub calls_are: str, pub calls_partial: bool
     pub calls: Vec<CallRow>, pub more_calls: u64, pub futex_traced: Option<f64>
     /// stretches of the run that futex calls were traced in, when that was not one
@@ -62,15 +64,17 @@ pub struct Summary {
 
 /// How much of each list and name a summary keeps.
 @derive(Copy)
-pub struct Caps { pub width: u64, pub places: bool, pub rows: u64, pub waits: u64, pub calls: u64, pub processes: u64 }
+pub struct Caps { pub width: u64, pub places: bool, pub ends: bool, pub rows: u64, pub waits: u64, pub calls: u64, pub processes: u64 }
 
-pub const SUMMARY_CAPS: Caps = Caps { width: 80u64, places: true, rows: 14u64, waits: 6u64, calls: 3u64, processes: 4u64 }
+pub const SUMMARY_CAPS: Caps = Caps { width: 80u64, places: true, ends: true, rows: 14u64, waits: 6u64, calls: 3u64, processes: 4u64 }
 /// At most this many rows of own code, and of parts, whatever `rows` allows for both.
 priv const LIST_ROWS: u64 = 8u64
 
 /// The next smaller caps, or .None when there is nothing left to give up.
 pub fn Caps.smaller(c: Caps) -> Option<Caps> {
     if c.width > 50u64 { return .Some(Caps { width: c.width - 10u64, ..c }) }
+    // what is added to a row goes before any row does
+    if c.ends { return .Some(Caps { ends: false, ..c }) }
     if c.rows > 11u64 { return .Some(Caps { rows: c.rows - 1u64, ..c }) }
     if c.waits > 3u64 { return .Some(Caps { waits: c.waits - 1u64, ..c }) }
     if c.places { return .Some(Caps { places: false, ..c }) }
@@ -105,6 +109,7 @@ priv struct Facts {
     parts: Vec<(Shares, f64)>                            // each part, and the share of the time cut at it
     smaller: f64                                         // the share in parts too small for a row
     waits: Table, waits_all: Table                       // the longest places, and all of them added up
+    wait_ends: Vec<WaitEnd>, wakes: bool                 // and whether the run says how any wait ended
     calls: Table
     busiest: Vec<ProcRow>
     reduced: Vec<str>, cut: str
@@ -238,13 +243,17 @@ priv fn gather(run: str) -> Facts needs { Store } fails { QueryError } {
     let waits_all = ask(run, "SELECT count(DISTINCT wait),sum(total_ns) FROM wait_times WHERE run=${at}")?
     let places = looked_up(run, "id,call,place", "waits", [(waits.clone(), 0u64)][..], most.waits)?
 
+    let listed_waits: Vec<(str, u64)> = [(waits.str_at(i, 0u64), waits.num(i, 2u64) ?? 0u64) for i in 0u64..waits.len()]
+    let wakes = (ask(run, "SELECT count(*) FROM wakes WHERE run=${at}")?.num(0u64, 0u64) ?? 0u64) > 0u64
+    let wait_ends = if wakes { main_wakers(run, listed_waits)? } else { Vec.new<WaitEnd>() }
+
     let calls = ask(run, "SELECT c.call,c.function,sum(c.count),sum(c.total_ns),sum(c.blocked_ns),sum(c.counted!='exact') FROM calls c WHERE c.run=${at} GROUP BY c.call,c.function ORDER BY sum(c.total_ns) DESC,sum(c.count) DESC,c.function")?
     let callers = looked_up(run, "id,name", "functions", [(calls.clone(), 1u64)][..], most.calls)?
 
     let busiest = if (r.num(0u64, 3u64) ?? 0u64) > 1u64 { programs(run, r.num(0u64, 6u64))? } else { Vec.new<ProcRow>() }
     Facts {
         r, names, own, listed, listed_share, made, parts, smaller
-        waits: with_columns(waits, 0u64, places), waits_all
+        waits: with_columns(waits, 0u64, places), waits_all, wait_ends, wakes
         calls: with_columns(calls, 1u64, callers), busiest
         reduced: reductions_of(run)?, cut: cut_of(run)?, windows: windows_of(run)?
     }
@@ -321,6 +330,13 @@ priv fn shape(run: str, facts: Facts, caps: Caps) -> Summary {
         rest_ns = rest_ns - (t.num(i, 4u64) ?? 0u64)
     }
 
+    let wait_ends = Vec.new<WaitEnd>()
+    if caps.ends {
+        for e in facts.wait_ends {
+            if waits.any({ x => x.id == e.wait }) { wait_ends.push(e.clone()) }
+        }
+    }
+
     let c = facts.calls.clone()
     let calls = Vec.new<CallRow>()
     let others = false
@@ -358,7 +374,7 @@ priv fn shape(run: str, facts: Facts, caps: Caps) -> Summary {
     if r.num(0u64, 26u64).is_none() { missing.push("lost kernel records") }
     if traced.is_none() { missing.push("futex calls by place") }
     missing.push(if others { "counts of system calls outside the traced set" } else { "counts and places of other system calls that did not block" })
-    missing.push("wake-ups")
+    missing.push(if facts.wakes { "wake-ups in other calls, uncontended locks" } else { "wake-ups" })
     missing.push("kernel code")
     missing.push("disk and network delays")
 
@@ -376,7 +392,7 @@ priv fn shape(run: str, facts: Facts, caps: Caps) -> Summary {
         samples, sampler: if sampler.is_empty() { Option.None } else { Option.Some(name(sampler, 32u64)) }
         functions, more_functions: rest_functions, more_functions_share: rest_share, compiler_made: facts.made
         parts, more_parts, more_parts_share, smaller_parts_share: facts.smaller
-        waits, more_waits: places - keep, more_waits_ns: rest_ns
+        waits, more_waits: places - keep, more_waits_ns: rest_ns, wait_ends
         calls_are: if others { "system" } else { "futex" }
         calls_partial: partial
         calls, more_calls, futex_traced: traced, futex_windows: facts.windows
@@ -578,7 +594,13 @@ pub fn summary_text(s: Summary) -> str {
     }
     if !s.waits.is_empty() || s.more_waits > 0u64 {
         out.push("blocked by place, exact times:")
-        for w in s.waits { out.push(wait_line(w)) }
+        for w in s.waits {
+            let line = wait_line(w)
+            for e in s.wait_ends {
+                if e.wait == w.id { line.push(wait_end_text(e)) }
+            }
+            out.push(line)
+        }
         if s.more_waits > 0u64 { out.push("  ${count(s.more_waits)} more places, ${dur(s.more_waits_ns)}") }
     }
     if !s.calls.is_empty() || s.more_calls > 0u64 {

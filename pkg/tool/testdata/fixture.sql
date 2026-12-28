@@ -88,3 +88,34 @@ INSERT INTO slowest VALUES
 ('r1','w2',65000000,'t1',60000000,'last sample before'),
 ('r1','w1',50000000,'t2',30000000,'exact'),
 ('r1','w1',90000000,'t3',5000000,'exact');
+
+-- How the waits of r1 at w1 ended; r2, r3 and r4 are as saved before there were these rows. formats holds the
+-- format of a run's totals where it is not the current one.
+CREATE TABLE formats(run TEXT, v INTEGER);
+CREATE TABLE wakes(run TEXT, wait TEXT, how TEXT, function TEXT, place TEXT, lock TEXT, count INTEGER, total_ns INTEGER, max_ns INTEGER);
+CREATE TABLE locks(run TEXT, id TEXT, process TEXT, name TEXT, address TEXT, waits INTEGER, total_ns INTEGER);
+ALTER TABLE events ADD COLUMN how TEXT;
+ALTER TABLE events ADD COLUMN woken_by TEXT;
+ALTER TABLE events ADD COLUMN woken_at INTEGER;
+ALTER TABLE events ADD COLUMN waker_function TEXT;
+ALTER TABLE events ADD COLUMN lock TEXT;
+
+INSERT INTO functions VALUES ('f7','jobq::push','/x/jobq/src/queue.rs',20,'jobq');
+
+INSERT INTO wakes VALUES
+('r1','w1','thread','f7','jobq::push < jobq::main','k1',200,600000000,30000000),
+('r1','w1','thread','f7','jobq::push < jobq::worker','k2',10,20000000,5000000),
+('r1','w1','thread','f6','jobq::worker','k3',8,10000000,4000000),
+('r1','w1','timeout',NULL,NULL,'k1',5,50000000,10000000),
+('r1','w1','signal',NULL,NULL,'k4',1,1000000,1000000),
+('r1','w1','one of several',NULL,NULL,'k1',50,60000000,5000000),
+('r1','w1','not traced',NULL,NULL,NULL,20,30000000,5000000);
+INSERT INTO locks VALUES
+('r1','k1','p1','jobq::QUEUE+8','0x55d000001008',255,710000000),
+('r1','k2','p1',NULL,'0x7f3a00001000',10,20000000),
+('r1','k3','p1','jobq::DONE','0x55d000001040',8,10000000),
+('r1','k4','p1',NULL,'0x7f3a00002000',1,1000000);
+
+-- t3 woke t2's longest wait, and was off the CPU for part of it
+UPDATE events SET how='thread', woken_by='t3', woken_at=79000000, waker_function='f7', lock='k1' WHERE run='r1' AND t_ns=50000000;
+UPDATE events SET how='timeout', lock='k1' WHERE run='r1' AND t_ns=90000000;

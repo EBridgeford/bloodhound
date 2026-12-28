@@ -1,0 +1,200 @@
+namespace bloodhound
+
+// `around wN`, the end of the wait: who ended it, and what that thread did while the other waited.
+
+/// What a thread did from `from_ns` to `to_ns`. Times are exact, the functions sampled.
+@derive(std.Json)
+pub struct Doing {
+    pub from_ns: u64, pub to_ns: u64
+    pub running_ns: u64, pub blocked_ns: u64, pub pushed_off_ns: u64, pub not_alive_ns: u64
+    pub samples: u64, pub functions: Vec<SampleRow>
+    pub places: Vec<InsideWait>
+}
+
+/// The end of one wait. `by` is the thread that woke it or whose exit it was for, "" when not known.
+@derive(std.Json)
+pub struct WaitEnding {
+    /// As in `wakes`; "" when not recorded, and then `not_recorded` says so.
+    pub how: str, pub not_recorded: str
+    pub over_ns: u64
+    pub by: str, pub process: str
+    pub at_ns: Option<u64>
+    /// Where the waker made its call: its place when the function has only one here, else their number.
+    pub function: str, pub name: str, pub place: str, pub places: u64
+    pub lock: str
+    pub doing: Option<Doing>, pub doing_note: str
+}
+
+/// How the wait of `thread` at place `id` that began at `t` and took `d` ended.
+pub fn ending_of(run: str, id: str, thread: str, t: u64, d: u64) -> WaitEnding needs { Store } fails { QueryError } {
+    let at = quote(run)
+    let out = WaitEnding {
+        how: "", not_recorded: "", over_ns: t + d, by: "", process: "", at_ns: .None, function: "", name: "", place: "", places: 0u64
+        lock: "", doing: .None, doing_note: ""
+    }
+    let sql = "SELECT how,woken_by,woken_at,waker_function,lock FROM events WHERE run=${at} AND wait=${quote(id)} AND thread=${quote(thread)} AND t_ns=${t}"
+    let e = Store.query([run.clone()], t, t + 1u64, sql, ALL_ROWS)?
+    let how = if e.len() > 0u64 { e.str_at(0u64, 0u64) } else { "" }
+    if how.is_empty() {
+        let w = ask(run, "SELECT call FROM waits WHERE id=${quote(id)}")?
+        out.not_recorded = no_ends(if w.len() > 0u64 { w.str_at(0u64, 0u64) } else { "" })
+        return out
+    }
+    out.how = name(how, 24u64)
+    let by = e.str_at(0u64, 1u64)
+    out.by = name(by, 12u64)
+    out.at_ns = e.num(0u64, 2u64)
+    let function = e.str_at(0u64, 3u64)
+    out.function = name(function, 12u64)
+    let lock = e.str_at(0u64, 4u64)
+    if !lock.is_empty() {
+        out.lock = lock_text(locks_of(run, [lock.clone()][..])?.get(lock.clone()) ?? bare_lock(lock))
+    }
+    if how == "thread" && !function.is_empty() {
+        let f = ask(run, "SELECT name FROM functions WHERE id=${quote(function)}")?
+        if f.len() > 0u64 { out.name = function_name(clean(f.str_at(0u64, 0u64)), 60u64) }
+        // the events name the function and the lock, not the place: the rows with both may leave one
+        let same = if lock.is_empty() { "lock IS NULL" } else { "lock=${quote(lock)}" }
+        let p = ask(run, "SELECT DISTINCT place FROM wakes WHERE run=${at} AND wait=${quote(id)} AND how='thread' AND function=${quote(function)} AND ${same}")?
+        out.places = p.len()
+        if p.len() == 1u64 { out.place = name(p.str_at(0u64, 0u64), 120u64) }
+    }
+    if by.is_empty() { return out }
+    if how == "child exit" {
+        let p = ask(run, "SELECT p.id,p.name FROM threads t JOIN processes p ON p.run=t.run AND p.id=t.process WHERE t.run=${at} AND t.id=${quote(by)}")?
+        if p.len() > 0u64 { out.process = "${name(p.str_at(0u64, 0u64), 12u64)} ${name(p.str_at(0u64, 1u64), 40u64)}" }
+    }
+    let Some(until) = out.at_ns else { return out }
+    if until <= t {
+        out.doing_note = "${out.by} did so as the wait began: nothing of it lies within the wait"
+    } else if !events_kept_note(run)?.is_empty() {
+        out.doing_note = "what ${out.by} did meanwhile: not known, some events were dropped"
+    } else {
+        match try doing_of(run, by, t, until) {
+            .Ok(found) => out.doing = .Some(found),
+            .Err(x) => {
+                let why = if x.msg.contains("give a range") { "there are too many events to read" } else { name(x.msg, 120u64) }
+                out.doing_note = "what ${out.by} did meanwhile: not given, ${why}"
+            },
+        }
+    }
+    out
+}
+
+fn doing_of(run: str, thread: str, from: u64, to: u64) -> Doing needs { Store } fails { QueryError } {
+    let at = quote(run)
+    let life = ask(run, "SELECT start_ns,end_ns FROM threads WHERE run=${at} AND id=${quote(thread)}")?
+    let born = if life.len() > 0u64 { std.num.max(life.num(0u64, 0u64) ?? from, from) } else { from }
+    let died = if life.len() > 0u64 { std.num.min(life.num(0u64, 1u64) ?? to, to) } else { to }
+    let lived = died.saturating_sub(born)
+    let out = Doing {
+        from_ns: from, to_ns: to, running_ns: 0u64, blocked_ns: 0u64, pushed_off_ns: 0u64, not_alive_ns: (to - from).saturating_sub(lived)
+        samples: 0u64, functions: [], places: []
+    }
+    // a sample has no length
+    let sql = "SELECT kind,function,wait,count(*),sum(min(t_ns+dur_ns,${to})-max(t_ns,${from})) FROM events WHERE run=${at} AND thread=${quote(thread)} AND t_ns<${to} AND t_ns+coalesce(dur_ns,0)>=${from} GROUP BY kind,function,wait"
+    let e = Store.query([run.clone()], from, to, sql, ALL_ROWS)?
+    let sampled = Map.new<str, u64>()
+    let blocked = Map.new<str, (u64, u64)>()
+    for i in 0u64..e.len() {
+        let kind = e.str_at(i, 0u64)
+        let n = e.num(i, 3u64) ?? 0u64
+        let time = e.num(i, 4u64) ?? 0u64
+        if kind == "sample" {
+            let f = e.str_at(i, 1u64)
+            out.samples = out.samples + n
+            sampled.insert(f.clone(), (sampled.get(f.clone()) ?? 0u64) + n)
+        } else if kind == "pushed off CPU" {
+            out.pushed_off_ns = out.pushed_off_ns + time
+        } else if kind == "blocked" {
+            let w = e.str_at(i, 2u64)
+            out.blocked_ns = out.blocked_ns + time
+            let had = blocked.get(w.clone()) ?? (0u64, 0u64)
+            blocked.insert(w, (had.0 + n, had.1 + time))
+        }
+    }
+    out.running_ns = lived.saturating_sub(out.blocked_ns + out.pushed_off_ns)
+
+    let by_samples = Vec.new<(u64, str)>()
+    for s in sampled.entries() { by_samples.push((s.1, s.0.clone())) }
+    by_samples.sort_by { a, b => match b.0.cmp(a.0) { .Equal => a.1.cmp(b.1), o => o } }
+    for i in 0u64..std.num.min(3u64, by_samples.len()) {
+        let f = ask(run, "SELECT name FROM functions WHERE id=${quote(by_samples[i].1)}")?
+        let full = if f.len() > 0u64 { f.str_at(0u64, 0u64) } else { "" }
+        out.functions.push(SampleRow { function: name(by_samples[i].1, 12u64), name: function_name(clean(full), 60u64), samples: by_samples[i].0 })
+    }
+    let by_time = Vec.new<(u64, u64, str)>()
+    for b in blocked.entries() { by_time.push((b.1.1, b.1.0, b.0.clone())) }
+    by_time.sort_by { a, b => match b.0.cmp(a.0) { .Equal => a.2.cmp(b.2), o => o } }
+    for i in 0u64..std.num.min(3u64, by_time.len()) {
+        let (time, n, wait) = by_time[i].clone()
+        let w = ask(run, "SELECT call,place FROM waits WHERE id=${quote(wait)}")?
+        let call = if w.len() > 0u64 { w.str_at(0u64, 0u64) } else { "" }
+        let place = if w.len() > 0u64 { w.str_at(0u64, 1u64) } else { "" }
+        out.places.push(InsideWait { id: name(wait, 12u64), call: name(call, 20u64), place: name(place, 100u64), total_ns: time, count: n })
+    }
+    out
+}
+
+fn share_text(part: u64, whole: u64) -> str {
+    "${(part.to_f64() / whole.to_f64() * 100.0 + 0.5).to_u64()}%"
+}
+
+pub fn ending_lines(e: WaitEnding, mut out: Vec<str>) {
+    if e.how.is_empty() {
+        out.push("end: ${e.not_recorded}")
+        return
+    }
+    let on = if e.lock.is_empty() { "" } else { ", on ${e.lock}" }
+    let at = match e.at_ns { .Some(v) => dur(v), .None => "a time not recorded" }
+    let from = if e.function.is_empty() {
+        "a place not recorded"
+    } else if e.places > 1u64 {
+        "${e.function} ${e.name}, one of ${count(e.places)} places"
+    } else if e.place.is_empty() {
+        "${e.function} ${e.name}"
+    } else {
+        "${e.function}  ${e.place}"
+    }
+    let line = if e.how == "thread" {
+        "${e.by} woke it, by a call at ${at} from ${from}${on}; the wait was over at ${dur(e.over_ns)}"
+    } else if e.how == "thread exit" {
+        "the wait was for ${e.by} to exit, which it did at ${at}"
+    } else if e.how == "child exit" {
+        "the wait was for child process ${e.process} to exit, which it did at ${at}; its first thread is ${e.by}"
+    } else if e.how == "timeout" {
+        "its timeout, at ${dur(e.over_ns)}${on}"
+    } else if e.how == "signal" {
+        "a signal interrupted it, at ${dur(e.over_ns)}${on}"
+    } else {
+        let why = if e.how == "one of several" {
+            "calls of more than one thread could have"
+        } else if e.how == "not traced" {
+            "tracing was off or records were lost during some of the wait"
+        } else {
+            "nothing traced could have: the kernel, or a process outside the run"
+        }
+        "who woke it is not known, recorded as ${e.how} (${why})${on}; over at ${dur(e.over_ns)}"
+    }
+    out.push("end: ${line}")
+    if !e.doing_note.is_empty() { out.push(e.doing_note.clone()) }
+    let Some(d) = e.doing else { return }
+    let whole = d.to_ns - d.from_ns
+    let states = Vec.new<str>()
+    states.push("running ${share_text(d.running_ns, whole)}")
+    states.push("blocked ${share_text(d.blocked_ns, whole)}")
+    states.push("pushed off CPU ${share_text(d.pushed_off_ns, whole)}")
+    if d.not_alive_ns > 0u64 { states.push("not alive ${share_text(d.not_alive_ns, whole)}") }
+    out.push("what ${e.by} did from ${dur(d.from_ns)} to ${dur(d.to_ns)}: ${std.text.join(states, ", ")}")
+    if d.samples > 0u64 {
+        let each = Vec.new<str>()
+        for f in d.functions { each.push("${count(f.samples)} in ${f.function} ${f.name}") }
+        out.push("  running, ${count(d.samples)} samples: ${std.text.join(each, ", ")}")
+    } else if d.running_ns > 0u64 {
+        out.push("  running: no samples")
+    }
+    for p in d.places {
+        let at_place = if p.id.is_empty() { "a place not recorded" } else { "${p.id}  ${p.call}  ${p.place}" }
+        out.push("  blocked ${share_text(p.total_ns, whole)} at ${at_place}")
+    }
+}
