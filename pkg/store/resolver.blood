@@ -27,8 +27,9 @@ pub service RunSource {
     /// The stacks of the run directory `dir`.
     fn run(dir: str) -> bh_runlog.Run fails { LoadError };
     /// The events going on between from_ns and to_ns (both included), in order of start.
+    /// `cut` says what could not be read.
     /// `Event.site` indexes `run.sites` and `Event.thread` `run.threads`.
-    fn events(run: bh_runlog.Run, from_ns: u64, to_ns: u64) -> Vec<bh_runlog.Event> fails { LoadError };
+    fn events(run: bh_runlog.Run, from_ns: u64, to_ns: u64) -> bh_runlog.Events fails { LoadError };
 }
 
 /// The run directory as bh_runlog wrote it.
@@ -38,7 +39,7 @@ pub layer RunSource.Disk: RunSource needs { std.sys.Fs } {
             e => fail LoadError { message: "$e" }
         }
     }
-    fn events(run: bh_runlog.Run, from_ns: u64, to_ns: u64) -> Vec<bh_runlog.Event> fails { LoadError } {
+    fn events(run: bh_runlog.Run, from_ns: u64, to_ns: u64) -> bh_runlog.Events fails { LoadError } {
         try { bh_runlog.events(run, from_ns, to_ns)? } catch {
             e => fail LoadError { message: "$e" }
         }

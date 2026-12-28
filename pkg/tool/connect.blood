@@ -44,7 +44,7 @@ fn cells(t: bh_store.Table) -> Table {
         }
         rows.push(out)
     }
-    Table { columns: t.columns.clone(), rows, left_out: t.left_out }
+    Table { columns: t.columns.clone(), rows, left_out: t.left_out, missing: t.missing.clone() }
 }
 
 fn refusal(e: bh_store.Error) -> str {

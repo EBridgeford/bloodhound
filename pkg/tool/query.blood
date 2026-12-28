@@ -33,6 +33,7 @@ pub fn table_text(t: Table) -> str {
         out.push(middle(std.text.join(cells, " | "), 1000u64))
     }
     if t.left_out > 0u64 { out.push("${count(t.left_out)} more rows left out") }
+    if !t.missing.is_empty() { out.push("not read: ${name(t.missing, 400u64)}") }
     lines_text(out)
 }
 
@@ -64,6 +65,7 @@ pub fn table_json(t: Table) -> str {
     }
     out.push_str("],\"left_out\":")
     out.push_u64(t.left_out)
+    if !t.missing.is_empty() { out.push_str(",\"missing\":"); push_json_str(mut out, t.missing) }
     out.push_str("}\n")
     out.to_str() ?? ""
 }

@@ -4,7 +4,7 @@ namespace bh_main
 
 pub enum Value { Null, Int(i64), Real(f64), Text(str) }
 
-pub struct Table { pub columns: Vec<str>, pub rows: Vec<Vec<Value>>, pub left_out: u64 }
+pub struct Table { pub columns: Vec<str>, pub rows: Vec<Vec<Value>>, pub left_out: u64, pub missing: str }
 
 pub const ALL_ROWS: u64 = 18446744073709551615u64
 

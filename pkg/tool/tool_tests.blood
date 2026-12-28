@@ -55,7 +55,7 @@ fn query_file(path: str, sql: str, limit: u64) -> Table needs { std.sys.Fs } fai
         }
         out.push(row)
     }
-    Table { columns, rows: out, left_out: rows.len() - shown }
+    Table { columns, rows: out, left_out: rows.len() - shown, missing: "" }
 }
 
 fn ran(path: str, argv: [str]) -> str needs { std.sys.Fs, std.test.Asserts } {
