@@ -911,6 +911,8 @@ priv fn write_wakes_run(dir: str, seed: u64, ending: Ending, most: u64) -> WakeM
     let r = Rng { s: seed * 2654435761u64 + 1u64 }
     let m = wake_model()
     with_writer(dir) { mut w =>
+    // the locks name processes 0 to 2
+    w.processes([process_named(1u32, "a"), process_named(2u32, "b"), process_named(3u32, "c")][..])?
     let s = WakeTable {}
     let from = 0u64
     for epoch in 0u64..3u64 {
@@ -970,7 +972,7 @@ priv fn sorted_text(v: Vec<str>) -> str {
 priv fn check_wake_rows(run: Run, m: WakeModel) needs { std.sys.Fs } fails { std.sys.IoError } {
     let got = wakes(run, 0u64, MAX)?
     assert got.cut == ""
-    assert sorted_text(row_lines(run, got.list.clone())) == sorted_text(m.rows)
+    assert sorted_text(row_lines(run, got.list)) == sorted_text(m.rows)
 }
 
 test "wakes: round trip over epochs, sums made again from the rows where they are missing" {
@@ -1005,7 +1007,7 @@ test "wakes: a window holds the waits going on in it" {
             let want: Vec<Wake> = [x for x in all if x.t_ns <= hi && wake_end(x) >= lo]
             let got = wakes(run, lo, hi)?.list
             assert got.len() == want.len()
-            assert std.text.join(row_lines(run, got.clone()), "\n") == std.text.join(row_lines(run, want), "\n")
+            assert std.text.join(row_lines(run, got), "\n") == std.text.join(row_lines(run, want), "\n")
         }
         std.sys.Fs.remove_tree(tmp)?
     }
@@ -1056,6 +1058,7 @@ test "wakes: past the most bytes rows stop, the sums go on, and the writer says 
         let m = wake_model()
         let from_ns = 0u64
         with_writer(dir) { mut w =>
+        w.processes([process_named(1u32, "a"), process_named(2u32, "b"), process_named(3u32, "c")][..])?
         w.wakes_bytes = 3000u64
         let s = WakeTable {}
         let t = Table { epoch: 0u32 }
@@ -1127,7 +1130,7 @@ test "a run of the format before this one reads, with no wakes" {
         pack.raw.clear()
         for i in 0u64..old.len() { pack.raw.push_byte(old.byte(i)) }
         pack.seal(META)
-        std.sys.Fs.write("$dir/stacks", pack.out.clone())?
+        std.sys.Fs.write("$dir/stacks", pack.out)?
         let run = read(dir)?
         assert run.cut == "" && run.meta.cwd == "/w" && run.locks.is_empty() && run.wake_counts.is_empty()
         assert wakes(run, 0u64, MAX)?.list.is_empty()

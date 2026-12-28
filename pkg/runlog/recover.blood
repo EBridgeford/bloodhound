@@ -105,6 +105,10 @@ priv fn Reading.recover_processes(mut r: Reading) {
     let numbers: Vec<u32> = []
     for k in r.processes.keys() { numbers.push(k) }
     numbers.sort()
+    // a lock names its process by index: give it the place in the list, where an index no entry names is left out
+    let place: Map<u32, u32> = Map.new()
+    for i in 0u64..numbers.len() { place.insert(numbers[i], i.to_u32()) }
+    for i in 0u64..r.run.locks.len() { r.run.locks[i].process = place.lookup(r.run.locks[i].process) ?? NO_THREAD }
     for k in numbers {
         if r.processes.remove(k) is .Some(p) { r.run.processes.push(p) }
     }

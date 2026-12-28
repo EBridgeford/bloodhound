@@ -64,7 +64,8 @@ An `add_*` call that fails has still added its item.
 
 - `run.wake_counts` are the epochs' sums added up, with run-wide sites (`scan`: `Epoch.wakes`, that epoch's sites).
   Rows written after an epoch's last sums are added to them, as late events are to totals. `run.locks` are
-  numbered as `add_lock` numbered them.
+  numbered as `add_lock` numbered them. The writer is given the index of a lock's process; in `run.locks` it is the
+  place of that process in `run.processes` (the same when every index was listed, NO_THREAD when this one was not).
 - `wakes` returns the rows of waits going on in `[from_ns, to_ns]`, in order of `t_ns`, then thread: the order of
   `events`, where a row's wait has the same `thread`, `t_ns` and `dur_ns`, so the two are joined in one pass. A damaged
   section is left out and named in its `cut`; a torn end of the file is also in `run.cut`. A run without the file has
@@ -227,7 +228,8 @@ It returns the bytes freed and the lost intervals (`from_ns`, `to_ns` as written
 CPU time of one thread on a shared machine, so rough (`bh_runlog_tool bench DIR`): 40,000 nodes, 60,000 sites, blocks of
 7,500 events. `add_event`/`add_call` 17 to 30 ns, `add_node` 10 to 25 ns, `add_site` 10 to 17 ns. Adding and flushing
 together: 0.10 to 0.18 % of one core at 15,000 events a second, 9.1 bytes an event for random data. `read`: 11 to 12 ms
-with 100 blocks and 17 to 19 ms with 1,000. `events` of one second: 0.9 to 1.4 ms.
+with 100 blocks and 17 to 19 ms with 1,000. `events` of one second: 0.9 to 1.4 ms. Rows of wakes, random ones: 13 bytes
+each on disk, so `wakes` is full at about 640,000; reading that many back takes 40 ms.
 
 ## Checks
 
