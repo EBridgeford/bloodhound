@@ -1,0 +1,350 @@
+namespace bh_record
+
+// The kernel events of one run. Each CPU has a ring for switches, samples, forks and maps, one for traced calls, so
+// that a storm of calls can lose only calls, and a small one for exec names. Then the counters.
+
+const IOC_ENABLE: u64 = 0x2400u64
+const IOC_DISABLE: u64 = 0x2401u64
+const IOC_SET_OUTPUT: u64 = 0x2405u64
+const IOC_ID: u64 = 0x80082407u64
+const CLOEXEC: u64 = 8u64
+const PAGE: u64 = 4096u64
+const RING_PAGES: u64 = 64u64
+const CALL_PAGES: u64 = 64u64
+const EXEC_PAGES: u64 = 2u64
+
+/// what a sample record stands for: 1 a CPU sample, 2 + 2k entry of traced call k, 3 + 2k its exit
+pub const IS_SAMPLE: u32 = 1u32
+
+pub struct Ring {
+    fd: i32
+    base: u64          // the metadata page; data follows it
+    size: u64          // of the data
+    stage: std.bytes.Bytes    // records copied out and not yet merged: [lo, hi)
+    lo: u64
+    hi: u64
+    tail: u64
+    calls: bool        // carries traced calls and nothing else
+    last: u64          // when the record last taken from it happened
+}
+
+pub struct Session {
+    rings: Vec<Ring>
+    execs: Vec<Ring>
+    samplers: Vec<i32>
+    traces: Vec<i32>
+    kinds: Map<u64, u32>
+    counters: Vec<(str, i32)>
+    fds: Vec<i32>
+    sampler: str
+    period: u64
+    missing: Vec<str>
+    calls: Vec<bh_traceid.Found>
+}
+
+fn open_event(a: std.bytes.Bytes, pid: i32, cpu: i32) -> i64 needs { bh_sys.Sys } {
+    bh_sys.Sys.perf_event_open(a.view_of(), pid, cpu, -1i32, CLOEXEC)
+}
+
+priv fn close_fd(fd: i32) needs { bh_sys.Sys } { let _ = bh_sys.Sys.close(fd) }
+
+/// a page to pass the kernel an address
+priv fn scratch() -> u64 needs { bh_sys.Sys } {
+    let p = bh_sys.Sys.map_anon(PAGE)
+    if p < 0i64 { 0u64 } else { p.to_u64() }
+}
+
+priv fn get_u64(addr: u64) -> u64 needs { bh_sys.Sys } {
+    let b = std.bytes.Bytes.zeroed(8u64)
+    let _ = bh_sys.Sys.peek(addr, mut b.slice_mut(0u64, 8u64))
+    std.bytes.load_u64_le(b.view_of(), 0u64)
+}
+
+/// the soft descriptor limit raised to the hard one: a traced run holds several events for each CPU
+priv fn raise_fd_limit() needs { bh_sys.Sys, bh_sys.Raw } {
+    let at = scratch()
+    if at == 0u64 { return }
+    // prlimit64(0, RLIMIT_NOFILE, NULL, old)
+    let got = match try bh_sys.Raw.c_syscall6(302i64, 0i64, 7i64, 0i64, at.to_i64(), 0i64) { .Ok(_) => true, .Err(_) => false }
+    if got {
+        let hard = get_u64(at + 8u64)
+        let b = std.bytes.Bytes.zeroed(16u64)
+        b.put_u64_le(0u64, hard)
+        b.put_u64_le(8u64, hard)
+        let _ = bh_sys.Sys.poke(at + 16u64, b.view_of())
+        match try bh_sys.Raw.c_syscall6(302i64, 0i64, 7i64, (at + 16u64).to_i64(), 0i64, 0i64) { .Ok(_) => {}, .Err(_) => {} }
+    }
+    let _ = bh_sys.Sys.munmap(at, PAGE)
+}
+
+/// a ring of `pages` for the event `fd`, or fewer when the kernel's limit on locked memory says so
+priv fn map_ring(fd: i32, pages: u64) -> Option<Ring> needs { bh_sys.Sys } {
+    let n = pages
+    while n >= 1u64 {
+        let got = bh_sys.Sys.mmap(fd, (n + 1u64) * PAGE, bh_sys.PROT_READ + bh_sys.PROT_WRITE, bh_sys.MAP_SHARED, 0u64)
+        if got >= 0i64 {
+            return .Some(Ring {
+                fd, base: got.to_u64(), size: n * PAGE, stage: std.bytes.Bytes.zeroed(n * PAGE * 2u64), lo: 0u64, hi: 0u64,
+                tail: 0u64, calls: false, last: 0u64
+            })
+        }
+        n = n / 2u64
+    }
+    .None
+}
+
+/// read the number in a sysfs file
+priv fn sys_number(path: str) -> u64 needs { std.sys.Fs } {
+    // sysfs gives every file a size of a page
+    let b = std.sys.Fs.read_regular_bounded(path, PAGE) ?? std.bytes.Bytes.new()
+    let t = (b.to_str() ?? "").trim().clone()
+    std.num.parse_u64(t) ?? 0u64
+}
+
+/// cycles between samples for about 1,000 a second on a CPU at full speed
+priv fn ibs_period() -> u64 needs { std.sys.Fs } {
+    let khz = sys_number("/sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq")
+    let p = if khz >= 1000000u64 && khz <= 10000000u64 { khz } else { 4500000u64 }
+    p & ~15u64
+}
+
+/// CPUs that are online, from the list "0-7,9"
+priv fn online_cpus() -> Vec<i32> needs { std.sys.Fs } {
+    let b = std.sys.Fs.read_regular_bounded("/sys/devices/system/cpu/online", PAGE) ?? std.bytes.Bytes.new()
+    let text = (b.to_str() ?? "").trim().clone()
+    let out: Vec<i32> = []
+    for part in text.split(",") {
+        let ends = part.split("-")
+        if ends.len() == 0u64 { continue }
+        let lo = std.num.parse_u64(ends[0u64]) ?? std.u64.MAX
+        if lo == std.u64.MAX { continue }
+        let hi = if ends.len() > 1u64 { std.num.parse_u64(ends[1u64]) ?? lo } else { lo }
+        for c in lo..=std.num.min(hi, lo + 4095u64) { out.push(c.to_i32()) }
+    }
+    if out.len() == 0u64 { out.push(0i32) }
+    out
+}
+
+fn Session.id_of(mut s: Session, fd: i32, at: u64, kind: u32) needs { bh_sys.Sys } {
+    if bh_sys.Sys.ioctl(fd, IOC_ID, at) >= 0i64 { s.kinds.insert(get_u64(at), kind) }
+}
+
+/// keep an event whose records go to `leader`'s ring
+fn Session.redirect(mut s: Session, fd: i64, leader: i32, at: u64, kind: u32) -> bool needs { bh_sys.Sys } {
+    if fd < 0i64 { return false }
+    let f = fd.to_i32()
+    if bh_sys.Sys.ioctl(f, IOC_SET_OUTPUT, leader.to_i64().to_u64()) < 0i64 {
+        close_fd(f)
+        return false
+    }
+    s.fds.push(f)
+    s.id_of(f, at, kind)
+    true
+}
+
+/// pick the best sampler this machine allows
+fn Session.choose_sampler(mut s: Session, pid: i32, cpu: i32) -> Option<(u64, u64)> needs { bh_sys.Sys, std.sys.Fs } {
+    let ibs = sys_number("/sys/bus/event_source/devices/ibs_op/type")
+    if ibs != 0u64 {
+        let p = ibs_period()
+        let fd = open_event(ibs_attr(ibs, p), pid, cpu)
+        if fd >= 0i64 {
+            close_fd(fd.to_i32())
+            s.sampler = "precise (AMD IBS)"
+            s.period = p
+            return .Some((ibs, p))
+        }
+    }
+    let fd = open_event(cycles_attr(1000u64), pid, cpu)
+    if fd >= 0i64 {
+        close_fd(fd.to_i32())
+        s.sampler = "cycles"
+        s.period = 1000u64
+        return .Some((0u64, 1000u64))
+    }
+    let fd2 = open_event(timer_attr(1000000u64), pid, cpu)
+    if fd2 >= 0i64 {
+        close_fd(fd2.to_i32())
+        s.sampler = "timer"
+        s.period = 1000000u64
+        return .Some((1u64, 1000000u64))
+    }
+    .None
+}
+
+priv fn Session.sampler_attr(s: Session, kind: (u64, u64)) -> std.bytes.Bytes {
+    if s.sampler == "cycles" {
+        cycles_attr(kind.1)
+    } else if s.sampler == "timer" {
+        timer_attr(kind.1)
+    } else {
+        ibs_attr(kind.0, kind.1)
+    }
+}
+
+fn Session.open_counters(mut s: Session, pid: i32) needs { bh_sys.Sys } {
+    let want: [(str, u64, u64); 5] = [
+        ("instructions", 0u64, 1u64), ("cycles", 0u64, 0u64), ("cache_misses", 0u64, 3u64), ("branch_misses", 0u64, 5u64),
+        ("page_faults", 1u64, 2u64)
+    ]
+    for i in 0u64..5u64 {
+        let w = want[i]
+        let fd = open_event(counter_attr(w.1, w.2), pid, -1i32)
+        if fd >= 0i64 {
+            s.counters.push((w.0.clone(), fd.to_i32()))
+            s.fds.push(fd.to_i32())
+        } else {
+            s.missing.push("The ${w.0} counter cannot be opened here.")
+        }
+    }
+}
+
+/// open everything for the held child `pid`. `calls` are traced; `wake` bytes of a ring wake the reader.
+/// Returns .None when not even switches can be recorded, with the reason in `missing`.
+pub fn Session.open(pid: i32, move calls: Vec<bh_traceid.Found>) -> Session needs { bh_sys.Sys, bh_sys.Raw, std.sys.Fs } {
+    let s = Session {
+        rings: [], execs: [], samplers: [], traces: [], kinds: Map.new(), counters: [], fds: [], sampler: "", period: 0u64,
+        missing: [], calls
+    }
+    raise_fd_limit()
+    let cpus = online_cpus()
+    let at = scratch()
+    if at == 0u64 {
+        s.missing.push("No memory for the recorder.")
+        return s
+    }
+    let chosen = s.choose_sampler(pid, cpus[0u64])
+    if chosen.is_none() { s.missing.push("CPU samples cannot be opened here.") }
+    let refused: Set<str> = Set.new()
+    let led = 0u64
+    for cpu in cpus {
+        let lead = open_event(side_attr(RING_PAGES * PAGE / 4u64), pid, cpu)
+        if lead < 0i64 { continue }
+        let l = lead.to_i32()
+        if map_ring(l, RING_PAGES) is .Some(r) {
+            s.rings.push(r)
+            s.fds.push(l)
+            led += 1u64
+        } else {
+            close_fd(l)
+            continue
+        }
+        let names = open_event(exec_attr(), pid, cpu)
+        if names >= 0i64 {
+            if map_ring(names.to_i32(), EXEC_PAGES) is .Some(r) {
+                s.execs.push(r)
+                s.fds.push(names.to_i32())
+            } else {
+                close_fd(names.to_i32())
+            }
+        }
+        if chosen is .Some(k) {
+            let fd = open_event(s.sampler_attr(k), pid, cpu)
+            if s.redirect(fd, l, at, IS_SAMPLE) { s.samplers.push(fd.to_i32()) }
+        }
+        // the first call that opens owns the ring of calls
+        let owner = -1i32
+        for i in 0u64..s.calls.len() {
+            let name = s.calls[i].name.clone()
+            if refused.contains(name.clone()) { continue }
+            let enter = open_event(enter_attr(s.calls[i].enter, CALL_PAGES * PAGE / 4u64), pid, cpu)
+            let exit = open_event(exit_attr(s.calls[i].exit), pid, cpu)
+            let ok_enter = false
+            if owner < 0i32 && enter >= 0i64 {
+                if map_ring(enter.to_i32(), CALL_PAGES) is .Some(r) {
+                    r.calls = true
+                    s.rings.push(r)
+                    owner = enter.to_i32()
+                    s.fds.push(owner)
+                    s.id_of(owner, at, (2u64 + 2u64 * i).to_u32())
+                    ok_enter = true
+                } else {
+                    close_fd(enter.to_i32())
+                }
+            } else {
+                ok_enter = s.redirect(enter, owner, at, (2u64 + 2u64 * i).to_u32())
+            }
+            let ok_exit = s.redirect(exit, owner, at, (3u64 + 2u64 * i).to_u32())
+            if ok_enter { s.traces.push(enter.to_i32()) }
+            if ok_exit { s.traces.push(exit.to_i32()) }
+            if !ok_enter || !ok_exit {
+                let _ = refused.insert(name.clone())
+                s.missing.push("The $name system call cannot be traced here.")
+            }
+        }
+    }
+    let _ = bh_sys.Sys.munmap(at, PAGE)
+    if s.rings.len() == 0u64 {
+        s.missing.push("Kernel events cannot be opened here (kernel.perf_event_paranoid, or a limit on locked memory).")
+    } else {
+        if led < cpus.len() { s.missing.push("Events cannot be opened on every CPU.") }
+        s.open_counters(pid)
+    }
+    s
+}
+
+pub fn Session.usable(s: Session) -> bool { s.rings.len() > 0u64 }
+
+/// switch every event of a group on or off; the kernel does the same for the children's copies
+priv fn set_all(fds: [i32], on: bool) needs { bh_sys.Sys } {
+    let req = if on { IOC_ENABLE } else { IOC_DISABLE }
+    for i in 0u64..fds.len() { let _ = bh_sys.Sys.ioctl(fds[i], req, 0u64) }
+}
+
+pub fn Session.sampling(s: Session, on: bool) needs { bh_sys.Sys } { set_all(s.samplers.view_of(), on) }
+
+pub fn Session.tracing(s: Session, on: bool) needs { bh_sys.Sys } { set_all(s.traces.view_of(), on) }
+
+/// Close the trace events for good, with their rings: a mapped ring keeps its event alive. Take what is in them first.
+pub fn Session.drop_traces(mut s: Session) needs { bh_sys.Sys } {
+    for fd in s.traces { let _ = bh_sys.Sys.ioctl(fd, IOC_DISABLE, 0u64) }
+    for i in 0u64..s.rings.len() {
+        if !s.rings[i].calls { continue }
+        let _ = bh_sys.Sys.munmap(s.rings[i].base, s.rings[i].size + PAGE)
+        s.rings[i].base = 0u64
+        s.rings[i].fd = -1i32
+    }
+    for fd in s.traces {
+        close_fd(fd)
+        for i in 0u64..s.fds.len() {
+            if s.fds[i] == fd { s.fds[i] = -1i32 }
+        }
+    }
+    s.traces.clear()
+}
+
+/// stop every event, so that the rings can be drained to the end
+pub fn Session.stop(s: Session) needs { bh_sys.Sys } {
+    set_all(s.samplers.view_of(), false)
+    set_all(s.traces.view_of(), false)
+    for r in s.rings {
+        if r.fd >= 0i32 { let _ = bh_sys.Sys.ioctl(r.fd, IOC_DISABLE, 0u64) }
+    }
+}
+
+/// the counters' values; one that was not counting all the time is not exact and is left out
+pub fn Session.counts(s: Session, mut out: Vec<bh_runlog.Counter>, mut multiplexed: Vec<str>) needs { bh_sys.Sys } {
+    let b = std.bytes.Bytes.zeroed(24u64)
+    for c in s.counters {
+        if bh_sys.Sys.read(c.1, mut b.slice_mut(0u64, 24u64)) != 24i64 { continue }
+        let value = std.bytes.load_u64_le(b.view_of(), 0u64)
+        let enabled = std.bytes.load_u64_le(b.view_of(), 8u64)
+        let running = std.bytes.load_u64_le(b.view_of(), 16u64)
+        if running < enabled {
+            multiplexed.push(c.0.clone())
+        } else {
+            out.push(bh_runlog.Counter { name: c.0.clone(), value })
+        }
+    }
+}
+
+pub fn Session.close(mut s: Session) needs { bh_sys.Sys } {
+    for r in s.rings {
+        if r.base != 0u64 { let _ = bh_sys.Sys.munmap(r.base, r.size + PAGE) }
+    }
+    for r in s.execs { let _ = bh_sys.Sys.munmap(r.base, r.size + PAGE) }
+    for fd in s.fds { if fd >= 0i32 { close_fd(fd) } }
+    s.rings.clear()
+    s.execs.clear()
+    s.fds.clear()
+}

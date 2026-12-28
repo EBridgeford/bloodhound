@@ -37,30 +37,32 @@ pub struct Summary {
     pub branch_misses: Option<u64>, pub page_faults: Option<u64>
     pub read_calls: Option<u64>, pub read_bytes: Option<u64>, pub write_calls: Option<u64>, pub write_bytes: Option<u64>
     pub samples: Option<u64>, pub sampler: Option<str>
-    pub functions: Vec<FnRow>, pub more_functions: u64, pub more_functions_share: f64
+    pub functions: Vec<FnRow>, pub callers: Vec<FnRow>, pub more_functions: u64, pub more_functions_share: f64
     pub waits: Vec<WaitRow>, pub more_waits: u64, pub more_waits_ns: u64
     pub calls_are: str, pub calls_partial: bool
     pub calls: Vec<CallRow>, pub more_calls: u64, pub futex_traced: Option<f64>
     pub busiest: Vec<ProcRow>, pub more_processes: u64
     pub short_threads: Option<u64>, pub short_threads_ns: Option<u64>, pub short_threads_samples: Option<u64>
-    pub reduced: Vec<str>, pub lost_records: Option<u64>, pub unfinished: bool
+    pub reduced: Vec<str>, pub lost_records: Option<u64>, pub lost_call_records: Option<u64>, pub unfinished: bool
     pub cut: str
     pub not_recorded: Vec<str>
 }
 
 /// How much of each list and name a summary keeps.
 @derive(Copy)
-pub struct Caps { pub width: u64, pub functions: u64, pub waits: u64, pub calls: u64, pub processes: u64 }
+pub struct Caps { pub width: u64, pub functions: u64, pub callers: u64, pub waits: u64, pub calls: u64, pub processes: u64 }
 
-pub const SUMMARY_CAPS: Caps = Caps { width: 80u64, functions: 8u64, waits: 6u64, calls: 3u64, processes: 4u64 }
+pub const SUMMARY_CAPS: Caps = Caps { width: 80u64, functions: 8u64, callers: 4u64, waits: 6u64, calls: 3u64, processes: 4u64 }
 
 /// The next smaller caps, or .None when there is nothing left to give up.
 pub fn Caps.smaller(c: Caps) -> Option<Caps> {
     if c.width > 40u64 { return .Some(Caps { width: c.width - 10u64, ..c }) }
     if c.functions > 3u64 { return .Some(Caps { functions: c.functions - 1u64, ..c }) }
+    if c.callers > 2u64 { return .Some(Caps { callers: c.callers - 1u64, ..c }) }
     if c.waits > 3u64 { return .Some(Caps { waits: c.waits - 1u64, ..c }) }
     if c.processes > 1u64 { return .Some(Caps { processes: c.processes - 1u64, ..c }) }
     if c.width > 24u64 { return .Some(Caps { width: c.width - 8u64, ..c }) }
+    if c.callers > 0u64 { return .Some(Caps { callers: c.callers - 1u64, ..c }) }
     if c.functions > 0u64 { return .Some(Caps { functions: c.functions - 1u64, ..c }) }
     if c.waits > 0u64 { return .Some(Caps { waits: c.waits - 1u64, ..c }) }
     if c.calls > 0u64 { return .Some(Caps { calls: c.calls - 1u64, ..c }) }
@@ -69,7 +71,7 @@ pub fn Caps.smaller(c: Caps) -> Option<Caps> {
     .None
 }
 
-priv const RUN_COLUMNS: str = "command,wall_ns,threads,processes,exit_code,signal,running_ns,pushed_off_ns,blocked_ns,program_ns,kernel_ns,instructions,cycles,cache_misses,branch_misses,page_faults,read_calls,read_bytes,write_calls,write_bytes,samples,sampler,futex_traced,short_threads,short_threads_ns,short_threads_samples,lost_records,complete"
+priv const RUN_COLUMNS: str = "command,wall_ns,threads,processes,exit_code,signal,running_ns,pushed_off_ns,blocked_ns,program_ns,kernel_ns,instructions,cycles,cache_misses,branch_misses,page_faults,read_calls,read_bytes,write_calls,write_bytes,samples,sampler,futex_traced,short_threads,short_threads_ns,short_threads_samples,lost_records,complete,lost_call_records"
 
 /// The summary of `run`, trimmed to `caps`.
 pub fn summary_of(run: str, caps: Caps) -> Summary needs { Store } fails { QueryError } {
@@ -84,25 +86,27 @@ pub fn summary_of(run: str, caps: Caps) -> Summary needs { Store } fails { Query
 
     let shown: u64 = 0u64
     let functions = Vec.new<FnRow>()
+    let callers = Vec.new<FnRow>()
     let more_functions = 0u64
     let more_share = 0.0
     if n > 0u64 {
         let big = ask(run, "SELECT count(*) FROM cpu WHERE run=${at} AND self_share>=0.005")?
-        let floor = std.num.max(3u64, big.num(0u64, 0u64) ?? 0u64)
+        let floor = std.num.max(1u64, big.num(0u64, 0u64) ?? 0u64)
         shown = std.num.min(floor, caps.functions)
-        let f = ask(run, "SELECT c.function,f.name,f.file,f.line,f.module,c.self_share,c.total_share FROM cpu c LEFT JOIN functions f ON f.id=c.function WHERE c.run=${at} ORDER BY c.self_share DESC,c.total_share DESC,c.function LIMIT ${shown}")?
+        let columns = "SELECT c.function,f.name,f.file,f.line,f.module,c.self_share,c.total_share FROM cpu c LEFT JOIN functions f ON f.id=c.function WHERE c.run=${at}"
+        let f = ask(run, "${columns} ORDER BY c.self_share DESC,c.total_share DESC,c.function LIMIT ${shown}")?
         let kept = 0.0
         for i in 0u64..f.len() {
             let own = f.real(i, 5u64) ?? 0.0
             kept = kept + own
-            functions.push(FnRow {
-                id: name(f.str_at(i, 0u64), 12u64)
-                name: name(f.str_at(i, 1u64), w)
-                at: location(f.str_at(i, 2u64), f.num(i, 3u64), f.str_at(i, 4u64), std.num.min(w, 40u64))
-                own_share: own
-                own_range: spread_of(own, n)
-                with_callees_share: f.real(i, 6u64) ?? 0.0
-            })
+            functions.push(fn_row(f, i, w, n))
+        }
+        if caps.callers > 0u64 {
+            let above = ask(run, "${columns} AND c.total_share>=0.05 AND c.total_share<0.95 ORDER BY c.total_share DESC,c.function LIMIT ${caps.callers + functions.len()}")?
+            for i in 0u64..above.len() {
+                let row = fn_row(above, i, w, n)
+                if callers.len() < caps.callers && !functions.any({ x => x.id == row.id }) { callers.push(row) }
+            }
         }
         let all = ask(run, "SELECT count(*),sum(self_share) FROM cpu WHERE run=${at}")?
         more_functions = (all.num(0u64, 0u64) ?? 0u64) - f.len()
@@ -139,10 +143,10 @@ pub fn summary_of(run: str, caps: Caps) -> Summary needs { Store } fails { Query
     let busiest = Vec.new<ProcRow>()
     let more_processes = 0u64
     if (processes ?? 0u64) > 1u64 {
-        let p = ask(run, "SELECT id,name,threads,running_ns FROM processes WHERE run=${at} ORDER BY running_ns DESC,id LIMIT ${caps.processes}")?
+        let p = ask(run, "SELECT id,name,threads,running_ns,command FROM processes WHERE run=${at} ORDER BY running_ns DESC,id LIMIT ${caps.processes}")?
         for i in 0u64..p.len() {
             busiest.push(ProcRow {
-                id: name(p.str_at(i, 0u64), 12u64), name: name(p.str_at(i, 1u64), w)
+                id: name(p.str_at(i, 0u64), 12u64), name: name(short_command(p.str_at(i, 4u64), p.str_at(i, 1u64)), w)
                 threads: p.num(i, 2u64), running_ns: p.num(i, 3u64)
             })
         }
@@ -178,7 +182,7 @@ pub fn summary_of(run: str, caps: Caps) -> Summary needs { Store } fails { Query
         read_calls: r.num(0u64, 16u64), read_bytes: r.num(0u64, 17u64)
         write_calls: r.num(0u64, 18u64), write_bytes: r.num(0u64, 19u64)
         samples, sampler: if sampler.is_empty() { Option.None } else { Option.Some(name(sampler, 32u64)) }
-        functions, more_functions, more_functions_share: more_share
+        functions, callers, more_functions, more_functions_share: more_share
         waits, more_waits: t.len() - keep, more_waits_ns: rest_ns
         calls_are: if others { "system" } else { "futex" }
         calls_partial: partial
@@ -186,11 +190,34 @@ pub fn summary_of(run: str, caps: Caps) -> Summary needs { Store } fails { Query
         busiest, more_processes
         short_threads: r.num(0u64, 23u64), short_threads_ns: r.num(0u64, 24u64), short_threads_samples: r.num(0u64, 25u64)
         reduced: reductions_of(run)?
-        lost_records: r.num(0u64, 26u64)
+        lost_records: r.num(0u64, 26u64), lost_call_records: r.num(0u64, 28u64)
         unfinished: (r.num(0u64, 27u64) ?? 1u64) == 0u64
         cut: name(cut_of(run)?, w + 40u64)
         not_recorded: missing
     }
+}
+
+/// A row of `function, name, file, line, module, self_share, total_share` of a run with n samples.
+fn fn_row(f: Table, i: u64, w: u64, n: u64) -> FnRow {
+    let own = f.real(i, 5u64) ?? 0.0
+    FnRow {
+        id: name(f.str_at(i, 0u64), 12u64)
+        name: name(f.str_at(i, 1u64), w)
+        at: location(f.str_at(i, 2u64), f.num(i, 3u64), f.str_at(i, 4u64), std.num.min(w, 40u64))
+        own_share: own
+        own_range: spread_of(own, n)
+        with_callees_share: f.real(i, 6u64) ?? 0.0
+    }
+}
+
+/// A command line with its program's directory left out, or the process name when there is none.
+pub fn short_command(command: str, process: str) -> str {
+    if command.is_empty() { return process.clone() }
+    let words = command.split(" ")
+    let parts = words[0u64].split("/")
+    let out = parts[parts.len() - 1u64].clone()
+    for i in 1u64..words.len() { out = "${out} ${words[i]}" }
+    out
 }
 
 /// A wait has one row in wait_times for each way its stacks are known.
@@ -258,6 +285,16 @@ pub fn exit_text(code: Option<i64>, signal: Option<i64>) -> str {
     }
 }
 
+/// What a run's lost records were.
+pub fn lost_text(all: Option<u64>, calls: Option<u64>) -> str {
+    match calls {
+        .Some(c) if c == (all ?? 0u64) => "${count(c)} records of traced calls, nothing else",
+        .Some(0) => "${count_or(all)} kernel records",
+        .Some(c) => "${count(c)} records of traced calls, ${count((all ?? 0u64).saturating_sub(c))} others",
+        .None => "${count_or(all)} kernel records",
+    }
+}
+
 fn range_text(share: f64, range: f64) -> str {
     "${pct(share)} ±${fixed(range * 100.0, 1u64)}"
 }
@@ -276,7 +313,8 @@ pub fn summary_text(s: Summary) -> str {
     let threads = match s.threads { .Some(n) => "${count(n)} threads", .None => "threads not recorded" }
     let procs = match s.processes { .Some(n) if n > 1u64 => "  ${count(n)} processes", _ => "" }
     out.push("${s.run}  ${dur_or(s.wall_ns)} wall  ${threads}${procs}  ${exit_text(s.exit_code, s.signal)}  ${s.command}")
-    out.push("thread time, exact: running ${dur_or(s.running_ns)}, pushed off CPU ${dur_or(s.pushed_off_ns)}, blocked ${dur_or(s.blocked_ns)}")
+    let hidden = (s.lost_records ?? 0u64) > (s.lost_call_records ?? 0u64)
+    out.push("thread time, ${if hidden { "NOT exact, stops may be among the lost records" } else { "exact" }}: running ${dur_or(s.running_ns)}, pushed off CPU ${dur_or(s.pushed_off_ns)}, blocked ${dur_or(s.blocked_ns)}")
     if s.program_ns.is_some() || s.kernel_ns.is_some() {
         out.push("running, by the kernel's clock tick: ${dur_or(s.program_ns)} in program code, ${dur_or(s.kernel_ns)} in the kernel")
     }
@@ -299,6 +337,10 @@ pub fn summary_text(s: Summary) -> str {
         out.push("program code by function, sampled (${count(s.samples ?? 0u64)} samples${by}): own code, with callees")
         for f in s.functions {
             out.push("  ${f.id}  ${range_text(f.own_share, f.own_range)}  ${pct(f.with_callees_share)}  ${f.name}  ${f.at}")
+        }
+        if !s.callers.is_empty() {
+            out.push("  more by time with callees (5 to 95%):")
+            for f in s.callers { out.push("  ${f.id}  ${range_text(f.own_share, f.own_range)}  ${pct(f.with_callees_share)}  ${f.name}  ${f.at}") }
         }
         if s.more_functions > 0u64 {
             out.push("  ${count(s.more_functions)} more functions, ${pct(s.more_functions_share)}")
@@ -329,7 +371,7 @@ pub fn summary_text(s: Summary) -> str {
         out.push("threads too short to sample well: ${count_or(s.short_threads)}, running ${dur_or(s.short_threads_ns)} in all, ${count_or(s.short_threads_samples)} samples")
     }
     for r in s.reduced { out.push("reduced: ${r}") }
-    if (s.lost_records ?? 0u64) > 0u64 { out.push("lost: ${count_or(s.lost_records)} kernel records") }
+    if (s.lost_records ?? 0u64) > 0u64 { out.push("lost: ${lost_text(s.lost_records, s.lost_call_records)}") }
     if !s.cut.is_empty() {
         out.push("incomplete, part of the run could not be read back: ${s.cut}")
     } else if s.unfinished {

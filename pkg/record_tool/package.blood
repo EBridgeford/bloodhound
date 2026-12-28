@@ -1,0 +1,14 @@
+Package {
+    name: "bh_record_tool"
+    version: "0.1.0"
+    entry: "bh_record_tool.main"
+    deps: [
+        Dep { name: "bh_remote", source: .Path { path: "../remote" }, allow_ffi: true, caps: [.Fs, .Process, .Stdio, .Env, .Clock] }
+        Dep { name: "bh_record", source: .Path { path: "../record" }, allow_ffi: true, caps: [.Fs, .Env, .Stdio, .Process, .Clock] }
+        Dep { name: "bh_runlog", source: .Path { path: "../runlog" }, caps: [.Fs] }
+        Dep { name: "bh_sys", source: .Path { path: "../sys" }, allow_ffi: true }
+        Dep { name: "bh_traceid", source: .Path { path: "../traceid" }, allow_ffi: true, caps: [.Fs, .Env, .Stdio] }
+    ]
+    caps: [.Fs, .Env, .Stdio, .Process, .Clock]
+    ffi: Ffi {}
+}

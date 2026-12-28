@@ -1,0 +1,39 @@
+namespace bh_record
+
+/// Open-addressed table from a nonzero 64-bit key to a u32, with a fixed number of slots. A caller whose key is a
+/// hash compares what the value names and probes again with `again`.
+pub struct Tab { keys: Vec<u64>, vals: Vec<u32>, mask: u64, used: u64 }
+
+pub fn Tab.new(slots: u64) -> Tab requires slots != 0u64 && (slots & (slots - 1u64)) == 0u64 {
+    Tab { keys: Vec.filled(slots, 0u64), vals: Vec.filled(slots, 0u32), mask: slots - 1u64, used: 0u64 }
+}
+
+pub fn Tab.clear(mut t: Tab) {
+    for i in 0u64..t.keys.len() { t.keys[i] = 0u64 }
+    t.used = 0u64
+}
+
+/// the slot holding `key`, or the empty slot where it belongs
+pub fn Tab.slot(t: Tab, key: u64) -> u64 {
+    let i = (key ^ (key >> 32u64)) & t.mask
+    while t.keys[i] != 0u64 && t.keys[i] != key { i = (i + 1u64) & t.mask }
+    i
+}
+
+pub fn Tab.put(mut t: Tab, slot: u64, key: u64, val: u32) {
+    if t.keys[slot] == 0u64 { t.used += 1u64 }
+    t.keys[slot] = key
+    t.vals[slot] = val
+}
+
+pub fn Tab.bytes(t: Tab) -> u64 { t.keys.len() * 12u64 }
+
+@overflow(wrap)
+@inline
+pub fn mix(h: u64, x: u64) -> u64 {
+    let y = (h ^ x) * 0x9E37_79B9_7F4A_7C15u64
+    y ^ (y >> 29u64)
+}
+
+/// a key is never 0, which marks an empty slot
+pub fn key_of(h: u64) -> u64 { h | 1u64 }

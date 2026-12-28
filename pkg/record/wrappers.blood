@@ -1,0 +1,119 @@
+namespace bh_record
+
+// The kernel walks user stacks by frame pointer. libc and the loader keep none, so at a system call inside them it
+// skips the frames between the call and the first caller with a frame pointer. Their unwind tables say where those
+// return addresses are, and the copied top of the stack holds them.
+
+const MAX_SKIPPED: u64 = 8u64
+const PT_LOAD: u32 = 1u32
+const RSP: u64 = 7u64
+const RBP: u64 = 6u64
+
+pub struct Lib { file: u32, table: bh_unwind.UnwindTable, segments: Vec<bh_elf.Segment> }
+
+pub struct Wrappers { libs: Vec<Lib>, extra: Vec<u64> }
+
+pub fn Wrappers.new() -> Wrappers { Wrappers { libs: [], extra: [] } }
+
+/// whether a library is one known to keep no frame pointers
+pub fn is_wrapper(path: str) -> bool {
+    let parts = path.split("/")
+    if parts.len() == 0u64 { return false }
+    let name = parts[parts.len() - 1u64].clone()
+    name.starts_with("libc.so") || name.starts_with("libc-") || name.starts_with("ld-") || name.starts_with("libpthread")
+}
+
+/// read the unwind tables of a library once, the first time it is mapped
+pub fn Wrappers.load(mut w: Wrappers, file: u32, path: str) needs { std.sys.Fs } {
+    for i in 0u64..w.libs.len() { if w.libs[i].file == file { return } }
+    let opened: Option<bh_elf.Elf> = try bh_elf.Elf.open(path)
+    let .Some(elf) = opened else { return }
+    let .Some(eh) = elf.section_by_name(".eh_frame") else { return }
+    let eh_addr = eh.addr
+    let eh_index = eh.index
+    let hdr_addr = 0u64
+    let hdr: Vec<u8> = []
+    if elf.section_by_name(".eh_frame_hdr") is .Some(h) {
+        hdr_addr = h.addr
+        hdr = elf.section_data(h.index) ?? []
+    }
+    let data = elf.section_data(eh_index) ?? []
+    let table = bh_unwind.UnwindTable.from_sections(data.view_of(), eh_addr, hdr.view_of(), hdr_addr, 0u64)
+    let segments: Vec<bh_elf.Segment> = []
+    for s in elf.segments() { if s.kind == PT_LOAD { segments.push(s) } }
+    w.libs.push(Lib { file, table, segments })
+}
+
+priv fn Wrappers.find(w: Wrappers, file: u64) -> Option<u64> {
+    for i in 0u64..w.libs.len() { if w.libs[i].file.to_u64() == file { return .Some(i) } }
+    .None
+}
+
+/// the CFA offset from rsp at `addr` (file form) and whether rbp was left alone there
+priv fn Wrappers.frame_at(mut w: Wrappers, addr: u64) -> Option<(u64, bool)> {
+    let .Some(i) = w.find(bh_runlog.addr_file(addr)) else { return .None }
+    let off = bh_runlog.addr_offset(addr)
+    let vaddr = std.u64.MAX
+    for k in 0u64..w.libs[i].segments.len() {
+        let s = w.libs[i].segments[k]
+        if off >= s.offset && off - s.offset < s.filesz { vaddr = s.vaddr + (off - s.offset) }
+    }
+    if vaddr == std.u64.MAX { return .None }
+    let .Some(row) = w.libs[i].table.row_index(vaddr) else { return .None }
+    let cfa: u64 = 0u64
+    if w.libs[i].table.rowstore[row].cfa is .RegOff { reg, off: o } {
+        if reg != RSP || o < 8i64 { return .None }
+        cfa = o.to_u64()
+    } else {
+        return .None
+    }
+    let kept = match w.libs[i].table.rowstore[row].rules[RBP] {
+        .Unset => true,
+        .Same => true,
+        _ => false,
+    }
+    .Some((cfa, kept))
+}
+
+/// Put the return addresses the kernel's walk skipped into `ips` (innermost first). `stack` is the copied top of
+/// the stack, from the stack pointer. False when the stack cannot be trusted to be whole.
+pub fn Wrappers.fix(mut w: Wrappers, procs: Procs, proc: u32, mut ips: Vec<u64>, stack: [u8]) -> bool {
+    if ips.len() == 0u64 { return false }
+    let pc = ips[0u64]
+    let off = 0u64
+    let whole = true
+    let clobbered = false
+    w.extra.clear()
+    while w.extra.len() < MAX_SKIPPED {
+        // a return address belongs to the call before it
+        let at = if w.extra.len() == 0u64 { pc } else { pc - 1u64 }
+        let .Some(frame) = w.frame_at(procs.norm(proc, at)) else { break }
+        if !frame.1 { clobbered = true }
+        let ra_at = off + frame.0 - 8u64
+        if ra_at + 8u64 > stack.len() {
+            whole = false
+            break
+        }
+        let ra = u64_at(stack, ra_at)
+        if ra < 4096u64 { break }
+        off += frame.0
+        w.extra.push(ra)
+        pc = ra
+    }
+    let k = w.extra.len()
+    if k == 0u64 { return whole }
+    let old = ips.len()
+    for _ in 0u64..k { ips.push(0u64) }
+    let j = old
+    while j > 1u64 {
+        j -= 1u64
+        ips[j + k] = ips[j]
+    }
+    for i in 0u64..k { ips[i + 1u64] = w.extra[i] }
+    // a library that used rbp for something else left the kernel's walk nothing to start from
+    if clobbered {
+        ips.truncate(k + 1u64)
+        return false
+    }
+    whole
+}

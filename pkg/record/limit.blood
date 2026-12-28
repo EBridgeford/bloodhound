@@ -1,0 +1,73 @@
+namespace bh_record
+
+// What recording costs the target, estimated, and what is given up to keep it low. The estimate is the recorder's
+// own CPU time plus a price for each record the kernel made. Prices are ns, measured in stage A on a Zen 4 by
+// timing programs with and without recording; to be calibrated again on a quiet machine.
+
+pub const PRICE_SAMPLE: u64 = 10000u64   // sampling alone added 1.3 % at 1,000 samples a second for each CPU
+pub const PRICE_ENTER: u64 = 1200u64     // futex entry with call chain: 1.1 to 1.4 us
+pub const PRICE_EXIT: u64 = 300u64
+pub const PRICE_SWITCH: u64 = 300u64     // one switch record; 0.6 us for the pair
+
+/// samples may cost this share of the target's CPU time, in thousandths, and everything together this
+pub const SAMPLE_SHARE: u64 = 9u64
+pub const TOTAL_SHARE: u64 = 45u64
+/// cost a run may have before any share is asked of it, so that a short run is recorded whole
+pub const ALLOWANCE_NS: u64 = 20000000u64
+/// the recorder's own CPU time that every run has once, however short: reading unwind tables, the first stacks
+pub const START_NS: u64 = 30000000u64
+/// sampling never goes below 1 in 2^MAX_LEVEL of the time: 125 a second from 1,000
+pub const MAX_LEVEL: u64 = 3u64
+/// CPU time over which the cost of samples at the current rate is judged
+const JUDGE_NS: u64 = 100000000u64
+/// checks with tracing off and still over budget before the trace events are closed
+const CLOSE_AFTER: u64 = 20u64
+
+/// records seen so far, by kind
+@derive(Copy)
+pub struct Seen { samples: u64, switches: u64, enters: u64, exits: u64 }
+
+pub struct Limit {
+    level: u64             // sampling runs 1 in 2^level of the time
+    tracing: bool
+    closed: bool
+    over_off: u64
+    mark_cpu: u64
+    mark_samples: u64
+}
+
+pub fn Limit.new() -> Limit {
+    Limit { level: 0u64, tracing: true, closed: false, over_off: 0u64, mark_cpu: 0u64, mark_samples: 0u64 }
+}
+
+pub fn estimate(seen: Seen, own_ns: u64) -> u64 {
+    own_ns.saturating_sub(START_NS) + seen.samples * PRICE_SAMPLE + seen.switches * PRICE_SWITCH + seen.enters * PRICE_ENTER + seen.exits * PRICE_EXIT
+}
+
+pub fn allowed(cpu_ns: u64, share: u64) -> u64 { cpu_ns / 1000u64 * share + ALLOWANCE_NS }
+
+/// samples are over their share: halve their rate, if the current rate is what keeps them over it
+pub fn Limit.check(mut l: Limit, cpu_ns: u64, own_ns: u64, seen: Seen) {
+    let cost = seen.samples * PRICE_SAMPLE
+    let since_cpu = cpu_ns.saturating_sub(l.mark_cpu)
+    let since_cost = (seen.samples - l.mark_samples) * PRICE_SAMPLE
+    if l.level < MAX_LEVEL && cost > allowed(cpu_ns, SAMPLE_SHARE) && since_cpu >= JUDGE_NS
+        && since_cost > since_cpu / 1000u64 * SAMPLE_SHARE
+    {
+        l.level += 1u64
+        l.mark_cpu = cpu_ns
+        l.mark_samples = seen.samples
+    }
+    if l.closed { return }
+    let total = estimate(seen, own_ns)
+    let most = allowed(cpu_ns, TOTAL_SHARE)
+    if l.tracing {
+        if total > most { l.tracing = false }
+    } else if total <= most / 10u64 * 9u64 {
+        l.tracing = true
+        l.over_off = 0u64
+    } else if total > most {
+        l.over_off += 1u64
+        if l.over_off >= CLOSE_AFTER { l.closed = true }
+    }
+}

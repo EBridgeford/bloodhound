@@ -56,10 +56,10 @@ test "bad code never traps" {
 }
 
 test "a process that is not there is refused" {
-    provide { std.os.Libc } { refused_check() }
+    provide { Files } { refused_check() }
 }
 
-fn refused_check() needs { std.os.Libc } {
+fn refused_check() needs { Files } {
     let r = Reader.new()
     let ips: Vec<u64> = Vec.new()
     ips.push(1u64)
@@ -79,10 +79,10 @@ test "a prologue after an early exit is a candidate only behind padding" {
 }
 
 test "tables stay within the limit, the least recently used going first" {
-    provide { std.os.Libc } { eviction_check() }
+    provide { Files } { eviction_check() }
 }
 
-fn eviction_check() needs { std.os.Libc } {
+fn eviction_check() needs { Files } {
     let t = Tables.new()
     let slots: Vec<u64> = Vec.new()
     for name in 0u64..3u64 {

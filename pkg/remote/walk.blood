@@ -5,7 +5,7 @@ namespace bh_remote
 
 pub const MAX_FRAMES: u64 = 1024u64
 
-fn evaluate(mut t: Target, tables: Tables, slot: u64, id: u64, fr: Frame, cfa: u64) -> u64 needs { std.os.Libc } fails { Unsure } {
+fn evaluate(mut t: Target, tables: Tables, slot: u64, id: u64, fr: Frame, cfa: u64) -> u64 needs { Files } fails { Unsure } {
     // these expressions read a signal frame, at and just above rsp
     if Target.load_word(mut t, fr.sp + 248u64) is .None { fail Unsure { reason: "stack unreadable" } }
     if fr.sp < t.lo && !Target.fill(mut t, fr.sp) { fail Unsure { reason: "stack unreadable" } }
@@ -22,7 +22,7 @@ fn evaluate(mut t: Target, tables: Tables, slot: u64, id: u64, fr: Frame, cfa: u
     }
 }
 
-fn word(mut t: Target, addr: u64) -> u64 needs { std.os.Libc } fails { Unsure } {
+fn word(mut t: Target, addr: u64) -> u64 needs { Files } fails { Unsure } {
     if Target.load_word(mut t, addr) is .Some(v) { return v }
     fail Unsure { reason: "stack unreadable" }
 }
@@ -34,7 +34,7 @@ fn missing(t: Target) -> Unsure {
 
 // Unwinds from start into out: the pc first, then return addresses.
 @overflow(wrap)
-pub fn walk(mut t: Target, mut tables: Tables, start: Frame, mut out: Vec<u64>) needs { std.os.Libc } fails { Unsure } {
+pub fn walk(mut t: Target, mut tables: Tables, start: Frame, mut out: Vec<u64>) needs { Files } fails { Unsure } {
     let fr = start
     let stack_end = Target.end_of(t, fr.sp)
     let doubt = Option<str>.None

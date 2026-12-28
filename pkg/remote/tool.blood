@@ -47,7 +47,7 @@ fn number_in(s: str) -> u64 {
     number(std.bytes.of_str(s), 0u64, 10u64).0
 }
 
-fn threads(pid: u32) -> Vec<u32> needs { std.os.Libc } {
+fn threads(pid: u32) -> Vec<u32> needs { Files, std.os.Libc } {
     let out: Vec<u32> = Vec.new()
     match try std.os.list_dir("/proc/$pid/task") {
         .Ok(entries) => {
@@ -62,12 +62,12 @@ fn threads(pid: u32) -> Vec<u32> needs { std.os.Libc } {
 }
 
 // CPU time this thread has used, in ns.
-fn cpu_ns() -> u64 needs { std.os.Libc } {
+fn cpu_ns() -> u64 needs { Files, std.os.Libc } {
     let d = slurp("/proc/thread-self/schedstat")
     number(d, 0u64, 10u64).0
 }
 
-fn maps_of(mut out: std.bytes.Bytes, pid: u32) needs { std.os.Libc } {
+fn maps_of(mut out: std.bytes.Bytes, pid: u32) needs { Files, std.os.Libc } {
     let text = slurp("/proc/$pid/maps")
     let i = 0u64
     while i < text.len() {
@@ -79,7 +79,7 @@ fn maps_of(mut out: std.bytes.Bytes, pid: u32) needs { std.os.Libc } {
     }
 }
 
-fn rounds(mut r: Reader, mut out: std.bytes.Bytes, pid: u32, o: Options) needs { std.os.Libc, std.sys.Clock } {
+fn rounds(mut r: Reader, mut out: std.bytes.Bytes, pid: u32, o: Options) needs { Files, std.os.Libc, std.sys.Clock } {
     let ips: Vec<u64> = Vec.new()
     for round in 0u64..o.rounds {
         if round > 0u64 { std.sys.Clock.sleep(std.time.millis(o.gap.to_i64())) }
@@ -93,7 +93,7 @@ fn rounds(mut r: Reader, mut out: std.bytes.Bytes, pid: u32, o: Options) needs {
     }
 }
 
-fn timing(mut r: Reader, mut out: std.bytes.Bytes, pid: u32, reps: u64) needs { std.os.Libc } {
+fn timing(mut r: Reader, mut out: std.bytes.Bytes, pid: u32, reps: u64) needs { Files, std.os.Libc } {
     let tids = threads(pid)
     if tids.len() == 0u64 { return }
     let ips: Vec<u64> = Vec.new()
@@ -128,7 +128,7 @@ fn timing(mut r: Reader, mut out: std.bytes.Bytes, pid: u32, reps: u64) needs { 
     say(mut out, "TIME reads $n cpu_mean_ns $mean wall_median_ns $median wall_p90_ns $p90 wall_max_ns $max mean_frames $depth")
 }
 
-fn live(mut r: Reader, mut out: std.bytes.Bytes, pid: u32, count: u64) needs { std.os.Libc } {
+fn live(mut r: Reader, mut out: std.bytes.Bytes, pid: u32, count: u64) needs { Files, std.os.Libc } {
     let ips: Vec<u64> = Vec.new()
     let tids = threads(pid)
     let seen: Set<str> = Set.new()
@@ -180,7 +180,8 @@ fn option(args: [str], mut o: Options) -> u64 {
     i
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.os.Libc } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    provide { Files, std.os.Libc } {
         let args = std.os.args()
         let o = Options { ms: 300u64, rounds: 1u64, gap: 300u64, reps: 2000u64, live: 0u64 }
         let i = option(args, mut o)
@@ -201,9 +202,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Process, std.sys.Clock, std.sys
                 1u8
             },
         }
+    }
 }
 
-fn check(move child: std.sys.IoChild, o: Options) needs { std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+fn check(move child: std.sys.IoChild, o: Options) needs { Files, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let pid = std.sys.IoChild.pid(child)
     std.sys.Clock.sleep(std.time.millis(o.ms.to_i64()))
     let r = Reader.new()

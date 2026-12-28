@@ -1,0 +1,174 @@
+namespace bh_record_tool
+
+// For the checks: records a program and prints what the run directory then holds, as JSON.
+//
+//     bh_record_tool HOME OUT.json [--calls] [--check] -- PROGRAM ARGS...
+//
+// Exits as the program did (128 + signal when one killed it).
+
+@derive(std.Json)
+struct Thread { tid: u64, pid: u64, name: str, start_ns: u64, end_ns: u64, run_ns: u64, blocked_ns: u64, pushed_ns: u64, samples: u64, stops: u64 }
+@derive(std.Json)
+struct Process { pid: u64, ppid: u64, name: str, exe: str, args: Vec<str>, start_ns: u64, end_ns: u64 }
+@derive(std.Json)
+struct Frame { file: u64, offset: u64 }
+@derive(std.Json)
+struct Site { what: u64, call: u64, n: u64, ns: u64, blocked_ns: u64, stack: Vec<Frame> }
+@derive(std.Json)
+struct Wait { thread: u64, kind: u64, t_ns: u64, dur_ns: u64, site: u64 }
+@derive(std.Json)
+struct Counter { name: str, value: u64 }
+@derive(std.Json)
+struct Reduction { t_ns: u64, end_ns: u64, what: str, detail: str }
+@derive(std.Json)
+struct Loss { t_ns: u64, records: u64 }
+
+@derive(std.Json)
+struct Report {
+    dir: str
+    status: i64
+    problem: str
+    finished: bool
+    left_running: u64
+    start_mono_ns: u64
+    same: u64
+    differ: u64
+    lost: u64
+    unmatched: u64
+    partial_stacks: u64
+    stored_bytes: u64
+    own_cpu_ns: u64
+    record_cpu_ns: u64
+    cut: str
+    sampler: str
+    period: u64
+    missing: Vec<str>
+    wall_ns: u64
+    user_ns: u64
+    kernel_ns: u64
+    traced_ns: u64
+    est_cost_ns: u64
+    records: u64
+    samples: u64
+    counters: Vec<Counter>
+    threads: Vec<Thread>
+    processes: Vec<Process>
+    reductions: Vec<Reduction>
+    losses: Vec<Loss>
+    files: Vec<str>
+    sites: Vec<Site>
+    waits: Vec<Wait>
+    events: u64
+}
+
+fn report(o: bh_record.Outcome) -> Report needs { std.sys.Fs } {
+    let out = Report {
+        dir: o.dir.clone(), status: o.status.to_i64(), problem: o.problem.clone(), finished: false,
+        left_running: o.left_running, start_mono_ns: o.start_mono_ns, same: o.same, differ: o.differ, lost: o.lost,
+        unmatched: o.unmatched, partial_stacks: o.partial_stacks, stored_bytes: o.stored_bytes,
+        own_cpu_ns: o.own_cpu_ns, record_cpu_ns: 0u64, cut: "", sampler: "", period: 0u64, missing: [], wall_ns: 0u64,
+        user_ns: 0u64, kernel_ns: 0u64, traced_ns: 0u64, est_cost_ns: 0u64, records: 0u64, samples: 0u64, counters: [],
+        threads: [], processes: [], reductions: [], losses: [], files: [], sites: [], waits: [], events: 0u64
+    }
+    if o.dir == "" { return out }
+    let read: Result<bh_runlog.Run, std.sys.IoError> = try bh_runlog.read(o.dir.clone())
+    let .Ok(run) = read else {
+        out.cut = "the run cannot be read"
+        return out
+    }
+    out.cut = run.cut.clone()
+    out.sampler = run.meta.sampler.clone()
+    out.period = run.meta.period
+    out.missing = run.meta.missing.clone()
+    if run.end is .Some(f) {
+        out.finished = true
+        out.wall_ns = f.wall_ns
+        out.user_ns = f.user_ns
+        out.kernel_ns = f.kernel_ns
+        out.traced_ns = f.traced_ns
+        out.est_cost_ns = f.est_cost_ns
+        out.records = f.records
+        out.samples = f.samples
+        for c in f.counters { out.counters.push(Counter { name: c.name.clone(), value: c.value }) }
+    }
+    for t in run.threads {
+        out.threads.push(Thread {
+            tid: t.tid.to_u64(), pid: t.pid.to_u64(), name: t.name.clone(), start_ns: t.start_ns, end_ns: t.end_ns,
+            run_ns: t.run_ns, blocked_ns: t.blocked_ns, pushed_ns: t.pushed_ns, samples: t.samples, stops: t.stops
+        })
+    }
+    for p in run.processes {
+        out.processes.push(Process {
+            pid: p.pid.to_u64(), ppid: p.ppid.to_u64(), name: p.name.clone(), exe: p.exe.clone(), args: p.args.clone(),
+            start_ns: p.start_ns, end_ns: p.end_ns
+        })
+    }
+    for r in run.reductions {
+        out.reductions.push(Reduction { t_ns: r.t_ns, end_ns: r.end_ns, what: r.what.clone(), detail: r.detail.clone() })
+    }
+    for l in run.losses { out.losses.push(Loss { t_ns: l.t_ns, records: l.records }) }
+    for f in run.files { out.files.push(f.path.clone()) }
+    for i in 0u64..run.sites.len() {
+        let s = run.sites[i]
+        let stack: Vec<Frame> = []
+        stack.push(Frame { file: bh_runlog.addr_file(s.leaf), offset: bh_runlog.addr_offset(s.leaf) })
+        let n = s.node.to_u64()
+        while n != 0u64 && n < run.nodes.len() {
+            let a = run.nodes[n].addr
+            stack.push(Frame { file: bh_runlog.addr_file(a), offset: bh_runlog.addr_offset(a) })
+            n = run.nodes[n].parent.to_u64()
+        }
+        let c = run.counts[i]
+        out.sites.push(Site { what: s.what.to_u64(), call: s.call.to_u64(), n: c.n, ns: c.ns, blocked_ns: c.blocked_ns, stack })
+    }
+    let got: Result<bh_runlog.Events, std.sys.IoError> = try bh_runlog.events(run, 0u64, std.u64.MAX)
+    if got is .Ok(all) {
+        out.events = all.list.len()
+        if all.cut != "" { out.cut = "${out.cut} ${all.cut}" }
+        for i in 0u64..all.list.len() {
+            let e = all.list[i]
+            if !bh_runlog.is_wait(e.kind) { continue }
+            out.waits.push(Wait { thread: e.thread.to_u64(), kind: e.kind.to_u64(), t_ns: e.t_ns, dur_ns: e.dur_ns, site: e.site.to_u64() })
+        }
+    }
+    out
+}
+
+fn usage() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("usage: bh_record_tool HOME OUT.json [--calls] [--check] -- PROGRAM ARGS...")
+    2u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        bh_traceid.Probe.Live, bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child, std.sys.Host, bh_remote.Files
+    } {
+        let args = std.os.args()
+        if args.len() < 4u64 { return usage() }
+        let options = bh_record.Options { home: args[0u64].clone() }
+        let i = 2u64
+        while i < args.len() && args[i] != "--" {
+            if args[i] == "--calls" { options.calls = true } else if args[i] == "--check" { options.check = true } else { return usage() }
+            i += 1u64
+        }
+        let program: Vec<str> = []
+        for k in (i + 1u64)..args.len() { program.push(args[k].clone()) }
+        let ran: Result<bh_record.Outcome, bh_record.NotStarted> = try bh_record.record(options, program)
+        match ran {
+            .Ok(o) => {
+                let r = report(o)
+                let text = std.json.encode(r)
+                let out = std.bytes.Bytes.new()
+                out.push_str(text)
+                let saved: Result<(), std.sys.IoError> = try std.sys.Fs.write(args[1u64].clone(), std.bytes.Bytes.into_vec(move out))
+                if saved is .Err(e) { std.sys.Stdio.eprintln("bh_record_tool: $e") }
+                let signal = o.status & 127i32
+                if signal != 0i32 { (128i32 + signal).to_u8() } else { ((o.status >> 8i32) & 255i32).to_u8() }
+            },
+            .Err(e) => {
+                std.sys.Stdio.eprintln("bh_record_tool: ${e.program}: ${e.reason}")
+                127u8
+            },
+        }
+    }
+}

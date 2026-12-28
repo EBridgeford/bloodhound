@@ -1,0 +1,349 @@
+namespace bh_record
+
+// The state machine on made-up records.
+
+const MS: u64 = 1000000u64
+const APP: u32 = 100u32
+
+fn app() -> Core {
+    let c = Core.new(APP, "app", "/bin/app", ["app"], true, false)
+    c.mmap(0u64, APP, 4096u64, 65536u64, 0u64, "/bin/app", "aa")
+    c
+}
+
+fn ips(a: u64, b: u64) -> Vec<u64> { [a, b] }
+
+fn kinds_of(c: Core) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for i in 0u64..c.out.len() {
+        let k = c.out[i].event.kind
+        if k <= bh_runlog.CALL { v.push(k) }
+    }
+    v
+}
+
+fn thread_of(c: Core, tid: u32) -> u64 {
+    for i in 0u64..c.threads.list.len() {
+        let at = c.threads.list.len() - 1u64 - i
+        if c.threads.list[at].tid == tid { return at }
+    }
+    std.u64.MAX
+}
+
+/// the event `n` of one of the kinds that name a site
+fn event(c: Core, n: u64) -> bh_runlog.Event {
+    let seen = 0u64
+    for i in 0u64..c.out.len() {
+        if c.out[i].event.kind <= bh_runlog.CALL {
+            if seen == n { return c.out[i].event }
+            seen += 1u64
+        }
+    }
+    bh_runlog.Event { thread: 0u32, kind: 255u8, t_ns: 0u64, dur_ns: 0u64, site: 0u32 }
+}
+
+fn site_of(c: Core, n: u64) -> bh_runlog.Site { c.stacks.sites[event(c, n).site.to_u64()] }
+
+fn life_is_whole(c: Core) -> bool {
+    for i in 0u64..c.threads.list.len() {
+        let life = c.threads.list[i].end_ns - c.threads.list[i].start_ns
+        let parts = c.threads.list[i].run_ns + c.threads.list[i].blocked_ns + c.threads.list[i].pushed_ns
+        if life != parts { return false }
+    }
+    true
+}
+
+test "running, blocked and pushed off make up a life" {
+    let c = app()
+    c.switch(2u64 * MS, APP, APP, true, false)
+    c.switch(5u64 * MS, APP, APP, false, false)
+    c.switch(6u64 * MS, APP, APP, true, true)
+    c.switch(7u64 * MS, APP, APP, false, false)
+    c.exit(9u64 * MS, APP)
+    assert c.finish(9u64 * MS) == 0u64
+    assert c.threads.list[0u64].run_ns == 5u64 * MS
+    assert c.threads.list[0u64].blocked_ns == 3u64 * MS
+    assert c.threads.list[0u64].pushed_ns == MS
+    assert c.threads.list[0u64].stops == 2u64
+    assert life_is_whole(c)
+    assert kinds_of(c) == [bh_runlog.WAIT_LAST, bh_runlog.PUSHED]
+}
+
+test "a wait in a traced call takes the call's stack, and the call counts its blocked time" {
+    let c = app()
+    c.sample(MS, APP, APP, ips(4100u64, 4200u64).view_of(), 7u64)
+    c.enter(2u64 * MS, APP, APP, 202u16, ips(4300u64, 4400u64).view_of(), true)
+    c.switch(3u64 * MS, APP, APP, true, false)
+    c.switch(8u64 * MS, APP, APP, false, false)
+    c.leave(9u64 * MS, APP, 202u16)
+    assert kinds_of(c) == [bh_runlog.SAMPLE, bh_runlog.WAIT_TRACED, bh_runlog.CALL]
+    assert site_of(c, 1u64).call == 202u16
+    assert site_of(c, 1u64).leaf == bh_runlog.addr_of(1u64, 204u64)
+    assert event(c, 2u64).dur_ns == 7u64 * MS
+    let call = event(c, 2u64).site.to_u64()
+    assert c.stacks.counts[call].blocked_ns == 5u64 * MS
+    assert c.stacks.counts[call].n == 1u64
+}
+
+test "tracing off during a call: the wait falls back to the last sample" {
+    let c = app()
+    c.sample(MS, APP, APP, ips(4100u64, 4200u64).view_of(), 7u64)
+    c.enter(2u64 * MS, APP, APP, 202u16, ips(4300u64, 4400u64).view_of(), true)
+    c.gaps.open(10u64 * MS)
+    c.gaps.close(12u64 * MS)
+    c.switch(20u64 * MS, APP, APP, true, false)
+    c.switch(30u64 * MS, APP, APP, false, false)
+    assert event(c, 1u64).kind == bh_runlog.WAIT_LAST
+    assert site_of(c, 1u64).leaf == bh_runlog.addr_of(1u64, 4u64)
+    // a call entered after the gap is trusted again
+    c.enter(40u64 * MS, APP, APP, 202u16, ips(4300u64, 4400u64).view_of(), true)
+    c.switch(41u64 * MS, APP, APP, true, false)
+    c.switch(42u64 * MS, APP, APP, false, false)
+    assert kinds_of(c) == [bh_runlog.SAMPLE, bh_runlog.WAIT_LAST, bh_runlog.CALL, bh_runlog.WAIT_TRACED]
+}
+
+test "a stack that could not be read whole is not a traced wait" {
+    let c = app()
+    c.enter(MS, APP, APP, 202u16, ips(4300u64, 4400u64).view_of(), false)
+    c.switch(2u64 * MS, APP, APP, true, false)
+    c.switch(3u64 * MS, APP, APP, false, false)
+    assert event(c, 0u64).kind == bh_runlog.WAIT_LAST
+}
+
+test "a sample inside a call ends it: its exit was not seen" {
+    let c = app()
+    c.enter(MS, APP, APP, 202u16, ips(4300u64, 4400u64).view_of(), true)
+    c.sample(5u64 * MS, APP, APP, ips(4100u64, 4200u64).view_of(), 7u64)
+    assert event(c, 0u64).kind == bh_runlog.CALL
+    assert event(c, 0u64).dur_ns == 0u64
+}
+
+test "an outside read counts only for the stop it was made in" {
+    let c = app()
+    c.switch(MS, APP, APP, true, false)
+    let .Some(w) = c.next_want(10u64 * MS, 5u64 * MS) else { assert false; return }
+    c.outside(w, 11u64 * MS, true, 35u16, ips(4500u64, 4600u64).view_of())
+    c.switch(20u64 * MS, APP, APP, false, false)
+    assert event(c, 0u64).kind == bh_runlog.WAIT_OUTSIDE
+    assert site_of(c, 0u64).call == 35u16
+    // the thread woke while it was being read
+    c.switch(21u64 * MS, APP, APP, true, false)
+    let .Some(again) = c.next_want(40u64 * MS, 5u64 * MS) else { assert false; return }
+    c.outside(again, 50u64 * MS, true, 35u16, ips(4500u64, 4600u64).view_of())
+    c.switch(45u64 * MS, APP, APP, false, false)
+    assert event(c, 1u64).kind == bh_runlog.WAIT_LAST
+}
+
+test "a new thread waits for a CPU until its first switch in; a reused id is a new thread" {
+    let c = app()
+    c.fork(MS, APP, APP, 101u32, APP)
+    c.switch(3u64 * MS, 101u32, APP, false, false)
+    c.exit(4u64 * MS, 101u32)
+    // the last switch of a thread that ended makes nothing
+    c.switch(4u64 * MS + 10u64, 101u32, APP, true, false)
+    assert c.threads.list.len() == 2u64
+    assert c.threads.live_count() == 1u64
+    c.fork(5u64 * MS, APP, APP, 101u32, APP)
+    c.switch(6u64 * MS, 101u32, APP, false, false)
+    let _ = c.finish(8u64 * MS)
+    assert c.threads.list.len() == 3u64
+    assert c.threads.list[1u64].pushed_ns == 2u64 * MS
+    assert c.threads.list[2u64].run_ns == 2u64 * MS
+    assert life_is_whole(c)
+}
+
+test "a process inherits maps, exec replaces them, and its end frees it" {
+    let c = app()
+    c.fork(MS, 200u32, APP, 200u32, APP)
+    c.switch(2u64 * MS, 200u32, 200u32, false, false)
+    c.sample(3u64 * MS, 200u32, 200u32, ips(4100u64, 4200u64).view_of(), 1u64)
+    assert site_of(c, 1u64).leaf == bh_runlog.addr_of(1u64, 4u64)
+    c.describe(200u32, 4u64 * MS, "/bin/other", ["other", "-x"])
+    c.comm(4u64 * MS, 200u32, 200u32, "other", true)
+    c.mmap(5u64 * MS, 200u32, 4096u64, 4096u64, 8192u64, "/bin/other", "bb")
+    c.sample(6u64 * MS, 200u32, 200u32, ips(4100u64, 4200u64).view_of(), 1u64)
+    assert site_of(c, 2u64).leaf == bh_runlog.addr_of(2u64, 8196u64)
+    c.exit(7u64 * MS, 200u32)
+    assert c.procs.find(200u32).is_none()
+    assert c.procs.list[1u64].name == "other"
+    assert c.procs.list[1u64].exe == "/bin/other"
+    assert c.procs.list[1u64].args == ["other", "-x"]
+    assert c.procs.list[1u64].ppid == APP
+    assert c.procs.list[1u64].end_ns == 7u64 * MS
+    assert c.finish(8u64 * MS) == 0u64
+}
+
+test "an older exec read late does not replace a newer one" {
+    let c = app()
+    c.fork(MS, 200u32, APP, 200u32, APP)
+    c.describe(200u32, 9u64 * MS, "/bin/new", ["new"])
+    c.describe(200u32, 2u64 * MS, "/bin/old", ["old"])
+    c.comm(9u64 * MS, 200u32, 200u32, "new", true)
+    assert c.procs.list[1u64].args == ["new"]
+}
+
+test "arguments read before the fork record was handled are kept" {
+    let c = app()
+    c.describe(200u32, 2u64 * MS, "/bin/other", ["other"])
+    c.fork(MS, 200u32, APP, 200u32, APP)
+    c.comm(2u64 * MS, 200u32, 200u32, "other", true)
+    assert c.procs.list[1u64].args == ["other"]
+}
+
+test "what was read of a second exec waits for its own record" {
+    let c = app()
+    c.fork(MS, 200u32, APP, 200u32, APP)
+    c.describe(200u32, 9u64 * MS, "/bin/true", ["true"])
+    c.comm(2u64 * MS, 200u32, 200u32, "env", true)
+    assert c.procs.list[1u64].args.len() == 0u64
+    c.comm(9u64 * MS, 200u32, 200u32, "true", true)
+    assert c.procs.list[1u64].args == ["true"]
+}
+
+test "exec by one thread of several ends the others" {
+    let c = app()
+    c.fork(MS, APP, APP, 101u32, APP)
+    c.switch(2u64 * MS, 101u32, APP, false, false)
+    c.comm(3u64 * MS, APP, APP, "next", true)
+    assert c.threads.live_count() == 1u64
+    assert c.threads.list[1u64].end_ns == 3u64 * MS
+}
+
+test "what is left running at the end is counted and closed" {
+    let c = app()
+    c.fork(MS, 200u32, APP, 200u32, APP)
+    c.switch(2u64 * MS, 200u32, 200u32, false, false)
+    c.switch(3u64 * MS, 200u32, 200u32, true, false)
+    c.exit(4u64 * MS, APP)
+    assert c.finish(5u64 * MS) == 1u64
+    assert c.threads.list[1u64].end_ns == 5u64 * MS
+    assert c.threads.list[1u64].blocked_ns == 2u64 * MS
+    assert life_is_whole(c)
+}
+
+test "lost records are kept, and nothing that spans them is trusted" {
+    let c = app()
+    c.enter(MS, APP, APP, 202u16, ips(4300u64, 4400u64).view_of(), true)
+    c.lose(2u64 * MS, 2u64 * MS, 12u64, true)
+    c.switch(3u64 * MS, APP, APP, true, false)
+    c.switch(4u64 * MS, APP, APP, false, false)
+    assert event(c, 0u64).kind == bh_runlog.WAIT_LAST
+    assert c.lost == 12u64
+    assert c.losses.len() == 1u64
+}
+
+test "switch records out of step are counted, not believed" {
+    let c = app()
+    // back in without having left
+    c.switch(2u64 * MS, APP, APP, false, false)
+    // left twice
+    c.switch(3u64 * MS, APP, APP, true, false)
+    c.switch(9u64 * MS, APP, APP, true, false)
+    c.switch(10u64 * MS, APP, APP, false, false)
+    assert c.unmatched == 2u64
+    assert c.threads.list[0u64].blocked_ns == MS
+}
+
+test "a full table starts another, and open waits keep their stacks" {
+    let c = app()
+    c.enter(MS, APP, APP, 202u16, ips(4300u64, 4400u64).view_of(), true)
+    c.switch(2u64 * MS, APP, APP, true, false)
+    c.fork(3u64 * MS, APP, APP, 101u32, APP)
+    c.switch(3u64 * MS, 101u32, APP, false, false)
+    let i = 0u64
+    while !c.stacks.full() {
+        c.sample(4u64 * MS, 101u32, APP, ips(4100u64, 4200u64 + i).view_of(), 1u64)
+        i += 1u64
+    }
+    c.renew()
+    assert c.stacks.epoch == 1u32
+    // the root and the two stacks the live threads hold
+    assert c.stacks.nodes.len() == 3u64
+    c.out.clear()
+    c.switch(9u64 * MS, APP, APP, false, false)
+    assert event(c, 0u64).kind == bh_runlog.WAIT_TRACED
+    let at = site_of(c, 0u64)
+    assert c.stacks.nodes[at.node.to_u64()].addr == bh_runlog.addr_of(1u64, 303u64)
+}
+
+test "recursion folds back onto the path" {
+    let s = Stacks.new()
+    let chain: Vec<u64> = [9u64, 5u64, 7u64, 5u64, 7u64, 3u64]
+    let st = s.intern(chain.view_of())
+    let back: Vec<u64> = []
+    s.addresses(st, mut back)
+    assert back == [9u64, 5u64, 7u64, 3u64]
+}
+
+test "the slowest waits are the longest" {
+    let s = Slowest.new()
+    for i in 1u64..=300u64 {
+        s.offer(bh_runlog.SlowWait {
+            epoch: 0u32, event: bh_runlog.Event { thread: 0u32, kind: 2u8, t_ns: i, dur_ns: (i * 37u64) % 301u64, site: 0u32 }
+        })
+    }
+    assert s.list.len() == SLOWEST
+    for i in 0u64..s.list.len() { assert s.list[i].event.dur_ns > 200u64 }
+}
+
+test "samples over their share halve the rate, down to one in eight" {
+    let l = Limit.new()
+    // a second of CPU sampled 1,000 times stays within the allowance
+    l.check(1000u64 * MS, 0u64, Seen { samples: 1000u64, switches: 0u64, enters: 0u64, exits: 0u64 })
+    assert l.level == 0u64
+    l.check(10000u64 * MS, 0u64, Seen { samples: 20000u64, switches: 0u64, enters: 0u64, exits: 0u64 })
+    assert l.level == 1u64
+    // at half the rate it fits, so it stays
+    l.check(20000u64 * MS, 0u64, Seen { samples: 24000u64, switches: 0u64, enters: 0u64, exits: 0u64 })
+    assert l.level == 1u64
+    let n = 24000u64
+    for i in 3u64..10u64 {
+        n += 20000u64
+        l.check(i * 10000u64 * MS, 0u64, Seen { samples: n, switches: 0u64, enters: 0u64, exits: 0u64 })
+    }
+    assert l.level == MAX_LEVEL
+}
+
+test "tracing over the budget runs part of the time, then not at all" {
+    let l = Limit.new()
+    // 100 ms of CPU allows 24.5 ms: a burst of 10,000 calls fits
+    l.check(100u64 * MS, 0u64, Seen { samples: 0u64, switches: 0u64, enters: 10000u64, exits: 10000u64 })
+    assert l.tracing
+    l.check(200u64 * MS, 0u64, Seen { samples: 0u64, switches: 0u64, enters: 40000u64, exits: 40000u64 })
+    assert !l.tracing
+    assert !l.closed
+    // the program goes on and the calls so far fit again
+    l.check(3000u64 * MS, 0u64, Seen { samples: 0u64, switches: 0u64, enters: 40000u64, exits: 40000u64 })
+    assert l.tracing
+    // switches alone are over the budget: turning tracing off is not enough
+    for i in 0u64..40u64 {
+        l.check(3000u64 * MS + i, 0u64, Seen { samples: 0u64, switches: 2000000u64, enters: 40000u64, exits: 40000u64 })
+    }
+    assert l.closed
+}
+
+test "the recorder's own time counts" {
+    assert estimate(Seen { samples: 1u64, switches: 2u64, enters: 3u64, exits: 4u64 }, 100u64)
+        == 100u64 + PRICE_SAMPLE + 2u64 * PRICE_SWITCH + 3u64 * PRICE_ENTER + 4u64 * PRICE_EXIT
+}
+
+test "disk: the rate first, then blocks, and nothing when little is free" {
+    let free = 100u64 * DISK_FREE_LEAST
+    assert disk_step(DISK_AT_ONCE, 0u64, free, false) == .Keep
+    assert disk_step(DISK_AT_ONCE + DISK_PER_SECOND * 10u64, 10u64 * 1000000000u64, free, false) == .Keep
+    assert disk_step(DISK_AT_ONCE + 1u64, 0u64, free, false) == .Halve
+    let step = disk_step(DISK_AT_ONCE + 1000u64, 0u64, free, true)
+    assert step is .Drop { bytes: _ }
+    assert disk_step(0u64, 0u64, DISK_FREE_LEAST - 1u64, false) == .Stop
+}
+
+test "a drop that bridges earlier ones makes one reduction" {
+    let g = Governor.new(1u64)
+    g.dropped(10u64 * MS, 11u64 * MS)
+    g.dropped(20u64 * MS, 21u64 * MS)
+    assert g.list.len() == 2u64
+    g.dropped(11u64 * MS, 20u64 * MS)
+    assert g.list.len() == 1u64
+    assert g.list[0u64].t_ns == 10u64 * MS
+    assert g.list[0u64].end_ns == 21u64 * MS
+}

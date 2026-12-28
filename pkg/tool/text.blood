@@ -68,10 +68,10 @@ pub fn pct(share: f64) -> str { "${fixed(share * 100.0, 1u64)}%" }
 /// Half the width of the 95 % range of a share estimated from n samples.
 pub fn spread_of(share: f64, n: u64) -> f64 {
     if n == 0u64 { return 0.0 }
-    let floor = 1.0 / n.to_f64()
-    let p = if share > floor { share } else { floor }
-    let q = if share < 1.0 { 1.0 - share } else { 0.0 }
-    1.96 * std.f64.sqrt(p * q / n.to_f64())
+    // Agresti and Coull: two hits and two misses added, so that a few samples do not look certain
+    let m = n.to_f64() + 4.0
+    let p = (share * n.to_f64() + 2.0) / m
+    1.96 * std.f64.sqrt(p * (1.0 - p) / m)
 }
 
 fn hex2(c: u32) -> str {

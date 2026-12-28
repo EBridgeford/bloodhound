@@ -1,0 +1,79 @@
+namespace bh_record
+
+// Reading what /proc says of a program that just exec'd, as soon as its name record arrives.
+
+const RETRIES: u64 = 3u64
+/// the name record comes a little before the arguments are in place, and a short program is soon gone
+const SPIN_NS: u64 = 1000000u64
+const CMDLINE_MOST: u64 = 8192u64
+
+@derive(Copy)
+struct Retry { pid: u32, t: u64, tries: u64 }
+
+pub struct Names { waiting: Vec<Retry> }
+
+pub fn Names.new() -> Names { Names { waiting: [] } }
+
+priv fn program(pid: u32) -> str needs { bh_sys.Sys } {
+    let link = "/proc/$pid/exe"
+    let path = bh_sys.realpath(link.clone())
+    if path == link { "" } else { path }
+}
+
+/// the arguments in /proc/PID/cmdline, empty when not there (yet)
+priv fn arguments(pid: u32) -> Vec<str> needs { std.sys.Fs } {
+    let b = std.sys.Fs.read_regular_bounded("/proc/$pid/cmdline", CMDLINE_MOST) ?? std.bytes.Bytes.new()
+    let out: Vec<str> = []
+    let v = b.view_of()
+    let from = 0u64
+    for i in 0u64..v.len() {
+        if v[i] == 0u8 {
+            out.push(std.text.from_utf8_lossy(v[from..i]))
+            from = i + 1u64
+        }
+    }
+    if from < v.len() { out.push(std.text.from_utf8_lossy(v[from..v.len()])) }
+    out
+}
+
+fn Names.read(mut n: Names, mut core: Core, r: Retry) needs { std.sys.Fs, bh_sys.Sys } {
+    let until = bh_sys.mono_ns() + SPIN_NS
+    loop {
+        // a program that has ended has no executable to name, and will never have arguments
+        let exe = program(r.pid)
+        if exe == "" { break }
+        let args = arguments(r.pid)
+        if args.len() > 0u64 {
+            core.describe(r.pid, r.t, exe, args)
+            break
+        }
+        if bh_sys.mono_ns() >= until {
+            if r.tries < RETRIES { n.waiting.push(Retry { pid: r.pid, t: r.t, tries: r.tries + 1u64 }) }
+            break
+        }
+    }
+}
+
+/// the processes whose arguments were not yet there
+pub fn Names.again(mut n: Names, mut core: Core) needs { std.sys.Fs, bh_sys.Sys } {
+    if n.waiting.len() == 0u64 { return }
+    let due = std.mem.replace(mut n.waiting, [])
+    for r in due { n.read(mut core, r) }
+}
+
+/// handle every record of a names ring
+pub fn Names.ring(mut n: Names, mut core: Core, mut r: Ring, start_ns: u64) needs { std.sys.Fs, bh_sys.Sys, bh_sys.Raw } {
+    if r.fill() == 0u64 { return }
+    while r.lo + 8u64 <= r.hi {
+        let size = size_at(r.stage.view_of(), r.lo)
+        if size < 8u64 || r.lo + size > r.hi { break }
+        let at = r.lo
+        let exec = (std.bytes.load_u16_le(r.stage.view_of(), at + 4u64).to_u64() & 0x2000u64) != 0u64
+        if u32_at(r.stage.view_of(), at) == RECORD_COMM && exec && size >= 32u64 {
+            let pid = u32_at(r.stage.view_of(), at + 8u64)
+            let t = record_time(r.stage.view_of(), at).saturating_sub(start_ns)
+            n.read(mut core, Retry { pid, t, tries: 0u64 })
+        }
+        r.lo += size
+    }
+}

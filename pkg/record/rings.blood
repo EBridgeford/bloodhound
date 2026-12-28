@@ -1,0 +1,96 @@
+namespace bh_record
+
+// Copying records out of the rings and handing them on in time order across all rings.
+
+/// copy what the kernel has written since last time behind what is still held; returns how much
+pub fn Ring.fill(mut r: Ring) -> u64 needs { bh_sys.Raw } {
+    if r.base == 0u64 { return 0u64 }
+    let head = bh_sys.load_u64(r.base + bh_sys.PERF_DATA_HEAD)
+    std.sync.fence(std.sync.Ordering.Acquire)
+    let n = head.saturating_sub(r.tail)
+    if n == 0u64 || n > r.size { return 0u64 }
+    if r.lo > 0u64 {
+        let keep = r.hi - r.lo
+        if keep > 0u64 {
+            let from = r.lo
+            r.stage.copy_within(0u64, from, keep)
+        }
+        r.lo = 0u64
+        r.hi = keep
+    }
+    if r.hi + n > r.stage.len() {
+        let want = r.hi + n + r.size
+        r.stage.resize(want, 0u8)
+    }
+    let start = r.tail % r.size
+    let first = if start + n > r.size { r.size - start } else { n }
+    let data = r.base + 4096u64
+    let hi = r.hi
+    bh_sys.copy_in(mut r.stage, hi, data + start, first)
+    if n > first { bh_sys.copy_in(mut r.stage, hi + first, data, n - first) }
+    r.hi = hi + n
+    r.tail = head
+    std.sync.fence(std.sync.Ordering.Release)
+    bh_sys.store_u64(r.base + bh_sys.PERF_DATA_TAIL, head)
+    n
+}
+
+pub const RECORD_LOST: u32 = 2u32
+pub const RECORD_COMM: u32 = 3u32
+pub const RECORD_EXIT: u32 = 4u32
+pub const RECORD_THROTTLE: u32 = 5u32
+pub const RECORD_UNTHROTTLE: u32 = 6u32
+pub const RECORD_FORK: u32 = 7u32
+pub const RECORD_SAMPLE: u32 = 9u32
+pub const RECORD_MMAP2: u32 = 10u32
+pub const RECORD_SWITCH: u32 = 14u32
+
+pub fn u32_at(b: [u8], at: u64) -> u32 { std.bytes.load_u32_le(b, at) }
+pub fn u64_at(b: [u8], at: u64) -> u64 { std.bytes.load_u64_le(b, at) }
+pub fn size_at(b: [u8], at: u64) -> u64 { std.bytes.load_u16_le(b, at + 6u64).to_u64() }
+
+/// when the record at `at` happened
+pub fn record_time(b: [u8], at: u64) -> u64 {
+    let kind = u32_at(b, at)
+    if kind == RECORD_SAMPLE { return u64_at(b, at + 32u64) }
+    if kind == RECORD_SWITCH { return u64_at(b, at + 16u64) }
+    if kind == RECORD_FORK || kind == RECORD_EXIT { return u64_at(b, at + 24u64) }
+    if kind == RECORD_THROTTLE || kind == RECORD_UNTHROTTLE { return u64_at(b, at + 8u64) }
+    // header, id, count, pid and tid, time; the event that lost it may add its own number behind
+    if kind == RECORD_LOST { return u64_at(b, at + 32u64) }
+    u64_at(b, at + size_at(b, at) - 8u64)
+}
+
+/// The next record in time order over all rings, up to `limit`: (ring, offset) in its stage, taken from it.
+/// `heads` caches each ring's next time; call `begin_merge` after filling.
+pub fn begin_merge(rings: Vec<Ring>, mut heads: Vec<u64>) {
+    heads.clear()
+    for i in 0u64..rings.len() { heads.push(head_time(rings[i])) }
+}
+
+priv fn head_time(r: Ring) -> u64 {
+    if r.lo + 8u64 > r.hi { return std.u64.MAX }
+    let size = size_at(r.stage.view_of(), r.lo)
+    if size < 8u64 || r.lo + size > r.hi { return std.u64.MAX }
+    record_time(r.stage.view_of(), r.lo)
+}
+
+/// the ring with the earliest record older than `limit`
+pub fn earliest(heads: Vec<u64>, limit: u64) -> Option<u64> {
+    let best = 0u64
+    let low = std.u64.MAX
+    for i in 0u64..heads.len() {
+        if heads[i] < low {
+            low = heads[i]
+            best = i
+        }
+    }
+    if low < limit && low != std.u64.MAX { .Some(best) } else { .None }
+}
+
+/// take the record just handled
+pub fn advance(mut rings: Vec<Ring>, i: u64, mut heads: Vec<u64>) {
+    rings[i].last = record_time(rings[i].stage.view_of(), rings[i].lo)
+    rings[i].lo += size_at(rings[i].stage.view_of(), rings[i].lo)
+    heads[i] = head_time(rings[i])
+}

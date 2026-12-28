@@ -2,34 +2,45 @@ namespace bh_remote
 
 // The few descriptor calls the reader makes: all positioned reads, so no descriptor has a state to reset.
 
+// `shareable`: each is one system call and keeps no state of its own.
+pub shareable extern service Files {
+    fn open_at(@ptr path: [u8], flags: i32, mode: i32) -> i32 fails { std.os.Errno } = "open"
+    fn read_from(fd: i32, @ptr mut buf: [u8], n: u64, at: i64) -> i64 fails { std.os.Errno } = "pread"
+    fn stat_of(fd: i32, mut st: std.sys.CStat) -> i32 fails { std.os.Errno } = "fstat"
+    fn close_at(fd: i32) -> i32 fails { std.os.Errno } = "close"
+}
+
 const O_CLOEXEC: i32 = 524288i32
 
 // A read-only descriptor, or -1.
-priv fn open_ro(path: str) -> i32 needs { std.os.Libc } {
-    match try std.os.Libc.open(path, O_CLOEXEC, 0u32) {
+priv fn open_ro(path: str) -> i32 needs { Files } {
+    let name = std.bytes.Bytes.new()
+    name.push_str(path)
+    name.push_str("\0")
+    match try Files.open_at(name.view_of(), O_CLOEXEC, 0i32) {
         .Ok(fd) => fd,
         .Err(_) => -1i32,
     }
 }
 
-priv fn close_fd(fd: i32) needs { std.os.Libc } {
+priv fn close_fd(fd: i32) needs { Files } {
     if fd < 0i32 { return }
-    match try std.os.close(std.os.from_raw(fd)) {
+    match try Files.close_at(fd) {
         .Ok(_) => {},
         .Err(_) => {},
     }
 }
 
 // Bytes read at `at`; 0 for an error or the end.
-priv fn read_at(fd: i32, mut buf: [u8], at: u64) -> u64 needs { std.os.Libc } {
-    match try std.os.Libc.pread(fd, mut buf, at.to_i64()) {
+priv fn read_at(fd: i32, mut buf: [u8], at: u64) -> u64 needs { Files } {
+    match try Files.read_from(fd, mut buf, buf.len(), at.to_i64()) {
         .Ok(n) => if n > 0i64 { n.to_u64() } else { 0u64 },
         .Err(_) => 0u64,
     }
 }
 
 // n bytes of a file at off; shorter at its end.
-priv fn bytes_at(fd: i32, off: u64, n: u64) -> Vec<u8> needs { std.os.Libc } {
+priv fn bytes_at(fd: i32, off: u64, n: u64) -> Vec<u8> needs { Files } {
     let out: Vec<u8> = Vec.filled(n, 0u8)
     let have = read_at(fd, mut out.slice_mut(0u64, n), off)
     out.truncate(have)
@@ -37,7 +48,7 @@ priv fn bytes_at(fd: i32, off: u64, n: u64) -> Vec<u8> needs { std.os.Libc } {
 }
 
 // A whole /proc file.
-priv fn slurp(path: str) -> Vec<u8> needs { std.os.Libc } {
+priv fn slurp(path: str) -> Vec<u8> needs { Files } {
     let out = std.bytes.Bytes.new()
     let fd = open_ro(path)
     if fd < 0i32 { return out.into_vec() }

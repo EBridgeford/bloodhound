@@ -1,0 +1,38 @@
+namespace bh_record
+
+// What the state machine hands to the writer (the events made since it was last asked), and the slowest waits.
+
+pub const SLOWEST: u64 = 100u64
+/// events handed on at the latest when this many are held
+pub const HELD_EVENTS: u64 = 4096u64
+
+/// an event, and for a call the time it was blocked
+@derive(Copy)
+pub struct Out { event: bh_runlog.Event, blocked_ns: u64 }
+
+pub struct Slowest { list: Vec<bh_runlog.SlowWait>, least: u64 }
+
+pub fn Slowest.new() -> Slowest { Slowest { list: Vec.with_capacity(SLOWEST), least: 0u64 } }
+
+pub fn Slowest.offer(mut s: Slowest, w: bh_runlog.SlowWait) {
+    if s.list.len() < SLOWEST {
+        s.list.push(w)
+        return
+    }
+    if w.event.dur_ns <= s.least { return }
+    let at = 0u64
+    let low = std.u64.MAX
+    let next = std.u64.MAX
+    for i in 0u64..s.list.len() {
+        let d = s.list[i].event.dur_ns
+        if d < low {
+            next = low
+            low = d
+            at = i
+        } else if d < next {
+            next = d
+        }
+    }
+    s.list[at] = w
+    s.least = std.num.min(next, w.event.dur_ns)
+}

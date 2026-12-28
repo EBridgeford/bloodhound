@@ -1,0 +1,103 @@
+namespace bh_record
+
+// Passing what the state machine made to the run's writer, and keeping within the disk budget.
+
+/// how much of the state machine's tables the writer has
+pub struct Told {
+    files: u64
+    nodes: u64     // the next node to add; 0 is the root and never is
+    sites: u64
+    threads: u64
+    events: bool   // false once event blocks have stopped
+    failed: str
+}
+
+pub fn Told.new() -> Told {
+    Told { files: 0u64, nodes: 1u64, sites: 0u64, threads: 0u64, events: true, failed: "" }
+}
+
+/// size and modification time of `path`, zero when it cannot be seen
+pub fn file_facts(path: str) -> (u64, u64) needs { bh_sys.Raw } {
+    let p = std.bytes.Bytes.new()
+    p.push_str(path)
+    p.push_byte(0u8)
+    let st = std.bytes.Bytes.zeroed(144u64)
+    let found = match try bh_sys.Raw.c_stat(p.view_of(), mut st.slice_mut(0u64, 144u64)) { .Ok(_) => true, .Err(_) => false }
+    if !found { return (0u64, 0u64) }
+    let v = st.view_of()
+    (std.bytes.load_u64_le(v, 48u64), std.bytes.load_u64_le(v, 88u64) * 1000000000u64 + std.bytes.load_u64_le(v, 96u64))
+}
+
+/// add the files, stacks, threads and events the writer does not have
+pub fn pass(mut w: bh_runlog.Writer, mut told: Told, mut core: Core)
+    needs { std.sys.Fs, bh_sys.Sys, bh_sys.Raw } fails { std.sys.IoError }
+{
+    while told.files < core.procs.files.len() {
+        let f = core.procs.files[told.files].clone()
+        let facts = file_facts(f.path.clone())
+        core.procs.files[told.files].size = facts.0
+        core.procs.files[told.files].mtime_ns = facts.1
+        told.files += 1u64
+        let _ = w.add_file(bh_runlog.File { path: f.path.clone(), build_id: f.build_id.clone(), size: facts.0, mtime_ns: facts.1 })?
+    }
+    while told.nodes < core.stacks.nodes.len() {
+        let n = core.stacks.nodes[told.nodes]
+        told.nodes += 1u64
+        let _ = w.add_node(n.parent, n.addr)?
+    }
+    while told.sites < core.stacks.sites.len() {
+        let s = core.stacks.sites[told.sites]
+        told.sites += 1u64
+        let _ = w.add_site(s)?
+    }
+    while told.threads < core.threads.list.len() {
+        let id = told.threads
+        w.add_thread(id.to_u32(), core.threads.list[id].tid, core.threads.list[id].pid)
+        told.threads += 1u64
+    }
+    if told.events {
+        for i in 0u64..core.out.len() {
+            let o = core.out[i]
+            let e = o.event
+            if e.kind == bh_runlog.CALL {
+                w.add_call(e.thread, e.t_ns, e.dur_ns, o.blocked_ns, e.site)?
+            } else {
+                w.add_event(e.thread, e.kind, e.t_ns, e.dur_ns, e.site)?
+            }
+        }
+    }
+    core.out.clear()
+}
+
+/// The stack table is full: write its totals and start the next epoch.
+pub fn next_epoch(mut w: bh_runlog.Writer, mut told: Told, mut core: Core)
+    needs { std.sys.Fs, bh_sys.Sys, bh_sys.Raw } fails { std.sys.IoError }
+{
+    pass(mut w, mut told, mut core)?
+    w.totals(core.stacks.epoch, core.stacks.counts.view_of(), core.stacks.buckets.view_of())?
+    core.renew()
+    w.begin_epoch(core.stacks.epoch)?
+    told.nodes = 1u64
+    told.sites = 0u64
+}
+
+/// free bytes on the file system holding `path`; a large number when it cannot be asked
+pub fn disk_free(path: str) -> u64 needs { bh_sys.Sys, bh_sys.Raw } {
+    let p = bh_sys.Sys.map_anon(8192u64)
+    if p < 0i64 { return std.u64.MAX }
+    let at = p.to_u64()
+    let name = std.bytes.Bytes.new()
+    name.push_str(path)
+    name.push_byte(0u8)
+    let _ = bh_sys.Sys.poke(at, name.view_of())
+    // statfs(path, buf): f_bsize at 8, f_bavail at 32
+    let ok = match try bh_sys.Raw.c_syscall6(137i64, at.to_i64(), (at + 4096u64).to_i64(), 0i64, 0i64, 0i64) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    let b = std.bytes.Bytes.zeroed(40u64)
+    let _ = bh_sys.Sys.peek(at + 4096u64, mut b.slice_mut(0u64, 40u64))
+    let _ = bh_sys.Sys.munmap(at, 8192u64)
+    if !ok { return std.u64.MAX }
+    std.bytes.load_u64_le(b.view_of(), 8u64).saturating_mul(std.bytes.load_u64_le(b.view_of(), 32u64))
+}
