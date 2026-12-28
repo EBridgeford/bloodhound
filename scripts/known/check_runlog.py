@@ -29,6 +29,7 @@ M64 = (1 << 64) - 1
 SAMPLE, PUSHED, WAIT_TRACED, WAIT_LAST, CALL = 0, 1, 2, 4, 5
 PENDING_FILE = 0xFFFFFFFF
 THREAD_MAX = 1 << 22
+DICT_MAX = 131072
 
 CRC = []
 for i in range(256):
@@ -260,50 +261,91 @@ def decode(path):
 
     with open(os.path.join(path, "stacks"), "rb") as f:
         stacks = f.read()
+    words, expected, numbers, current = [0], [0], [0], None
+    threads, processes = {}, {}
     for kind, content in sections(stacks):
         c = Cur(content)
         if kind == 1:
-            assert c.int() == 2, "version"
+            assert c.int() == 3, "version"
             r["args"] = c.list(c.text)
             r["cwd"], r["started"], r["sampler"] = c.text(), c.int(), c.text()
             c.int(), c.int()
             c.list(c.int)
             r["missing"] = c.list(c.text)
         elif kind == 2:
-            e = epoch(c.int())
+            number = c.int()
+            if number != current:
+                current = number
+                del numbers[1:]
+            e = epoch(number)
+            if c.byte():
+                del words[1:]
+                expected[:] = [0]
+                numbers[:] = [0] * len(numbers)
             r["files"] += c.list(lambda: [c.text(), c.text(), c.int(), c.int()])
             first, n = c.int(), c.int()
-            assert first == len(e["nodes"])
+            assert first == len(e["nodes"]) == len(numbers)
             # each parent is stored as (parent - own number), zig-zag
             parents = [c.diff(first + i) for i in range(n)]
-            a = 0
-            for local in parents:
+            fresh, a = [], 0
+            for _ in range(c.int()):
                 a = c.diff(a)
-                add_node(e, local, a)
-            first, m = c.int(), c.int()
-            assert first == len(e["sites"])
-            nodes = [c.int() for _ in range(m)]
-            leaves, leaf = [], 0
+                fresh.append(a)
+            fresh.reverse()
+            addrs = []
+            for local_parent in parents:
+                code = c.int()
+                p = numbers[local_parent]
+                if code == 0:
+                    a, k = fresh.pop(), 0
+                    if len(words) <= DICT_MAX:
+                        k = len(words)
+                        words.append(a)
+                        expected.append(0)
+                else:
+                    z = code - 2
+                    k = expected[p] if code == 1 else p + ((z >> 1) ^ -(z & 1))
+                    assert 0 < k < len(words)
+                    a = words[k]
+                if k:
+                    expected[p] = k
+                numbers.append(k)
+                addrs.append(a)
+                add_node(e, local_parent, a)
+            assert not fresh
+            first_site, m = c.int(), c.int()
+            assert first_site == len(e["sites"])
+            nodes, x = [], 0
             for _ in range(m):
-                leaf = c.diff(leaf)
+                x = c.diff(x)
+                nodes.append(x)
+            leaves, leaf = [], 0
+            for node in nodes:
+                leaf = c.diff(addrs[node - first] if node >= first else leaf)
                 leaves.append(leaf)
             whats = [c.byte() for _ in range(m)]
-            calls = [c.int() for _ in range(m)]
+            calls = [(c.int() - 1) & 0xFFFF for _ in range(m)]
             for site in zip(nodes, leaves, whats, calls):
                 add_site(e, *site)
         elif kind == 4:
-            e = epoch(c.int())
+            number = c.int()
+            if number != current:
+                current = number
+                del numbers[1:]
+            e = epoch(number)
             e["upto"] = c.int()
             e["totals"] = c.b[c.i:]
             continue
         elif kind == 5:
-            r["threads"] = c.list(lambda: [c.int(), c.int(), c.text()] + [c.int() for _ in range(7)])
+            for x in c.list(lambda: [c.int(), c.int(), c.int(), c.text()] + [c.int() for _ in range(7)]):
+                threads[x[0]] = x[1:]
         elif kind == 6:
-            r["processes"] = c.list(lambda: [c.int(), c.int(), c.text(), c.text(), c.list(c.text), c.int(), c.int()])
+            for x in c.list(lambda: [c.int(), c.int(), c.int(), c.text(), c.text(), c.list(c.text), c.int(), c.int()]):
+                processes[x[0]] = x[1:]
         elif kind == 7:
             r["reductions"] = c.list(lambda: [c.int(), c.int(), c.text(), c.text()])
         elif kind == 8:
-            r["losses"] = c.list(lambda: [c.int(), c.int()])
+            r["losses"] += c.list(lambda: [c.int(), c.int()])
         elif kind == 9:
             slow = c.list(lambda: (c.int(), [c.int(), c.byte(), c.int(), c.int(), c.site()]))
         elif kind == 10:
@@ -311,6 +353,8 @@ def decode(path):
         else:
             raise AssertionError(f"kind {kind} in stacks")
         c.done()
+
+    r["processes"] = [processes[k] for k in sorted(processes)]
 
     def site_of(number, site):
         sites = epochs.get(number, {}).get("sites", [])
@@ -363,14 +407,26 @@ def decode(path):
         if e["totals"] is None:
             continue
         c = Cur(e["totals"])
-        next_site = 0
+        used, next_site = [], 0
         for _ in range(c.int()):
             local = next_site + c.int()
             next_site = local + 1
-            count(site_of(number, local), c.int(), c.int(), c.int(), c.int())
+            used.append(local)
+        n = [c.int() for _ in used]
+        ns = [c.int() for _ in used]
+        most = [c.diff(x) for x in ns]
+        blocked = [c.int() for _ in used]
+        for row in zip(used, n, ns, most, blocked):
+            count(site_of(number, row[0]), *row[1:])
+        at, site = [], 0
         for _ in range(c.int()):
-            site, b = c.int(), c.int()
-            bucket(site_of(number, site), b, c.int(), c.int())
+            site = c.diff(site)
+            at.append(site)
+        lengths = [c.byte() for _ in at]
+        n = [c.int() for _ in at]
+        ns = [c.int() for _ in at]
+        for site, b, k, total in zip(at, lengths, n, ns):
+            bucket(site_of(number, site), b, k, total)
         c.done()
 
     rebuilt = []
@@ -404,7 +460,10 @@ def decode(path):
     r["slowest"] = [once[k] for k in sorted(once)][:100]
 
     # threads and processes the lists are too old to have
-    for t in range(len(r["threads"]), max(seen, default=-1) + 1):
+    for t in range(max(max(seen, default=-1), max(threads, default=-1)) + 1):
+        if t in threads:
+            r["threads"].append(threads[t])
+            continue
         s = seen.get(t, dict(tid=0, pid=0, lo=0, hi=0, blocked=0, pushed=0, samples=0, stops=0))
         r["threads"].append([s["tid"], s["pid"], "", s["lo"], s["hi"], 0, s["blocked"], s["pushed"], s["samples"], s["stops"]])
     listed = {p[0] for p in r["processes"]}

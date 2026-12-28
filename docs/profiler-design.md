@@ -80,7 +80,8 @@ It wakes at least every 5 ms, on `epoll`. Each CPU has two rings of 64 pages, on
 lose only calls and never a stop or a sample; with `--calls`, or without frame pointers, the second has 128 pages.
 
 1. Samples may use 0.9%. Above that the rate halves, down to 125 a second. Weights keep shares right.
-2. Everything together may use 3.5%, by prices that are too low for some programs. Above that, `futex` tracing runs for part of the time only. Waits in the gaps get the last sample
+2. Everything together may use 3.5%, by prices that are too low for some programs. Above that, once there are 25,000 samples, the sample
+   rate halves too (twice at most), and `futex` tracing runs for part of the time only. Waits in the gaps get the last sample
    before them or an outside read, and `futex` counts become partial.
 3. If the program costs more than that even with tracing off, for 5 s of its CPU time, the trace events are closed for good. With `--calls`
    tracing stays on whatever it costs, and the summary says what that is.

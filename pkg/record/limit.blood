@@ -22,6 +22,10 @@ pub const TOTAL_SHARE: u64 = 35u64
 pub const ALLOWANCE_NS: u64 = 10000000u64
 /// the recorder's own CPU time that every run has once, however short: reading unwind tables, the first stacks
 pub const START_NS: u64 = 30000000u64
+/// samples after which their rate gives way before the tracing of calls does: a share is known to about 0.6 % by then
+const PLENTY: u64 = 25000u64
+/// how far the rate gives way for that
+const GIVE_WAY: u64 = 2u64
 /// sampling never goes below 1 in 2^MAX_LEVEL of the time: 125 a second from 1,000
 pub const MAX_LEVEL: u64 = 3u64
 /// CPU time over which the cost of samples at the current rate is judged
@@ -82,6 +86,12 @@ pub fn Limit.check(mut l: Limit, cpu_ns: u64, own_ns: u64, seen: Seen) {
             l.tracing = false
             l.off_since = cpu_ns
             l.off_cost = total
+            // fewer samples first: what they no longer cost lets the tracing come back
+            if seen.samples >= PLENTY && l.level < GIVE_WAY {
+                l.level += 1u64
+                l.mark_cpu = cpu_ns
+                l.mark_samples = seen.samples
+            }
         }
     } else if total <= most / 10u64 * 9u64 {
         l.tracing = true
