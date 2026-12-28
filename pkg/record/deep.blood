@@ -36,6 +36,8 @@ struct Prev { tid: u32, links: Vec<Link> }
 @derive(Copy)
 struct Opened { slot: u64, serial: u64 }
 
+const ENTERED_SLOTS: u64 = 4096u64
+
 pub struct Deep {
     on: bool
     tables: bh_remote.Tables
@@ -46,12 +48,13 @@ pub struct Deep {
     regs: Vec<u64>         // for DWARF expressions
     last: Vec<Prev>        // by thread id modulo THREADS
     links: Vec<Link>       // of the walk in hand
+    entered: Tab           // by return address and function: 1 when that call can have led to it, else 0
 }
 
 pub fn Deep.new(on: bool) -> Deep {
     let d = Deep {
         on, tables: bh_remote.Tables.new(), files: [], tab: Tab.new(if on { RULE_SLOTS } else { 2u64 }), rules: [],
-        misses: 0u64, regs: Vec.filled(bh_unwind.NREGS, 0u64), last: [], links: Vec.with_capacity(HEADROOM)
+        misses: 0u64, regs: Vec.filled(bh_unwind.NREGS, 0u64), last: [], links: Vec.with_capacity(HEADROOM), entered: Tab.new(ENTERED_SLOTS)
     }
     if on {
         for _ in 0u64..THREADS { d.last.push(Prev { tid: 0u32, links: [] }) }

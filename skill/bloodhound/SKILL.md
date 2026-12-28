@@ -20,7 +20,7 @@ What the numbers mean:
 - Call sites count samples, not calls.
 - "Blocked by place": the system call and the program's inner functions, caller after `<`. An idle thread is blocked too. "Last sample before": only the nearest known place. Long runs may drop events that wait detail and `around` use; output says so.
 - Counters and read/write totals are exact, the whole process tree. Only futex calls are recorded by place without `--calls`; "counted for N % of the run": partial.
-- With several runs `diff` gives medians, lowest and highest; within that spread is "same".
+- `diff` of several runs a side gives medians [lowest-highest]; one run has no known range.
 - "Not recorded" is not zero.
 
 The tool measures; it does not say what a number means or what to do.

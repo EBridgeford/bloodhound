@@ -37,12 +37,33 @@ SUMMARY = 2048  # bytes
 ROWS = 10_000_000
 
 failures = 0
+passed = 0
+judging = True   # False while the gate runs a program whose checks it leaves out
+unjudged = []    # the verdicts of those checks
+known = []       # the known misses met
+
+# Misses that are known, stay shown and do not fail the gate (docs/profiler-results.md). Any other miss does.
+KNOWN = [
+    # AMD's precise sampler, in cycle mode, puts the time of one tight chain of multiplies 7 to 11 points from the
+    # answer that instruction latency gives.
+    re.compile(r"tiny: (tiny_[ab] share among the named|furthest of the 16 multiply lines)"),
+]
+# Their limits (1 % of a lifetime or of running time, shares of runs under 10 ms) hold only on a quiet machine, and
+# shorts misses some there too: the gate runs them and prints how they did, but does not judge them.
+LEFT_OUT = ("crowd", "shorts")
 
 
 def line(name, truth, measured, diff, limit, ok):
-    global failures
+    global failures, passed
     verdict = "info" if ok is None else "ok" if ok else "FAIL"
+    if ok is not None and not judging:
+        unjudged.append(bool(ok))
+        verdict += " (not judged)"
+    elif verdict == "FAIL" and any(k.match(name) for k in KNOWN):
+        known.append(name)
+        verdict = "FAIL (known miss)"
     failures += verdict == "FAIL"
+    passed += verdict == "ok"
     text = f"{name} | truth {truth} | measured {measured} | diff {diff} | limit {limit} | {verdict}"
     print(text.replace("\n", "\\n"))
 
@@ -861,12 +882,7 @@ def case_leaf():
         for f, ns in under.items():
             near(f"{label}: {f} share of the calls of leaf", 100 * ns / sum(under.values()), 100 * by_caller[f] / total,
                  P2, "points")
-        # AMD's sampler names an instruction a little before the interrupt whose stack is read, and in rare cases (about 1
-        # in 40,000 samples) the two do not belong together. Known, shown, and held under 1 in 1,000.
-        strays = {f: n for f, n in by_caller.items() if f not in under}
-        if strays:
-            line(f"{label}: stray callers", "-", strays, "-", "-", None)
-        near(f"{label}: samples with a caller that is neither of the two, %", 0, 100 * sum(strays.values()) / total, 0.1)
+        exact(f"{label}: callers of leaf other than the two", [], sorted(set(by_caller) - set(under)))
 
     for label in ("leaf-c", "leaf-rs"):
         simple(label, [exe(label)], check, stdout="leaf done\n")
@@ -1109,8 +1125,22 @@ def self_test():
     sys.exit(1 if wrong else 0)
 
 
+def gate():
+    global judging
+    for name in CASES:
+        judging = name not in LEFT_OUT
+        guarded(name, CASES[name])
+    print(f"known: {passed} checks held, {failures} failed, {len(known)} known misses, {len(unjudged)} checks left out "
+          f"({' and '.join(LEFT_OUT)}: {unjudged.count(False)} of them outside their limits)")
+    for name in known:
+        print(f"known: known miss: {name}")
+    sys.exit(1 if failures else 0)
+
+
 def main():
     args = sys.argv[1:]
+    if args == ["gate"]:
+        gate()
     if args == ["--list"]:
         print(" ".join(CASES))
     elif args == ["--self-test"]:
@@ -1125,7 +1155,7 @@ def main():
             guarded(name, CASES[name])
     else:
         sys.exit(__doc__)
-    sys.exit(1 if failures else 0)
+    sys.exit(1 if failures or known else 0)
 
 
 if __name__ == "__main__":

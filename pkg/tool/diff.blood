@@ -30,7 +30,8 @@ fn side(x: Values) -> Option<Side> {
 // Within the lowest and highest of a side, widened by its sampling range.
 fn within(v: f64, s: Side) -> bool { v >= s.low - s.noise && v <= s.high + s.noise }
 
-/// Each median lies within the other side's spread.
+/// Each median lies within the lowest and highest of the other side, widened by the sampling range. For one run a
+/// side that is: equal, or for a sampled value a difference inside the sampling range.
 pub fn same(a: Side, b: Side) -> bool { within(b.median, a) && within(a.median, b) }
 
 @derive(std.Json)
@@ -49,7 +50,10 @@ pub struct CallDiff { pub call: str, pub function: str, pub name: str, pub count
 pub struct DiffFacts {
     pub a_runs: Vec<str>, pub b_runs: Vec<str>
     pub whole: Vec<Metric>
-    pub same: Vec<str>
+    /// What is known of the range from run to run; it is empty when each side has several runs.
+    pub run_range: str
+    /// Totals whose difference is not beyond `basis`.
+    pub within: Vec<str>, pub basis: str
     pub not_recorded: Vec<str>
     pub functions: Vec<FnDiff>, pub more_functions: u64
     /// Functions on over 95 % of the samples on both sides with the same own time: main and its callers.
@@ -389,7 +393,7 @@ fn diff_facts(a: [str], b: [str], left: [RunData], right: [RunData], caps: DiffC
     let b_runs = Vec.new<str>()
     for r in b { b_runs.push(r.clone()) }
     DiffFacts {
-        a_runs, b_runs, whole, same: alike, not_recorded: missing
+        a_runs, b_runs, whole, run_range: run_range(a.len(), b.len()), within: alike, basis: basis(a.len(), b.len()), not_recorded: missing
         functions, more_functions, spanning, waits, more_waits, calls, more_calls, notes
     }
 }
@@ -398,6 +402,17 @@ fn each_total(runs: [RunData], i: u64) -> Vec<Option<f64>> {
     let out = Vec.new<Option<f64>>()
     for r in runs { out.push(r.totals[i]) }
     out
+}
+
+// What a difference between two exact totals is held against.
+fn basis(na: u64, nb: u64) -> str {
+    if na > 1u64 && nb > 1u64 { "the runs' own range" } else { "equal" }
+}
+
+fn run_range(na: u64, nb: u64) -> str {
+    if na > 1u64 && nb > 1u64 { "" }
+    else if na == 1u64 && nb == 1u64 { "one run a side: the range from run to run is not known" }
+    else { "${if na == 1u64 { "A" } else { "B" }} is one run: its range from run to run is not known" }
 }
 
 fn kind_name(k: Kind) -> str {
@@ -472,8 +487,10 @@ pub fn diff_text(d: DiffFacts) -> str {
     let na = d.a_runs.len()
     let nb = d.b_runs.len()
     let out = Vec.new<str>()
+    let sampled = if na > 1u64 && nb > 1u64 { d.basis.clone() } else { "the sampling range" }
     let how = if na > 1u64 || nb > 1u64 { "medians; [lowest-highest]" } else { "values; ± sampling range" }
     out.push("A ${group_text(d.a_runs.view_of())}, B ${group_text(d.b_runs.view_of())}: A -> B (B-A), ${how}")
+    if !d.run_range.is_empty() { out.push(d.run_range.clone()) }
     for m in d.whole {
         match (m.a, m.b) {
             (.Some(a), .Some(b)) => out.push("  ${m.name}: ${change(a, b, m.kind, na, nb)}"),
@@ -482,10 +499,10 @@ pub fn diff_text(d: DiffFacts) -> str {
             (.None, .None) => (),
         }
     }
-    if !d.same.is_empty() { out.push("same within the spread: ${std.text.join(d.same, ", ")}") }
+    if !d.within.is_empty() { out.push("${if na > 1u64 && nb > 1u64 { "difference within ${d.basis}" } else { d.basis.clone() }}: ${std.text.join(d.within, ", ")}") }
     if !d.not_recorded.is_empty() { out.push("not recorded: ${std.text.join(d.not_recorded, ", ")}") }
     if !d.functions.is_empty() || d.more_functions > 0u64 {
-        out.push("functions, sampled: own code; with callees")
+        out.push("functions, sampled, differing by more than ${sampled}: own code; with callees")
         for f in d.functions {
             out.push("  ${f.id} ${f.name}  ${f.at}")
             out.push("    ${function_change(f, na, nb)}")
@@ -493,7 +510,7 @@ pub fn diff_text(d: DiffFacts) -> str {
         if d.more_functions > 0u64 { out.push("  ${count(d.more_functions)} more functions differ") }
     }
     if d.spanning > 0u64 {
-        out.push("left out: ${count(d.spanning)} functions on over 95 % of samples on both sides, own time the same")
+        out.push("left out: ${count(d.spanning)} functions on over 95 % of samples on both sides, own time within ${sampled}")
     }
     if !d.waits.is_empty() || d.more_waits > 0u64 {
         out.push("blocked by place, exact:")

@@ -5,6 +5,9 @@ namespace bh_record
 // caller's caller. Its unwind row says where its return address is, from rsp, and a small copy of the stack holds
 // it.
 
+/// where the kernel puts memory a program asks for, below the main stack
+const MADE_FROM: u64 = 0x1_0000_0000u64
+const MADE_TO: u64 = 0x7ff0_0000_0000u64
 /// frames followed from rsp, one above the other
 const MOST_UNFRAMED: u64 = 8u64
 /// the most of one function's code that is read
@@ -122,6 +125,44 @@ fn Deep.returns_to(mut d: Deep, procs: Procs, proc: u32, ra: u64) -> bool needs 
     b.len() == n && after_call(b.view_of())
 }
 
+/// Whether the call before the return address `ra` can have led to the function that starts at `entry` in `file`: it
+/// goes there, or to code that may jump on to it. An indirect call's target is not known, and passes. The registers of
+/// a sample can be of a later moment than its address: then rsp holds the return address of another call.
+@overflow(wrap)
+fn Deep.led_to(mut d: Deep, procs: Procs, proc: u32, ra: u64, file: u64, entry: u64) -> bool needs { bh_remote.Files } {
+    let from = procs.norm(proc, ra - 1u64)
+    let .Some((slot, last)) = d.code_at(procs, from) else { return true }
+    if last < 4u64 { return true }
+    let at = last - 4u64
+    let b = bh_remote.File.at_vaddr(d.tables.files[slot], at, 5u64)
+    if b.len() != 5u64 || b[0u64] != 0xe8u8 { return true }
+    let target = direct_target(b.view_of(), 0u64, at)
+    let same = bh_runlog.addr_file(from) == file
+    if same && target == entry { return true }
+    // a call through the linkage table leaves the file
+    let stub = bh_remote.File.at_vaddr(d.tables.files[slot], target, 16u64)
+    if is_linkage(stub.view_of()) { return !same }
+    let .Some(rule) = d.rule(procs, procs.norm(proc, ra + (target - at - 5u64))) else { return true }
+    let code = d.code(slot, rule.step.lo, rule.step.hi)
+    code.len() == 0u64 || may_jump_out(code.view_of(), rule.step.lo)
+}
+
+/// Whether `ra` is the return address of a call that can have led to the function at `entry` in `file`. The answer is
+/// kept: a hot loop asks for the same few in every sample.
+fn Deep.entered_from(mut d: Deep, procs: Procs, proc: u32, ra: u64, file: u64, entry: u64) -> bool needs { bh_remote.Files } {
+    let from = procs.norm(proc, ra - 1u64)
+    // an address of no known file may get one later
+    if bh_runlog.addr_file(from) == 0u64 { return false }
+    let k = key_of(mix(mix(from, file), entry))
+    let at = d.entered.slot(k)
+    if d.entered.keys[at] == k { return d.entered.vals[at] == 1u32 }
+    let led = d.returns_to(procs, proc, ra) && d.led_to(procs, proc, ra, file, entry)
+    if d.entered.used * 4u64 >= ENTERED_SLOTS * 3u64 { d.entered.clear() }
+    let free = d.entered.slot(k)
+    d.entered.put(free, k, if led { 1u32 } else { 0u32 })
+    led
+}
+
 /// what became of the frames above the interrupted instruction
 @derive(Copy, Eq)
 pub enum Callers {
@@ -190,14 +231,49 @@ pub fn Deep.callers(mut d: Deep, procs: Procs, proc: u32, r: Regs, stack: [u8], 
         let .Some(up) = d.above(rule, at, stack, base) else { return .Unproved }
         // the outermost frame, or a slot that holds no address
         if up.ra < 4096u64 || up.cfa <= at.sp { return .Proved }
-        if k + 1u64 < ips.len() && ips[k + 1u64] == up.ra { return .Proved }
-        if !d.returns_to(procs, proc, up.ra) { return .Unproved }
+        let there = k + 1u64 < ips.len() && ips[k + 1u64] == up.ra
+        let led = d.entered_from(procs, proc, up.ra, bh_runlog.addr_file(procs.norm(proc, pc)), rule.step.lo)
+        if !led {
+            // no call to this function put that there: the stack is another moment's, and so is what rbp gave
+            ips.truncate(k + 1u64)
+            return .Unproved
+        }
+        if there { return .Proved }
         put_at(mut ips, k + 1u64, up.ra)
         if up.clobbered { ips.truncate(k + 2u64) }
         if ips.len() >= MOST_FRAMES { return .Proved }
         at = Regs { ip: up.ra, sp: up.cfa, bp: at.bp }
     }
     .Proved
+}
+
+/// The last check of a finished chain: its first return address must follow a call that can have led to the sampled
+/// function. In about one sample in 40,000 the registers are of a later moment than the address, and the walk from them
+/// gives another function's caller or no address of code. A caller no file is known for stands when it can be code made
+/// at run time: it is no small number and no address of the main stack, and a known caller follows it.
+pub fn Deep.fits(mut d: Deep, procs: Procs, proc: u32, mut ips: Vec<u64>) -> Callers needs { bh_remote.Files } {
+    if ips.len() < 2u64 { return .Proved }
+    let here = procs.norm(proc, ips[0u64])
+    let .Some(rule) = d.rule(procs, here) else { return .Proved }
+    let led = if bh_runlog.addr_file(procs.norm(proc, ips[1u64] - 1u64)) == 0u64 {
+        ips.len() > 2u64 && ips[1u64] >= MADE_FROM && ips[1u64] < MADE_TO && d.returns_to(procs, proc, ips[2u64])
+    } else {
+        d.entered_from(procs, proc, ips[1u64], bh_runlog.addr_file(here), rule.step.lo)
+    }
+    if led { return .Proved }
+    ips.truncate(1u64)
+    .Unproved
+}
+
+/// As `callers` without a copy of the stack: where the interrupted function's frame is found from rsp, the chain
+/// skips its caller or is of another moment, and only the instruction is kept.
+pub fn Deep.uncopied(mut d: Deep, procs: Procs, proc: u32, mut ips: Vec<u64>) -> Callers needs { bh_remote.Files } {
+    if ips.len() == 0u64 { return .Unproved }
+    d.trim()
+    let .Some(rule) = d.rule(procs, procs.norm(proc, ips[0u64])) else { return .Unproved }
+    if !from_rsp(rule.step) { return .Proved }
+    ips.truncate(1u64)
+    .Unproved
 }
 
 /// the code of the function [lo, hi) of a file's link addresses, none when it is too large to read

@@ -16,7 +16,11 @@ test-scripts:
     #!/usr/bin/env bash
     set -euo pipefail
     shopt -s nullglob
-    for t in scripts/test.d/*.sh; do echo "== $t"; bash "$t"; done
+    mkdir -p out
+    : > out/gate.txt
+    for t in scripts/test.d/*.sh; do echo "== $t"; bash "$t" 2>&1 | tee -a out/gate.txt; done
+    echo "== passed, except for what follows"
+    grep -iE "^known: .*(known miss|left out)|: skipped|: SKIP|comparison skipped|not checked" out/gate.txt || echo "nothing was left out"
 
 # Run a command as root in the KVM test VM: just vm-run -- CMD ARGS (see docs/vm.md).
 [positional-arguments]

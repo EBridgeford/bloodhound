@@ -46,7 +46,8 @@ of such programs stays. Its estimate is too low for them as well: it said 23% fo
 - **tiny**: one tight chain of multiplies. AMD's precise sampler in cycle mode gives the function 17% where instruction latency says 25%.
 - **shorts**: threads and processes under about 10 ms. The first sample comes after 1 ms of a thread, so what runs late in it is favoured. The
   kernel's work to remove the profiler's events after each exit is not in the thread's time.
-- Within the limits but known: about 1 sample in 40,000 of `leaf` had a caller that did not call it. AMD's sampler names an instruction slightly before the moment the stack is read.
+- **leaf**, fixed since: about 1 sample in 40,000 had a caller that did not call it. Its address and its registers were of different moments. The
+  caller is now kept only if its call can have led to the sampled function: 102 runs of the check without one.
 
 ## Agents
 
@@ -104,4 +105,5 @@ scripts/measure/hour.py --bloodhound out/bin/bloodhound --home DIR -- 'COMMAND' 
 time out/bin/bloodhound show                                                           # P10
 ```
 
-P9 is `scripts/test.d/tool.sh`. P11 is [scripts/agent-test/README.md](../scripts/agent-test/README.md). `just test` runs every check that does not need a quiet machine.
+P9 is `scripts/test.d/tool.sh`. P11 is [scripts/agent-test/README.md](../scripts/agent-test/README.md). `just test` runs every check that does not need a quiet machine, and ends with the
+known misses and what it left out.

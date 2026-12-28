@@ -33,7 +33,7 @@ priv fn image() -> Vec<u8> {
     b.put_u64_le(72u64, BODY)
     b.put_u64_le(80u64, BODY)
     b.put_u64_le(96u64, BODY)
-    for i in 0x100u64..0x200u64 { b.put_u32_le(BODY + i - (i % 4u64), 0x90909090u32) }
+    for i in 0x100u64..0x300u64 { b.put_u32_le(BODY + i - (i % 4u64), 0x90909090u32) }
     put_call(mut b, IN_C, LEAF)
     put_call(mut b, IN_G, AT + 0x200u64)
     put_call(mut b, IN_M, AT + 0x300u64)
@@ -122,15 +122,71 @@ test "a return address that cannot be read or does not follow a call is not used
     let (procs, proc, d) = set_up()
     let ips: Vec<u64> = [IN_LEAF, IN_G]
     assert d.callers(procs, proc, regs(), b"", mut ips) == .Unproved
-    let junk = words([IN_C + 1u64])
-    assert d.callers(procs, proc, regs(), junk.view_of(), mut ips) == .Unproved
-    let outside = words([0x7777_0000u64])
-    assert d.callers(procs, proc, regs(), outside.view_of(), mut ips) == .Unproved
     assert ips.len() == 2u64
+    // what is there is no return address: the chain is of another moment and is dropped
+    let junk = words([IN_C + 1u64])
+    let one: Vec<u64> = [IN_LEAF, IN_G]
+    assert d.callers(procs, proc, regs(), junk.view_of(), mut one) == .Unproved
+    assert one.len() == 1u64
+    let outside = words([0x7777_0000u64])
+    let two: Vec<u64> = [IN_LEAF, IN_G]
+    assert d.callers(procs, proc, regs(), outside.view_of(), mut two) == .Unproved
+    assert two.len() == 1u64
     d.learn(procs.norm(proc, IN_LEAF), .None)
     let good = words([IN_C])
     assert d.callers(procs, proc, regs(), good.view_of(), mut ips) == .Unproved
     assert ips.len() == 2u64
+    }
+}
+
+test "a return address left by a call to another function is not the caller's" {
+    provide { bh_remote.Files } {
+    let (procs, proc, d) = set_up()
+    // the stack is of a later moment: grand has called caller, which has set up nothing yet
+    let later = words([IN_G])
+    let ips: Vec<u64> = [IN_LEAF, IN_M]
+    d.learn(procs.norm(proc, AT + 0x200u64), .Some(rules(AT + 0x200u64, 16u64, true, 0u64)))
+    assert d.callers(procs, proc, regs(), later.view_of(), mut ips) == .Unproved
+    assert ips.len() == 1u64
+    // the same when the kernel's chain has that address already
+    let had: Vec<u64> = [IN_LEAF, IN_G, IN_M]
+    assert d.callers(procs, proc, regs(), later.view_of(), mut had) == .Unproved
+    assert had.len() == 1u64
+    }
+}
+
+test "without a copy of the stack a function without a frame has no caller" {
+    provide { bh_remote.Files } {
+    let (procs, proc, d) = set_up()
+    let ips: Vec<u64> = [IN_LEAF, IN_G, IN_M]
+    assert d.uncopied(procs, proc, mut ips) == .Unproved
+    assert ips.len() == 1u64
+    let framed: Vec<u64> = [IN_C - 1u64, IN_G]
+    assert d.uncopied(procs, proc, mut framed) == .Proved
+    assert framed.len() == 2u64
+    }
+}
+
+test "a finished chain keeps its caller only where a call can have led from it" {
+    provide { bh_remote.Files } {
+    let (procs, proc, d) = set_up()
+    d.learn(procs.norm(proc, AT + 0x200u64), .Some(rules(AT + 0x200u64, 16u64, true, 0u64)))
+    let good: Vec<u64> = [IN_LEAF, IN_C, IN_G]
+    assert d.fits(procs, proc, mut good) == .Proved && good.len() == 3u64
+    // a call, but to another function
+    let other: Vec<u64> = [IN_LEAF, IN_G, IN_M]
+    assert d.fits(procs, proc, mut other) == .Unproved && other.len() == 1u64
+    // no code at all, and nothing known after it
+    let junk: Vec<u64> = [IN_LEAF, 0x2610u64]
+    assert d.fits(procs, proc, mut junk) == .Unproved && junk.len() == 1u64
+    // code made at run time, called from known code
+    let made: Vec<u64> = [IN_LEAF, 0x7f00_5555_0000u64, IN_M]
+    assert d.fits(procs, proc, mut made) == .Proved && made.len() == 3u64
+    // a count or a stack address is not
+    for a in [0x2610u64, 0x7ffe_8ed9_b380u64] {
+        let value: Vec<u64> = [IN_LEAF, a, IN_M]
+        assert d.fits(procs, proc, mut value) == .Unproved && value.len() == 1u64
+    }
     }
 }
 
