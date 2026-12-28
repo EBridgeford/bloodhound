@@ -1,0 +1,236 @@
+namespace bh_store
+
+fn show(t: Table) -> str {
+    let out = ""
+    for row in t.rows {
+        for i in 0..row.len() {
+            if i > 0 { out.push("|") }
+            match row[i] {
+                .Null => out.push("-")
+                .Int(x) => out.push("$x")
+                .Real(x) => out.push("${(x * 1000.0 + 0.5).to_u64()}m")
+                .Text(s) => out.push(s)
+            }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+fn expect(got: str, want: str) {
+    if got != want { let _ = dbg(got.clone()) }
+    assert got == want
+}
+
+/// Saves `run` as `name` under `home` and writes its totals.db.
+fn store_small(home: str, name: str, run: bh_runlog.Run) -> Db needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let dir = "$home/runs/$name"
+    std.sys.Fs.make_dir_all(dir)?
+    provide { Resolver.Small } {
+        let db = save(home, name, run)?
+        db.write("$dir/totals.db")?
+        db
+    }
+}
+
+fn ask(home: str, runs: Vec<str>, sql: str) -> str needs { std.sys.Fs } fails { Error } {
+    provide { RunSource.Fake(small_run(), small_events()) } {
+        show(Store.open(home).query(runs, .None, .None, sql, 100)?)
+    }
+}
+
+test "cpu: inlined frames count as functions, recursion once" {
+    provide { std.sys.MemFs } {
+        let db = store_small("/h", "r1", small_run())?
+        // weights: work 6000, hash 3000, deep 1000
+        expect(show(db.query("SELECT f.name, c.self_samples, c.total_samples, c.self_share, c.total_share FROM cpu c JOIN functions f ON f.id = c.function ORDER BY c.self_samples DESC, c.total_samples DESC", 10)?),
+            "work|60|100|600m|1000m\nhash|30|30|300m|300m\ndeep|10|10|100m|100m\nmain|0|100|0m|1000m\n")
+        expect(show(db.query("SELECT file, line, samples, share FROM lines ORDER BY samples DESC", 10)?),
+            "src/work.rs|20|60|600m\nsrc/hash.rs|5|30|300m\nsrc/work.rs|40|10|100m\n")
+    }
+}
+
+test "waits, calls, run, threads and processes" {
+    provide { std.sys.MemFs } {
+        let db = store_small("/h", "r1", small_run())?
+        // std and libc frames are not the program's own
+        expect(show(db.query("SELECT w.call, w.place, t.count, t.total_ns, t.stack_is FROM waits w JOIN wait_times t ON t.wait = w.id ORDER BY t.total_ns DESC", 10)?),
+            "futex|work < main|4|8000|exact\nfutex|work < main|1|500|last sample before\n")
+        expect(show(db.query("SELECT from_ns, to_ns, count, total_ns FROM wait_lengths", 10)?), "1024|2048|4|8000\n")
+        expect(show(db.query("SELECT c.call, f.name, c.count, c.total_ns, c.blocked_ns, c.counted FROM calls c JOIN functions f ON f.id = c.function", 10)?),
+            "futex|work|7|9000|4500|partial\n")
+        expect(show(db.query("SELECT command, exit_code, signal, processes, threads, running_ns, program_ns, kernel_ns, samples, cycles, instructions, futex_traced, short_threads, short_threads_ns, complete FROM runs", 10)?),
+            "app -x|3|-|2|2|1000000000|750000000|250000000|100|99|-|500m|1|5000000|1\n")
+        expect(show(db.query("SELECT id, tid, process FROM threads", 10)?), "t1|7|p1\nt2|8|p1\n")
+        expect(show(db.query("SELECT id, pid, parent, threads, running_ns FROM processes", 10)?), "p1|100|-|2|1000000000\np2|101|p1|0|0\n")
+        let limited = db.query("SELECT id FROM functions", 2)?
+        assert limited.rows.len() == 2 && limited.left_out == 4
+    }
+}
+
+test "a run that was cut says so" {
+    provide { std.sys.MemFs } {
+        let run = small_run()
+        run.end = .None
+        let db = store_small("/h", "r1", run)?
+        expect(show(db.query("SELECT wall_ns, program_ns, complete FROM runs", 1)?), "-|-|0\n")
+        expect(show(db.query("SELECT self_ns, self_share FROM cpu ORDER BY self_samples DESC LIMIT 1", 1)?), "-|600m\n")
+        expect(show(db.query("SELECT counted FROM calls", 1)?), "partial\n")
+    }
+}
+
+test "stored runs: the same answers, several runs, IDs kept" {
+    provide { std.sys.MemFs } {
+        let home = "/h"
+        let _ = store_small(home, "r2", small_run())?
+        let second = small_run()
+        // hash now takes the most time: its ID must not change
+        second.counts[1] = counts(300, 30000)
+        let _ = store_small(home, "r10", second)?
+        let store = Store.open(home)
+        assert store.runs()?.len() == 2
+        let ids = "SELECT id, name FROM functions ORDER BY id"
+        expect(ask(home, ["r2"], ids)?, ask(home, ["r10"], ids)?)
+        // the latest is r10, not r2
+        expect(ask(home, [], "SELECT run, samples FROM runs")?, "r10|370\n")
+        expect(ask(home, ["r2", "r10"], "SELECT c.run, c.self_samples FROM cpu c JOIN functions f ON f.id = c.function WHERE f.name = 'hash' ORDER BY c.run")?,
+            "r10|300\nr2|30\n")
+        expect(ask(home, ["r2", "r10"], "SELECT count(*) FROM functions")?, "6\n")
+        expect(ask(home, ["r2", "r10"], "SELECT count(*) FROM waits")?, "1\n")
+    }
+}
+
+test "stacks and events come from the run's files" {
+    provide { std.sys.MemFs } {
+        let home = "/h"
+        let _ = store_small(home, "r1", small_run())?
+        expect(ask(home, [], "SELECT id, kind, call, count, total_ns, path FROM stacks WHERE kind <> 'sample' ORDER BY id")?,
+            "s3|wait_traced|futex|4|8000|main > work > std::sync::lock > __futex_wait\ns4|call|futex|7|9000|main > work > std::sync::lock > __futex_wait\ns6|wait_last|futex|1|500|main > work > std::sync::lock > __futex_wait\n")
+        expect(ask(home, [], "SELECT total_ns, path FROM stacks WHERE id = 's2'")?, "225000000|main > work > hash\n")
+        expect(ask(home, [], "SELECT e.t_ns, e.thread, e.kind, e.dur_ns, f.name, w.place, e.stack FROM events e LEFT JOIN functions f ON f.id = e.function LEFT JOIN waits w ON w.id = e.wait")?,
+            "0|t1|start|-|-|-|-\n10|t1|sample|-|work|-|s1\n600|t2|wait_traced|2000|__futex_wait|work < main|s3\n")
+        provide { RunSource.Fake(small_run(), small_events()) } {
+            let part = Store.open(home).query([], .Some(5u64), .Some(600u64), "SELECT count(*) FROM events", 10)?
+            expect(show(part), "1\n")
+        }
+    }
+}
+
+fn refusal(home: str, sql: str) -> str needs { std.sys.Fs } {
+    provide { RunSource.Fake(small_run(), small_events()) } {
+        try {
+            let _ = Store.open(home).query([], .None, .None, sql, 10)?
+            "ran"
+        } catch {
+            e => "$e"
+        }
+    }
+}
+
+test "only reads run, and no file changes" {
+    provide { std.sys.MemFs } {
+        let home = "/h"
+        let _ = store_small(home, "r1", small_run())?
+        let totals = "$home/runs/r1/totals.db"
+        let ids = "$home/ids"
+        let before = std.sys.Fs.read(totals)?
+        let ids_before = std.sys.Fs.read(ids)?
+        for sql in [
+            "DELETE FROM cpu", "UPDATE runs SET run = 'x'", "DROP TABLE cpu", "INSERT INTO cpu SELECT * FROM cpu"
+            "WITH a AS (SELECT 1) DELETE FROM cpu", "SELECT 1; DELETE FROM cpu", "PRAGMA journal_mode = WAL"
+            "ATTACH 'x' AS y", "VACUUM", "CREATE TABLE z(a)", "  -- SELECT\n DELETE FROM cpu", "REPLACE INTO cpu VALUES(1)"
+            "WITH a AS (SELECT 1) REPLACE INTO cpu VALUES(1)"
+        ] {
+            let got = refusal(home, sql)
+            if !got.contains("NotReadOnly") { expect(got, "NotReadOnly for $sql") }
+        }
+        assert refusal(home, "SELECT replace(run, 'r', 'delete'), 'drop; x' FROM runs;") == "ran"
+        assert refusal(home, "SELEC 1").contains("NotReadOnly")
+        assert refusal(home, "SELECT nothing FROM runs").contains("no such table or column")
+        assert refusal(home, "SELECT FROM WHERE").contains("BadSql")
+        assert refusal(home, "EXPLAIN SELECT 1").contains("BadSql")
+        let after = std.sys.Fs.read(totals)?
+        assert before.view_of() == after.view_of()
+        let ids_after = std.sys.Fs.read(ids)?
+        assert ids_before.view_of() == ids_after.view_of()
+        assert std.sys.Fs.list("$home/runs/r1")?.len() == 1
+    }
+}
+
+test "failures name what is missing" {
+    provide { std.sys.MemFs } {
+        let home = "/h"
+        assert refusal(home, "SELECT 1").contains("NoRun")
+        let _ = store_small(home, "r1", small_run())?
+        std.sys.Fs.make_dir_all("$home/runs/r2")?
+        assert refusal(home, "SELECT 1").contains("NoTotals")
+        provide { RunSource.Fake(small_run(), small_events()) } {
+            for name in ["r3", "../r1", "r", "x1"] {
+                let got = try {
+                    let _ = Store.open(home).query([name.clone()], .None, .None, "SELECT 1", 1)?
+                    "ran"
+                } catch {
+                    e => "$e"
+                }
+                assert got.contains("NoRun")
+            }
+        }
+        let big = small_run()
+        big.blocks[0].events = 2_000_000u32
+        provide { RunSource.Fake(big, small_events()) } {
+            let store = Store.open(home)
+            let got = try {
+                let _ = store.query(["r1"], .None, .None, "SELECT count(*) FROM events", 1)?
+                "ran"
+            } catch {
+                e => "$e"
+            }
+            assert got.contains("RangeNeeded")
+            assert store.query(["r1"], .Some(0u64), .None, "SELECT count(*) FROM events", 1)?.rows.len() == 1
+        }
+    }
+}
+
+fn named(sql: str) -> str {
+    let n = named_tables(tokens(sql))
+    std.text.join([table_name(i) for i in 0..TABLES if n[i]], ",")
+}
+
+test "tables are found by where they stand, not by their letters" {
+    assert named("SELECT 'events', stack, processes FROM runs") == "runs"
+    assert named("select * from cpu c, /* events */ functions join lines -- stacks\n on 1") == "functions,cpu,lines"
+    assert named("SELECT * FROM (SELECT id FROM \"Stacks\") a, main.events") == "stacks,events"
+    assert named("WITH x AS (SELECT * FROM waits) SELECT 1 FROM x WHERE 1 IN calls") == "waits,calls"
+    assert named("SELECT max(a, events) FROM (threads)") == "threads"
+}
+
+test "IDs: a cut last line is ignored" {
+    provide { std.sys.MemFs } {
+        let home = "/h"
+        let (f, w) = assign_ids(home, ["m\ta", "m\tb"], ["futex\tp"])?
+        assert f[0] == 1u32 && f[1] == 2u32 && w[0] == 1u32
+        let path = "$home/ids"
+        let text = std.sys.Fs.read_text(path)?
+        text.push("f9\tm\tcu")
+        std.sys.write_text(path, text)?
+        let (g, _) = assign_ids(home, ["m\tcu", "m\tb"], [])?
+        assert g[0] == 3u32 && g[1] == 2u32
+        let (h, _) = assign_ids(home, ["m\tcu", id_key("m", "tab\there\nand\\")], [])?
+        let (again, _) = assign_ids(home, [id_key("m", "tab\there\nand\\")], [])?
+        assert h[0] == 3u32 && h[1] == 4u32 && again[0] == 4u32
+    }
+}
+
+test "the schema text names every table and column, in at most 3000 bytes" {
+    let s = schema()
+    assert s.len() <= 3000
+    for t in 0..TABLES {
+        if t == FRAMES { continue }
+        assert s.contains(table_name(t))
+        for column in table_columns(t).split(", ") {
+            let word = column.split(" ")[0].clone()
+            if !s.contains(word) { let _ = dbg(word.clone()) }
+            assert s.contains(word)
+        }
+    }
+}

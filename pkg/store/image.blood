@@ -1,0 +1,278 @@
+namespace bh_store
+
+// A whole SQLite file built in one pass: table B-trees only, no indexes. Inserting row by row
+// costs about ten times as much, and a run's events alone are thousands of rows. bsqlite reads
+// the image and runs all SQL; sqlite3 checks it in scripts/test.d/store.sh.
+
+priv const PAGE: u64 = 4096
+priv const MAX_LOCAL: u64 = 4061        // larger payloads spill into overflow pages
+priv const MIN_LOCAL: u64 = 489
+priv const HEADER: u64 = 100            // the file header, on page 1 before its B-tree page
+
+/// Pages of the file, page 1 first. Page numbers count from 1.
+priv struct Image { bytes: std.bytes.Bytes }
+
+priv fn push_varint(mut b: std.bytes.Bytes, v: u64) {
+    if v < 128 {
+        b.push_byte(v.to_u8())
+        return
+    }
+    let parts: [u8; 10] = [0u8; 10]
+    let n = 0u64
+    let x = v & 0x00FF_FFFF_FFFF_FFFFu64     // every value here is far below 2^56
+    while x >= 128 {
+        parts[n] = (x & 127u64).to_u8()
+        x >>= 7u64
+        n += 1
+    }
+    b.push_byte(x.to_u8() | 128u8)
+    while n > 1 {
+        n -= 1
+        b.push_byte(parts[n] | 128u8)
+    }
+    b.push_byte(parts[0])
+}
+
+priv fn varint_size(v: u64) -> u64 {
+    let n = 1u64
+    let x = v >> 7u64
+    while x > 0 && n < 9 {
+        x >>= 7u64
+        n += 1
+    }
+    n
+}
+
+priv fn int_type(v: i64) -> u64 {
+    if v == 0i64 { 8u64 }
+    else if v == 1i64 { 9u64 }
+    else if v >= -128i64 && v <= 127i64 { 1u64 }
+    else if v >= -32768i64 && v <= 32767i64 { 2u64 }
+    else if v >= -8388608i64 && v <= 8388607i64 { 3u64 }
+    else if v >= -2147483648i64 && v <= 2147483647i64 { 4u64 }
+    else if v >= -140737488355328i64 && v <= 140737488355327i64 { 5u64 }
+    else { 6u64 }
+}
+
+priv fn int_size(t: u64) -> u64 {
+    match t { 1 => 1u64, 2 => 2u64, 3 => 3u64, 4 => 4u64, 5 => 6u64, 6 => 8u64, _ => 0u64 }
+}
+
+priv fn push_be(mut b: std.bytes.Bytes, v: u64, n: u64) {
+    let i = n
+    while i > 0 {
+        i -= 1
+        b.push_byte(((v >> (i * 8)) & 255u64).to_u8())
+    }
+}
+
+/// A row as SQLite stores it: the types of the values, then the values.
+priv fn record(row: Vec<bsqlite.OwnedVal>, mut types: std.bytes.Bytes, mut body: std.bytes.Bytes, mut out: std.bytes.Bytes) {
+    types.clear()
+    body.clear()
+    out.clear()
+    for v in row {
+        match v {
+            .Null => push_varint(mut types, 0u64)
+            .Int(x) => {
+                let t = int_type(x)
+                push_varint(mut types, t)
+                push_be(mut body, x.to_u64(), int_size(t))
+            }
+            .Real(x) => {
+                push_varint(mut types, 7u64)
+                push_be(mut body, std.f64.to_bits(x), 8u64)
+            }
+            .Text(s) => {
+                push_varint(mut types, s.len() * 2 + 13)
+                body.push_bytes(s.view_of())
+            }
+            .Blob(s) => {
+                push_varint(mut types, s.len() * 2 + 12)
+                body.push_bytes(s.view_of())
+            }
+        }
+    }
+    // the header's length counts its own bytes
+    let n = types.len() + 1
+    if varint_size(n) > 1 { n = types.len() + varint_size(types.len() + 2) }
+    push_varint(mut out, n)
+    out.push_bytes(types.view_of())
+    out.push_bytes(body.view_of())
+}
+
+/// A new page of zeros; its number.
+priv fn Image.add_page(mut im: Image) -> u64 {
+    im.bytes.resize(im.bytes.len() + PAGE, 0u8)
+    im.bytes.len() / PAGE
+}
+
+priv fn Image.put_u16(mut im: Image, at: u64, v: u64) {
+    let dst = im.bytes.slice_mut(at, at + 2)
+    dst[0] = ((v >> 8u64) & 255u64).to_u8()
+    dst[1] = (v & 255u64).to_u8()
+}
+
+priv fn Image.put_u32(mut im: Image, at: u64, v: u64) { im.bytes.put_u32_be(at, v.to_u32()) }
+
+priv fn Image.put(mut im: Image, at: u64, data: [u8]) {
+    im.bytes.copy_from_slice(at, data, 0u64, data.len())
+}
+
+/// A B-tree page being filled: cells grow down from the end.
+priv struct Filling { cells: std.bytes.Bytes, ends: Vec<u64> }
+
+priv fn Filling.fits(f: Filling, len: u64, header: u64) -> bool {
+    header + (f.ends.len() + 1) * 2 + f.cells.len() + len <= PAGE
+}
+
+priv fn Filling.add(mut f: Filling, cell: [u8]) {
+    f.cells.push_bytes(cell)
+    f.ends.push(f.cells.len())
+}
+
+/// Writes the cells into page `page`, whose B-tree header starts at `top` bytes in.
+priv fn Image.flush(mut im: Image, page: u64, top: u64, kind: u8, right: u64, mut f: Filling) {
+    let base = (page - 1) * PAGE
+    let at = base + top
+    let header = if kind == 5u8 { 12u64 } else { 8u64 }
+    let flag = im.bytes.slice_mut(at, at + 1)
+    flag[0] = kind
+    im.put_u16(at + 3, f.ends.len())
+    let content = PAGE
+    let from = 0u64
+    for i in 0..f.ends.len() {
+        let len = f.ends[i] - from
+        content -= len
+        im.put(base + content, f.cells.view_of()[from..f.ends[i]])
+        im.put_u16(at + header + i * 2, content)
+        from = f.ends[i]
+    }
+    im.put_u16(at + 5, content)
+    if kind == 5u8 { im.put_u32(at + 8, right) }
+    f.cells.clear()
+    f.ends.clear()
+}
+
+priv fn Image.overflow(mut im: Image, data: [u8]) -> u64 {
+    let room = PAGE - 4
+    let first = im.bytes.len() / PAGE + 1
+    let from = 0u64
+    while from < data.len() {
+        let page = im.add_page()
+        let to = std.num.min(from + room, data.len())
+        let base = (page - 1) * PAGE
+        if to < data.len() { im.put_u32(base, page + 1) }
+        im.put(base + 4, data[from..to])
+        from = to
+    }
+    first
+}
+
+/// The leaf cell of row `id`.
+priv fn Image.leaf_cell(mut im: Image, id: u64, payload: [u8], mut cell: std.bytes.Bytes) {
+    cell.clear()
+    push_varint(mut cell, payload.len())
+    push_varint(mut cell, id)
+    if payload.len() <= MAX_LOCAL {
+        cell.push_bytes(payload)
+        return
+    }
+    let k = MIN_LOCAL + (payload.len() - MIN_LOCAL) % (PAGE - 4)
+    let local = if k <= MAX_LOCAL { k } else { MIN_LOCAL }
+    cell.push_bytes(payload[0..local])
+    let first = im.overflow(payload[local..payload.len()])
+    cell.push_u32_be(first.to_u32())
+}
+
+@derive(Copy)
+priv struct Child { page: u64, last: u64 }      // `last` is the largest row id below
+
+/// Builds the B-tree of `rows` and returns its root page. With `root` 1 the root is the page
+/// after the file header; else a new page.
+priv fn Image.tree(mut im: Image, rows: Vec<Vec<bsqlite.OwnedVal>>, root: u64) -> u64 {
+    let types = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.new()
+    let payload = std.bytes.Bytes.new()
+    let cell = std.bytes.Bytes.new()
+    let page = Filling { cells: std.bytes.Bytes.new(), ends: [] }
+    let top = if root == 1 { HEADER } else { 0u64 }
+    let level: Vec<Child> = []
+    for i in 0..rows.len() {
+        record(rows[i], mut types, mut body, mut payload)
+        im.leaf_cell(i + 1, payload.view_of(), mut cell)
+        // page 1 has less room, so a tree that outgrows it moves to other pages
+        if !page.fits(cell.len(), 8 + top) {
+            let p = im.add_page()
+            im.flush(p, 0u64, 13u8, 0u64, mut page)
+            level.push(Child { page: p, last: i })
+        }
+        page.add(cell.view_of())
+    }
+    if level.is_empty() {
+        let p = if root == 1 { 1u64 } else { im.add_page() }
+        im.flush(p, top, 13u8, 0u64, mut page)
+        return p
+    }
+    if !page.ends.is_empty() {
+        let p = im.add_page()
+        im.flush(p, 0u64, 13u8, 0u64, mut page)
+        level.push(Child { page: p, last: rows.len() })
+    }
+    // Interior pages hold at most PER children, so any `PER` of them fit, even on page 1.
+    while level.len() > 1 {
+        let next: Vec<Child> = []
+        let from = 0u64
+        while from < level.len() {
+            let left = level.len() - from
+            let take = if left <= PER { left } else if left == PER + 1 { PER - 1 } else { PER }
+            for k in from..from + take - 1 {
+                cell.clear()
+                cell.push_u32_be(level[k].page.to_u32())
+                push_varint(mut cell, level[k].last)
+                page.add(cell.view_of())
+            }
+            let right = level[from + take - 1]
+            let last_level = from == 0 && take == level.len()
+            let p = if last_level && root == 1 { 1u64 } else { im.add_page() }
+            im.flush(p, if p == 1 { HEADER } else { 0u64 }, 5u8, right.page, mut page)
+            next.push(Child { page: p, last: right.last })
+            from += take
+        }
+        level = next
+    }
+    level[0].page
+}
+
+priv const PER: u64 = 250
+
+/// A SQLite file holding the tables `which`.
+priv fn sqlite_image(rows: Rows, which: Vec<u64>) -> Vec<u8> {
+    let count = 0u64
+    for t in which { count += rows.tables[t].len() }
+    let im = Image { bytes: std.bytes.Bytes.with_capacity(count * 96 + which.len() * PAGE * 2) }
+    let _ = im.add_page()
+    let schema: Vec<Vec<bsqlite.OwnedVal>> = []
+    for t in which {
+        let root = im.tree(rows.tables[t], 0u64)
+        let name = table_name(t)
+        let columns = table_columns(t)
+        schema.push([text("table"), text(name), text(name), int(root), bsqlite.OwnedVal.text("CREATE TABLE $name($columns)")])
+    }
+    let _ = im.tree(schema, 1u64)
+    im.header()
+    std.bytes.Bytes.into_vec(move im.bytes)
+}
+
+priv fn Image.header(mut im: Image) {
+    im.put(0u64, std.bytes.of_str("SQLite format 3"))
+    im.put_u16(16u64, PAGE)
+    im.put(18u64, [1u8, 1u8, 0u8, 64u8, 32u8, 32u8])
+    im.put_u32(24u64, 1u64)                       // change counter
+    im.put_u32(28u64, im.bytes.len() / PAGE)
+    im.put_u32(40u64, 1u64)                       // schema cookie
+    im.put_u32(44u64, 4u64)                       // schema format
+    im.put_u32(56u64, 1u64)                       // UTF-8
+    im.put_u32(92u64, 1u64)                       // the page count above is current
+    im.put_u32(96u64, 3046000u64)
+}

@@ -1,0 +1,80 @@
+namespace bh_store
+
+// The file writer against bsqlite: every integer width, payloads around the overflow limit and
+// enough rows for two levels of interior pages. store.sh gives the same file to sqlite3.
+
+fn edge_rows() -> Rows {
+    let rows = Rows.new()
+    let ints: Vec<i64> = [0i64, 1i64, -1i64, 127i64, 128i64, -129i64, 32768i64, 8388608i64, 2147483648i64, 140737488355328i64, std.i64.MAX, std.i64.MIN]
+    for x in ints { rows.add(CPU, [.Null, .Null, bsqlite.OwnedVal.Int(x), .Null, bsqlite.OwnedVal.Real(0.25)]) }
+    for n in [0u64, 57u64, 58u64, 4000u64, 4050u64, 4060u64, 4070u64, 5000u64, 9000u64, 100000u64] {
+        let s = std.bytes.Bytes.new()
+        for i in 0..n { s.push_byte('a' + (i % 26u64).to_u8()) }
+        rows.add(LINES, [.Null, bsqlite.OwnedVal.Blob(std.bytes.Bytes.into_vec(move s))])
+    }
+    for i in 0..60000u64 { rows.add(THREADS, [.Null, text("row number $i of many"), int(i)]) }
+    rows
+}
+
+priv fn number(mut db: bsqlite.Database, sql: str) -> str needs { std.sys.Fs } fails { Error } {
+    let t = run_select(mut db, sql, 1)?
+    match t.rows[0][0] {
+        .Int(x) => "$x"
+        .Text(s) => s.clone()
+        .Real(x) => "${(x * 100.0).to_u64()}c"
+        .Null => "-"
+    }
+}
+
+@timeout(ms: 300000)
+test "the file writer: what is written is what is read" {
+    provide { std.sys.Host } {
+        let image = sqlite_image(edge_rows(), [CPU, LINES, THREADS, REDUCTIONS])
+        if std.sys.Env.var("BH_STORE_KEEP") is .Some(dir) {
+            std.sys.Fs.make_dir_all(dir)?
+            std.sys.Fs.write_durable("$dir/edge.db", image.view_of(), std.os.SyncMode.Ordered)?
+        }
+        let db: bsqlite.Database = bsqlite.Database.open_memory(image.view_of(), .Reader)?
+        defer bsqlite.Database.close(move db)
+        // table_columns name more columns than these rows fill; SQLite reads the rest as NULL
+        assert number(mut db, "SELECT count(*) FROM cpu")? == "12"
+        assert number(mut db, "SELECT max(self_samples) FROM cpu")? == "${std.i64.MAX}"
+        assert number(mut db, "SELECT min(self_samples) FROM cpu")? == "${std.i64.MIN}"
+        assert number(mut db, "SELECT sum(length(function)) FROM lines")? == "130295"
+        assert number(mut db, "SELECT count(*) FROM threads")? == "60000"
+        assert number(mut db, "SELECT sum(tid) FROM threads")? == "1799970000"
+        assert number(mut db, "SELECT id FROM threads WHERE tid = 59999")? == "row number 59999 of many"
+        assert number(mut db, "SELECT count(*) FROM reductions")? == "0"
+        assert number(mut db, "PRAGMA integrity_check")? == "ok"
+    }
+}
+
+priv fn write_ids(dir: str, tag: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for i in 0..150u64 {
+        let (f, w) = assign_ids(dir, ["m\tshared$i", "m\t$tag-$i"], ["futex\t$tag-$i"])?
+        assert f.len() == 2 && w.len() == 1
+    }
+}
+
+// The lock is on the file, held by each open of it, so two threads contend as two processes do.
+@timeout(ms: 120000)
+test "IDs: two writers at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("bh-store")?
+        let home = dir.path().clone()
+        defer std.r#test.TempDir.close_quiet(move dir)
+        scope {
+            let a = fork { write_ids(home, "a")? }
+            let b = fork { write_ids(home, "b")? }
+            assert std.tasks.Task.join(move a).is_ok()
+            assert std.tasks.Task.join(move b).is_ok()
+        }
+        let (book, torn) = load_ids("$home/ids")?
+        assert !torn && book.functions.len() == 450 && book.waits.len() == 300
+        // no number twice: the largest equals how many there are
+        assert book.last_function == 450u32 && book.last_wait == 300u32
+        let numbers: Set<u32> = Set.new()
+        for key in book.functions.keys_view() { let _ = numbers.insert(book.functions.lookup(key.clone()) ?? 0u32) }
+        assert numbers.len() == 450
+    }
+}

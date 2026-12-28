@@ -1,0 +1,42 @@
+namespace bh_store
+
+// A run's tables, held in memory and written to totals.db.
+
+pub struct Db { rows: Rows }
+
+/// Builds the tables of `run` under the name `run_name`. New IDs are added to `home`.
+pub fn save(home: str, run_name: str, run: bh_runlog.Run) -> Db needs { std.sys.Fs, Resolver } fails { Error } {
+    try { Db { rows: build_rows(home, run_name, run)? } } catch {
+        e => fail io_error(e)
+    }
+}
+
+/// One read-only statement over the stored tables. `stacks` and `events` are read
+/// through a `Store`, once the run is on disk.
+pub fn Db.query(d: Db, sql: str, limit: u64) -> Table needs { std.sys.Fs } fails { Error } {
+    let words = tokens(sql)
+    check_read_only(words)?
+    let named = named_tables(words)
+    if named[STACKS] || named[EVENTS] {
+        fail Error.BadSql { message: "stacks and events are read from a stored run" }
+    }
+    query_rows(d.rows, named, sql, limit)?
+}
+
+/// Stores totals.db at `path`: whole, or not at all.
+pub fn Db.write(d: Db, path: str) needs { std.sys.Fs } fails { Error } {
+    let image = sqlite_image(d.rows, [t for t in 0..STORED])
+    try { replace_file(path, image.view_of())? } catch {
+        e => fail io_error(e)
+    }
+}
+
+priv fn replace_file(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed(path)
+    let tmp = "$path.tmp${pid}-${nonce}"
+    errdefer {
+        let _ = try std.sys.Fs.remove(tmp)
+    }
+    std.sys.Fs.write_durable(tmp, data, std.os.SyncMode.Stable)?
+    std.sys.Fs.rename(tmp, path)?
+}

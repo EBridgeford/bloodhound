@@ -1,0 +1,142 @@
+namespace bh_store
+
+// Runs built by hand and by a generator, and stand-ins for the two services.
+
+fn fr(function: str, file: str, line: u32, module: str) -> Frame {
+    Frame { function: function.clone(), file: file.clone(), line, module: module.clone(), decl_file: file.clone(), decl_line: line }
+}
+
+/// Addresses 1 to 9 of a small program in file 1.
+layer Resolver.Small: Resolver {
+    fn frames(addr: u64) -> Vec<Frame> {
+        match bh_runlog.addr_offset(addr) {
+            1u64 => [fr("main", "src/main.rs", 10u32, "/w/app")]
+            2u64 => [fr("work", "src/work.rs", 20u32, "/w/app")]
+            // `hash` inlined into `work`
+            3u64 => [fr("hash", "src/hash.rs", 5u32, "/w/app"), fr("work", "src/work.rs", 22u32, "/w/app")]
+            4u64 => [fr("__futex_wait", "nptl/futex.c", 1u32, "/usr/lib/libc.so.6")]
+            5u64 => [fr("std::sync::lock", "/rustc/abc/library/std/src/lock.rs", 1u32, "/w/app")]
+            6u64 => [fr("deep", "src/work.rs", 40u32, "/w/app")]
+            _ => []
+        }
+    }
+}
+
+fn at(offset: u64) -> u64 { bh_runlog.addr_of(1u64, offset) }
+
+fn counts(n: u64, ns: u64) -> bh_runlog.Counts { bh_runlog.Counts { n, ns, max_ns: ns, blocked_ns: ns / 2 } }
+
+fn site(node: u32, leaf: u64, what: u8, call: u16) -> bh_runlog.Site { bh_runlog.Site { node, leaf: at(leaf), what, call } }
+
+fn thread(tid: u32, pid: u32, start_ns: u64, run_ns: u64, samples: u64) -> bh_runlog.Thread {
+    bh_runlog.Thread { tid, pid, name: "t", start_ns, end_ns: 2_000_000_000u64, run_ns, blocked_ns: 100u64, pushed_ns: 10u64, samples, stops: 1u64 }
+}
+
+fn process(pid: u32, ppid: u32, start_ns: u64) -> bh_runlog.Process {
+    bh_runlog.Process { pid, ppid, name: "app", exe: "/w/app", args: ["app", "-x"], start_ns, end_ns: 2_000_000_000u64 }
+}
+
+fn finished(wall_ns: u64, traced_ns: u64) -> bh_runlog.Final {
+    bh_runlog.Final {
+        status: 768i32, wall_ns, user_ns: 3u64, kernel_ns: 1u64
+        counters: [bh_runlog.Counter { name: "cycles", value: 99u64 }]
+        traced_ns, own_cpu_ns: 5u64, est_cost_ns: 6u64, records: 7u64, samples: 100u64
+    }
+}
+
+fn empty_run() -> bh_runlog.Run {
+    bh_runlog.Run {
+        dir: ""
+        meta: bh_runlog.Meta {
+            args: ["app", "-x"], cwd: "/w", started_unix_ns: 0u64, sampler: "cycles", period: 1u64
+            outside_after_ns: 0u64, traced: [202u16], missing: []
+        }
+        files: [], nodes: [bh_runlog.Node { parent: 0u32, addr: 0u64 }], sites: [], counts: [], buckets: []
+        slowest: [], threads: [], processes: [], reductions: [], losses: [], blocks: [], site_map: []
+        end: .None, cut: ""
+    }
+}
+
+/// main -> work -> {hash (inlined), lock -> futex}. 100 samples of weight 100 each.
+fn small_run() -> bh_runlog.Run {
+    let r = empty_run()
+    r.nodes.push(bh_runlog.Node { parent: 0u32, addr: at(1) })     // 1: called from main
+    r.nodes.push(bh_runlog.Node { parent: 1u32, addr: at(2) })     // 2: called from work
+    r.nodes.push(bh_runlog.Node { parent: 2u32, addr: at(5) })     // 3: called from std lock
+    r.nodes.push(bh_runlog.Node { parent: 2u32, addr: at(2) })     // 4: work again, from work
+    let none = bh_runlog.NO_CALL
+    r.sites.push(site(1u32, 2, bh_runlog.SAMPLE, none))            // work
+    r.sites.push(site(1u32, 3, bh_runlog.SAMPLE, none))            // hash in work
+    r.sites.push(site(3u32, 4, bh_runlog.WAIT_TRACED, 202u16))     // futex under lock
+    r.sites.push(site(3u32, 4, bh_runlog.CALL, 202u16))
+    r.sites.push(site(4u32, 6, bh_runlog.SAMPLE, none))            // deep, under work twice
+    r.sites.push(site(3u32, 4, bh_runlog.WAIT_LAST, 202u16))
+    r.counts = [counts(60, 6000), counts(30, 3000), counts(4, 8000), counts(7, 9000), counts(10, 1000), counts(1, 500)]
+    r.buckets.push(bh_runlog.Bucket { site: 2u32, bucket: 10u8, n: 4u64, ns: 8000u64 })
+    r.threads.push(thread(8u32, 100u32, 500u64, 5_000_000u64, 0u64))
+    r.threads.push(thread(7u32, 100u32, 0u64, 995_000_000u64, 100u64))
+    r.processes.push(process(100u32, 1u32, 0u64))
+    r.processes.push(process(101u32, 100u32, 900u64))
+    r.blocks.push(bh_runlog.BlockInfo { file: 0u32, offset: 0u64, size: 0u32, epoch: 0u32, from_ns: 0u64, to_ns: 100u64, events: 3u32 })
+    r.end = .Some(finished(1_000_000_000u64, 500_000_000u64))
+    r
+}
+
+/// A RunSource that answers from memory.
+layer RunSource.Fake(run: bh_runlog.Run, events: Vec<bh_runlog.Event>): RunSource {
+    fn run(dir: str) -> bh_runlog.Run fails { LoadError } { run.clone() }
+    fn events(_run: bh_runlog.Run, from_ns: u64, to_ns: u64) -> Vec<bh_runlog.Event> fails { LoadError } {
+        [e for e in events if e.t_ns >= from_ns && e.t_ns < to_ns]
+    }
+}
+
+fn small_events() -> Vec<bh_runlog.Event> {
+    [
+        bh_runlog.Event { thread: 7u32, kind: bh_runlog.START, t_ns: 0u64, dur_ns: 0u64, site: bh_runlog.NO_SITE }
+        bh_runlog.Event { thread: 7u32, kind: bh_runlog.SAMPLE, t_ns: 10u64, dur_ns: 100u64, site: 0u32 }
+        bh_runlog.Event { thread: 8u32, kind: bh_runlog.WAIT_TRACED, t_ns: 600u64, dur_ns: 2000u64, site: 2u32 }
+    ]
+}
+
+/// The size of the speed target: 4,000 functions, 25,000 nodes, 40,000 sites, 1,300 processes
+/// and 6,000 distinct addresses.
+layer Resolver.Big: Resolver {
+    fn frames(addr: u64) -> Vec<Frame> {
+        let i = bh_runlog.addr_offset(addr)
+        let f = i % 4000u64
+        let name = "crate::module_${f % 31u64}::function_number_$f"
+        let file = "src/module_${f % 31u64}/file_${f % 7u64}.rs"
+        [fr(name, file, (i % 300u64).to_u32() + 1u32, "/w/app")]
+    }
+}
+
+fn mix(i: u64) -> u64 { (i * 2654435761u64) % 1_000_003u64 }
+
+fn big_run() -> bh_runlog.Run {
+    let r = empty_run()
+    for i in 1..25000u64 {
+        let parent = if i < 30u64 { i - 1u64 } else { i / 2u64 + mix(i) % (i / 4u64) }
+        r.nodes.push(bh_runlog.Node { parent: parent.to_u32(), addr: at(1u64 + mix(i) % 6000u64) })
+    }
+    for i in 0..40000u64 {
+        let kind = i % 20u64
+        let what = if kind < 14u64 { bh_runlog.SAMPLE } else if kind < 17u64 { bh_runlog.WAIT_TRACED } else if kind < 19u64 { bh_runlog.CALL } else { bh_runlog.PUSHED }
+        let call = if what == bh_runlog.SAMPLE { bh_runlog.NO_CALL } else { 202u16 }
+        r.sites.push(site((mix(i) % 25000u64).to_u32(), 1u64 + i % 6000u64, what, call))
+        r.counts.push(counts(1u64 + i % 9u64, 1000u64 + mix(i)))
+    }
+    for i in 0..3000u64 {
+        r.buckets.push(bh_runlog.Bucket { site: (i * 13u64 % 40000u64).to_u32(), bucket: (10u64 + i % 12u64).to_u8(), n: 1u64, ns: 2000u64 })
+    }
+    for i in 0..1300u64 {
+        let pid = 100u32 + i.to_u32()
+        r.processes.push(process(pid, if i == 0u64 { 1u32 } else { 100u32 }, i * 1000u64))
+        r.threads.push(thread(pid, pid, i * 1000u64, 20_000_000u64, 3u64))
+    }
+    r.end = .Some(finished(10_000_000_000u64, 10_000_000_000u64))
+    r
+}
+
+fn big_events() -> Vec<bh_runlog.Event> {
+    [bh_runlog.Event { thread: 100u32 + (i % 1300u64).to_u32(), kind: (i % 6u64).to_u8(), t_ns: i * 66_000u64, dur_ns: 1000u64, site: (mix(i) % 40000u64).to_u32() } for i in 0..15000u64]
+}

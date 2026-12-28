@@ -1,0 +1,30 @@
+namespace bh_store
+
+// What this package needs from the outside: names for addresses and the run's own files.
+// Layers that serve them from bh_names and bh_runlog's reader belong in this file.
+
+pub struct Frame {
+    pub function: str          // display name, without the compiler's hash
+    pub file: str              // source file of the line, "" when unknown
+    pub line: u32              // 0 when unknown
+    pub module: str            // path of the binary
+    pub decl_file: str
+    pub decl_line: u32
+}
+
+/// Names for the addresses of the run being saved.
+pub service Resolver {
+    /// Frames of one address, innermost first. Addresses are as the run recorded them.
+    fn frames(addr: u64) -> Vec<Frame>;
+}
+
+pub struct LoadError { pub message: str }
+
+/// A saved run's own files.
+pub service RunSource {
+    /// The stacks of the run directory `dir`.
+    fn run(dir: str) -> bh_runlog.Run fails { LoadError };
+    /// Events with from_ns <= t_ns < to_ns, in order. `Event.site` indexes `run.sites`
+    /// and `Event.thread` is the thread's tid.
+    fn events(run: bh_runlog.Run, from_ns: u64, to_ns: u64) -> Vec<bh_runlog.Event> fails { LoadError };
+}
