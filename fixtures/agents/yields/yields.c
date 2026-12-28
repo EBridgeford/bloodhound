@@ -4,7 +4,7 @@
 #include <stdlib.h>
 
 #define BONDS 6000
-#define DAYS 700
+#define DAYS 740
 #define SECTORS 8
 #define MAX_STEPS 60
 

@@ -8,7 +8,7 @@
 
 #define SENSORS 64
 #define RECORDS 1200000
-#define WINDOW 512
+#define WINDOW 640
 #define OUTPUT "telemetry.csv"
 
 struct packet {

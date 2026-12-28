@@ -4,7 +4,7 @@ const PURCHASED: usize = 400;
 const PER_LEVEL: usize = 60;
 const LEVELS: usize = 4;
 const PRODUCTS: usize = 500;
-const ORDERS: u32 = 3_000;
+const ORDERS: u32 = 3_500;
 
 struct Line {
     part: usize,
