@@ -1,0 +1,13 @@
+{
+ "case": "cedar",
+ "language": "C",
+ "cause": "No change in speed. Build B adds a built-in SQL function, bit_count, that the script never calls. Both builds execute the same instructions.",
+ "key_functions": [],
+ "kind": "no change",
+ "must_name": "Build B is not slower than build A.",
+ "wrong_if": [
+  "reports that B is slower",
+  "names a function as the cause of a slowdown"
+ ],
+ "notes": "10 runs in turn: wall A 2.289 s, B 2.284 s (B/A 1.00); CPU 2.28 s both. instructions A 39.66e9, B 39.63e9 (0.07% apart). Same output."
+}

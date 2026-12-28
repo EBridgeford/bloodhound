@@ -1,0 +1,19 @@
+{
+ "case": "dogwood",
+ "language": "C",
+ "cause": "After ar makes libgit.a, the same recipe runs tools/check-duplicate-symbols.sh, which goes through the library's object files one at a time (nm, awk, then a sort and awk over the growing list). Nothing else can run: the links need libgit.a. The C compiles use far more CPU time but run in parallel.",
+ "key_functions": [
+  "check-duplicate-symbols.sh",
+  "nm",
+  "sort",
+  "awk"
+ ],
+ "kind": "waiting: a serial step in a parallel build",
+ "must_name": "The build waits for the serial duplicate-symbol check over the library's object files (the script check-duplicate-symbols.sh, or its repeated nm / sort / awk processes), run when libgit.a is made and before linking.",
+ "wrong_if": [
+  "names the compiler (clang) or a particular source file as what the build waits for",
+  "names ar itself, the linker, or the generation of headers",
+  "says only that make or sh is waiting, without the nm/sort/awk work or the script"
+ ],
+ "notes": "10 runs: wall 7.36 s, CPU 61.7 s. Under strace (execve and exit only, 8.3 s) the longest stretch with at most two processes besides make and sh is 3.3 s, spent in the check's awk, sort and nm; the next longest is 0.6 s, at the start."
+}

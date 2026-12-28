@@ -50,14 +50,18 @@ const grade = async (path) => {
   const file = `${cfg.dir}/grades/${id}`
   if (await Bun.file(file).exists()) return "kept"
   const trial = JSON.parse(await Bun.file(path).text())
-  const truth = JSON.parse(await Bun.file(`${cfg.repo}/fixtures/agents/${trial.case}/truth.json`).text())
-  const { case: _, ...known } = truth
+  const large = `${cfg.repo}/fixtures/agents-large/${trial.case}`
+  const isLarge = await Bun.file(`${large}/case.json`).exists()
+  const asked = isLarge ? JSON.parse(await Bun.file(`${large}/case.json`).text()) : { question: "compare" }
+  const dir = isLarge ? large : `${cfg.repo}/fixtures/agents/${trial.case}`
+  const truth = JSON.parse(await Bun.file(`${dir}/truth.json`).text())
+  const { case: _, notes: __, ...known } = truth
   const answer = {
-    slower: trial.answer.slower,
+    ...(asked.question === "compare" ? { slower: trial.answer.slower } : {}),
     where: neutral(trial.answer.where),
     cause: neutral(trial.answer.cause),
   }
-  const prompt = `Question:\n${QUESTION}\n\nTruth:\n${JSON.stringify(known, null, 1)}\n\nAnswer:\n${JSON.stringify(answer, null, 1)}`
+  const prompt = `Question:\n${asked.question === "where" ? asked.ask : QUESTION}\n\nTruth:\n${JSON.stringify(known, null, 1)}\n\nAnswer:\n${JSON.stringify(answer, null, 1)}`
   const votes = await Promise.all(
     Array.from({ length: cfg.votes }, () => llm(prompt, { schema, system: SYSTEM, model: cfg.model, retries: 2 })),
   )

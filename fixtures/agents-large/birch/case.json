@@ -1,0 +1,8 @@
+{
+ "question": "compare",
+ "ask": "A program was changed. The old build is A and the new build is B. Someone reports that build B is slower than build A. Find out whether that is so and, if it is, why: name the cause as precisely as the recordings allow (which function or place, and what it does more of or waits for). If B is not slower, say so.",
+ "args": [
+  ":memory:",
+  ".read input.sql"
+ ]
+}

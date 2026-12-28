@@ -1,0 +1,36 @@
+--- a/crates/ruff_linter/src/registry/rule_set.rs
++++ b/crates/ruff_linter/src/registry/rule_set.rs
+@@ -251,6 +251,22 @@
+         self.0[index] & mask != 0
+     }
+ 
++    /// Walks the members that share a word with `rule`, in order, until it turns up.
++    pub const fn has_member(&self, rule: Rule) -> bool {
++        let rule = rule as u16;
++        let wanted = (rule % Self::SLICE_BITS) as u32;
++        let mut bits = self.0[rule as usize / Self::SLICE_BITS as usize];
++
++        while bits != 0 {
++            if bits.trailing_zeros() == wanted {
++                return true;
++            }
++            bits &= bits - 1;
++        }
++
++        false
++    }
++
+     /// Returns `true` if any of the rules in `rules` are in this set.
+     #[inline]
+     pub(crate) const fn any(&self, rules: &[Rule]) -> bool {
+--- a/crates/ruff_linter/src/settings/rule_table.rs
++++ b/crates/ruff_linter/src/settings/rule_table.rs
+@@ -25,7 +25,7 @@
+     /// Returns whether the given rule should be checked.
+     #[inline]
+     pub const fn enabled(&self, rule: Rule) -> bool {
+-        self.enabled.contains(rule)
++        self.enabled.has_member(rule)
+     }
+ 
+     /// Returns whether any of the given rules should be checked.

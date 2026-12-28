@@ -1,0 +1,10 @@
+{
+ "question": "where",
+ "ask": "The recordings are of one multi-threaded text search. For a large share of each run the main thread waits and the files are not yet being searched in parallel. What holds up the main thread then, and what is being done in that time?",
+ "args": [
+  "--no-config",
+  "--count-matches",
+  "\\b\\w{4,}\\s+\\w+ing\\b|(?i)kestrel\\s+\\w+",
+  "tree"
+ ]
+}

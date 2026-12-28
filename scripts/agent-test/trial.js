@@ -40,10 +40,18 @@ const QUESTION =
   "cannot see the source code or run the program again. Commands are the only way to look at the recordings. " +
   "Aim for at most 3 commands and little output, but use more if you need them."
 
-const about = async (name, arm) => {
+// Cases in fixtures/agents-large say what kind of question they ask; "where" has one build and its own question.
+const caseOf = async (name) => {
+  const file = Bun.file(`${cfg.repo}/fixtures/agents-large/${name}/case.json`)
+  return (await file.exists()) ? JSON.parse(await file.text()) : { question: "compare" }
+}
+const RULES = QUESTION.slice(QUESTION.indexOf("You cannot see"))
+
+const about = async (name, arm, kind) => {
   if (arm !== "bloodhound") return ""
   const runs = JSON.parse(await Bun.file(`${cfg.dir}/cases/${name}/bloodhound.json`).text())
   const of = (build) => Object.keys(runs).filter((r) => runs[r] === build).join(", ")
+  if (kind === "where") return `\n\nThe recordings are saved runs of the one build: ${Object.keys(runs).join(", ")}.`
   return `\n\nThe recordings are saved runs. Build A: ${of("A")}. Build B: ${of("B")}.`
 }
 
@@ -70,7 +78,9 @@ const trial = async (name, arm, rep) => {
   const file = `${cfg.dir}/trials/${name}.${arm}.${rep}.json`
   if (await Bun.file(file).exists()) return "kept"
   const system = await Bun.file(skills[arm]).text()
-  const question = QUESTION + (await about(name, arm))
+  const asked = await caseOf(name)
+  const question =
+    (asked.question === "where" ? `${asked.ask} ${RULES}` : QUESTION) + (await about(name, arm, asked.question))
   const commands = []
   let answer = null
   while (!answer) {
