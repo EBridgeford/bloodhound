@@ -149,6 +149,13 @@ pub fn Governor.unframed(mut g: Governor, t: u64, mut names: Vec<str>) {
     names.clear()
 }
 
+/// say how often the kernel stopped the tracing of calls
+pub fn Governor.throttled(mut g: Governor, t: u64, h: Throttle) {
+    if h.times == 0u64 { return }
+    let ms = h.lost_ns(t) / 1000000u64
+    g.begin(h.first, "calls_partial", "the kernel throttled system call tracing ${h.times} times, $ms ms in all")
+}
+
 /// how long tracing has been on up to `t`
 pub fn Governor.traced(mut g: Governor, t: u64) -> u64 {
     g.account(t)

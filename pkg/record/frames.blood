@@ -99,12 +99,12 @@ priv fn needs_of(f: bh_remote.File, origin: str) -> Needs needs { bh_remote.File
 }
 
 /// the interpreter a script names, "" for anything else
-priv fn interpreter(path: str) -> str needs { std.sys.Fs } {
-    let b = std.sys.Fs.read_regular_bounded(path, 4294967295u64) ?? std.bytes.Bytes.new()
+priv fn interpreter(path: str) -> str needs { bh_remote.Files } {
+    let b = bh_remote.head(path, 256u64)
     let v = b.view_of()
     if v.len() < 3u64 || v[0u64] != '#' || v[1u64] != '!' { return "" }
     let end = 2u64
-    while end < v.len() && end < 256u64 && v[end] != '\n' { end += 1u64 }
+    while end < v.len() && v[end] != '\n' { end += 1u64 }
     let line = std.text.from_utf8_lossy(v[2u64..end]).trim().clone()
     let words = line.split(" ")
     if words.len() == 0u64 { "" } else { words[0u64].clone() }
@@ -185,7 +185,7 @@ priv fn main_lacks(mut tables: bh_remote.Tables, slot: u64) -> bool needs { bh_r
 
 /// whether the program at `path` (or the interpreter of a script) keeps frame pointers in its own code. What
 /// cannot be told counts as keeping them, so that nothing is added to a run on a guess.
-pub fn keeps_frame_pointers(path: str, search: str) -> bool needs { std.sys.Fs, bh_remote.Files } {
+pub fn keeps_frame_pointers(path: str, search: str) -> bool needs { bh_remote.Files } {
     let named = interpreter(path.clone())
     let program = if named == "" { path.clone() } else { named }
     let tables = bh_remote.Tables.new()

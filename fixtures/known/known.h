@@ -45,7 +45,8 @@ INLINE uint64_t spin(uint64_t units, uint64_t x) {
 #define TIMED(sum, call) do { uint64_t t0_ = tcpu(); sink += (call); (sum) += tcpu() - t0_; } while (0)
 static volatile uint64_t sink;
 
-struct thread_truth { int tid; uint64_t cpu_ns, life_ns, nvcsw, nivcsw; };
+// `unsure`: life_ns may hold time that was not the thread's, so no waiting time can be judged from it
+struct thread_truth { int tid; uint64_t cpu_ns, life_ns, nvcsw, nivcsw; int unsure; };
 
 INLINE void switches(uint64_t *v, uint64_t *iv) {
     struct rusage r;
@@ -78,8 +79,8 @@ static void truth_begin(const char *prog) {
 static void truth_threads(const struct thread_truth *t, int n) {
     truth_add(",\"threads\":[");
     for (int i = 0; i < n; i++)
-        truth_add("%s{\"tid\":%d,\"cpu_ns\":%lu,\"life_ns\":%lu,\"nvcsw\":%lu,\"nivcsw\":%lu}", i ? "," : "",
-                  t[i].tid, t[i].cpu_ns, t[i].life_ns, t[i].nvcsw, t[i].nivcsw);
+        truth_add("%s{\"tid\":%d,\"cpu_ns\":%lu,\"life_ns\":%lu,\"nvcsw\":%lu,\"nivcsw\":%lu%s}", i ? "," : "",
+                  t[i].tid, t[i].cpu_ns, t[i].life_ns, t[i].nvcsw, t[i].nivcsw, t[i].unsure ? ",\"unsure\":1" : "");
     truth_add("]");
 }
 static void truth_end(void) {

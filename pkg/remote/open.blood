@@ -75,6 +75,15 @@ pub fn File.code_address(f: File, off: u64) -> Option<u64> {
     .None
 }
 
+/// the first `n` bytes of the file, fewer when it is shorter, none when it cannot be read
+pub fn head(path: str, n: u64) -> Vec<u8> needs { Files } {
+    let fd = open_ro(path)
+    if fd < 0i32 { return [] }
+    let out = bytes_at(fd, 0u64, n)
+    close_fd(fd)
+    out
+}
+
 /// whether the file can be opened for reading
 pub fn readable(path: str) -> bool needs { Files } {
     let fd = open_ro(path)

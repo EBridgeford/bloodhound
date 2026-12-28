@@ -52,7 +52,8 @@ fn start(o: Options, exe: str, args: Vec<str>, signals: i32) -> Outcome
     let wanted: Vec<str> = if o.calls { bh_traceid.call_names() } else { ["futex"] }
     let ids = bh_traceid.find(o.home.clone(), wanted.view_of())
     let search = std.sys.Env.var("LD_LIBRARY_PATH") ?? ""
-    let session = Session.open(held.pid, ids.found.clone(), !keeps_frame_pointers(exe.clone(), search))
+    let deep = !keeps_frame_pointers(exe.clone(), search)
+    let session = Session.open(held.pid, ids.found.clone(), o.calls, deep)
     for m in ids.missing { session.missing.push("${m.name} is not traced: ${m.reason}") }
     if !o.calls { session.missing.push("System calls other than futex are not recorded.") }
     session.missing.push("Kernel code and which thread woke which are not recorded.")
@@ -331,6 +332,7 @@ priv fn watch(
     let told = Told.new()
     let g = Governor.new(start_ns)
     g.limit.asked = o.calls
+    g.limit.copies = s.deep
     let heads: Vec<u64> = Vec.with_capacity(s.rings.len())
     let exit_fd = pidfd(pid)
 
@@ -447,15 +449,19 @@ priv fn watch(
     counters.push(bh_runlog.Counter { name: "stored_bytes", value: most_stored })
     if core.lost > 0u64 { counters.push(bh_runlog.Counter { name: "lost_call_records", value: core.lost_calls }) }
     if left > 0u64 { counters.push(bh_runlog.Counter { name: "left_running", value: left }) }
-    if s.deep { counters.push(bh_runlog.Counter { name: "cut_stacks", value: d.cut }) }
+    if s.deep {
+        counters.push(bh_runlog.Counter { name: "cut_stacks", value: d.cut })
+        counters.push(bh_runlog.Counter { name: "joined_stacks", value: d.joined })
+    }
 
     let own = bh_sys.Sys.clock_ns(PROCESS_CPU_CLOCK).to_u64() - cpu0
     let seen = Seen { samples: core.samples, switches: core.switches, enters: core.enters, exits: core.leaves }
-    let traced = g.traced(ended_at)
+    let traced = g.traced(ended_at).saturating_sub(d.throttle.lost_ns(ended_at))
+    g.throttled(ended_at, d.throttle)
     let last = bh_runlog.Final {
         status: ended.status, wall_ns: ended_at, user_ns: ended.user_ns, kernel_ns: ended.kernel_ns, counters,
         traced_ns: if s.calls.len() > 0u64 { traced } else { 0u64 }, own_cpu_ns: own,
-        est_cost_ns: estimate(seen, own), records: d.records, samples: core.samples
+        est_cost_ns: g.limit.estimate(seen, own), records: d.records, samples: core.samples
     }
     let finished: Result<(), std.sys.IoError> = try {
         w.totals(core.stacks.epoch, core.stacks.counts.view_of(), core.stacks.buckets.view_of())?

@@ -37,7 +37,7 @@ const ST_SIDE: u64 = 6u64    // TID | TIME
 pub const STACK_COPY: u64 = 64u64
 /// what is copied when the program itself keeps no frame pointers, with a sample and with a traced call
 pub const SAMPLE_COPY: u64 = 8192u64
-pub const CALL_COPY: u64 = 2048u64
+pub const CALL_COPY: u64 = 1024u64
 
 const ST_REGS_USER: u64 = 4096u64
 const ST_STACK_USER: u64 = 8192u64

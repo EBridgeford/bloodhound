@@ -3,7 +3,8 @@ namespace bh_record
 // Callers of a program built without frame pointers: the kernel copies the registers and the top of the user stack
 // with a record, and the unwind tables of the mapped files say where each caller's return address is in the copy.
 // A walk that leaves the copy is joined to the thread's last whole stack, when that has the same return address at
-// the same place in the stack; otherwise the stack is cut.
+// the same place in the stack; otherwise the stack is cut. A join is a good guess and not a proof (two call paths
+// with frames of equal size can agree at the cut), so it is told apart from a stack the copy held whole.
 
 /// frames kept of one stack
 const MOST_FRAMES: u64 = HEADROOM - 16u64
@@ -257,16 +258,27 @@ fn Deep.remember(mut d: Deep, tid: u32) {
     for k in 0u64..d.links.len() { d.last[i].links.push(d.links[k]) }
 }
 
+/// how much of a stack was read
+@derive(Copy)
+pub enum Walked {
+    Whole,     // from the copy alone
+    Joined,    // the upper part from the thread's last whole stack
+    Cut,
+}
+
 /// The stack of thread `tid` into `ips`, innermost first: the pc, then return addresses. `stack` is the copy,
-/// from the stack pointer. False when the stack is cut.
-pub fn Deep.unwind(mut d: Deep, procs: Procs, proc: u32, tid: u32, start: Regs, stack: [u8], mut ips: Vec<u64>) -> bool
+/// from the stack pointer.
+pub fn Deep.unwind(mut d: Deep, procs: Procs, proc: u32, tid: u32, start: Regs, stack: [u8], mut ips: Vec<u64>) -> Walked
     needs { bh_remote.Files }
 {
     d.trim()
     let ended = d.walk(procs, proc, start, stack, mut ips)
-    let whole = ended.whole || d.join(tid, ended.next, mut ips)
-    if whole { d.remember(tid) }
-    whole
+    if ended.whole {
+        // only what the copy proved is joined to later
+        d.remember(tid)
+        return .Whole
+    }
+    if d.join(tid, ended.next, mut ips) { .Joined } else { .Cut }
 }
 
 /// The sample was taken at `pc`, a little before the interrupt whose registers started the walk. Where a call or
