@@ -47,15 +47,17 @@ fn start(o: Options, exe: str, args: Vec<str>, signals: i32) -> Outcome
         .Err(e) => { fail NotStarted { program: exe.clone(), reason: "cannot be started (error ${e.errno})" } },
     }
     ignore_file_limit()
-    let wanted: Vec<str> = if !o.stops { [] } else if o.calls { bh_traceid.call_names() } else { ["futex"] }
+    // `exit` has no return to trace: its entry says where the stack of a thread was, for pthread_join
+    let wanted: Vec<str> = if !o.stops { [] } else if o.calls { bh_traceid.call_names() } else { ["futex", "wait4", "waitid"] }
+    if o.stops { wanted.push("exit") }
     let ids = bh_traceid.find(o.home.clone(), wanted.view_of())
     let search = std.sys.Env.var("LD_LIBRARY_PATH") ?? ""
     let deep = !keeps_frame_pointers(exe.clone(), search)
-    let session = Session.open(held.pid, ids.found.clone(), o.calls, deep, o.stops)
-    for m in ids.missing { session.missing.push("${m.name} is not traced: ${m.reason}") }
+    let session = Session.open(held.pid, ids.found.clone(), deep, o.stops)
+    for m in ids.missing { session.missing.push(untraced(m.name.clone(), m.reason.clone())) }
     let odd = session.missing.clone()
-    if !o.calls { session.missing.push("System calls other than futex are not recorded.") }
-    session.missing.push("Kernel code and which thread woke which are not recorded.")
+    if !o.calls { session.missing.push("System calls other than futex, wait4 and waitid are not recorded.") }
+    session.missing.push("Kernel code is not recorded.")
     let out = Outcome {}
     if !session.usable() {
         out = unrecorded(move held, signals, std.text.join(session.missing.clone(), " "))
@@ -75,6 +77,17 @@ fn start(o: Options, exe: str, args: Vec<str>, signals: i32) -> Outcome
     // closing a trace event nobody else holds is slow, so this comes last
     bh_traceid.Ids.release(move ids)
     out
+}
+
+/// what is not known when the call `name` cannot be traced, in one sentence
+pub fn untraced(name: str, reason: str) -> str {
+    if name == "exit" {
+        "Which thread's end woke a pthread_join is not known: ${name} is not traced. ${reason}"
+    } else if name == "wait4" || name == "waitid" {
+        "Which child's end woke a ${name} is not known: it is not traced. ${reason}"
+    } else {
+        "${name} is not traced: ${reason}"
+    }
 }
 
 /// A limit on file size must not end the profiler: writes fail instead. Called once the program is forked, which
@@ -98,7 +111,9 @@ priv fn now_unix() -> u64 needs { bh_sys.Sys } {
 priv fn describe_run(s: Session, args: Vec<str>) -> bh_runlog.Meta needs { bh_sys.Sys } {
     let traced: Vec<u16> = []
     if s.traces.len() > 0u64 {
-        for c in s.calls { traced.push(c.nr.to_u16()) }
+        for c in s.calls {
+            if c.nr.to_u16() != SYS_EXIT { traced.push(c.nr.to_u16()) }
+        }
     }
     bh_runlog.Meta {
         args: args.clone(), cwd: bh_sys.realpath("."), started_unix_ns: now_unix(), sampler: s.sampler.clone(),
@@ -243,9 +258,20 @@ priv fn hand_on(mut w: bh_runlog.Writer, mut told: Told, mut g: Governor, mut co
     needs { std.sys.Fs, bh_sys.Sys, bh_sys.Raw }
 {
     let done: Result<(), std.sys.IoError> = try {
-        if core.stacks.full() { next_epoch(mut w, mut told, mut core)? } else { pass(mut w, mut told, mut core)? }
+        if core.full() { next_epoch(mut w, mut told, mut core)? } else { pass(mut w, mut told, mut core)? }
     }
     if done is .Err(e) { note_failure(mut told, mut g, mut core, t, e) }
+}
+
+/// Copy what the rings hold. One found full may have lost records that no record says yet, or ever: the kernel says so
+/// only with the next record it can write.
+priv fn fill(mut s: Session, mut core: Core, start_ns: u64, now: u64) needs { bh_sys.Raw } {
+    for i in 0u64..s.rings.len() {
+        let got = s.rings[i].fill()
+        if got + s.rings[i].margin() < s.rings[i].size { continue }
+        let since = s.rings[i].newest()
+        core.doubt(since.saturating_sub(start_ns), now.saturating_sub(start_ns))
+    }
 }
 
 /// merge everything older than `limit` (on the records' clock) into the state machine
@@ -257,7 +283,7 @@ priv fn merge(
     while earliest(heads, limit) is .Some(i) {
         d.record(mut core, s.rings[i].stage.view_of(), s.rings[i].lo, s.rings[i].calls, s.rings[i].last)
         advance(mut s.rings, i, mut heads)
-        if core.out.len() >= HELD_EVENTS || core.stacks.full() {
+        if core.out.len() >= HELD_EVENTS || core.ends.rows.len() >= HELD_EVENTS || core.full() {
             let at = core.latest
             hand_on(mut w, mut told, mut g, mut core, at)
         }
@@ -298,6 +324,7 @@ priv fn check_disk(mut w: bh_runlog.Writer, mut told: Told, mut g: Governor, mut
             let done: Result<(), std.sys.IoError> = try {
                 // the totals must hold what the dropped blocks did
                 w.totals(core.stacks.epoch, core.stacks.counts.view_of(), core.stacks.buckets.view_of())?
+                w.wake_counts(core.stacks.epoch, core.ends.sums.view_of())?
                 let keep: Vec<bh_runlog.Event> = []
                 for i in 0u64..core.slow.list.len() { keep.push(core.slow.list[i].event) }
                 let gone = w.drop_middle(bytes, keep.view_of())?
@@ -381,7 +408,7 @@ priv fn watch(
             io_text = std.sys.Fs.read_text("/proc/$pid/io") catch { _ => "" }
             break
         }
-        for i in 0u64..s.rings.len() { let _ = s.rings[i].fill() }
+        fill(mut s, mut core, start_ns, now)
         merge(mut s, mut heads, now - LAG_NS, mut d, mut core, mut w, mut told, mut g)
         hand_on(mut w, mut told, mut g, mut core, t)
         forget_gone(mut outside, mut d, mut core)
@@ -426,6 +453,8 @@ priv fn watch(
     }
 
     s.stop()
+    let stopped_at = bh_sys.mono_ns()
+    fill(mut s, mut core, start_ns, stopped_at)
     for i in 0u64..s.rings.len() {
         while s.rings[i].fill() > 0u64 {}
     }
@@ -451,6 +480,12 @@ priv fn watch(
     for i in 0u64..4u64 {
         if io_value(io_text, io[i].0) is .Some(v) { counters.push(bh_runlog.Counter { name: io[i].1.clone(), value: v }) }
     }
+    if w.wakes_dropped_from() is .Some(from) {
+        g.list.push(bh_runlog.Reduction {
+            t_ns: from, end_ns: ended_at, what: "wakes_dropped",
+            detail: "rows of how waits ended took all their room; the sums are whole"
+        })
+    }
     counters.push(bh_runlog.Counter { name: "stored_bytes", value: most_stored })
     if core.lost > 0u64 { counters.push(bh_runlog.Counter { name: "lost_call_records", value: core.lost_calls }) }
     if left > 0u64 { counters.push(bh_runlog.Counter { name: "left_running", value: left }) }
@@ -471,6 +506,7 @@ priv fn watch(
     }
     let finished: Result<(), std.sys.IoError> = try {
         w.totals(core.stacks.epoch, core.stacks.counts.view_of(), core.stacks.buckets.view_of())?
+        w.wake_counts(core.stacks.epoch, core.ends.sums.view_of())?
         save_lists(mut w, mut core, g, ended_at)?
     }
     if finished is .Err(e) { note_failure(mut told, mut g, mut core, ended_at, e) }

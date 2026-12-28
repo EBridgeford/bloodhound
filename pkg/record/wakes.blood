@@ -1,0 +1,973 @@
+namespace bh_record
+
+// Who ended each wait: the rule of docs/profiler-design.md, "Who ended a wait", over records in time order. It does
+// no I/O. A call is known from its entry until its return; a wake that could have ended a wait is attached to it
+// while both are going on, so nothing that is over has to be kept. Every bound, when hit, gives fewer answers, never
+// another one.
+
+// futex commands (the op without the private and clock flags)
+pub const OP_WAIT: u32 = 0u32
+pub const OP_WAKE: u32 = 1u32
+pub const OP_REQUEUE: u32 = 3u32
+pub const OP_CMP_REQUEUE: u32 = 4u32
+pub const OP_WAKE_OP: u32 = 5u32
+pub const OP_LOCK_PI: u32 = 6u32
+pub const OP_UNLOCK_PI: u32 = 7u32
+pub const OP_WAIT_BITSET: u32 = 9u32
+pub const OP_WAKE_BITSET: u32 = 10u32
+pub const OP_WAIT_REQUEUE_PI: u32 = 11u32
+pub const OP_CMP_REQUEUE_PI: u32 = 12u32
+pub const OP_LOCK_PI2: u32 = 13u32
+pub const OP_PRIVATE: u32 = 128u32
+/// the flags that are not part of the command: private and the realtime clock
+const OP_CMD: u32 = 127u32
+
+const ALL_BITS: u32 = 4294967295u32
+const NONE: u32 = 4294967295u32
+/// calls of more than one thread
+const MIXED: u32 = 4294967294u32
+const UNKNOWN_CAP: u64 = 4294967295u64
+
+const E_INTR: i64 = -4i64
+const E_TIMEDOUT: i64 = -110i64
+const E_RESTARTSYS: i64 = -512i64
+const E_RESTARTNOINTR: i64 = -513i64
+const E_RESTARTNOHAND: i64 = -514i64
+const E_RESTART_BLOCK: i64 = -516i64
+
+/// waits of one word that wake calls are attached to; an older one gives way
+pub const OPEN_PER_WORD: u64 = 256u64
+/// wake calls attached to one wait; past that only their thread is kept
+pub const CALLS_PER_WAIT: u64 = 32u64
+/// waits that are over and still undecided, of one word and in all
+pub const PENDING_PER_WORD: u64 = 128u64
+pub const PENDING_ALL: u64 = 4096u64
+/// threads that ended and processes that ended, the latest of each
+const EXITS: u64 = 256u64
+/// shared wake calls whose word may be any of the shared ones
+const SHARED: u64 = 64u64
+/// how long before a wait an exit that ends it can be
+const EXIT_BEFORE_NS: u64 = 10000000u64
+/// a thread's stack pointer at exit lies at most this far below the word `pthread_join` waits on
+pub const STACK_BELOW: u64 = 65536u64
+/// two exits this close are of one stack used again
+const SAME_STACK: u64 = 4096u64
+
+/// where a futex word is, as far as it can be told. Calls meet on a word only when it is surely the same.
+@derive(Copy)
+pub enum Place {
+    Private,                              // the call says it is the process's own
+    Local,                                // shared by its flag, in memory of the process alone
+    Object { id: u64, offset: u64 },      // in a shared mapping of a file or of shared memory
+    Unknown,
+}
+
+/// the thread that made a call: its index, its process's index and number, and that process's program (uid and exec)
+@derive(Copy)
+pub struct Caller { thread: u32, uid: u32, pid: u32, proc: u64 }
+
+@derive(Copy)
+pub struct Futex {
+    op: u32
+    addr: u64
+    place: Place
+    addr2: u64
+    place2: Place
+    val: u32
+    val3: u32
+    stack: Stack       // of the call
+    file: u32          // for the lock: the mapped file below the word, and the word's offset in it
+    offset: u64
+}
+
+/// a blocked stop inside a call: its event
+@derive(Copy)
+pub struct Stop { t: u64, dur: u64, stack: Stack, what: u8, call: u16 }
+
+pub const NO_STOP: Stop = Stop { t: 0u64, dur: 0u64, stack: NO_STACK, what: 0u8, call: 0u16 }
+
+/// how one wait ended
+@derive(Copy)
+pub struct Answer {
+    who: Caller
+    stop: Stop
+    how: u8
+    waker: u32               // a thread index, or bh_runlog.NO_THREAD
+    wake_ns: u64
+    has_call: bool           // `waker_stack` is that of the waker's call
+    waker_stack: Stack
+    word: bool               // it waited on a futex word at `addr`
+    addr: u64
+    file: u32
+    offset: u64
+}
+
+priv struct Wait {
+    live: bool
+    open: bool               // its call has not returned
+    child: bool              // in wait4 or waitid
+    who: Caller
+    cmd: u32
+    private: bool
+    place: Place
+    addr: u64
+    file: u32
+    offset: u64
+    mask: u32
+    /// waitid: the child it names, 0 when it names none
+    wanted: u64
+    enter: u64
+    exit: u64
+    upper: u64               // the switch in after its last stop, 0 while there was none
+    returned: bool
+    ret: i64
+    holed: bool
+    untracked: bool          // calls are no longer attached: a bound was hit
+    poisoned: bool           // a wake on a word that may be this one, by a process whose words cannot be matched
+    stop: Stop
+    stopped: bool
+    word: u32
+    word2: u32               // the word it may have been moved to, or a PI lock it takes after
+    calls: Vec<u32>          // the wake calls that could have ended it
+    over: u32                // the thread of those past the bound, NONE, or MIXED
+    over_t: u64
+    exit_by: u32             // the thread whose end could have, or NONE
+    exit_t: u64
+    exit_unsure: bool        // exits were forgotten that could have been nearer
+}
+
+priv struct Waking {
+    live: bool
+    done: bool               // returned, or never will be seen to
+    who: Caller
+    cmd: u32
+    mask: u32
+    val: u32
+    enter: u64
+    exit: u64                // when it returned, 0 while it goes on
+    left: u64                // how many more waits it can have ended
+    stack: Stack
+    word: u32                // NONE once done
+    word2: u32               // WAKE_OP's second word
+    target: u64              // the key a requeue moves to, 0 for none
+    holders: Vec<u32>        // the waits it is attached to
+}
+
+priv struct Word {
+    key: u64
+    used: bool
+    open: Vec<u32>           // waits going on
+    calls: Vec<u32>          // wake calls going on
+    pending: Vec<u32>        // waits that are over and undecided
+}
+
+@derive(Copy)
+priv struct Left { proc: u64, thread: u32, sp: u64, t: u64 }
+
+@derive(Copy)
+priv struct Reaped { pid: u32, ppid: u32, thread: u32, t: u64 }
+
+@derive(Copy)
+priv struct Shared { uid: u32, enter: u64, exit: u64 }
+
+/// a ring of the latest wake calls on shared words
+priv struct SharedRing { list: Vec<Shared>, next: u64, lost: u64 }
+
+pub struct Wakes {
+    priv words: Vec<Word>
+    priv free_words: Vec<u32>
+    priv word_ids: Map<u64, u32>
+    priv waits: Vec<Wait>
+    priv free_waits: Vec<u32>
+    priv calls: Vec<Waking>
+    priv free_calls: Vec<u32>
+    /// the call each thread is in: index * 2, + 1 for a wake
+    priv of_thread: Map<u32, u32>
+    priv pending: Vec<u32>
+    priv again: Vec<u32>
+    priv exits: Vec<Left>
+    priv next_exit: u64
+    priv exits_lost: u64
+    priv children: Vec<Reaped>
+    priv next_child: u64
+    priv shared_unknown: SharedRing
+    priv shared_object: SharedRing
+    /// times in which records may have been lost that no record says
+    priv suspect: Gaps
+    /// answers not yet taken
+    out: Vec<Answer>
+}
+
+pub fn Wakes.new() -> Wakes {
+    Wakes {
+        words: [], free_words: [], word_ids: Map.new(), waits: [], free_waits: [], calls: [], free_calls: [],
+        of_thread: Map.new(), pending: [], again: [], exits: [], next_exit: 0u64, exits_lost: 0u64, children: [],
+        next_child: 0u64, shared_unknown: SharedRing { list: [], next: 0u64, lost: 0u64 },
+        shared_object: SharedRing { list: [], next: 0u64, lost: 0u64 }, suspect: Gaps.new(), out: []
+    }
+}
+
+/// whether a call of this command can sleep until another ends its wait
+pub fn is_wait_op(op: u32) -> bool {
+    let c = op & OP_CMD
+    c == OP_WAIT || c == OP_WAIT_BITSET || c == OP_LOCK_PI || c == OP_LOCK_PI2 || c == OP_WAIT_REQUEUE_PI
+}
+
+pub fn is_wake_op(op: u32) -> bool {
+    let c = op & OP_CMD
+    c == OP_WAKE || c == OP_WAKE_BITSET || c == OP_WAKE_OP || c == OP_REQUEUE || c == OP_CMP_REQUEUE
+        || c == OP_CMP_REQUEUE_PI || c == OP_UNLOCK_PI
+}
+
+/// whether the command acts on a second word
+pub fn has_second(op: u32) -> bool {
+    let c = op & OP_CMD
+    c == OP_WAKE_OP || c == OP_REQUEUE || c == OP_CMP_REQUEUE || c == OP_CMP_REQUEUE_PI || c == OP_WAIT_REQUEUE_PI
+}
+
+priv fn moves(cmd: u32) -> bool { cmd == OP_REQUEUE || cmd == OP_CMP_REQUEUE || cmd == OP_CMP_REQUEUE_PI }
+
+/// whether the kernel lets a wake of command `wake` end a wait of command `wait`
+priv fn meets(wake: u32, wait: u32) -> bool {
+    if wait == OP_LOCK_PI || wait == OP_LOCK_PI2 { return wake == OP_UNLOCK_PI }
+    if wait == OP_WAIT_REQUEUE_PI { return wake == OP_CMP_REQUEUE_PI || wake == OP_UNLOCK_PI }
+    wake == OP_WAKE || wake == OP_WAKE_BITSET || wake == OP_WAKE_OP || wake == OP_REQUEUE || wake == OP_CMP_REQUEUE
+}
+
+/// the key of a word: words with different keys are not the same one to the kernel, or cannot be matched
+priv fn key_at(proc: u64, addr: u64, place: Place) -> u64 {
+    let (kind, space, at) = match place {
+        .Private => (1u64, proc, addr),
+        .Local => (2u64, proc, addr),
+        .Object { id, offset } => (3u64, id, offset),
+        .Unknown => (4u64, proc, addr),
+    }
+    key_of(mix(mix(mix(kind, space), at), 0x57u64))
+}
+
+priv fn signalled(r: i64) -> bool {
+    r == E_INTR || r == E_RESTARTSYS || r == E_RESTARTNOINTR || r == E_RESTARTNOHAND || r == E_RESTART_BLOCK
+}
+
+priv fn take_out(mut v: Vec<u32>, x: u32) {
+    let i = 0u64
+    while i < v.len() {
+        if v[i] == x {
+            let _ = try v.remove(i)
+            return
+        }
+        i += 1u64
+    }
+}
+
+priv fn merge_thread(a: u32, b: u32) -> u32 {
+    if a == NONE || a == b { b } else { MIXED }
+}
+
+fn SharedRing.add(mut r: SharedRing, x: Shared) {
+    if r.list.len() < SHARED {
+        r.list.push(x)
+        return
+    }
+    let at = r.next % SHARED
+    let old = r.list[at]
+    r.lost = std.num.max(r.lost, if old.exit == 0u64 { x.enter } else { old.exit })
+    r.list[at] = x
+    r.next += 1u64
+}
+
+fn SharedRing.done(mut r: SharedRing, uid: u32, enter: u64, exit: u64) {
+    for i in 0u64..r.list.len() {
+        if r.list[i].uid == uid && r.list[i].enter == enter { r.list[i].exit = exit }
+    }
+}
+
+/// whether a call of another process went on between `from` and `to`
+fn SharedRing.overlaps(r: SharedRing, uid: u32, from: u64, to: u64) -> bool {
+    if r.lost > from { return true }
+    for x in r.list {
+        if x.uid != uid && x.enter < to && (x.exit == 0u64 || x.exit > from) { return true }
+    }
+    false
+}
+
+priv fn Wakes.word_of(mut w: Wakes, key: u64) -> u32 {
+    if w.word_ids.lookup(key) is .Some(i) { return i }
+    let i = 0u32
+    if w.free_words.len() > 0u64 {
+        i = w.free_words[w.free_words.len() - 1u64]
+        w.free_words.truncate(w.free_words.len() - 1u64)
+        w.words[i.to_u64()].key = key
+        w.words[i.to_u64()].used = true
+    } else {
+        i = w.words.len().to_u32()
+        w.words.push(Word { key, used: true, open: [], calls: [], pending: [] })
+    }
+    w.word_ids.insert(key, i)
+    i
+}
+
+/// free a word nobody waits on or wakes
+priv fn Wakes.drop_word(mut w: Wakes, i: u32) {
+    if i == NONE { return }
+    let k = i.to_u64()
+    if !w.words[k].used || !w.words[k].open.is_empty() || !w.words[k].calls.is_empty() || !w.words[k].pending.is_empty() {
+        return
+    }
+    let _ = w.word_ids.remove(w.words[k].key)
+    w.words[k].used = false
+    w.free_words.push(i)
+}
+
+priv fn Wakes.new_wait(mut w: Wakes, move x: Wait) -> u32 {
+    if w.free_waits.len() > 0u64 {
+        let i = w.free_waits[w.free_waits.len() - 1u64]
+        w.free_waits.truncate(w.free_waits.len() - 1u64)
+        w.waits[i.to_u64()] = x
+        return i
+    }
+    w.waits.push(x)
+    (w.waits.len() - 1u64).to_u32()
+}
+
+priv fn Wakes.new_call(mut w: Wakes, move x: Waking) -> u32 {
+    if w.free_calls.len() > 0u64 {
+        let i = w.free_calls[w.free_calls.len() - 1u64]
+        w.free_calls.truncate(w.free_calls.len() - 1u64)
+        w.calls[i.to_u64()] = x
+        return i
+    }
+    w.calls.push(x)
+    (w.calls.len() - 1u64).to_u32()
+}
+
+priv fn Wakes.drop_call(mut w: Wakes, c: u32) {
+    let k = c.to_u64()
+    if !w.calls[k].live || !w.calls[k].done || !w.calls[k].holders.is_empty() { return }
+    w.calls[k].live = false
+    w.free_calls.push(c)
+}
+
+priv fn blank(who: Caller, t: u64) -> Wait {
+    Wait {
+        live: true, open: true, child: false, who, cmd: 0u32, private: false, place: .Unknown, addr: 0u64, file: 0u32,
+        offset: 0u64, mask: ALL_BITS, wanted: 0u64, enter: t, exit: 0u64, upper: 0u64, returned: false, ret: 0i64,
+        holed: false, untracked: false, poisoned: false, stop: NO_STOP, stopped: false, word: NONE, word2: NONE,
+        calls: [], over: NONE, over_t: 0u64, exit_by: NONE, exit_t: 0u64, exit_unsure: false
+    }
+}
+
+/// the call `c` could end the wait `i`
+priv fn Wakes.attach(mut w: Wakes, c: u32, i: u32) {
+    let k = c.to_u64()
+    let n = i.to_u64()
+    if w.calls[k].who.thread == w.waits[n].who.thread || !meets(w.calls[k].cmd, w.waits[n].cmd) { return }
+    if (w.calls[k].mask & w.waits[n].mask) == 0u32 || w.waits[n].untracked || w.waits[n].calls.contains(c) { return }
+    if w.waits[n].calls.len() >= CALLS_PER_WAIT {
+        w.waits[n].over = merge_thread(w.waits[n].over, w.calls[k].who.thread)
+        w.waits[n].over_t = w.calls[k].enter
+        return
+    }
+    w.waits[n].calls.push(c)
+    w.calls[k].holders.push(i)
+}
+
+/// let go of every call attached to the wait
+priv fn Wakes.detach(mut w: Wakes, i: u32) {
+    let n = i.to_u64()
+    for j in 0u64..w.waits[n].calls.len() {
+        let c = w.waits[n].calls[j]
+        take_out(mut w.calls[c.to_u64()].holders, i)
+        w.drop_call(c)
+    }
+    w.waits[n].calls.clear()
+}
+
+/// attach the calls going on on `word`; one that spans a time without records returned unseen
+priv fn Wakes.attach_going(mut w: Wakes, word: u32, i: u32, t: u64, gaps: Gaps) {
+    let going = w.words[word.to_u64()].calls.clone()
+    for c in going {
+        if !w.calls[c.to_u64()].live || w.calls[c.to_u64()].done { continue }
+        let since = w.calls[c.to_u64()].enter
+        if gaps.spans(since, t) || w.suspect.spans(since, t) {
+            w.lose_call(c)
+            continue
+        }
+        w.attach(c, i)
+        let target = w.calls[c.to_u64()].target
+        if target != 0u64 && meets(w.calls[c.to_u64()].cmd, w.waits[i.to_u64()].cmd) { w.move_to(i, target, t, gaps) }
+    }
+}
+
+/// the wait may have been moved to the word `target`: calls there could end it too
+priv fn Wakes.move_to(mut w: Wakes, i: u32, target: u64, t: u64, gaps: Gaps) {
+    let n = i.to_u64()
+    let to = w.word_of(target)
+    if to == w.waits[n].word || to == w.waits[n].word2 { return }
+    if w.waits[n].word2 != NONE {
+        // moved twice: it is not followed
+        w.waits[n].untracked = true
+        w.drop_word(to)
+        return
+    }
+    w.waits[n].word2 = to
+    w.words[to.to_u64()].open.push(i)
+    w.attach_going(to, i, t, gaps)
+}
+
+/// a futex call that waits was entered
+pub fn Wakes.wait_enter(mut w: Wakes, t: u64, who: Caller, f: Futex, gaps: Gaps) {
+    w.forget_call(who.thread, t)
+    let cmd = f.op & OP_CMD
+    let x = blank(who, t)
+    x.cmd = cmd
+    x.private = (f.op & OP_PRIVATE) != 0u32
+    x.place = f.place
+    x.addr = f.addr
+    x.file = f.file
+    x.offset = f.offset
+    if cmd == OP_WAIT_BITSET { x.mask = f.val3 }
+    let i = w.new_wait(move x)
+    w.of_thread.insert(who.thread, i * 2u32)
+    let word = w.word_of(key_at(who.proc, f.addr, f.place))
+    w.waits[i.to_u64()].word = word
+    if w.words[word.to_u64()].open.len() >= OPEN_PER_WORD {
+        let old = w.words[word.to_u64()].open[0u64]
+        w.untrack(old)
+    }
+    w.words[word.to_u64()].open.push(i)
+    w.attach_going(word, i, t, gaps)
+    if cmd == OP_WAIT_REQUEUE_PI { w.move_to(i, key_at(who.proc, f.addr2, f.place2), t, gaps) }
+}
+
+/// a bound was hit: the wait stays, without its calls
+priv fn Wakes.untrack(mut w: Wakes, i: u32) {
+    let n = i.to_u64()
+    w.waits[n].untracked = true
+    w.detach(i)
+    let word = w.waits[n].word
+    let word2 = w.waits[n].word2
+    take_out(mut w.words[word.to_u64()].open, i)
+    if word2 != NONE { take_out(mut w.words[word2.to_u64()].open, i) }
+    w.waits[n].word = NONE
+    w.waits[n].word2 = NONE
+    w.drop_word(word)
+    w.drop_word(word2)
+}
+
+/// a futex call that wakes was entered
+pub fn Wakes.wake_enter(mut w: Wakes, t: u64, who: Caller, f: Futex, gaps: Gaps) {
+    w.forget_call(who.thread, t)
+    let cmd = f.op & OP_CMD
+    let mask = if cmd == OP_WAKE_BITSET { f.val3 } else { ALL_BITS }
+    let target = if moves(cmd) { key_at(who.proc, f.addr2, f.place2) } else { 0u64 }
+    let c = w.new_call(Waking {
+        live: true, done: false, who, cmd, mask, val: f.val, enter: t, exit: 0u64, left: 0u64, stack: f.stack, word: NONE,
+        word2: NONE, target, holders: []
+    })
+    w.of_thread.insert(who.thread, c * 2u32 + 1u32)
+    let word = w.word_of(key_at(who.proc, f.addr, f.place))
+    w.calls[c.to_u64()].word = word
+    w.words[word.to_u64()].calls.push(c)
+    if cmd == OP_WAKE_OP {
+        let second = w.word_of(key_at(who.proc, f.addr2, f.place2))
+        if second != word {
+            w.calls[c.to_u64()].word2 = second
+            w.words[second.to_u64()].calls.push(c)
+            let there = w.words[second.to_u64()].open.clone()
+            for i in there { w.attach(c, i) }
+        }
+    }
+    let waiting = w.words[word.to_u64()].open.clone()
+    for i in waiting {
+        w.attach(c, i)
+        if target != 0u64 && meets(cmd, w.waits[i.to_u64()].cmd) { w.move_to(i, target, t, gaps) }
+    }
+    if (f.op & OP_PRIVATE) == 0u32 {
+        let x = Shared { uid: who.uid, enter: t, exit: 0u64 }
+        match f.place {
+            .Unknown => w.shared_unknown.add(x),
+            .Object { id: _, offset: _ } => w.shared_object.add(x),
+            _ => {},
+        }
+    }
+}
+
+/// wait4 or waitid was entered. `wanted` is the child that waitid names, 0 when it names none
+pub fn Wakes.child_enter(mut w: Wakes, t: u64, who: Caller, wanted: u64) {
+    w.forget_call(who.thread, t)
+    let x = blank(who, t)
+    x.child = true
+    x.wanted = wanted
+    let i = w.new_wait(move x)
+    w.of_thread.insert(who.thread, i * 2u32)
+}
+
+/// a blocked stop inside the thread's call
+pub fn Wakes.stopped(mut w: Wakes, thread: u32, stop: Stop) {
+    let .Some(v) = w.of_thread.lookup(thread) else { return }
+    if (v & 1u32) != 0u32 { return }
+    let n = (v >> 1u32).to_u64()
+    w.waits[n].stop = stop
+    w.waits[n].stopped = true
+    w.waits[n].upper = stop.t + stop.dur
+}
+
+/// the thread is in no call any more, and the one it was in was not seen to return
+priv fn Wakes.forget_call(mut w: Wakes, thread: u32, t: u64) {
+    if w.of_thread.contains(thread) { w.returned(t, thread, .None, Gaps.new()) }
+}
+
+/// The thread's call returned `ret`, or was not seen to: .None.
+pub fn Wakes.returned(mut w: Wakes, t: u64, thread: u32, ret: Option<i64>, gaps: Gaps) {
+    let .Some(v) = w.of_thread.remove(thread) else { return }
+    if (v & 1u32) != 0u32 {
+        w.wake_done(v >> 1u32, t, ret)
+    } else {
+        w.wait_done(v >> 1u32, t, ret, gaps)
+    }
+    w.work()
+}
+
+priv fn Wakes.wake_done(mut w: Wakes, c: u32, t: u64, ret: Option<i64>) {
+    let k = c.to_u64()
+    let cmd = w.calls[k].cmd
+    let cap = UNKNOWN_CAP
+    if ret is .Some(r) {
+        cap = if cmd == OP_UNLOCK_PI {
+            if r == 0i64 { 1u64 } else { 0u64 }
+        } else if r <= 0i64 {
+            0u64
+        } else if moves(cmd) {
+            // what it returns counts the waits moved as well; it wakes `val` at most
+            std.num.min(r.to_u64(), w.calls[k].val.to_u64())
+        } else {
+            r.to_u64()
+        }
+    }
+    w.shared_unknown.done(w.calls[k].who.uid, w.calls[k].enter, t)
+    w.shared_object.done(w.calls[k].who.uid, w.calls[k].enter, t)
+    w.calls[k].done = true
+    w.calls[k].exit = t
+    w.calls[k].left = cap
+    let word = w.calls[k].word
+    let word2 = w.calls[k].word2
+    w.calls[k].word = NONE
+    w.calls[k].word2 = NONE
+    if word != NONE { take_out(mut w.words[word.to_u64()].calls, c) }
+    if word2 != NONE { take_out(mut w.words[word2.to_u64()].calls, c) }
+    let holders = w.calls[k].holders.clone()
+    for i in holders {
+        if cap == 0u64 {
+            take_out(mut w.waits[i.to_u64()].calls, c)
+            take_out(mut w.calls[k].holders, i)
+        }
+        if !w.waits[i.to_u64()].open { w.again.push(i) }
+    }
+    w.drop_call(c)
+    w.settle(word)
+    w.settle(word2)
+}
+
+/// a call whose return was lost: the waits it is attached to are not whole
+priv fn Wakes.lose_call(mut w: Wakes, c: u32) {
+    let k = c.to_u64()
+    let thread = w.calls[k].who.thread
+    if w.of_thread.lookup(thread) is .Some(v) {
+        if v == c * 2u32 + 1u32 { let _ = w.of_thread.remove(thread) }
+    }
+    let holders = w.calls[k].holders.clone()
+    for i in holders {
+        w.waits[i.to_u64()].holed = true
+        take_out(mut w.waits[i.to_u64()].calls, c)
+        take_out(mut w.calls[k].holders, i)
+        if !w.waits[i.to_u64()].open { w.again.push(i) }
+    }
+    w.shared_unknown.done(w.calls[k].who.uid, w.calls[k].enter, w.calls[k].enter + 1u64)
+    w.shared_object.done(w.calls[k].who.uid, w.calls[k].enter, w.calls[k].enter + 1u64)
+    let word = w.calls[k].word
+    let word2 = w.calls[k].word2
+    w.calls[k].done = true
+    w.calls[k].word = NONE
+    w.calls[k].word2 = NONE
+    if word != NONE { take_out(mut w.words[word.to_u64()].calls, c) }
+    if word2 != NONE { take_out(mut w.words[word2.to_u64()].calls, c) }
+    w.drop_call(c)
+    w.drop_word(word)
+    w.drop_word(word2)
+}
+
+/// Records from `from` to `to` may be missing: what was going on then is not whole, and calls going on are forgotten.
+pub fn Wakes.lost(mut w: Wakes, from: u64, to: u64) {
+    w.suspect.add(from, to)
+    for k in 0u64..w.calls.len() {
+        if w.calls[k].live && !w.calls[k].done { w.lose_call(k.to_u32()) }
+    }
+    for n in 0u64..w.waits.len() {
+        if !w.waits[n].live { continue }
+        if w.waits[n].open {
+            w.waits[n].holed = true
+        } else if w.waits[n].exit.saturating_add(GAP_MARGIN) >= from {
+            w.waits[n].holed = true
+            w.again.push(n.to_u32())
+        }
+    }
+    w.work()
+}
+
+/// a thread called `exit` with its stack pointer at `sp`
+pub fn Wakes.thread_exit(mut w: Wakes, t: u64, proc: u64, thread: u32, sp: u64) {
+    let x = Left { proc, thread, sp, t }
+    if w.exits.len() < EXITS {
+        w.exits.push(x)
+        return
+    }
+    let at = w.next_exit % EXITS
+    w.exits_lost = std.num.max(w.exits_lost, w.exits[at].t)
+    w.exits[at] = x
+    w.next_exit += 1u64
+}
+
+/// the last thread of a process ended; `thread` is its first one
+pub fn Wakes.process_ended(mut w: Wakes, t: u64, pid: u32, ppid: u32, thread: u32) {
+    let x = Reaped { pid, ppid, thread, t }
+    if w.children.len() < EXITS {
+        w.children.push(x)
+        return
+    }
+    let at = w.next_child % EXITS
+    w.children[at] = x
+    w.next_child += 1u64
+}
+
+/// The thread whose end could have woken the wait `n`: of those of its process that called exit before it ran again
+/// and not long before it began, the one whose stack pointer is nearest below the word. An exit of the same stack
+/// used again is the later one.
+priv fn Wakes.find_exit(mut w: Wakes, n: u64) {
+    let proc = w.waits[n].who.proc
+    let me = w.waits[n].who.thread
+    let addr = w.waits[n].addr
+    let upper = w.waits[n].upper
+    let enter = w.waits[n].enter
+    let near = 0u64
+    let found = false
+    for x in w.exits {
+        if x.proc != proc || x.thread == me || x.t >= upper || x.t + EXIT_BEFORE_NS <= enter { continue }
+        if x.sp >= addr || addr - x.sp >= STACK_BELOW { continue }
+        if !found || x.sp > near { near = x.sp }
+        found = true
+    }
+    if !found { return }
+    let latest = 0u64
+    for x in w.exits {
+        if x.proc != proc || x.thread == me || x.t >= upper || x.t + EXIT_BEFORE_NS <= enter { continue }
+        if x.sp >= addr || x.sp + SAME_STACK <= near || x.t < latest { continue }
+        latest = x.t
+        w.waits[n].exit_by = x.thread
+        w.waits[n].exit_t = x.t
+    }
+    w.waits[n].exit_unsure = w.exits_lost + EXIT_BEFORE_NS > enter
+}
+
+priv fn Wakes.wait_done(mut w: Wakes, i: u32, t: u64, ret: Option<i64>, gaps: Gaps) {
+    let n = i.to_u64()
+    w.waits[n].open = false
+    w.waits[n].exit = t
+    if ret is .Some(r) {
+        w.waits[n].returned = true
+        w.waits[n].ret = r
+    }
+    let enter = w.waits[n].enter
+    if gaps.spans(enter, t) || w.suspect.spans(enter, t) { w.waits[n].holed = true }
+    if w.waits[n].upper == 0u64 { w.waits[n].upper = t }
+    let upper = w.waits[n].upper
+    let word = w.waits[n].word
+    let word2 = w.waits[n].word2
+    if word != NONE { take_out(mut w.words[word.to_u64()].open, i) }
+    if word2 != NONE { take_out(mut w.words[word2.to_u64()].open, i) }
+    // a call entered after it ran again cannot have ended it
+    let j = 0u64
+    while j < w.waits[n].calls.len() {
+        let c = w.waits[n].calls[j]
+        if w.calls[c.to_u64()].enter < upper {
+            j += 1u64
+            continue
+        }
+        let _ = try w.waits[n].calls.remove(j)
+        take_out(mut w.calls[c.to_u64()].holders, i)
+        w.drop_call(c)
+    }
+    let woken = w.waits[n].returned && w.waits[n].ret == 0i64 && !w.waits[n].child
+    if woken && !w.waits[n].private {
+        let cmd = w.waits[n].cmd
+        let uid = w.waits[n].who.uid
+        match w.waits[n].place {
+            .Object { id: _, offset: _ } => w.waits[n].poisoned = w.shared_unknown.overlaps(uid, enter, upper),
+            .Unknown => w.waits[n].poisoned = w.shared_unknown.overlaps(uid, enter, upper)
+                || w.shared_object.overlaps(uid, enter, upper),
+            _ => {},
+        }
+        let own = match w.waits[n].place { .Local => true, .Unknown => true, _ => false }
+        // the kernel's wake as a thread ends is a shared one, on the memory of its process
+        if own && (cmd == OP_WAIT || cmd == OP_WAIT_BITSET) { w.find_exit(n) }
+    }
+    w.again.push(i)
+    w.work()
+    if w.waits[n].live && !w.waits[n].open && w.waits[n].exit == t {
+        w.pending.push(i)
+        if word != NONE {
+            w.words[word.to_u64()].pending.push(i)
+            if w.words[word.to_u64()].pending.len() > PENDING_PER_WORD {
+                let old = w.words[word.to_u64()].pending[0u64]
+                w.give_up(old)
+            }
+        }
+        if w.pending.len() > PENDING_ALL {
+            let old = w.pending[0u64]
+            w.give_up(old)
+        }
+    }
+    w.settle(word)
+    w.settle(word2)
+}
+
+/// decide every wait that something has changed for
+priv fn Wakes.work(mut w: Wakes) {
+    while !w.again.is_empty() {
+        let i = w.again[w.again.len() - 1u64]
+        w.again.truncate(w.again.len() - 1u64)
+        w.decide(i)
+    }
+}
+
+/// the wait is undecided for good: calls of more than one thread could have ended it
+priv fn Wakes.give_up(mut w: Wakes, i: u32) {
+    w.finish(i, bh_runlog.BY_SEVERAL, bh_runlog.NO_THREAD, 0u64, false, NO_STACK)
+}
+
+priv fn Wakes.say(mut w: Wakes, i: u32, how: u8) {
+    w.finish(i, how, bh_runlog.NO_THREAD, 0u64, false, NO_STACK)
+}
+
+priv fn Wakes.finish(mut w: Wakes, i: u32, how: u8, waker: u32, wake_ns: u64, has_call: bool, stack: Stack) {
+    let n = i.to_u64()
+    if !w.waits[n].live { return }
+    if w.waits[n].stopped {
+        w.out.push(Answer {
+            who: w.waits[n].who, stop: w.waits[n].stop, how, waker, wake_ns, has_call, waker_stack: stack,
+            word: !w.waits[n].child, addr: w.waits[n].addr, file: w.waits[n].file, offset: w.waits[n].offset
+        })
+    }
+    w.detach(i)
+    let word = w.waits[n].word
+    if word != NONE { take_out(mut w.words[word.to_u64()].pending, i) }
+    take_out(mut w.pending, i)
+    w.waits[n].live = false
+    w.free_waits.push(i)
+    w.drop_word(word)
+    w.drop_word(w.waits[n].word2)
+}
+
+priv fn Wakes.decide_child(mut w: Wakes, i: u32) {
+    let n = i.to_u64()
+    let r = w.waits[n].ret
+    if w.waits[n].returned {
+        if signalled(r) {
+            w.say(i, bh_runlog.BY_SIGNAL)
+            return
+        }
+        // wait4 returns the child; waitid returns 0 and the child is the one it named
+        let pid = if w.waits[n].wanted != 0u64 {
+            if r == 0i64 { w.waits[n].wanted } else { 0u64 }
+        } else if r > 0i64 {
+            r.to_u64()
+        } else {
+            0u64
+        }
+        let at = NONE.to_u64()
+        for k in 0u64..w.children.len() {
+            let x = w.children[k]
+            if x.pid.to_u64() != pid || x.ppid != w.waits[n].who.pid || x.t >= w.waits[n].upper { continue }
+            if x.t + EXIT_BEFORE_NS <= w.waits[n].enter { continue }
+            if at == NONE.to_u64() || w.children[at].t < x.t { at = k }
+        }
+        // a child that only stopped or went on has not ended: without its exit record nothing is said of it
+        if at != NONE.to_u64() {
+            w.finish(i, bh_runlog.BY_CHILD_EXIT, w.children[at].thread, w.children[at].t, false, NO_STACK)
+            return
+        }
+    }
+    w.say(i, if w.waits[n].holed { bh_runlog.NOT_TRACED } else { bh_runlog.NOT_SEEN })
+}
+
+/// the rule. Leaves the wait undecided while a call of its has not returned or more than one thread could have.
+priv fn Wakes.decide(mut w: Wakes, i: u32) {
+    let n = i.to_u64()
+    if !w.waits[n].live || w.waits[n].open { return }
+    if w.waits[n].child {
+        w.decide_child(i)
+        return
+    }
+    let r = w.waits[n].ret
+    // what the return value says needs no other record
+    if w.waits[n].returned && r == E_TIMEDOUT {
+        w.say(i, bh_runlog.BY_TIMEOUT)
+        return
+    }
+    if w.waits[n].returned && signalled(r) {
+        w.say(i, bh_runlog.BY_SIGNAL)
+        return
+    }
+    if w.waits[n].holed {
+        w.say(i, bh_runlog.NOT_TRACED)
+        return
+    }
+    if !w.waits[n].returned || r != 0i64 {
+        w.say(i, bh_runlog.NOT_SEEN)
+        return
+    }
+    if w.waits[n].untracked {
+        w.give_up(i)
+        return
+    }
+    let threads = w.waits[n].over
+    let latest = NONE
+    let differ = false
+    for c in w.waits[n].calls {
+        let k = c.to_u64()
+        if !w.calls[k].done { return }
+        threads = merge_thread(threads, w.calls[k].who.thread)
+        if latest != NONE && w.calls[latest.to_u64()].stack != w.calls[k].stack { differ = true }
+        if latest == NONE || w.calls[latest.to_u64()].enter <= w.calls[k].enter { latest = c }
+    }
+    if w.waits[n].exit_by != NONE { threads = merge_thread(threads, w.waits[n].exit_by) }
+    if w.waits[n].poisoned {
+        if threads == NONE { w.say(i, bh_runlog.NOT_SEEN) } else { w.give_up(i) }
+        return
+    }
+    if threads == NONE {
+        w.say(i, bh_runlog.NOT_SEEN)
+        return
+    }
+    if threads == MIXED { return }
+    if latest == NONE && w.waits[n].over == NONE {
+        if w.waits[n].exit_unsure {
+            w.give_up(i)
+        } else {
+            w.finish(i, bh_runlog.BY_THREAD_EXIT, threads, w.waits[n].exit_t, false, NO_STACK)
+        }
+        return
+    }
+    if latest == NONE {
+        w.finish(i, bh_runlog.BY_THREAD, threads, w.waits[n].over_t, false, NO_STACK)
+        return
+    }
+    let k = latest.to_u64()
+    // one call alone did it: it has one wait less to end. Only where every waiter of the word is one of the run.
+    let cmd = w.waits[n].cmd
+    let uses = w.waits[n].private && cmd != OP_WAIT_REQUEUE_PI && w.waits[n].word2 == NONE && w.waits[n].over == NONE
+        && w.waits[n].exit_by == NONE && w.waits[n].calls.len() == 1u64
+    let at = w.calls[k].enter
+    let stack = w.calls[k].stack
+    w.finish(i, bh_runlog.BY_THREAD, threads, at, !differ && w.waits[n].over == NONE, stack)
+    if uses { w.use_up(latest) }
+}
+
+/// one wait fewer for the call; a call with none left is taken off the others
+priv fn Wakes.use_up(mut w: Wakes, c: u32) {
+    let k = c.to_u64()
+    if !w.calls[k].live || w.calls[k].left == 0u64 { return }
+    w.calls[k].left -= 1u64
+    if w.calls[k].left > 0u64 { return }
+    let holders = w.calls[k].holders.clone()
+    for i in holders {
+        take_out(mut w.waits[i.to_u64()].calls, c)
+        take_out(mut w.calls[k].holders, i)
+        if !w.waits[i.to_u64()].open { w.again.push(i) }
+    }
+    w.drop_call(c)
+}
+
+/// The undecided waits of a word can change only through a wait going on that began before a call of theirs
+/// returned. With none left they are decided: calls of more than one thread could have ended each.
+priv fn Wakes.settle(mut w: Wakes, word: u32) {
+    if word == NONE { return }
+    let k = word.to_u64()
+    if !w.words[k].used || w.words[k].pending.is_empty() || !w.words[k].calls.is_empty() { return }
+    let oldest = std.u64.MAX
+    for i in w.words[k].open { oldest = std.num.min(oldest, w.waits[i.to_u64()].enter) }
+    for i in w.words[k].pending {
+        for c in w.waits[i.to_u64()].calls {
+            if !w.calls[c.to_u64()].done || oldest <= w.calls[c.to_u64()].exit { return }
+        }
+    }
+    let over = w.words[k].pending.clone()
+    w.decide_then_give_up(over)
+}
+
+/// decide what can be, the calls used up going round first, and give up on the rest
+priv fn Wakes.decide_then_give_up(mut w: Wakes, over: Vec<u32>) {
+    for i in over { w.again.push(i) }
+    w.work()
+    for i in over {
+        let n = i.to_u64()
+        if w.waits[n].live && !w.waits[n].open { w.give_up(i) }
+    }
+}
+
+/// Decide every wait that is over, as at the end of a stack table's epoch.
+pub fn Wakes.finish_pending(mut w: Wakes) {
+    let over = w.pending.clone()
+    w.decide_then_give_up(over)
+}
+
+/// The run ends: waits going on have no end, and calls going on will not be seen to return.
+pub fn Wakes.abandon_open(mut w: Wakes) {
+    for k in 0u64..w.calls.len() {
+        if w.calls[k].live && !w.calls[k].done { w.wake_done(k.to_u32(), std.u64.MAX, .None) }
+    }
+    w.again.clear()
+    for n in 0u64..w.waits.len() {
+        if w.waits[n].live && w.waits[n].open {
+            let i = n.to_u32()
+            w.waits[n].stopped = false
+            let word = w.waits[n].word
+            let word2 = w.waits[n].word2
+            if word != NONE { take_out(mut w.words[word.to_u64()].open, i) }
+            if word2 != NONE { take_out(mut w.words[word2.to_u64()].open, i) }
+            w.waits[n].open = false
+            w.say(i, bh_runlog.NOT_SEEN)
+        }
+    }
+    w.of_thread = Map.new()
+}
+
+/// the stacks held, in the order `restack` takes them
+pub fn Wakes.held(w: Wakes, mut out: Vec<Stack>) {
+    for x in w.waits {
+        if x.live { out.push(x.stop.stack) }
+    }
+    for x in w.calls {
+        if x.live { out.push(x.stack) }
+    }
+}
+
+/// the same stacks in a new table
+pub fn Wakes.restack(mut w: Wakes, list: [Stack]) {
+    let at = 0u64
+    for n in 0u64..w.waits.len() {
+        if !w.waits[n].live { continue }
+        w.waits[n].stop.stack = list[at]
+        at += 1u64
+    }
+    for k in 0u64..w.calls.len() {
+        if !w.calls[k].live { continue }
+        w.calls[k].stack = list[at]
+        at += 1u64
+    }
+}
+
+pub fn Wakes.bytes(w: Wakes) -> u64 {
+    w.waits.len() * 400u64 + w.calls.len() * 120u64 + w.words.len() * 120u64
+        + (w.of_thread.len() + w.word_ids.len()) * 24u64 + (w.exits.len() + w.children.len()) * 32u64
+}

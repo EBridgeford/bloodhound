@@ -106,7 +106,7 @@ test "a wait in a traced call takes the call's stack, and the call counts its bl
     c.enter(2u64 * MS, APP, APP, 202u16, ips(4300u64, 4400u64).view_of(), true)
     c.switch(3u64 * MS, APP, APP, true, false)
     c.switch(8u64 * MS, APP, APP, false, false)
-    c.leave(9u64 * MS, APP, 202u16)
+    c.leave(9u64 * MS, APP, 202u16, 0i64)
     assert kinds_of(c) == [bh_runlog.SAMPLE, bh_runlog.WAIT_TRACED, bh_runlog.CALL]
     assert site_of(c, 1u64).call == 202u16
     assert site_of(c, 1u64).leaf == bh_runlog.addr_of(1u64, 204u64)

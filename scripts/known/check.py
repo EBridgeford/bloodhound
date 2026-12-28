@@ -54,7 +54,7 @@ KNOWN = [
 LEFT_OUT = ("crowd", "shorts")
 # True once bloodhound records who ended a wait (the tables wakes and locks and the last columns of events). Until then
 # "gate" and "all" do not run the cases that need it; they still run when named.
-WAKES = False
+WAKES = True
 WAKE_CASES = ("wakers", "contend")
 
 
@@ -922,6 +922,9 @@ def check_wakes(label, res, counts):
     for i, w in enumerate(waits):
         by_phase[w["phase"]].append(i)
     exact(f"{label}: phases of the truth", sorted(counts), sorted(by_phase))
+    # Calls made as fast as contend makes them are traced in windows (the cost limit). A wait whose call was not seen
+    # has an event and no `how`: those phases are then not asked for every wait, only for no wrong one.
+    windowed = any(r["what"] == "futex_partial" for r in res.tables["reductions"])
     off, found, bare = match_waits(res, waits)
     names = res.tables.function_names()
     tids = {str(x["id"]): x["tid"] for x in res.tables["threads"]}
@@ -934,10 +937,14 @@ def check_wakes(label, res, counts):
         seen = [i for i in mine if found[i] is not None]
         if many:
             # a thread woken before it left the CPU has no wait
-            line(f"{at} waits with an event", len(mine), len(seen), "-", "at least one", bool(seen))
+            line(f"{at} waits with an event", len(mine), len(seen), "-", "at least one",
+                 None if windowed and not seen else bool(seen))
         else:
             exact(f"{at} waits with an event", len(mine), len(seen))
-        exact(f"{at} waits blocked with no `how`", 0, sum(i in bare for i in mine))
+        if many and windowed:
+            line(f"{at} waits blocked with no `how` (tracing in windows)", "-", sum(i in bare for i in mine), "-", "-", None)
+        else:
+            exact(f"{at} waits blocked with no `how`", 0, sum(i in bare for i in mine))
         bad = collections.defaultdict(list)
         unanswered = collections.Counter()
         for i in seen:

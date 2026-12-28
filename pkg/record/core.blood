@@ -17,8 +17,16 @@ priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
 /// how far apart the two records of one exec can be stamped
 const SAME_EXEC: u64 = 50000u64
 
+/// the calls that say who ended a wait, and the one that says where a thread's stack was when it ended
+pub const SYS_EXIT: u16 = 60u16
+pub const SYS_WAIT4: u16 = 61u16
+pub const SYS_FUTEX: u16 = 202u16
+pub const SYS_WAITID: u16 = 247u16
+
 pub struct Core {
     stacks: Stacks
+    wakes: Wakes
+    ends: Ends
     threads: Threads
     procs: Procs
     out: Vec<Out>
@@ -55,7 +63,7 @@ pub struct Core {
 
 pub fn Core.new(main_pid: u32, name: str, exe: str, args: Vec<str>, outside_on: bool, check: bool) -> Core {
     let c = Core {
-        stacks: Stacks.new(), threads: Threads.new(), procs: Procs.new(), out: Vec.with_capacity(HELD_EVENTS), slow: Slowest.new()
+        stacks: Stacks.new(), wakes: Wakes.new(), ends: Ends.new(), threads: Threads.new(), procs: Procs.new(), out: Vec.with_capacity(HELD_EVENTS), slow: Slowest.new()
         gaps: Gaps.new(), cache: Tab.new(CACHE_SLOTS), wants: [], wants_at: 0u64, described: Map.new(), losses: [], ended: []
         addrs: Vec.with_capacity(HEADROOM), main_pid, latest: 0u64, main_exec_seen: false, check, outside_on, samples: 0u64, sample_weight: 0u64, switches: 0u64
         enters: 0u64, leaves: 0u64, lost: 0u64, lost_calls: 0u64, unmatched: 0u64, same: 0u64, differ: 0u64
@@ -70,7 +78,9 @@ pub fn Core.new(main_pid: u32, name: str, exe: str, args: Vec<str>, outside_on: 
 
 fn Core.new_thread(mut c: Core, tid: u32, pid: u32, proc: u32, name: str, t: u64, off: bool) -> u32 {
     c.procs.slots[proc.to_u64()].threads += 1u32
-    c.threads.add(tid, pid, proc, name, t, off)
+    let slot = c.threads.add(tid, pid, proc, name, t, off)
+    if tid == pid { c.procs.slots[proc.to_u64()].leader = c.threads.live[slot.to_u64()].id }
+    slot
 }
 
 /// the thread `tid`, made now if it was never seen (its records were lost, or it is older than the events)
@@ -120,25 +130,85 @@ pub fn Core.intern(mut c: Core, proc: u32, ips: [u64]) -> Stack {
     st
 }
 
-/// end the traced call the thread is in. `returned` when its exit was seen.
-fn Core.end_call(mut c: Core, slot: u32, t: u64, returned: bool) {
+/// end the traced call the thread is in. `ret` is what it returned, .None when its exit was not seen.
+fn Core.end_call(mut c: Core, slot: u32, t: u64, ret: Option<i64>) {
     let s = slot.to_u64()
     let call = c.threads.live[s].call
     if call == bh_runlog.NO_CALL { return }
+    c.wakes.returned(t, c.threads.live[s].id, ret, c.gaps)
     let from = c.threads.live[s].call_t
-    let whole = returned && !c.gaps.spans(from, t)
+    let whole = ret.is_some() && !c.gaps.spans(from, t)
     let ns = if whole { t.saturating_sub(from) } else { 0u64 }
     let blocked = if whole { c.threads.live[s].call_blocked } else { 0u64 }
     let site = c.stacks.site(c.threads.live[s].call_stack, bh_runlog.CALL, call)
     c.stacks.count(site, ns, blocked)
     c.emit_call(slot, bh_runlog.CALL, from, ns, site, blocked)
     c.threads.live[s].call = bh_runlog.NO_CALL
+    c.take()
+}
+
+/// the rows of the waits decided since the last time
+fn Core.take(mut c: Core) {
+    if !c.wakes.out.is_empty() { c.ends.take(mut c.wakes.out, mut c.stacks) }
+}
+
+/// decide every wait that is over, before its epoch is written
+pub fn Core.settle_waits(mut c: Core) {
+    c.wakes.finish_pending()
+    c.take()
+}
+
+/// whether the tables of this epoch have no room for another record
+pub fn Core.full(c: Core) -> bool { c.stacks.full() || c.ends.sums.len() >= SUMS_CAP }
+
+priv fn Core.caller(c: Core, slot: u32) -> Caller {
+    let th = c.threads.live[slot.to_u64()]
+    let p = c.procs.slots[th.proc.to_u64()]
+    Caller { thread: th.id, uid: p.uid, pid: th.pid, proc: (p.uid.to_u64() << 32u64) | p.gen.to_u64() }
+}
+
+/// The futex call the thread has just entered, with its arguments. `place` says where the word at `addr` is, `place2`
+/// the same of `addr2`; calls that only move or requeue use it.
+pub fn Core.futex(
+    mut c: Core, t: u64, tid: u32, op: u32, addr: u64, val: u32, addr2: u64, val3: u32, place: Place, place2: Place
+) {
+    if !is_wait_op(op) && !is_wake_op(op) { return }
+    let .Some(slot) = c.threads.find(tid) else { return }
+    let s = slot.to_u64()
+    let (file, offset) = c.procs.below(c.threads.live[s].proc, addr)
+    let f = Futex { op, addr, place, addr2, place2, val, val3, stack: c.threads.live[s].call_stack, file, offset }
+    if is_wait_op(op) {
+        c.wakes.wait_enter(t, c.caller(slot), f, c.gaps)
+    } else {
+        c.wakes.wake_enter(t, c.caller(slot), f, c.gaps)
+    }
+    c.take()
+}
+
+/// the thread has just entered wait4, or waitid; `wanted` is the child waitid names by number, else 0
+pub fn Core.child_wait(mut c: Core, t: u64, tid: u32, wanted: u64) {
+    let .Some(slot) = c.threads.find(tid) else { return }
+    c.wakes.child_enter(t, c.caller(slot), wanted)
+    c.take()
+}
+
+/// the thread is calling `exit` with its stack pointer at `sp`
+pub fn Core.exiting(mut c: Core, t: u64, tid: u32, pid: u32, sp: u64) {
+    let slot = c.thread(tid, pid, t)
+    let who = c.caller(slot)
+    c.wakes.thread_exit(t, who.proc, who.thread, sp)
+}
+
+/// records from `from` to `to` may be missing although no record says so: what waits saw then is not whole
+pub fn Core.doubt(mut c: Core, from: u64, to: u64) {
+    c.wakes.lost(from, to)
+    c.take()
 }
 
 pub fn Core.enter(mut c: Core, t: u64, tid: u32, pid: u32, nr: u16, ips: [u64], whole: bool) {
     c.enters += 1u64
     let slot = c.thread(tid, pid, t)
-    c.end_call(slot, t, false)
+    c.end_call(slot, t, .None)
     let s = slot.to_u64()
     let st = c.intern(c.threads.live[s].proc, ips)
     c.threads.live[s].call = nr
@@ -148,10 +218,16 @@ pub fn Core.enter(mut c: Core, t: u64, tid: u32, pid: u32, nr: u16, ips: [u64], 
     c.threads.live[s].call_stack = st
 }
 
-pub fn Core.leave(mut c: Core, t: u64, tid: u32, nr: u16) {
+/// the traced call `nr` returned `ret`; 0 for a call whose value nothing asks for
+pub fn Core.leave(mut c: Core, t: u64, tid: u32, nr: u16, ret: i64) {
     c.leaves += 1u64
     let .Some(slot) = c.threads.find(tid) else { return }
-    if c.threads.live[slot.to_u64()].call == nr { c.end_call(slot, t, true) }
+    if c.threads.live[slot.to_u64()].call == nr {
+        c.end_call(slot, t, .Some(ret))
+    } else if nr == SYS_FUTEX && ret > 0i64 {
+        // a wake call whose entry was never seen: what waits saw of the wakes is not whole
+        c.doubt(t, t)
+    }
 }
 
 pub fn Core.sample(mut c: Core, t: u64, tid: u32, pid: u32, ips: [u64], weight: u64) {
@@ -159,7 +235,7 @@ pub fn Core.sample(mut c: Core, t: u64, tid: u32, pid: u32, ips: [u64], weight: 
     c.sample_weight += weight
     let slot = c.thread(tid, pid, t)
     // a sample of user code: the call it was in has returned
-    c.end_call(slot, t, false)
+    c.end_call(slot, t, .None)
     let s = slot.to_u64()
     let st = c.intern(c.threads.live[s].proc, ips)
     c.threads.live[s].last = st
@@ -208,6 +284,9 @@ fn Core.end_stop(mut c: Core, slot: u32, t: u64) {
     c.stacks.count(site, dur, 0u64)
     c.stacks.bucket(site, dur)
     c.emit(slot, what, th.since, dur, site)
+    if inside && has_waker(th.call) {
+        c.wakes.stopped(th.id, Stop { t: th.since, dur, stack: st, what, call })
+    }
     c.slow.offer(bh_runlog.SlowWait {
         epoch: c.stacks.epoch, event: bh_runlog.Event { thread: th.id, kind: what, t_ns: th.since, dur_ns: dur, site }
     })
@@ -246,12 +325,15 @@ pub fn Core.switch(mut c: Core, t: u64, tid: u32, pid: u32, out: bool, preempted
 /// end of the thread: its call and stop are closed
 fn Core.end_thread(mut c: Core, slot: u32, t: u64) {
     c.end_stop(slot, t)
-    c.end_call(slot, t, false)
+    c.end_call(slot, t, .None)
     c.emit(slot, bh_runlog.END, t, 0u64, bh_runlog.NO_SITE)
     let proc = c.threads.live[slot.to_u64()].proc
     let pid = c.threads.live[slot.to_u64()].pid
     c.threads.remove(slot, t)
+    let ppid = c.procs.recs[proc.to_u64()].ppid
+    let leader = c.procs.slots[proc.to_u64()].leader
     if c.procs.leave(proc, t) {
+        c.wakes.process_ended(t, pid, ppid, leader)
         let _ = c.described.remove(pid)
         c.ended.push(pid)
     }
@@ -293,7 +375,7 @@ pub fn Core.comm(mut c: Core, t: u64, pid: u32, tid: u32, name: str, exec: bool)
             if x.tid != 0u32 && x.proc == proc && i.to_u32() != slot { c.end_thread(i.to_u32(), t) }
         }
     }
-    c.end_call(slot, t, false)
+    c.end_call(slot, t, .None)
     c.threads.live[slot.to_u64()].last = NO_STACK
     let first = pid == c.main_pid && !c.main_exec_seen
     if first {
@@ -350,6 +432,8 @@ pub fn Core.lose(mut c: Core, from: u64, t: u64, records: u64, calls: bool) {
     if calls { c.lost_calls += records }
     c.gaps.add(from, t)
     c.losses.push(bh_runlog.Loss { t_ns: t, records })
+    // lost switches move the end of a wait, lost calls hide wakes
+    c.doubt(from, t)
 }
 
 /// the next blocked thread that has waited `age` and still needs its stack read
@@ -406,8 +490,19 @@ pub fn Core.renew(mut c: Core) {
             held.push((i, k, a))
         }
     }
+    let ends: Vec<Stack> = []
+    c.wakes.held(mut ends)
+    let paths: Vec<Vec<u64>> = []
+    for st in ends {
+        let a: Vec<u64> = []
+        if st != NO_STACK { c.stacks.addresses(st, mut a) }
+        paths.push(a)
+    }
     c.stacks.next_epoch()
+    c.ends.next_epoch()
     c.cache.clear()
+    for i in 0u64..paths.len() { ends[i] = c.stacks.intern(paths[i].view_of()) }
+    c.wakes.restack(ends.view_of())
     for h in held {
         let st = c.stacks.intern(h.2.view_of())
         if h.1 == 0u64 {
@@ -423,25 +518,31 @@ pub fn Core.renew(mut c: Core) {
 /// the run ends at `t`: close every open stop and call. Returns the processes other than the first still running.
 pub fn Core.finish(mut c: Core, at: u64) -> u64 {
     let t = std.num.max(at, c.latest)
+    // a wait that is still going on has no end to tell of
+    c.wakes.abandon_open()
     let left: Set<u32> = Set.new()
     for i in 0u64..c.threads.live.len() {
         let th = c.threads.live[i]
         if th.tid == 0u32 { continue }
         if th.pid != c.main_pid { let _ = left.insert(th.pid) }
         c.end_stop(i.to_u32(), t)
-        c.end_call(i.to_u32(), t, false)
+        c.end_call(i.to_u32(), t, .None)
         c.threads.go_off(i.to_u32(), t, false)
         c.threads.recs[i].end_ns = t
         c.procs.recs[th.proc.to_u64()].end_ns = t
     }
+    c.wakes.finish_pending()
+    c.take()
     left.len()
 }
+
+priv fn has_waker(nr: u16) -> bool { nr == SYS_FUTEX || nr == SYS_WAIT4 || nr == SYS_WAITID }
 
 /// memory held for what will be stored, added up from capacities
 pub fn Core.bytes(c: Core) -> u64 {
     let n = c.stacks.bytes() + c.out.len() * 48u64 + c.cache.bytes() + c.threads.bytes()
     n += c.wants.len() * 24u64 + (c.procs.recs.len() + c.procs.ended.len()) * 120u64 + c.procs.args_bytes + c.procs.files.len() * 120u64
-    n += c.losses.len() * 16u64
+    n += c.losses.len() * 16u64 + c.wakes.bytes() + c.ends.bytes()
     for p in c.procs.slots { n += p.ranges.len() * 24u64 }
     n
 }

@@ -1,0 +1,89 @@
+namespace bh_record
+
+// Where a futex word shared between processes is: the mapping of /proc/PID/maps that holds its address. Data
+// mappings are not in the records, so the file is read, and what was read is trusted for a short time only.
+
+/// mappings kept, over all processes
+const KEPT: u64 = 256u64
+/// how long what was read stands: a shared mapping is seldom replaced
+const GOOD_NS: u64 = 100000000u64
+/// the least time between two reads for one process
+const READ_APART_NS: u64 = 1000000u64
+
+@derive(Copy)
+priv struct Mapping { pid: u32, start: u64, end: u64, offset: u64, id: u64, shared: bool, read: u64 }
+
+pub struct Places { priv list: Vec<Mapping>, priv next: u64, priv reads: Map<u32, u64> }
+
+pub fn Places.new() -> Places { Places { list: [], next: 0u64, reads: Map.new() } }
+
+priv fn hex_at(s: str, mut at: u64) -> u64 {
+    let v = 0u64
+    while at < s.len() {
+        let c = s.byte(at)
+        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10u8 } else { break }
+        v = (v << 4u64) | d.to_u64()
+        at += 1u64
+    }
+    v
+}
+
+/// one line: "start-end perms offset dev inode path"
+priv fn mapping_of(line: str, pid: u32, read: u64) -> Option<Mapping> {
+    let w = line.split(" ")
+    if w.len() < 5u64 || w[1u64].len() < 4u64 { return .None }
+    let at = 0u64
+    let start = hex_at(w[0u64], mut at)
+    at += 1u64
+    let end = hex_at(w[0u64], mut at)
+    at = 0u64
+    let offset = hex_at(w[2u64], mut at)
+    let inode = std.num.parse_u64(w[4u64]) catch { _ => 0u64 }
+    let id = mix(inode, 0u64)
+    for i in 0u64..w[3u64].len() { id = mix(id, w[3u64].byte(i).to_u64()) }
+    .Some(Mapping { pid, start, end, offset, id, shared: w[1u64].byte(3u64) == 's', read })
+}
+
+priv fn place_in(m: Mapping, addr: u64) -> Place {
+    if m.shared { .Object { id: m.id, offset: m.offset + (addr - m.start) } } else { .Local }
+}
+
+priv fn Places.keep(mut p: Places, m: Mapping) {
+    if p.list.len() < KEPT {
+        p.list.push(m)
+        return
+    }
+    p.list[p.next % KEPT] = m
+    p.next += 1u64
+}
+
+/// what is known of the word at `addr` of process `pid`, as of `t` on the run's clock
+pub fn Places.of(mut p: Places, pid: u32, addr: u64, t: u64) -> Place needs { std.sys.Fs } {
+    for i in 0u64..p.list.len() {
+        let m = p.list[i]
+        if m.pid == pid && m.start <= addr && addr < m.end && t < m.read + GOOD_NS { return place_in(m, addr) }
+    }
+    if p.reads.lookup(pid) is .Some(last) {
+        if t < last + READ_APART_NS { return .Unknown }
+    }
+    if p.reads.len() >= KEPT { p.reads = Map.new() }
+    p.reads.insert(pid, t)
+    let text = std.sys.Fs.read_text("/proc/$pid/maps") catch { _ => "" }
+    for line in text.lines() {
+        if mapping_of(line, pid, t) is .Some(m) {
+            if m.start <= addr && addr < m.end {
+                p.keep(m)
+                return place_in(m, addr)
+            }
+        }
+    }
+    .Unknown
+}
+
+/// the process replaced its program or ended: what was read of it says nothing
+pub fn Places.forget(mut p: Places, pid: u32) {
+    for i in 0u64..p.list.len() {
+        if p.list[i].pid == pid { p.list[i].end = 0u64 }
+    }
+    let _ = p.reads.remove(pid)
+}

@@ -38,6 +38,8 @@ pub struct Decoder {
     /// programs started later that keep no frame pointers in a run that follows them: their names, to be noted
     unframed: Vec<str>
     judged: u64
+    /// where shared futex words are
+    places: Places
 }
 
 pub fn Decoder.new(move kinds: Map<u64, u32>, move calls: Vec<u16>, start_ns: u64) -> Decoder {
@@ -45,7 +47,7 @@ pub fn Decoder.new(move kinds: Map<u64, u32>, move calls: Vec<u16>, start_ns: u6
         kinds, calls, wrappers: Wrappers.new(), start_ns, weight_times: 1u64, ips: Vec.with_capacity(HEADROOM),
         records: 0u64, throttle: Throttle.new(), execed: [], partial: 0u64, deep: Deep.new(false), leaf: Deep.new(false), unproved: 0u64,
         cut: 0u64,
-        joined: 0u64, unframed: [], judged: 0u64
+        joined: 0u64, unframed: [], judged: 0u64, places: Places.new()
     }
 }
 
@@ -92,7 +94,51 @@ pub fn copied(b: [u8], at: u64, end: u64) -> Option<Copied> {
     .Some(Copied { regs, from, len: std.num.min(u64_at(b, from + size), size) })
 }
 
-fn Decoder.sample(mut d: Decoder, mut core: Core, b: [u8], at: u64, end: u64, t: u64) needs { bh_remote.Files } {
+/// the calls whose records carry their arguments, or what they returned
+pub fn carries_args(nr: u16) -> bool {
+    nr == SYS_FUTEX || nr == SYS_WAIT4 || nr == SYS_WAITID || nr == SYS_EXIT
+}
+
+/// the raw data at `at`, its size first: where it starts and where what follows does. Its own start holds the call's
+/// number at 8 and then the six arguments, or the value returned, from 16.
+priv fn raw_at(b: [u8], at: u64, end: u64) -> Option<(u64, u64)> {
+    if at + 4u64 > end { return .None }
+    let size = u32_at(b, at).to_u64()
+    if size < 24u64 || size > end - at - 4u64 { return .None }
+    .Some((at + 4u64, at + 4u64 + size))
+}
+
+/// what the arguments at `data` of an entry of a traced call say of the wait or wake
+fn Decoder.arguments(mut d: Decoder, mut core: Core, b: [u8], data: u64, nr: u16, pid: u32, tid: u32, t: u64)
+    needs { std.sys.Fs }
+{
+    let arg = data + 16u64
+    if nr == SYS_WAIT4 {
+        core.child_wait(t, tid, 0u64)
+    } else if nr == SYS_WAITID {
+        // waitid(P_PID, id, ...) names the child
+        let wanted = if u32_at(b, arg) == 1u32 { u32_at(b, arg + 8u64).to_u64() } else { 0u64 }
+        core.child_wait(t, tid, wanted)
+    } else if nr == SYS_FUTEX && data + 64u64 <= b.len() {
+        let addr = u64_at(b, arg)
+        let op = u32_at(b, arg + 8u64)
+        if !is_wait_op(op) && !is_wake_op(op) { return }
+        let val = u32_at(b, arg + 16u64)
+        let addr2 = u64_at(b, arg + 32u64)
+        let val3 = u32_at(b, arg + 40u64)
+        let place = Place.Private
+        let place2 = Place.Private
+        if (op & OP_PRIVATE) == 0u32 {
+            place = d.places.of(pid, addr, t)
+            if has_second(op) { place2 = d.places.of(pid, addr2, t) }
+        }
+        core.futex(t, tid, op, addr, val, addr2, val3, place, place2)
+    }
+}
+
+fn Decoder.sample(mut d: Decoder, mut core: Core, b: [u8], at: u64, end: u64, t: u64)
+    needs { std.sys.Fs, bh_remote.Files }
+{
     if at + 40u64 > end { return }
     let id = u64_at(b, at + 8u64)
     let ip = u64_at(b, at + 16u64)
@@ -138,10 +184,30 @@ fn Decoder.sample(mut d: Decoder, mut core: Core, b: [u8], at: u64, end: u64, t:
     if call >= d.calls.len() { return }
     let nr = d.calls[call]
     if (kind - 2u32) % 2u32 == 1u32 {
-        core.leave(t, tid, nr)
+        let ret = 0i64
+        if carries_args(nr) {
+            let .Some(raw) = raw_at(b, at + 40u64, end) else { return }
+            ret = u64_at(b, raw.0 + 16u64).to_i64()
+        }
+        core.leave(t, tid, nr, ret)
+        return
+    }
+    if nr == SYS_EXIT {
+        // the number in the data checks the trace ID; behind it the registers: their form, then rsp
+        let .Some(raw) = raw_at(b, at + 40u64, end) else { return }
+        if u32_at(b, raw.0 + 8u64) != SYS_EXIT.to_u64().to_u32() || raw.1 + 16u64 > end || u64_at(b, raw.1) == 0u64 {
+            return
+        }
+        core.exiting(t, tid, pid, u64_at(b, raw.1 + 8u64))
         return
     }
     let after = chain(b, at + 40u64, end, mut d.ips)
+    let data = 0u64
+    if carries_args(nr) {
+        let .Some(raw) = raw_at(b, after, end) else { return }
+        data = raw.0
+        after = raw.1
+    }
     // the copied stack: its size, the bytes, and how many of them are the stack's
     let whole = false
     if d.deep.on {
@@ -169,6 +235,7 @@ fn Decoder.sample(mut d: Decoder, mut core: Core, b: [u8], at: u64, end: u64, t:
     }
     if !whole { d.partial += 1u64 }
     core.enter(t, tid, pid, nr, d.ips.view_of(), whole)
+    if data != 0u64 { d.arguments(mut core, b, data, nr, pid, tid, t) }
 }
 
 /// programs of a run whose code is looked at for frame pointers, past the first

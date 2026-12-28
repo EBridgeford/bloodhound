@@ -20,7 +20,8 @@ static const char *phase_name;
 static void spin_lock(void) { while (atomic_flag_test_and_set_explicit(&spin_guard, memory_order_acquire)) sched_yield(); }
 static void spin_unlock(void) { atomic_flag_clear_explicit(&spin_guard, memory_order_release); }
 
-static long futex_bit(int op, uint32_t val, uint32_t bit) { return syscall(SYS_futex, &hot_word, op, val, 0, 0, bit); }
+// a macro, so that the function making the call is hot_release or hot_take, not an inlined helper
+#define futex_bit(op, val, bit) syscall(SYS_futex, &hot_word, op, (uint32_t)(val), 0, 0, (uint32_t)(bit))
 
 NOINLINE void hot_take(int me) {
     spin_lock();

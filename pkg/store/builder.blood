@@ -156,7 +156,8 @@ priv fn Builder.name_addresses(mut b: Builder) needs { Resolver } {
             continue
         }
         for fr in named[i].frames {
-            let own = !is_system_module(fr.module, b.main) && !is_std_source(fr.file) && !made_name(fr.function)
+            let own = !is_system_module(fr.module, b.main) && !is_std_source(fr.file) && !is_std_name(fr.function, fr.file)
+                && !made_name(fr.function)
             b.frames.push(b.funcs.intern(fr), own, fr.file, fr.line)
         }
         b.lines.add(named[i].frames[0].file, named[i].frames[0].line)

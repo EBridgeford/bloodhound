@@ -34,6 +34,23 @@ pub fn Ring.fill(mut r: Ring) -> u64 needs { bh_sys.Raw } {
     n
 }
 
+/// how close to full a ring can be and still have had room for every record: a call's record is under 4 KB, a
+/// sample with a copy of the stack under 12 KB
+pub fn Ring.margin(r: Ring) -> u64 { if r.calls { 4096u64 } else { 12288u64 } }
+
+/// when the newest record copied out and not yet merged happened; the last one merged when there is none
+pub fn Ring.newest(r: Ring) -> u64 {
+    let at = r.lo
+    let t = r.last
+    while at + 8u64 <= r.hi {
+        let size = size_at(r.stage.view_of(), at)
+        if size < 8u64 || at + size > r.hi { break }
+        t = record_time(r.stage.view_of(), at)
+        at += size
+    }
+    t
+}
+
 pub const RECORD_LOST: u32 = 2u32
 pub const RECORD_COMM: u32 = 3u32
 pub const RECORD_EXIT: u32 = 4u32
