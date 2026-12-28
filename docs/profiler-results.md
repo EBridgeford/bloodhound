@@ -6,10 +6,10 @@ Intel, on another kernel or in a virtual machine.
 
 | # | Target | Result | |
 |---|---|---|---|
-| P1 | Running + pushed off + blocked = lifetime, 1% | 0.000% off on every thread checked. Running time of busy threads against their own clock: within 0.6%, but 1.2% low over a run of 2,000 short threads and 6% low over 1,000 short processes | Pass; **misses for threads and processes under about 10 ms** |
+| P1 | Running + pushed off + blocked = lifetime, 1% | 0.000% off on every thread checked. Until stage D, a thread left running after the program's end could be 50 to 120 µs over (5 of 160 recordings of a 3 ms one; none of 160 since). Running time of busy threads against their own clock: within 0.6%, but 1.2% low over a run of 2,000 short threads and 6% low over 1,000 short processes | Pass; **misses for threads and processes under about 10 ms** |
 | P2 | Shares within 2 points | Within 2 points on the programs that split work, recurse, or lack frame pointers, lines or symbols. `tiny` is 8 points off, short threads 3, short processes 17 | **Miss on three programs** |
 | P3 | Every stop once, in order | 160 of 160 stops of known length, start within 0.03 ms, length within 0.15 ms | Pass |
-| P4 | At most 1% for samples, 5% with waits | Samples 1.2%, with waits 1.4% on a 10 s program. Programs of about 1 to 6 s: 1.3 to 4.6% with waits, one at 5.7%. The Blood compiler, cold: 4.7% | Samples **miss narrowly**; waits pass but for the kinds of program below |
+| P4 | At most 1% for samples, 5% with waits | Samples 1.2%, with waits 1.4% on a 10 s program (3.1% in the first run after a boot, see Cost). Programs of about 1 to 6 s: 1.3 to 4.6% with waits, one at 5.7%. The Blood compiler, cold: 4.7% | Samples **miss narrowly**; waits pass but for the kinds of program below |
 | P5 | 16 MB for stored data; 250 MB an hour after the first 250 | One hour, 20,915 threads: memory 48 MB in all, 27 MB more than at the start, flat after half an hour. Disk 483 MB while recording, 505 MB with the totals; the allowance is 498 | **Memory misses as measured from outside; disk misses by 1%** |
 | P6 | Report 100 ms after a 10 s run | 75 ms, start-up included (62 in an earlier session). At most 96 ms over 31 programs. 0.3 s after a cold compiler build of 19 processes, 3.3 s after the hour | Pass |
 | P7 | Exact or sampled, losses shown | Every reduction and loss tested is shown. Two silent ones were found by the hour and by agents, and fixed | Pass, as far as tested |
@@ -31,6 +31,10 @@ Whole CPU time of everything started (program, recorder, report) against the pro
 | 1,000 short processes | 1.9 s | +6.3% | +19.4% | 36 ms |
 | io: many small calls | 0.3 s | +4.6% | +12.6% | 23 ms |
 | pingpong: two threads passing messages | 0.1 s | +130% | +198% | 24 ms |
+
+**The first run costs more.** The table keeps the profiler's own caches from run to run, as a user has them. With an empty `$BLOODHOUND_HOME`, or after a boot,
+the kernel's numbers for the traced calls have to be found first: about 175 ms of CPU and 150 ms of wall time, once. Measured in one session on split-c, 10 s,
+7 rounds: +1.42% with the caches, +3.1% with an empty home, the same for the tools of stages B and C.
 
 About 25 to 35 ms of CPU is spent once for each run, which is most of the cost of a program of one second.
 The compiler building this repository cold, five pairs: 40.1 s of CPU against 38.3 (+4.7%), 9.85 s of wall time against 9.50 (+3.7%).
@@ -70,6 +74,44 @@ sites, `show --code`). One "no change" case was really 1.8% slower and was corre
 the 8 new ones were written by an agent that did not work on the tool and were not looked at before the trials. The one miss in round 2
 is a wait of 2 ms whose place is not recorded: waits under 5 ms outside `futex` have only the last sample before them, unless `--calls` is given.
 The recorder and storage changed after round 2 (limiter, long runs); the trials were not repeated.
+
+## Stage D: large programs
+
+The summary cuts time with callees into parts, `show t1` gives a thread over time, and `diff` opens the functions that hold a change
+([profiler-design.md](profiler-design.md)). "Old" is the tool of commit 28a2977.
+
+**The compiler, the question of [profiler-compiler-loop.md](profiler-compiler-loop.md) again**, on new recordings:
+
+| Question | Then | Now |
+|---|---|---|
+| What holds up a cold build? | SQL on `processes`, and 30 lines of Python over `events` and `stacks` | `show r7 t1`: from 11.8 to 39.4 s the main thread waits in `emit_run_batch_leased` while 562 `clang` processes run |
+| Where does the time after an edit go? | SQL on `cpu`, and the script | `show r1`, `show r1 t1`: buffer facts of the whole program from about 0.84 to 1.33 s, then `clang`, then the linker |
+| What did the change do? | `diff` named five wrappers; a query by name | `diff`: `emit_buf_clean_range` and `emit_buf_decode_all` come first, from 391 and 367 ms to none |
+
+**Blind agents, old and new tool on the same recordings.** Sonnet, medium effort; Opus grades without knowing the tool, three votes, all 86 unanimous.
+Large: five new programs of 311,000 to 1.9 million lines that were not seen while the rules were made, and two compiler cases (after an edit; what a cold build waits
+for), 3 trials each. The rules were made on other recordings of that same compiler, so those two are not unseen. Small: the 22 programs above, one trial each.
+
+| | Large, old | Large, new | Small, old | Small, new |
+|---|---|---|---|---|
+| Right | 21 of 21 | 21 of 21 | 21 of 22 | 21 of 22 |
+| Commands, median (most) | 4 (6) | 3 (7) | 3 (7) | 3 (8) |
+| Tokens read, median (most) | 3,633 (7,123) | 3,808 (11,110) | 3,084 (6,761) | 3,000 (7,601) |
+| Within 3 commands | 8 | 13 | 15 | 12 |
+| Within 2,000 tokens | 6 | 2 | 6 | 5 |
+
+- **Accuracy did not change**: the old tool already gave the facts to an agent that wrote SQL.
+- **"What is the build waiting for" got shorter**: 2 commands and no SQL, against 4 to 6 commands with SQL in every trial.
+- **Tokens miss the target of 2,000 on both, and are not lower.** After the edit of the compiler agents read 8,500 to 11,100 tokens against 6,300 to 7,100: they open the
+  pages of the functions that `diff` now names, and the timelines of both builds.
+- The one wrong answer, `thermal`, is the recordings' fault: they were made on a busy machine, and there build B was the faster one.
+
+**Cost**, old and new in turn on a quiet machine: split-c 10 s +3.2% and +3.1% of CPU (empty home each time, see Cost); the compiler, cold, 4 rounds, +3.4% [2.4-4.4] and +4.6% [2.4-5.1]. The
+recorder is the same but for the fix of P1. The report after a cold compiler build takes 386 ms against 349, showing it again 47 ms against 21, and `totals.db` has 10.1 MB against 8.3.
+
+Known defects: some long C++ names stay undecoded (parameter packs that are empty); `diff` can show `futex` counts falling to 0 when one side counted them for a small part of
+the run, and the note that says so can be cut for space; much of a program with very flat time is still "in parts under 2%" (about half, for the compiler).
+Not repeated: the hour-long run. Its disk result is now a little worse if anything, since `totals.db` grew.
 
 ## One hour
 

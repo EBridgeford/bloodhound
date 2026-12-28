@@ -7,6 +7,8 @@ change it, and measure. December 2026, AMD Zen 4, 8 cores, 16 threads, Linux 7.4
 edits tried (35 of 40). With the change, 15 of those 35 take the short way. They build 0.40 s faster (about 21% of the wall time, 34% of the CPU time). Over 40
 random edits that is 6% on average. Cold builds and builds without a change are as before. Every program built was the same, byte for byte.
 
+Upstream Blood has since made a related change of its own, so this patch is retired. The two compilers remain useful as a before and after pair for tests.
+
 ## Method
 
 - **Compiler:** Blood 0.0.25 from its tag, built with `--release --symbols` by the released 0.0.25. The patched one is built the same way.
