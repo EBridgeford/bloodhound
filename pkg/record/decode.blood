@@ -120,6 +120,10 @@ fn Decoder.sample(mut d: Decoder, mut core: Core, b: [u8], at: u64, end: u64, t:
             let found = d.leaf.callers(core.procs, proc, now, b[c.from..c.from + c.len], mut d.ips)
             let placed = d.leaf.sampled_in(core.procs, proc, ip, mut d.ips)
             if found == .Unproved || placed == .Unproved { d.unproved += 1u64 }
+        } else if !d.deep.on && d.ips.len() > 0u64 {
+            // no copy: the chain is still of a later moment than the sample, and has to fit it
+            let proc = core.proc_for(pid, t)
+            if d.leaf.sampled_in(core.procs, proc, ip, mut d.ips) == .Unproved { d.unproved += 1u64 }
         } else {
             if d.ips.len() == 0u64 { d.ips.push(ip) } else { d.ips[0u64] = ip }
         }
