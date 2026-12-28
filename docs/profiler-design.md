@@ -69,6 +69,7 @@ another is refused in one sentence.
 | Blocked time by place, last sample before | Exact time, place only the nearest known | The thread's last CPU sample |
 | `futex` calls by place | Exact while traced | Trace events. If tracing was off for part of the run, the count is called partial, with the share of time covered |
 | Read and write calls and bytes | Exact, whole process tree | `/proc/PID/io` at exit, before the target is reaped |
+| `wait4` and `waitid` by place | Exact while traced | Trace events, with `futex` |
 | Other system calls | Not recorded, and listed as such | With `--calls`: exact count, time and place |
 | Instructions, cycles, cache and branch misses, page faults | Exact | Counters inherited by all threads |
 | Callers in a program without frame pointers | Sampled, or exact for a traced call read whole | A copy of the stack (8 KB a sample, 1 KB a call) and unwind tables. One cut short is joined to the thread's last whole stack (`joined_stacks`), or counted in `cut_stacks`. A joined one is never called exact |
@@ -80,8 +81,8 @@ A number that was reduced, lost or partial is never printed as if it were whole.
 
 The recorder keeps an estimate of what it costs the target: its own CPU time, plus a measured price for each kernel record by kind. It
 compares the total with the target's CPU time as it goes, after 10 ms of allowance. The first 30 ms of its own CPU time are not held against the target.
-It wakes at least every 5 ms, on `epoll`. Each CPU has two rings of 64 pages, one for traced calls alone, so that a storm of calls can
-lose only calls and never a stop or a sample; with `--calls`, or without frame pointers, the second has 128 pages.
+It wakes at least every 5 ms, on `epoll`. Each CPU has a ring of 64 pages for samples and switches and one of 128 for traced calls alone,
+so that a storm of calls can lose only calls and never a stop or a sample.
 
 1. Samples may use 0.9%. Above that the rate halves, down to 125 a second. Weights keep shares right.
 2. Everything together may use 3.5%, by prices that are too low for some programs. While it fits, `futex` tracing is on all the time.
@@ -207,18 +208,31 @@ Without an ID they mean `t1`, the main thread. It is part of `show` because it a
 
 ### Who ended a wait
 
-The recorder keeps the arguments and the return value of every traced `futex` call, and of `wait4` and `waitid`.
+The recorder keeps the arguments and the return value of every traced `futex`, `wait4` and `waitid` call, and the stack
+pointer of a thread calling `exit`. The rule (`pkg/record/wakes.blood`) reads them in time order. A call has one row, for the last
+time it was blocked: only that stop ended with the call's return.
 
-- A wait has a waker only when that is proved: every wake on the same word that began before the waiter ran again and returned after its call
-  began is a candidate; a wake cannot have woken more threads than it returned, so one that is used up by waits with no other
-  candidate is taken off the others; what remains must be one thread's.
-- `one of several` means more than one thread is left. `not traced` means tracing was off or records were lost during some of the wait.
-  `not seen` means that all of it was traced and nothing that could have ended it was seen: the kernel (a robust lock's owner died,
-  `io_uring`), another program outside the run, or a `futex2` call.
-- A wait in `pthread_join` ends with the thread whose stack lies just below the word waited on. A wait for a child ends with the child that the
-  call returned.
-- A lock taken without waiting makes no system call, so it is not seen, and neither is who holds a lock: what is known is who released it to the waiter.
-- Waits in other system calls have no row in `wakes`.
+- What the return says needs nothing else: a timeout, or a signal.
+- A `futex` wait that returns 0 was woken. Every wake call that could have done it is a candidate: it was going on at the same time
+  as the wait, was entered before the waiter ran again, is of a kind and bit set that meets the wait, on the same word (a requeued
+  waiter: on either word), and did not return 0. A call that returns after the waiter ran is waited for. A wait has a waker only when
+  all candidates are of one thread. The order of the calls is never taken as proof.
+- On a word the call marks private, waits are also counted off: a wake ends no more waits than it returned, so one used up by a wait
+  it alone could have ended is taken off the others. Not on a shared word, where a waiter outside the run may have been woken.
+- A private word is one (process, address). A shared word is what the process has mapped there, read from `/proc/PID/maps`: the same
+  file and offset in two processes are one word. When a shared wake of another process cannot be placed, shared waits it overlaps
+  get no waker.
+- A wait that could be `pthread_join`'s (shared, on the process's own memory) is also ended by the `exit` of a thread of the process
+  whose stack pointer lies within 64 KiB below the word, the nearest such. This is what glibc's thread layout gives, not something the
+  kernel states: a word at another place above a thread's stack would be read the same way.
+- A `wait4` or `waitid` ends with the child it returned, when the record of that child's end came before the waiter ran again. A child
+  that only stopped or went on has no such record and is not said to have ended.
+- `one of several`: more than one thread is left, or a bound was hit (a word with more than 256 waiters, 128 ended waits or 32 wake
+  calls undecided). `not traced`: tracing was off, or records were lost or may have been (a ring found almost full), during some of
+  the wait. `not seen`: all of it was traced and nothing that could have ended it was seen: the kernel (a robust lock's owner died,
+  `io_uring`), a program outside the run, or a `futex2` call; or the call returned an error such as a changed value.
+- A wait still going on when the run ends has no row. A lock taken without waiting makes no system call, so who holds a lock is not
+  known, only who released it to a waiter. Waits in other system calls have no row.
 
 ### Call sites
 
