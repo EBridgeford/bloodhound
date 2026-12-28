@@ -1,4 +1,4 @@
-namespace bh_main
+namespace bloodhound
 
 // `query`: read-only SQL, and the tables it can ask about.
 

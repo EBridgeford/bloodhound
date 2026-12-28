@@ -19,7 +19,7 @@ const cfg = {
 if (!cfg.repo) throw new Error("set TRIAL.repo to the checkout")
 const harness = `${cfg.repo}/scripts/agent-test`
 const skills = {
-  bloodhound: cfg.skill ?? `${cfg.repo}/skill/bloodhound-next/SKILL.md`,
+  bloodhound: cfg.skill ?? `${cfg.repo}/skill/bloodhound/SKILL.md`,
   perf: `${harness}/PERF.md`,
 }
 

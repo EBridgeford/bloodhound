@@ -1,14 +1,14 @@
 # bh_demangle
 
 Pure-Blood symbol demangler for bloodhound: Rust legacy, Rust v0, Blood (`blood$…`), Itanium C++ (a subset),
-plain C names and a language guess. No dependencies beyond `bh_model` (for `Lang`).
+plain C names and a language guess. No dependencies.
 
 ## API
 
 ```blood
-pub struct Demangled { name: str, lang: bh_model.Lang, hash: str }   // Show, Eq
+pub struct Demangled { name: str, lang: Lang, hash: str }   // Show, Eq
 pub fn demangle(sym: str) -> Demangled      // never fails
-pub fn language_of(sym: str) -> bh_model.Lang   // prefixes and a structure walk; no printing
+pub fn language_of(sym: str) -> Lang   // prefixes and a structure walk; no printing
 ```
 
 - `name` is the readable name without the hash. Rust legacy and v0 names are printed the way rustc-demangle's

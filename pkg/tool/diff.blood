@@ -1,4 +1,4 @@
-namespace bh_main
+namespace bloodhound
 
 // `diff A B`: the same numbers of two groups of runs, with their difference.
 

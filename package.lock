@@ -1,16 +1,6 @@
 Lock {
   deps: [
     LockedDep {
-      name: "arrow"
-      url: "https://github.com/anomalyco/blood.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:c609cb361da9d8f5275e809b72a2eb87332800efb323f0d66ea4bc0214c00790"
-      path: "pkg/arrow"
-      deps: ["lz4"]
-    }
-    LockedDep {
       name: "binfmt"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -28,23 +18,6 @@ Lock {
       hash: "blake3:0b4426d11974e886ac3b12c4ab2630d7d8eae745d23aa20ae221bdec1ef13e7a"
       path: "pkg/bsqlite"
       caps: [.Clock, .Fs, .Stdio]
-    }
-    LockedDep {
-      name: "lz4"
-      url: "https://github.com/anomalyco/blood.git"
-      version: "0.1.0"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:79cb88ada72e2ffde86299d31e0032bc46e311606896ccd0c2c3219f1994b419"
-      path: "pkg/lz4"
-    }
-    LockedDep {
-      name: "sketch"
-      url: "https://github.com/anomalyco/blood.git"
-      version: "0.1.0"
-      ref: "refs/tags/v0.0.25"
-      commit: "427981f4d5a53da52eaa1f70b75170bd23c2de46"
-      hash: "blake3:e0127c5b7dc91449b218e11c0abee95335966c322cb7281a763782c9c1f22234"
-      path: "pkg/sketch"
     }
   ]
 }

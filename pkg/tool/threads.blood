@@ -1,4 +1,4 @@
-namespace bh_main
+namespace bloodhound
 
 // `show` of a thread or a process.
 

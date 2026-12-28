@@ -561,34 +561,6 @@ priv fn stack_ips(m: Maps, id: i64) -> Vec<u64> needs { bh_sys.Sys, Libc } fails
     out
 }
 
-// Off-CPU totals by (tgid, tid, stack, state, blocking syscall) become stack samples: weight = ns. A switch-out
-// that was a preemption (the thread still runnable) is an OffCpuPreempted sample, a blocked one an OffCpu sample.
-priv fn read_offcpu(m: Maps, mut agg: bh_model.Aggregates) needs { bh_sys.Sys, Libc } fails { BpfError } {
-    let fd = Maps.fd(m.clone(), "bh_offcpu")?
-    let keys = map_keys(fd, OFFCPU_KEY_BYTES)?
-    let k: u64 = 0u64
-    while k < keys.len() {
-        let key = keys[k].clone()
-        let kv = key.view_of()
-        let tgid = std.bytes.load_u64_le(kv, 0u64)
-        let tid = std.bytes.load_u64_le(kv, 8u64)
-        let stack = std.bytes.load_i64_le(kv, 16u64)
-        let raw = std.bytes.load_u64_le(kv, 24u64)
-        let nr = std.bytes.load_i64_le(kv, 32u64)
-        let a0 = std.bytes.load_u64_le(kv, 40u64)
-        let a1 = std.bytes.load_u64_le(kv, 48u64)
-        let value = std.bytes.Bytes.zeroed(8u64)
-        if map_lookup(fd, mut key, mut value)? {
-            let total = std.bytes.load_u64_le(value.view_of(), 0u64)
-            let ips = stack_ips(m.clone(), stack)?
-            let kind = if offcpu_preempted(raw) { bh_model.SampleKind.OffCpuPreempted } else { bh_model.SampleKind.OffCpu }
-            let st = bh_model.wait_code(offcpu_state(raw))
-            agg.add_sample_wait(tgid.to_u32(), tid.to_u32(), 0u64, kind, total, ips.view_of(), st, nr, a0, a1)
-        }
-        k = k + 1u64
-    }
-}
-
 // The uprobe timers of each probe, summed over CPUs: id k is probe k of the options.
 priv fn read_probes(m: Maps, probes: Vec<ProbeSpec>, ncpu: u64) -> Vec<ProbeRow> needs { bh_sys.Sys, Libc } fails { BpfError } {
     let fd = Maps.fd(m, "bh_ustats")?
@@ -624,41 +596,16 @@ priv fn read_probes(m: Maps, probes: Vec<ProbeSpec>, ncpu: u64) -> Vec<ProbeRow>
     out
 }
 
-// Reads the maps back: syscall totals and off-CPU samples go into agg; the probe rows are returned.
-pub fn BpfSession.finish(s: BpfSession, mut agg: bh_model.Aggregates) -> Vec<ProbeRow> needs { bh_sys.Sys, Libc } fails { BpfError } {
-    if s.syscalls {
-        let totals = read_syscalls(s.maps.clone(), s.ncpu)?
-        let k: u64 = 0u64
-        while k < totals.len() {
-            agg.add_syscall_totals(totals[k].clone())
-            k = k + 1u64
-        }
-    }
-    if s.off_cpu {
-        read_offcpu(s.maps.clone(), mut agg)?
-    }
-    if s.probes.len() > 0u64 {
-        read_probes(s.maps.clone(), s.probes.clone(), s.ncpu)?
-    } else {
-        Vec.new<ProbeRow>()
-    }
+// The kernel's final counts: syscall totals by number and the uprobe timers (empty when not asked for).
+pub struct Totals {
+    syscalls: Vec<bh_model.SyscallAgg>
+    probes: Vec<ProbeRow>
 }
 
-// The ids of the user stacks the kernel recorded (bh_stacks, and bh_stacks2 with STACK_TAG2), read after the target has exited. Empty when the
-// session has no stack map (no off-CPU capture and no syscall stacks).
-pub fn BpfSession.stack_ids(s: BpfSession) -> Vec<i64> needs { bh_sys.Sys, Libc } fails { BpfError } {
-    let out = Vec.new<i64>()
-    let fd = Maps.fd_or_zero(s.maps.clone(), "bh_stacks")
-    if fd != 0u64 {
-        let keys = map_keys(fd, 4u64)?
-        for k in keys { out.push(std.bytes.load_u32_le(k.view_of(), 0u64).to_u64().to_i64()) }
-    }
-    let fd2 = Maps.fd_or_zero(s.maps.clone(), "bh_stacks2")
-    if fd2 != 0u64 {
-        let keys2 = map_keys(fd2, 4u64)?
-        for k in keys2 { out.push(std.bytes.load_u32_le(k.view_of(), 0u64).to_u64().to_i64() + STACK_TAG2) }
-    }
-    out
+pub fn BpfSession.finish(s: BpfSession) -> Totals needs { bh_sys.Sys, Libc } fails { BpfError } {
+    let syscalls = if s.syscalls { read_syscalls(s.maps.clone(), s.ncpu)? } else { Vec.new<bh_model.SyscallAgg>() }
+    let probes = if s.probes.len() > 0u64 { read_probes(s.maps.clone(), s.probes.clone(), s.ncpu)? } else { Vec.new<ProbeRow>() }
+    Totals { syscalls, probes }
 }
 
 // The per-key off-CPU detail: state, blocking syscall, time and stack for each key the probe wrote. Read after the
@@ -689,24 +636,9 @@ pub fn BpfSession.offcpu_detail(s: BpfSession) -> Vec<OffCpuDetail> needs { bh_s
     out
 }
 
-// The user stack of a recorded stack id, leaf first (see stack_ids).
+// The user stack of a recorded stack id, leaf first. A negative id means the kernel did not record one.
 pub fn BpfSession.user_stack(s: BpfSession, id: i64) -> Vec<u64> needs { bh_sys.Sys, Libc } fails { BpfError } {
     stack_ips(s.maps.clone(), id)?
-}
-
-// The stack id of every off-CPU key. A negative id means the kernel did not record the stack (-EEXIST, -EFAULT, ...); the
-// key's time is counted either way.
-// Read after the target has exited.
-pub fn BpfSession.offcpu_lost(s: BpfSession) -> Vec<i64> needs { bh_sys.Sys, Libc } fails { BpfError } {
-    let out = Vec.new<i64>()
-    let fd = Maps.fd_or_zero(s.maps.clone(), "bh_offcpu")
-    if fd == 0u64 { return out }
-    let keys = map_keys(fd, OFFCPU_KEY_BYTES)?
-    for k in keys {
-        let st = std.bytes.load_i64_le(k.view_of(), 16u64)
-        out.push(st)
-    }
-    out
 }
 
 // Unmaps the ring and closes every attachment fd the session holds (map and program fds stay open).

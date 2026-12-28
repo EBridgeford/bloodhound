@@ -1,0 +1,15 @@
+namespace bh_demangle
+
+// The language a symbol's spelling points to.
+@derive(Copy, Eq, Show)
+pub enum Lang { Rust, Blood, C, Cpp, Unknown }
+
+pub fn Lang.name(l: Lang) -> str {
+    match l {
+        .Rust => "rust",
+        .Blood => "blood",
+        .C => "c",
+        .Cpp => "cpp",
+        .Unknown => "unknown",
+    }
+}

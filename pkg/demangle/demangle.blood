@@ -3,17 +3,17 @@ namespace bh_demangle
 // A demangled symbol. `name` is the readable name without the hash. `hash` is the hash text as the
 // symbol spells it: "h" and 16 hex digits for Rust legacy, 32 hex digits for Blood, "" otherwise.
 @derive(Show, Eq)
-pub struct Demangled { name: str, lang: bh_model.Lang, hash: str }
+pub struct Demangled { name: str, lang: Lang, hash: str }
 
 // The symbol itself, unchanged, in the given language.
-pub fn raw(sym: str, lang: bh_model.Lang) -> Demangled {
+pub fn raw(sym: str, lang: Lang) -> Demangled {
     Demangled { name: sym.clone(), lang: lang, hash: "" }
 }
 
 // Which scheme a symbol is in. Cheap: prefixes, plus the structure walk of a legacy Rust name.
 // Rust legacy and v0 names are Rust, Blood's `blood$` names are Blood, other `_Z` names are Cpp, plain
 // C identifiers are C, and anything else is Unknown.
-pub fn language_of(sym: str) -> bh_model.Lang {
+pub fn language_of(sym: str) -> Lang {
     let base = cut_llvm(sym)
     if base.starts_with(r#"blood$"#) { return .Blood }
     if v0_prefix_len(base) > 0u64 { return .Rust }

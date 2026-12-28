@@ -1,4 +1,4 @@
-# Blood friction: bh_main
+# Blood friction: bloodhound
 
 Blood 0.0.25.
 

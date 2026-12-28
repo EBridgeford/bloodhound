@@ -1,4 +1,4 @@
-namespace bh_main
+namespace bloodhound
 
 // `around ID`: what every thread did around the longest event of a wait.
 

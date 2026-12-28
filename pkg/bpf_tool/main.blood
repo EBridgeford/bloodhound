@@ -2,11 +2,11 @@ namespace bh_bpf_tool
 
 // bh_bpf_tool [--offcpu] [--aggregate-only] [--stacks] [--probe BIN:SYMBOL]... -- CMD ARGS
 // Spawns CMD held before exec, opens the eBPF session on it (bh_bpf), releases it, and drains the
-// per-event span ring while it runs until it exits. Then it reads the maps back and prints one JSON report:
+// per-event ring while it runs until it exits. Then it reads the maps back and prints one JSON report:
 // syscall totals by name, the spans per syscall (count and duration, from the ring), the ring's drops,
-// off-CPU stacks as raw addresses, probe stats and the collectors. Without eBPF rights the open is
-// refused: the collector says why, and the command still runs. For testing in the VM; the bloodhound CLI
-// integrates the session later.
+// the execs' argv and the block requests (from the same ring), off-CPU stacks as raw addresses, probe
+// stats and the collectors. Without eBPF rights the open is
+// refused: the collector says why, and the command still runs. For testing in the VM.
 
 // The parts joined in order.
 fn cat(parts: [str]) -> str {
@@ -39,11 +39,9 @@ fn split_probe(s: str) -> Option<bh_bpf.ProbeSpec> {
     .Some(bh_bpf.ProbeSpec { binary: substr(s, 0u64, k), symbol: substr(s, k + 1u64, n - k - 1u64) })
 }
 
-// A JSON string: quotes and backslashes in names become harmless characters.
+// A JSON string.
 fn jstr(s: str) -> str {
-    let t = std.text.replace(s, "\\", "/")
-    let u = std.text.replace(t, "\"", "'")
-    cat(["\"", u, "\""])
+    std.json.encode(s)
 }
 
 // Joins parts with commas.
@@ -84,25 +82,22 @@ fn jprobe(p: bh_bpf.ProbeRow) -> str {
     cat(["{\"function\":", f, ",\"binary\":", b, ",\"calls\":${p.calls},\"total_ns\":${p.total_ns},\"max_ns\":${p.max_ns},\"hist\":[", hs, "]}"])
 }
 
-// The JSON of the off-CPU stacks: each with its total ns and its raw addresses, leaf first.
-fn joffcpu(agg: bh_model.Aggregates) -> Vec<str> {
+// The JSON of the blocked stacks (every state but preempted): each with its total ns and its raw addresses,
+// leaf first.
+fn joffcpu(detail: Vec<bh_bpf.OffCpuDetail>) -> Vec<str> {
+    let ns = Map.new<str, u64>()
+    let order = Vec.new<str>()
+    for d in detail {
+        if d.state == "preempted" { continue }
+        let ips = Vec.new<str>()
+        for ip in d.stack { ips.push("${ip}") }
+        let key = join(ips)
+        if !ns.contains(key.clone()) { order.push(key.clone()) }
+        ns.insert(key.clone(), (ns.get(key.clone()) ?? 0u64) + d.ns)
+    }
     let out = Vec.new<str>()
-    let cells = agg.cells.values()
-    let i: u64 = 0u64
-    while i < cells.len() {
-        let c = cells[i].clone()
-        if c.kind == bh_model.SampleKind.OffCpu {
-            let ips = Vec.new<str>()
-            let st = agg.stacks[c.stack].clone()
-            let k: u64 = 0u64
-            while k < st.len() {
-                ips.push("${st[k]}")
-                k = k + 1u64
-            }
-            let list = join(ips)
-            out.push(cat(["{\"ns\":${c.weight},\"samples\":${c.count},\"stack\":[", list, "]}"]))
-        }
-        i = i + 1u64
+    for key in order {
+        out.push(cat(["{\"ns\":${ns.get(key.clone()) ?? 0u64},\"stack\":[", key.clone(), "]}"]))
     }
     out
 }
@@ -143,14 +138,46 @@ fn jdetail(d: bh_bpf.OffCpuDetail) -> str {
     cat(["{\"tid\":${d.tid},\"state\":", jstr(d.state), ",\"blocking_syscall\":", nm, ",\"blocking_nr\":${d.blocking_nr},\"ns\":${d.ns},\"stack\":[", join(ips), "]}"])
 }
 
+fn jexec(x: bh_bpf.ExecArgs) -> str {
+    let argv = Vec.new<str>()
+    for a in x.argv { argv.push(jstr(a.clone())) }
+    let cut = if x.truncated { "true" } else { "false" }
+    let unread = if x.unreadable { "true" } else { "false" }
+    cat(["{\"pid\":${x.pid},\"argv\":[", join(argv), "],\"truncated\":", cut, ",\"unreadable\":", unread, "}"])
+}
+
+fn jblock(b: bh_bpf.BlockIo) -> str {
+    let target = if b.issuer_target { "true" } else { "false" }
+    cat(["{\"tid\":${b.tid},\"major\":${b.dev / 1048576u32},\"minor\":${b.dev % 1048576u32},\"op\":${b.cmd_flags % 256u32},\"sector\":${b.sector},\"bytes\":${b.bytes},\"dur_ns\":${b.dur_ns},\"error\":${b.error},\"target\":", target, "}"])
+}
+
+// What was decoded from the ring, and what it could not take.
+struct Ring {
+    spans: str
+    execs: str
+    blocks: str
+}
+
+fn jring(spool: std.bytes.Bytes, drops: u64, exec_drops: u64, block_drops: u64) -> Ring {
+    let execs = Vec.new<str>()
+    for x in bh_bpf.decode_execs(spool.view_of(), spool.len()) { execs.push(jexec(x.clone())) }
+    let blocks = Vec.new<str>()
+    for b in bh_bpf.decode_blocks(spool.view_of(), spool.len()) { blocks.push(jblock(b.clone())) }
+    Ring {
+        spans: jspans(bh_bpf.decode_records(spool.view_of(), spool.len()), drops),
+        execs: cat(["{\"drops\":${exec_drops},\"records\":[", join(execs), "]}"]),
+        blocks: cat(["{\"drops\":${block_drops},\"records\":[", join(blocks), "]}"]),
+    }
+}
+
 // The whole report.
-fn report(exit_code: u64, collectors: Vec<str>, syscalls: Vec<str>, offcpu: Vec<str>, detail: Vec<str>, probes: Vec<str>, spans: str) -> str {
+fn report(exit_code: u64, collectors: Vec<str>, syscalls: Vec<str>, offcpu: Vec<str>, detail: Vec<str>, probes: Vec<str>, ring: Ring) -> str {
     let c = join(collectors)
     let s = join(syscalls)
     let o = join(offcpu)
     let d = join(detail)
     let p = join(probes)
-    cat(["{\"exit_code\":${exit_code},\"collectors\":[", c, "],\"syscalls\":[", s, "],\"offcpu\":[", o, "],\"offcpu_detail\":[", d, "],\"probes\":[", p, "],\"spans\":", spans.clone(), "}"])
+    cat(["{\"exit_code\":${exit_code},\"collectors\":[", c, "],\"syscalls\":[", s, "],\"offcpu\":[", o, "],\"offcpu_detail\":[", d, "],\"probes\":[", p, "],\"spans\":", ring.spans.clone(), ",\"execs\":", ring.execs.clone(), ",\"blocks\":", ring.blocks.clone(), "}"])
 }
 
 // An executable regular file (or a symlink, which execve follows) at path: the candidates execvp tries.
@@ -185,19 +212,13 @@ fn resolve_exe(name: str) -> str needs { std.sys.Fs, std.sys.Env } {
     name.clone()
 }
 
-// Drains the span ring until the child exits, then once more. Returns the exit code and the spans. Between
-// drains it sleeps 1 ms (a poll with no descriptors), so the ring is read about a thousand times a second.
-fn watch(mut s: bh_bpf.BpfSession, pid: i32) -> (u64, Vec<bh_bpf.SyscallSpan>) needs { bh_sys.Sys, bh_bpf.Libc } fails { bh_sys.SysError } {
-    let spans = Vec.new<bh_bpf.SyscallSpan>()
+// Drains the ring into one buffer until the child exits, then once more. Between drains it sleeps 1 ms (a
+// poll with no descriptors), so the ring is read about a thousand times a second.
+fn watch(mut s: bh_bpf.BpfSession, pid: i32, mut spool: std.bytes.Bytes) -> u64 needs { bh_sys.Sys, bh_bpf.Libc } fails { bh_sys.SysError } {
     let code: u64 = 0u64
     let running = true
     while running {
-        let got = bh_bpf.BpfSession.drain(mut s) ?? Vec.new<bh_bpf.SyscallSpan>()
-        let k: u64 = 0u64
-        while k < got.len() {
-            spans.push(got[k].clone())
-            k = k + 1u64
-        }
+        let _ = bh_bpf.BpfSession.drain_raw(mut s, mut spool)
         match bh_sys.wait_child(pid, true)? {
             .Some(c) => {
                 code = c.exit_code
@@ -210,13 +231,8 @@ fn watch(mut s: bh_bpf.BpfSession, pid: i32) -> (u64, Vec<bh_bpf.SyscallSpan>) n
             }
         }
     }
-    let got = bh_bpf.BpfSession.drain(mut s) ?? Vec.new<bh_bpf.SyscallSpan>()
-    let k: u64 = 0u64
-    while k < got.len() {
-        spans.push(got[k].clone())
-        k = k + 1u64
-    }
-    (code, spans)
+    let _ = bh_bpf.BpfSession.drain_raw(mut s, mut spool)
+    code
 }
 
 // Runs argv under the eBPF tier and returns the report. Errors are the process's (spawn), not the tier's.
@@ -230,51 +246,31 @@ fn run(argv: Vec<str>, offcpu: bool, probes: Vec<bh_bpf.ProbeSpec>, aggregate: b
     let cols = Vec.new<str>()
     match open {
         .Ok(s) => {
-            let cs = bh_bpf.BpfSession.collectors(s.clone())
-            let i: u64 = 0u64
-            while i < cs.len() {
-                cols.push(jcollector(cs[i].clone()))
-                i = i + 1u64
-            }
+            for c in bh_bpf.BpfSession.collectors(s.clone()) { cols.push(jcollector(c.clone())) }
             let sc = s.clone()
-            let watched = watch(mut sc, released)?
-            let code = watched.0
-            let agg = bh_model.Aggregates.new()
-            let drops = bh_bpf.BpfSession.drops(s.clone()) ?? 0u64
-            match try bh_bpf.BpfSession.finish(s.clone(), mut agg) {
-                .Ok(rows) => {
+            let spool = std.bytes.Bytes.new()
+            let code = watch(mut sc, released, mut spool)?
+            let ring = jring(spool, bh_bpf.BpfSession.drops(s.clone()) ?? 0u64, bh_bpf.BpfSession.exec_drops(s.clone()) ?? 0u64, bh_bpf.BpfSession.block_drops(s.clone()) ?? 0u64)
+            match try bh_bpf.BpfSession.finish(s.clone()) {
+                .Ok(totals) => {
                     let sy = Vec.new<str>()
-                    let vals = agg.syscalls.values()
-                    let j: u64 = 0u64
-                    while j < vals.len() {
-                        sy.push(jsyscall(vals[j].clone()))
-                        j = j + 1u64
-                    }
+                    for t in totals.syscalls { sy.push(jsyscall(t.clone())) }
                     let pr = Vec.new<str>()
-                    let r: u64 = 0u64
-                    while r < rows.len() {
-                        pr.push(jprobe(rows[r].clone()))
-                        r = r + 1u64
-                    }
-                    let spans_json = jspans(watched.1, drops)
+                    for row in totals.probes { pr.push(jprobe(row.clone())) }
                     let det = match try bh_bpf.BpfSession.offcpu_detail(s.clone()) {
                         .Ok(v) => v,
                         .Err(_) => Vec.new<bh_bpf.OffCpuDetail>(),
                     }
                     let dj = Vec.new<str>()
-                    let q: u64 = 0u64
-                    while q < det.len() {
-                        dj.push(jdetail(det[q].clone()))
-                        q = q + 1u64
-                    }
+                    for d in det { dj.push(jdetail(d.clone())) }
                     bh_bpf.BpfSession.close(s)
-                    report(code, cols, sy, joffcpu(agg), dj, pr, spans_json)
+                    report(code, cols, sy, joffcpu(det), dj, pr, ring)
                 }
                 .Err(e) => {
                     bh_bpf.BpfSession.close(s)
                     let detail = jstr(bh_bpf.BpfError.message(e))
                     cols.push(cat(["{\"name\":\"ebpf.finish\",\"active\":false,\"detail\":", detail, "}"]))
-                    report(code, cols, Vec.new<str>(), Vec.new<str>(), Vec.new<str>(), Vec.new<str>(), jspans(watched.1, drops))
+                    report(code, cols, Vec.new<str>(), Vec.new<str>(), Vec.new<str>(), Vec.new<str>(), ring)
                 }
             }
         }
@@ -289,7 +285,7 @@ fn run(argv: Vec<str>, offcpu: bool, probes: Vec<bh_bpf.ProbeSpec>, aggregate: b
                 .Some(c) => c.exit_code,
                 .None => 0u64,
             }
-            report(code, cols, Vec.new<str>(), Vec.new<str>(), Vec.new<str>(), Vec.new<str>(), jspans(Vec.new<bh_bpf.SyscallSpan>(), 0u64))
+            report(code, cols, Vec.new<str>(), Vec.new<str>(), Vec.new<str>(), Vec.new<str>(), jring(std.bytes.Bytes.new(), 0u64, 0u64, 0u64))
         }
     }
 }

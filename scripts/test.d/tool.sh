@@ -17,7 +17,7 @@ has() { grep -qF -- "$2" <<<"$1" || fail "$3: no '$2' in: $1"; }
 T=out/tool-test
 rm -rf "$T"
 mkdir -p "$T/home/runs" "$T/empty"
-blood build bh_main.main --release -o "$T/bh"
+blood build bloodhound.main --release -o "$T/bh"
 blood build bh_runlog_tool.main --release -o "$T/rl"
 BH=$PWD/$T/bh
 export BLOODHOUND_HOME=$PWD/$T/home

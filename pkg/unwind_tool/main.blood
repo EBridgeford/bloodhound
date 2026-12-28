@@ -76,27 +76,10 @@ priv fn empty_tally() -> Tally {
     Tally { samples: 0u64, no_regs: 0u64, callchain_frames: 0u64, exact_frames: 0u64, full_samples: 0u64, fp_exact_frames: 0u64, fp_full_samples: 0u64, unwound_frames: 0u64, by_cfi: 0u64, by_fp: 0u64, deeper: 0u64, stack_bytes: 0u64, stack_truncated: 0u64, mmaps: 0u64, exec_modules: 0u64, tables_failed: 0u64, lost: 0u64, unwind_ns: 0u64 }
 }
 
-// The perf attr for user-space samples of one process: frequency sampling with the callchain, the user
-// registers and a stack snapshot of STACK_BYTES, and mmap records for the modules.
-priv fn sample_attr(hz: u64) -> bh_perf.Attr {
-    bh_perf.Attr {
-        kind: bh_perf.TYPE_SOFTWARE,
-        config: bh_perf.SW_CPU_CLOCK,
-        sample: hz,
-        freq: true,
-        sample_type: SAMPLE_IP + SAMPLE_TID + SAMPLE_TIME + SAMPLE_CALLCHAIN + SAMPLE_REGS_USER + SAMPLE_STACK_USER,
-        disabled: true,
-        inherit: true,
-        enable_on_exec: true,
-        exclude_kernel: true,
-        exclude_hv: true,
-        exclude_callchain_kernel: true,
-        mmap: true,
-        mmap2: true,
-        sample_regs_user: REGS_MASK,
-        sample_stack_user: 16384u32,
-        sample_max_stack: 127u16,
-    }
+fn sleep_ms(ms: i32) needs { bh_sys.Sys } {
+    let empty = std.bytes.Bytes.new()
+    let none = std.bytes.Bytes.new()
+    let _ = bh_sys.Sys.poll(empty.view_of(), ms, mut none.slice_mut(0u64, 0u64))
 }
 
 // (index, address) of a named section.
@@ -397,7 +380,7 @@ priv fn open_rings(pid: i32, bytes: std.bytes.Bytes) -> Vec<i64> needs { bh_sys.
     let page = bh_sys.Sys.page_size()
     let map_len = (1i64 + RING_PAGES) * page
     for cpu in 0u64..ncpu {
-        let fd = bh_sys.Sys.perf_event_open(bytes.view_of(), pid, cpu.to_i32(), -1i32, bh_perf.PERF_FLAG_FD_CLOEXEC)
+        let fd = bh_sys.Sys.perf_event_open(bytes.view_of(), pid, cpu.to_i32(), -1i32, PERF_FLAG_FD_CLOEXEC)
         if fd >= 0i64 {
             let base = bh_sys.Sys.mmap(fd.to_i32(), map_len.to_u64(), bh_sys.PROT_READ + bh_sys.PROT_WRITE, bh_sys.MAP_SHARED, 0u64)
             if base >= 0i64 {
@@ -424,7 +407,8 @@ priv fn run(argv: Vec<str>) -> u8 needs { bh_sys.Sys, std.sys.Fs, std.sys.Env, s
         },
     }
     let pid = c.pid
-    let bytes = bh_perf.Attr.encode(sample_attr(SAMPLE_HZ))
+    let sample_type = SAMPLE_IP + SAMPLE_TID + SAMPLE_TIME + SAMPLE_CALLCHAIN + SAMPLE_REGS_USER + SAMPLE_STACK_USER
+    let bytes = attr_bytes(SAMPLE_HZ, sample_type, REGS_MASK, 16384u32, 127u16)
     let rings = open_rings(pid, bytes)
     if rings.len() == 0u64 {
         bh_sys.HeldChild.abandon(move c)
@@ -454,7 +438,7 @@ priv fn run(argv: Vec<str>) -> u8 needs { bh_sys.Sys, std.sys.Fs, std.sys.Env, s
             }
             done = true
         } else {
-            bh_perf.sleep_ms(2i32)
+            sleep_ms(2i32)
         }
     }
     apply(mut st, move pending)
