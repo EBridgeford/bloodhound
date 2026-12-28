@@ -19,6 +19,7 @@ pub struct Epoch {
     pub counts: Vec<Counts>
     pub buckets: Vec<Bucket>   // of a site and a length there may be two
     pub waits: Vec<Event>      // those that may be among the run's slowest
+    pub wakes: Vec<WakeCount>  // how its waits ended, each combination once
 }
 
 /// an epoch whose sections are being read
@@ -28,6 +29,8 @@ priv struct Open {
     sites: Vec<Site> = []
     totals: Vec<u8> = []        // the last totals section, uncompressed
     upto: u32 = 0u32            // the last block those totals count
+    wake_counts: Vec<u8> = []   // the last sums of wakes, uncompressed
+    wake_upto: u32 = 0u32       // the last section of rows those count
 }
 
 struct Reading {
@@ -41,6 +44,7 @@ struct Reading {
     late: Vec<SlowWait> = []     // waits counted from blocks
     notes: Vec<str> = []
     seqs: Vec<u32> = []          // of `run.blocks`
+    wake_at: Vec<WakeAt> = []    // the sections of `wakes`
     seen: Map<u32, Seen>         // thread index -> what the blocks say of it
     unknown: u64 = 0u64
     rebuilt: bool = false        // some counts were made again from blocks
@@ -63,8 +67,9 @@ priv fn one_more(old: Counts, c: Counts) -> Counts {
 /// Count what the open epoch holds and hand it on.
 fn Reading.complete(mut r: Reading, take: |move Epoch| -> ()) needs { std.sys.Fs } fails { std.sys.IoError } {
     let .Some(open) = std.mem.replace(mut r.open, .None) else { return }
-    let Open { number, nodes, sites, totals, upto } = move open
+    let Open { number, nodes, sites, totals, upto, wake_counts, wake_upto } = move open
     let _ = r.done.insert(number)
+    let wakes = r.wake_sums_of(number, sites.len(), move wake_counts, wake_upto)?
     let counts: Vec<Counts> = []
     let buckets: Vec<Bucket> = []
     if !totals.is_empty() {
@@ -117,7 +122,44 @@ fn Reading.complete(mut r: Reading, take: |move Epoch| -> ()) needs { std.sys.Fs
     while ids.len() < nodes.len() { ids.push(0u32) }
     let main = if r.processes.get_view(0u32) is .Some(p) { p.exe.clone() } else { "" }
     let files: Vec<File> = [File { path: f.path.clone(), build_id: f.build_id.clone(), size: f.size, mtime_ns: f.mtime_ns } for f in r.run.files]
-    take(Epoch { number, files, main, nodes, node_addr_ids: ids, sites, counts, buckets, waits })
+    take(Epoch { number, files, main, nodes, node_addr_ids: ids, sites, counts, buckets, waits, wakes })
+}
+
+/// The sums of an epoch's wakes: the last ones written, and the rows that came after them.
+priv fn Reading.wake_sums_of(mut r: Reading, number: u32, sites: u64, move raw: Vec<u8>, upto: u32) -> Vec<WakeCount>
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let sums = wake_sums()
+    let strange = 0u64
+    if !raw.is_empty() {
+        let got = try get_wake_counts(mut Cur { b: raw })
+        match move got {
+            .Ok(list) => for i in 0u64..list.len() {
+                if list[i].wait_site.to_u64() < sites { sums.add(list[i]) } else { strange += 1u64 }
+            },
+            .Err(_) => r.notes.push("sums of wakes of epoch $number cannot be read")
+        }
+    }
+    let late: Vec<WakeAt> = []
+    for i in 0u64..r.wake_at.len() {
+        let h = r.wake_at[i].head
+        if h.epoch == number && h.seq > upto { late.push(r.wake_at[i]) }
+    }
+    let dir = r.run.dir.clone()
+    let notes = each_wakes(dir, late.view_of()) { _, rows =>
+        for i in 0u64..rows.len() {
+            if rows[i].wait_site.to_u64() < sites { sums.add(one_wake(rows[i])) } else { strange += 1u64 }
+        }
+    }?
+    for note in move notes { r.notes.push(note) }
+    if strange > 0u64 { r.notes.push("$strange wakes refer to sites that were not read") }
+    let WakeSums { list, .. } = move sums
+    let locks = r.run.locks.len()
+    for i in 0u64..list.len() {
+        if list[i].waker_site.to_u64() >= sites { list[i].waker_site = NO_SITE }
+        if list[i].lock.to_u64() >= locks { list[i].lock = NO_LOCK }
+    }
+    list
 }
 
 /// make `number` the open epoch, handing on the one before
@@ -152,6 +194,17 @@ priv fn Reading.section(mut r: Reading, kind: u8, move raw: Vec<u8>, take: |move
     needs { std.sys.Fs } fails { std.sys.IoError, Bad }
 {
     let c = Cur { b: raw }
+    if kind == WAKE_COUNTS {
+        r.turn_to(c.int32()?, take)?
+        let upto = c.int32()?
+        if std.mem.replace(mut r.open, .None) is .Some(open) {
+            let o = open
+            o.wake_upto = upto
+            o.wake_counts = c.b[c.at..c.b.len()].to_vec()
+            r.open = .Some(o)
+        }
+        return
+    }
     if kind == TABLE {
         r.turn_to(c.int32()?, take)?
         r.table(mut c)?
@@ -178,6 +231,8 @@ priv fn Reading.section(mut r: Reading, kind: u8, move raw: Vec<u8>, take: |move
         r.run.reductions = get_reductions(mut c)?
     } else if kind == LOSSES {
         get_losses(mut c, mut r.run.losses)?
+    } else if kind == LOCKS {
+        get_locks(mut c, mut r.run.locks)?
     } else if kind == SLOWEST {
         // taken before the tables were read
         return
@@ -218,10 +273,10 @@ priv fn Reading.survey(mut r: Reading, fd: std.os.Fd, size: u64) needs { std.sys
                 let c = Cur { b: inflate(buf.view_of()[HEADER..HEADER + h.stored], h.raw)? }
                 c.int()?
             } catch { Bad {} => VERSION }
-            if version != VERSION {
+            if version < VERSION_READ || version > VERSION {
                 fail std.sys.IoError {
                     kind: .Invalid
-                    path: "${r.run.dir} was recorded by another version of bloodhound (format $version, this one reads $VERSION)"
+                    path: "${r.run.dir} was recorded by another version of bloodhound (format $version, this one reads $VERSION_READ to $VERSION)"
                 }
             }
         }
@@ -328,6 +383,9 @@ priv fn walk(dir: str, take: |move Epoch| -> ()) -> (Run, Vec<SlowWait>) needs {
     numbers.sort()
     for n in numbers { r.blocks(dir, n.to_u32())? }
     r.order_blocks()
+    let (wake_at, torn) = wake_sections(dir)?
+    r.wake_at = wake_at
+    if !torn.is_empty() { r.notes.push(torn) }
     r.stacks(take)?
     if move left is .Some(l) { r.pending(move l, take)? }
     r.complete(take)?

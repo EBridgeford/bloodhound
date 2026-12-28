@@ -32,6 +32,8 @@ pub service RunSource {
     /// `cut` says what could not be read.
     /// `Event.site` indexes `run.sites` and `Event.thread` `run.threads`.
     fn events(run: bh_runlog.Run, from_ns: u64, to_ns: u64) -> bh_runlog.Events fails { LoadError };
+    /// How the waits going on between from_ns and to_ns ended, in the order of the events.
+    fn wakes(run: bh_runlog.Run, from_ns: u64, to_ns: u64) -> bh_runlog.Wakes fails { LoadError };
 }
 
 /// The run directory as bh_runlog wrote it.
@@ -44,6 +46,11 @@ pub layer RunSource.Disk: RunSource needs { std.sys.Fs } {
     fn on_disk() -> bool { true }
     fn events(run: bh_runlog.Run, from_ns: u64, to_ns: u64) -> bh_runlog.Events fails { LoadError } {
         try { bh_runlog.events(run, from_ns, to_ns)? } catch {
+            e => fail LoadError { message: "$e" }
+        }
+    }
+    fn wakes(run: bh_runlog.Run, from_ns: u64, to_ns: u64) -> bh_runlog.Wakes fails { LoadError } {
+        try { bh_runlog.wakes(run, from_ns, to_ns)? } catch {
             e => fail LoadError { message: "$e" }
         }
     }

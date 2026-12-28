@@ -221,13 +221,35 @@ priv fn stack_rows(name: str, run: bh_runlog.Run, stored: Stored, move tree: Tre
     if plan.lazy_path { texts.trees.push((tree.paths, stored.names.clone())) }
 }
 
-priv fn event_rows(name: str, run: bh_runlog.Run, stored: Stored, events: Vec<bh_runlog.Event>, of_site: Vec<u32>, plan: Plan, mut rows: Rows) {
+priv fn event_rows(
+    name: str, run: bh_runlog.Run, stored: Stored, events: Vec<bh_runlog.Event>, move ended: Vec<bh_runlog.Wake>,
+    of_site: Vec<u32>, plan: Plan, mut rows: Rows,
+) {
     let ids = number_ids(run)
+    let ends = endings(run, move ended)
     let wait: Map<u64, u32> = Map.new()      // worked out once for each waiting site
     let scratch: Vec<u32> = []
     for e in events {
         let kind = kind_name(e.kind)
         if !allows(plan, "kind", .Some(kind.clone())) { continue }
+        // how it ended first: a condition on it leaves out most events before anything else is worked out
+        let how: Option<str> = .None
+        let lock = NONE
+        let by = NONE
+        let woken_at: bsqlite.OwnedVal = .Null
+        let waker_site = bh_runlog.NO_SITE
+        if ends.of(e) is .Some(r) {
+            how = .Some(how_name(r.how))
+            lock = ends.locks.number(r.lock)
+            by = ids.of_thread(r.waker)
+            if by != NONE { woken_at = int(r.wake_ns) }
+            waker_site = r.waker_site
+        }
+        if constrains(plan, "how") && !allows(plan, "how", how) { continue }
+        if constrains(plan, "lock") && !allows(plan, "lock", number_name("k", lock)) { continue }
+        if constrains(plan, "woken_by") && !allows(plan, "woken_by", number_name("t", by)) { continue }
+        let waker = ends.waker_function(run, stored.frames, waker_site, mut scratch)
+        if constrains(plan, "waker_function") && !allows(plan, "waker_function", number_name("f", waker)) { continue }
         let i = e.site.to_u64()
         let known = e.site != bh_runlog.NO_SITE && i < run.sites.len()
         let function = if known { function_of(stored.frames, run.sites[i]) } else { NONE }
@@ -251,6 +273,7 @@ priv fn event_rows(name: str, run: bh_runlog.Run, stored: Stored, events: Vec<bh
             text(name), int(e.t_ns), number_or_null("t", thread), text(kind), if timed { int(e.dur_ns) } else { .Null }
             number_or_null("f", function), number_or_null("w", place)
             if known { id_text("s", of_site[i].to_u64() + 1) } else { .Null }
+            if how is .Some(h) { text(h) } else { .Null }, number_or_null("t", by), woken_at, number_or_null("f", waker), lock_number(lock)
         ])
     }
 }

@@ -6,6 +6,10 @@ Writes and reads a run directory (docs/profiler-design.md). The data types are i
     w.add_thread(index, tid, pid)                   // before the thread's first event
     w.add_file(file)?  w.add_node(parent, addr)?  w.add_site(site)?     // each returns the number given
     w.add_event(thread, kind, t_ns, dur_ns, site)?  w.add_call(thread, t_ns, dur_ns, blocked_ns, site)?
+    let k = w.add_lock(lock)                        // a word waited on: 0, 1, ...
+    w.add_wake(wake)?                               // how one wait ended; its sites are of the current epoch
+    w.wake_counts(epoch, sums)?                     // cumulative for the current epoch, like totals
+    w.wakes_dropped_from()                          // None while every row has been written
     w.flush(from_ns, to_ns)?                        // at least every half second
     w.begin_epoch(epoch)?                           // the tables filled up: start the next, empty
     w.totals(epoch, counts, buckets)?               // cumulative for the current epoch
@@ -18,6 +22,7 @@ Writes and reads a run directory (docs/profiler-design.md). The data types are i
     let run = scan(dir) { epoch => .. }?            // one epoch's table and counts at a time
     let run = read(dir)?                            // the epochs joined into one tree
     let found = events(run, from_ns, to_ns)?        // found.list, found.cut
+    let ended = wakes(run, from_ns, to_ns)?         // ended.list, ended.cut; run.wake_counts, run.locks
 
 Writing needs `std.sys.Fs` and `bh_sys.Sys`; reading only `std.sys.Fs`. A package that depends on this one and
 writes runs says `allow_ffi: true` on its `Dep`s for `bh_runlog` and `bh_sys` and provides `bh_sys.Sys.Live`, `Raw` and `Child`.
@@ -42,7 +47,29 @@ A failed write is a `std.sys.IoError`. The file keeps the length it had, so late
 block failed) stay readable. A failed `flush` drops the events it held and keeps the table entries for the next one.
 An `add_*` call that fails has still added its item.
 
+## Wakes
+
+- A row (`Wake`) is one wait and how it ended; its sum (`WakeCount`) is of all waits alike in waiter's site, waker's
+  site, `how` and lock. The writer does not add rows up: the caller hands it both. Every row added must be in the
+  sums given to `wake_counts`, as with events and `totals`. A wait is resolved before its epoch ends.
+- Rows are written by the flush after they were added, to the file `wakes`; 16,384 held force a flush. They are not
+  in `pending`: a kill loses those of the last interval, never more.
+- `wakes` holds at most `WAKES_MAX` (8 MiB) of sections. The first section that would pass it, and every later one,
+  is not written; the sums go on. `wakes_dropped_from` is then the earliest end (`t_ns + dur_ns`) of a wait whose row
+  is missing, so every wait over before it has its row. The recorder turns it into a `wakes_dropped` reduction.
+- The disk budget counts `wakes` with the rest: the recorder adds up every file of the run directory. It is never
+  dropped to make room.
+
 ## What a reader gets
+
+- `run.wake_counts` are the epochs' sums added up, with run-wide sites (`scan`: `Epoch.wakes`, that epoch's sites).
+  Rows written after an epoch's last sums are added to them, as late events are to totals. `run.locks` are
+  numbered as `add_lock` numbered them. The writer is given the index of a lock's process; in `run.locks` it is the
+  place of that process in `run.processes` (the same when every index was listed, NO_THREAD when this one was not).
+- `wakes` returns the rows of waits going on in `[from_ns, to_ns]`, in order of `t_ns`, then thread: the order of
+  `events`, where a row's wait has the same `thread`, `t_ns` and `dur_ns`, so the two are joined in one pass. A damaged
+  section is left out and named in its `cut`; a torn end of the file is also in `run.cut`. A run without the file has
+  no rows.
 
 - `scan` reads `stacks` a section at a time and hands on each epoch (its table, counts and histograms, numbered as
   written, and the waits that may be among the slowest) when the next begins, so that memory does not grow with the
@@ -69,7 +96,8 @@ An `add_*` call that fails has still added its item.
 
 | Name | Holds |
 |---|---|
-| `stacks` | sections of kinds 1, 2, 4 to 10 |
+| `stacks` | sections of kinds 1, 2, 4 to 12 |
+| `wakes` | sections of kind 13 only; made with the first row |
 | `events.0000`, `events.0001`, ... | sections of kind 3 only; a new file starts before one would pass 8 MiB |
 | `pending` | what has been added since the last flush (below); removed by `finish` |
 | `events.tmp` | only while `drop_middle` rewrites a file; readers ignore it |
@@ -86,7 +114,7 @@ Numbers are never reused, so after dropping there are gaps.
 | 4 | 4 | stored size, little-endian |
 | 8 | 4 | size of the zstd frame's content, little-endian |
 | 12 | 4 | CRC-32C of the stored bytes, little-endian |
-| 16 | stored size | one zstd frame; for kind 3 a head first (below) |
+| 16 | stored size | one zstd frame; for kinds 3 and 13 a head first (below) |
 
 The checksum does not cover the header. A damaged header shows as a wrong magic, an unknown kind, a size that does not
 fit, or content that does not parse to exactly its end.
@@ -102,7 +130,7 @@ fit, or content that does not parse to exactly its end.
 
 ## Kinds
 
-**1 meta** (first section of `stacks`): `int` version (3; a run of another version is refused); list of `text` args; `text` cwd; `int` started_unix_ns;
+**1 meta** (first section of `stacks`): `int` version (4; 3, which has no kinds 11 to 13, is also read; others are refused); list of `text` args; `text` cwd; `int` started_unix_ns;
 `text` sampler; `int` period; `int` outside_after_ns; list of `int` traced; list of `text` missing.
 
 **2 table**: `int` epoch; `byte` restart; list of files (`text` path, `text` build_id, `int` size, `int` mtime_ns);
@@ -153,6 +181,19 @@ entry names (a thread the writer never listed) is made up from the events. Proce
 **10 final**: `int` status (the 32 bits of the wait status), wall_ns, user_ns, kernel_ns; list of counters (`text` name,
 `int` value); `int` traced_ns, own_cpu_ns, est_cost_ns, records, samples.
 
+**11 sums of wakes**: `int` epoch; `int` number of the last section of rows counted; `int` count n, then by column: n
+`site` waiter's, n `site` waker's, n `byte` how, n `site`-coded lock (none 2^32-1), n `int` count, n `int` ns, n
+`diff(ns, max_ns)`. The last one for an epoch stands.
+
+**12 locks**: `int` number of the first; list of `int` process, `int` addr, `int` file, `int` offset. Sections follow
+one another.
+
+**13 rows of wakes**: stored bytes are the head's length, head and CRC-32C as for kind 3, then the zstd frame. Head:
+`int` seq (1, 2, ...), `int` epoch, `int` rows n, `int` lo (least t_ns), `diff(lo, hi)` (latest end). Frame: `int` n, then by
+column, rows in order of t_ns and thread: n `int` thread; n `diff(previous t_ns, t_ns)` from lo; n `int` dur_ns; n
+`byte` how; n `site`-coded waker thread; n wake_ns, as `int` when there is no waker and else
+`diff(t_ns + dur_ns, wake_ns)`; n `site`-coded lock; n `site` waiter's; n `site` waker's.
+
 ## pending
 
 A file of 1 MiB mapped into the writer's memory. All numbers are little-endian and fixed in size; unused bytes are 0.
@@ -187,7 +228,8 @@ It returns the bytes freed and the lost intervals (`from_ns`, `to_ns` as written
 CPU time of one thread on a shared machine, so rough (`bh_runlog_tool bench DIR`): 40,000 nodes, 60,000 sites, blocks of
 7,500 events. `add_event`/`add_call` 17 to 30 ns, `add_node` 10 to 25 ns, `add_site` 10 to 17 ns. Adding and flushing
 together: 0.10 to 0.18 % of one core at 15,000 events a second, 9.1 bytes an event for random data. `read`: 11 to 12 ms
-with 100 blocks and 17 to 19 ms with 1,000. `events` of one second: 0.9 to 1.4 ms.
+with 100 blocks and 17 to 19 ms with 1,000. `events` of one second: 0.9 to 1.4 ms. Rows of wakes, random ones: 13 bytes
+each on disk, so `wakes` is full at about 640,000; reading that many back takes 40 ms.
 
 ## Checks
 

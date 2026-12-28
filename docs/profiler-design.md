@@ -26,9 +26,13 @@ highest number ever used there.
 | `stacks` | Facts about the run, files seen, stack tables, totals, threads, processes, reductions, losses, the final record | Never |
 | `events.0000`, `events.0001`, ... | Ordered event blocks, 8 MB a file | Middle files, except blocks around the slowest waits |
 | `pending` | The block being filled, memory-mapped, 1 MB at most | Never |
+| `wakes` | How each wait ended, one row each, 8 MB at most; past that rows stop and the sums go on (a `wakes_dropped` reduction) | Never |
 | `totals.db` | SQLite: the totals with names and lines | Can be rebuilt from `stacks` while the binaries exist |
 
-Both kinds of file are a sequence of sections: magic `BH`, kind, stored size, raw size, CRC-32C of the stored bytes, then zstd data. A
+The sums of how waits ended and the words waited on are in `stacks`; `bh_record`'s disk budget adds up every file of the
+directory, so `wakes` counts against it like the rest. A kill loses the rows of the last flush interval at most.
+
+All three kinds of file are a sequence of sections: magic `BH`, kind, stored size, raw size, CRC-32C of the stored bytes, then zstd data. A
 reader stops at the first section that is cut short or fails its checksum and reports how much it left out. A block is written at least
 every half second. Until then its events, and the files, nodes and sites it added, are in `pending`, a file mapped into the recorder's
 memory, so they survive the profiler being killed. The reader takes them from there. `pending` is removed when a run ends normally.
@@ -113,14 +117,14 @@ Without a run the latest is used. Times are ns. Columns are exact unless marked.
 | `calls` | `run, call, function, count, total_ns, blocked_ns, counted` | `counted` is `exact` or `partial` |
 | `threads` | `run, id, tid, process, name, start_ns, end_ns, running_ns, pushed_off_ns, blocked_ns, samples` | Exact |
 | `processes` | `run, id, pid, parent, name, command, start_ns, end_ns, threads, running_ns` | Exact |
-| `wakes` | `run, wait, how, function, place, lock, count, total_ns, max_ns` | How waits in `futex`, `wait4` and `waitid` ended. `how` is `thread`, `thread exit`, `child exit`, `timeout`, `signal`, `one of several`, `not traced` or `not seen`. `function` and `place` are where the waker made its call. Exact where it names a waker |
-| `locks` | `run, id, process, name, address, waits, total_ns` | Words that threads waited on with `futex`. `name` is a symbol and offset for a binary's data, else NULL |
+| `wakes` | `run, wait, how, function, place, lock, count, total_ns, max_ns` | How waits in `futex`, `wait4` and `waitid` ended. `how` is `thread`, `thread exit`, `child exit`, `timeout`, `signal`, `one of several`, `not traced` or `not seen`. `function` and `place` are where the waker made its call; `function` by the rule of `calls.function`. Exact where it names a waker. From the sums, so whole when rows were dropped |
+| `locks` | `run, id, process, name, address, waits, total_ns` | Words that threads waited on with `futex`. `id` is `k1`, `k2` ... by total waiting time, within the run. `name` is a data symbol of a binary and the offset in it (`jobq::QUEUE+8`) for a word in the writable data of a file that is still the recorded one, else NULL. `address` is text, `0x...` |
 | `slowest` | `run, wait, t_ns, thread, dur_ns, stack_is` | Up to 100 longest waits, exact |
 | `stacks` | `run, id, function, wait, kind, call, count, total_ns, path` | `path` is outermost first, joined with ` > ` |
 | `events` | `run, t_ns, thread, kind, dur_ns, function, wait, stack, how, woken_by, woken_at, waker_function, lock` | Every event, in order. The last five are for waits in `wakes`: `woken_by` is a thread, `woken_at` the time of its call |
 | `reductions` | `run, from_ns, to_ns, what, detail` | |
 
-IDs are text in every table (`f12`, `w3`, `t1`, `p1`, `s1`). Shares are fractions from 0 to 1. Kinds of events and stacks: `sample`, `pushed off CPU`, `blocked`, `call`,
+IDs are text in every table (`f12`, `w3`, `t1`, `p1`, `s1`, `k1`). Shares are fractions from 0 to 1. Kinds of events and stacks: `sample`, `pushed off CPU`, `blocked`, `call`,
 and for events `start`, `end`, `exec`. `--from` and `--to` keep events that overlap the range.
 
 `select ... from sqlite_master` lists every table above, `stacks` and `events` included. Several statements split by `;` are run in order and
@@ -128,6 +132,10 @@ give one table each; all must be reads.
 
 `stacks` and `events` are not stored in `totals.db`. They are read from the run's own files when a query names them. `--from` and `--to` limit
 `events` to part of the run; past 1,000,000 events a range is required.
+
+**The format of `totals.db`.** Its `user_version` says which version of what it holds made it (0 before there was one;
+`bh_store.Store.format`). Two runs whose numbers differ had their names read by different versions of `bloodhound`, so one
+function can be under two IDs. Old totals are not built again; a table they lack reads as empty.
 
 **IDs.** `f12` is the same function and `w3` the same place in every run: `$BLOODHOUND_HOME/ids` holds them. A function is its module's file
 name and its name without the compiler's hash. A place is the system call and its functions. New IDs go to a run's functions in order of

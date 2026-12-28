@@ -1,0 +1,227 @@
+namespace bh_store
+
+// How waits ended: the rows of `wakes` and `locks`, the IDs of the locks, and the columns `events` gets from the
+// run's rows.
+
+priv const NOT_A_LOCK: u32 = 4294967295u32
+
+priv fn how_name(how: u8) -> str {
+    match how {
+        0u8 => "thread", 1u8 => "thread exit", 2u8 => "child exit", 3u8 => "timeout"
+        4u8 => "signal", 5u8 => "one of several", 6u8 => "not traced", 7u8 => "not seen", _ => "unknown"
+    }
+}
+
+/// The locks of a run that were waited on, numbered k1, k2 ... by the time waited on them. Records that are alike
+/// in everything are one lock. The totals and `events` both number them this way, from the sums of the run.
+struct LockIds {
+    of: Vec<u32>                    // by the recorder's lock number: k, 0 for none
+    first: Vec<u32> = []            // by k - 1: the first of its records
+    n: Vec<u64> = []
+    ns: Vec<u64> = []
+}
+
+priv fn lock_key(l: bh_runlog.Lock) -> str { "${l.process} ${l.addr} ${l.file} ${l.offset}" }
+
+/// `n[i]` waits lasting `ns[i]` were on lock number i
+priv fn lock_ids(locks: Vec<bh_runlog.Lock>, n: Vec<u64>, ns: Vec<u64>) -> LockIds {
+    let at: Map<str, u32> = Map.new()
+    let one: Vec<u32> = []          // by lock number: which of the distinct locks
+    let first: Vec<u32> = []
+    let count: Vec<u64> = []
+    let time: Vec<u64> = []
+    for i in 0..locks.len() {
+        let key = lock_key(locks[i])
+        let k = match at.lookup(key.clone()) {
+            .Some(k) => k
+            .None => {
+                let k = first.len().to_u32()
+                at.insert(key.clone(), k)
+                first.push(i.to_u32())
+                count.push(0u64)
+                time.push(0u64)
+                k
+            }
+        }
+        one.push(k)
+        if i < n.len() {
+            count[k.to_u64()] += n[i]
+            time[k.to_u64()] = time[k.to_u64()].saturating_add(ns[i])
+        }
+    }
+    let order: Vec<u32> = [k.to_u32() for k in 0..first.len() if count[k] > 0u64]
+    order.sort_by { (a: u32, b: u32) -> std.Ordering =>
+        let x = time[a.to_u64()]
+        let y = time[b.to_u64()]
+        if x != y { y.cmp(x) } else { a.cmp(b) }
+    }
+    let id: Vec<u32> = Vec.filled(first.len(), 0u32)
+    let ids = LockIds { of: [] }
+    for i in 0..order.len() {
+        let k = order[i].to_u64()
+        id[k] = (i + 1).to_u32()
+        ids.first.push(first[k])
+        ids.n.push(count[k])
+        ids.ns.push(time[k])
+    }
+    ids.of = [id[k.to_u64()] for k in one]
+    ids
+}
+
+fn LockIds.number(ids: LockIds, lock: u32) -> u32 {
+    if lock.to_u64() < ids.of.len() && ids.of[lock.to_u64()] != 0u32 { ids.of[lock.to_u64()] } else { NOT_A_LOCK }
+}
+
+priv fn lock_number(k: u32) -> bsqlite.OwnedVal { if k == NOT_A_LOCK { .Null } else { id_text("k", k.to_u64()) } }
+
+/// The waits of one wait place and waker's site that ended alike, as counted for a builder's places and functions.
+@derive(Copy)
+priv struct WakeSum { place: u32, func: u32, at: u32, how: u8, lock: u32, n: u64, ns: u64, max_ns: u64 }
+
+/// The sums of a run's wakes, gathered with the rest of the builder's.
+struct Woken {
+    keys: PairIds = PairIds {}
+    sums: Vec<WakeSum> = []
+    by: Vec<Three> = []               // the functions of each waker's place
+    by_keys: PairIds = PairIds {}
+    lock_n: Vec<u64> = []             // by lock number
+    lock_ns: Vec<u64> = []
+}
+
+fn Woken.lock(mut w: Woken, lock: u32, n: u64, ns: u64) {
+    if lock == bh_runlog.NO_LOCK { return }
+    while w.lock_n.len() <= lock.to_u64() {
+        w.lock_n.push(0u64)
+        w.lock_ns.push(0u64)
+    }
+    w.lock_n[lock.to_u64()] += n
+    w.lock_ns[lock.to_u64()] = w.lock_ns[lock.to_u64()].saturating_add(ns)
+}
+
+/// the number of a waker's place
+fn Woken.by_place(mut w: Woken, funcs: Three) -> u32 {
+    let k = w.by_keys.number(funcs.c.to_u64(), (funcs.a.to_u64() << 32u64) | funcs.b.to_u64())
+    if k == w.by.len() { w.by.push(funcs) }
+    k.to_u32()
+}
+
+/// `func` and `at` are NOBODY when no call of a waker is known
+fn Woken.add(mut w: Woken, place: u32, func: u32, at: u32, c: bh_runlog.WakeCount) {
+    let k = w.keys.number(
+        (place.to_u64() << 32u64) | func.to_u64(), (at.to_u64() << 32u64) | (c.how.to_u64() << 24u64) | (c.lock.to_u64() & 0xFF_FFFFu64),
+    )
+    if k == w.sums.len() { w.sums.push(WakeSum { place, func, at, how: c.how, lock: c.lock, n: 0, ns: 0, max_ns: 0 }) }
+    w.sums[k].n += c.n
+    w.sums[k].ns = w.sums[k].ns.saturating_add(c.ns)
+    w.sums[k].max_ns = std.num.max(w.sums[k].max_ns, c.max_ns)
+}
+
+/// The text of each waker's place, from the builder's function names.
+priv fn by_texts(b: Builder) -> Vec<str> {
+    let names: Map<u32, str> = Map.new()
+    for i in 0..b.funcs.name.len() { names.insert(i.to_u32(), b.funcs.name[i].clone()) }
+    [place_text(three_list(x), names) for x in b.woken.by]
+}
+
+priv fn three_list(t: Three) -> Vec<u32> {
+    let out: Vec<u32> = []
+    if t.a != NOBODY { out.push(t.a) }
+    if t.b != NOBODY { out.push(t.b) }
+    if t.c != NOBODY { out.push(t.c) }
+    out
+}
+
+/// One row of `wakes`.
+priv struct WakeRow { wait: u32, how: u8, func: u32, place: str, lock: u32, n: u64, ns: u64, max_ns: u64 }
+
+/// The rows of `wakes` and `locks`. `place_id` and `fid` give a builder's places and functions their IDs.
+priv fn woken_rows(name: str, run: bh_runlog.Run, b: Builder, place_id: Vec<u32>, fid: Vec<u32>, mut rows: Rows) needs { std.sys.Fs } {
+    if b.woken.sums.is_empty() { return }
+    let ids = lock_ids(run.locks, b.woken.lock_n, b.woken.lock_ns)
+    let texts = by_texts(b)
+    // places that have one ID, and locks that are one, add up
+    let at: Map<str, u64> = Map.new()
+    let out: Vec<WakeRow> = []
+    for s in b.woken.sums {
+        let wait = place_id[s.place.to_u64()]
+        let func = if s.func == NOBODY { NOBODY } else { fid[s.func.to_u64()] }
+        let place = if s.at == NOBODY { "" } else { texts[s.at.to_u64()].clone() }
+        let lock = ids.number(s.lock)
+        let key = "$wait ${s.how} $func $lock $place"
+        let k = match at.lookup(key.clone()) {
+            .Some(k) => k
+            .None => {
+                at.insert(key.clone(), out.len())
+                out.push(WakeRow { wait, how: s.how, func, place: place.clone(), lock, n: 0, ns: 0, max_ns: 0 })
+                out.len() - 1
+            }
+        }
+        out[k].n += s.n
+        out[k].ns = out[k].ns.saturating_add(s.ns)
+        out[k].max_ns = std.num.max(out[k].max_ns, s.max_ns)
+    }
+    for i in 0..out.len() {
+        let r = out[i]
+        rows.add(WAKES, [
+            text(name), id_text("w", r.wait.to_u64()), text(how_name(r.how))
+            if r.func == NOBODY { .Null } else { id_text("f", r.func.to_u64()) }, some_text(r.place), lock_number(r.lock)
+            int(r.n), int(r.ns), int(r.max_ns)
+        ])
+    }
+
+    let processes = number_ids(run)
+    let names = lock_names(run.files, [run.locks[i.to_u64()] for i in ids.first])
+    for k in 0..ids.first.len() {
+        let l = run.locks[ids.first[k].to_u64()]
+        let p = processes.process_number(l.process)
+        rows.add(LOCKS, [
+            text(name), id_text("k", k + 1), number_or_null("p", p), some_text(names[k])
+            text("0x${std.text.fmt_hex_u64(l.addr, 1u64)}"), int(ids.n[k]), int(ids.ns[k])
+        ])
+    }
+}
+
+/// What `events` says of how the waits of a run ended.
+struct Endings {
+    rows: Vec<bh_runlog.Wake>         // in order of t_ns, then thread, as the events are
+    locks: LockIds
+    at: u64 = 0u64
+    of_site: Map<u64, (u32, u32)> = Map.new()   // waker's site -> its function
+}
+
+priv fn endings(run: bh_runlog.Run, move rows: Vec<bh_runlog.Wake>) -> Endings {
+    let n: Vec<u64> = Vec.filled(run.locks.len(), 0u64)
+    let ns: Vec<u64> = Vec.filled(run.locks.len(), 0u64)
+    for c in run.wake_counts {
+        let i = c.lock.to_u64()
+        if i >= n.len() { continue }
+        n[i] += c.n
+        ns[i] = ns[i].saturating_add(c.ns)
+    }
+    Endings { rows, locks: lock_ids(run.locks, n, ns) }
+}
+
+/// The row of the wait that is event `e`. The events must be asked for in their order.
+fn Endings.of(mut w: Endings, e: bh_runlog.Event) -> Option<bh_runlog.Wake> {
+    if !bh_runlog.is_wait(e.kind) { return .None }
+    while w.at < w.rows.len() {
+        let r = w.rows[w.at]
+        if r.t_ns > e.t_ns || (r.t_ns == e.t_ns && r.thread >= e.thread) { break }
+        w.at += 1
+    }
+    if w.at >= w.rows.len() { return .None }
+    let r = w.rows[w.at]
+    if r.t_ns != e.t_ns || r.thread != e.thread || r.dur_ns != e.dur_ns { return .None }
+    .Some(r)
+}
+
+/// The nearest function of the program where a waker made its call.
+fn Endings.waker_function(mut w: Endings, run: bh_runlog.Run, frames: Frames, site: u32, mut scratch: Vec<u32>) -> u32 {
+    let i = site.to_u64()
+    if site == bh_runlog.NO_SITE || i >= run.sites.len() { return NONE }
+    if w.of_site.lookup(i) is .Some(f) { return f.0 }
+    frames.stack(run, run.sites[i], mut scratch)
+    let f = frames.caller(scratch) ?? NONE
+    w.of_site.insert(i, (f, 0u32))
+    f
+}

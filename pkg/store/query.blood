@@ -53,6 +53,20 @@ fn Store.totals(s: Store, run: str) -> str needs { std.sys.Fs, RunSource, Resolv
     path
 }
 
+/// The format of the run's totals.db (`TOTALS_FORMAT` of the version that made it, 0 before there was one). Two
+/// runs whose numbers differ had their names read by different versions of bloodhound, so a function of one can
+/// be under another ID in the other.
+pub fn Store.format(s: Store, run: str) -> u32 needs { std.sys.Fs, RunSource, Resolver } fails { Error } {
+    let path = s.totals(run)?
+    let head = try { std.sys.Fs.read(path)? } catch {
+        e => fail io_error(e)
+    }
+    if head.len() < 100u64 { fail damaged(path, "too short to be a database") }
+    let v = 0u32
+    for i in 60u64..64u64 { v = (v << 8u32) | head[i].to_u32() }
+    v
+}
+
 /// Makes the run's totals.db from its own files, replacing one already there.
 pub fn Store.build(s: Store, run: str) needs { std.sys.Fs, RunSource, Resolver } fails { Error } {
     let dir = "${s.home}/runs/$run"
@@ -95,8 +109,19 @@ fn value_number(v: bsqlite.OwnedVal) -> u32 {
     (std.num.parse_u64(s[1..s.len()].clone()) ?? NONE.to_u64()).to_u32()
 }
 
-/// Copies table `t` of one run's file. A function or wait already there is not repeated.
+/// Whether the file has table `t`: one made before there were wakes and locks has neither.
+priv fn has_table(path: str, mut db: bsqlite.Database, t: u64) -> bool needs { std.sys.Fs } fails { Error } {
+    if t != WAKES && t != LOCKS { return true }
+    let name = table_name(t)
+    let found = try { db.query("SELECT 1 FROM sqlite_master WHERE name = '$name'")? } catch {
+        e => fail damaged(path, bsqlite.error_text(e))
+    }
+    !found.rows.is_empty()
+}
+
+/// Copies table `t` of one run's file, if it has it. A function or wait already there is not repeated.
 priv fn copy_table(path: str, mut db: bsqlite.Database, t: u64, mut seen: Set<str>, mut rows: Rows) needs { std.sys.Fs } fails { Error } {
+    if !has_table(path, mut db, t)? { return }
     let set = read_table(path, mut db, t)?
     for row in set.rows {
         if (t == FUNCTIONS || t == WAITS) && !row.vals.is_empty() {
@@ -166,7 +191,14 @@ priv fn derive(
         if named[EVENTS] {
             let events = events_of(run, window)?
             if !events.cut.is_empty() { missing.push("$name: ${events.cut}") }
-            event_rows(name, run, stored, events.list, tree.of_site, plan, mut rows)
+            let ended: Vec<bh_runlog.Wake> = []
+            if !plan.no_wakes {
+                let found = RunSource.wakes(run, window.from_ns ?? 0u64, window.to_ns ?? std.u64.MAX)?
+                if !found.cut.is_empty() { missing.push("$name: ${found.cut}") }
+                let bh_runlog.Wakes { list, .. } = move found
+                ended = list
+            }
+            event_rows(name, run, stored, events.list, move ended, tree.of_site, plan, mut rows)
         }
         if named[STACKS] { stack_rows(name, run, stored, move tree, plan, mut texts, mut rows)? }
     } catch {
@@ -221,9 +253,15 @@ pub fn Store.query(
     // what tables there are is answered for all a query can name, whether or not this one reads them
     let listing = words.any { w => (w.kind == .Word || w.kind == .Name) && (w.text == "sqlite_master" || w.text == "sqlite_schema") }
     if chosen.len() == 1 && !derived && !listing {
-        let db: bsqlite.Database = open_totals(s.totals(chosen[0])?)?
+        let path = s.totals(chosen[0])?
+        let db: bsqlite.Database = open_totals(path)?
         defer bsqlite.Database.close(move db)
-        return run_select(mut db, sql, limit)?
+        // a table an older file lacks is read as empty, below
+        let whole = true
+        for t in [WAKES, LOCKS] {
+            if named[t] && !has_table(path, mut db, t)? { whole = false }
+        }
+        if whole { return run_select(mut db, sql, limit)? }
     }
     let plan = make_plan(words)
     let rows = Rows.new()

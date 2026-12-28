@@ -1,7 +1,8 @@
 namespace bh_runlog
 
 // Writing a run. What the caller adds is held in memory, mirrored in `pending`, until `flush` writes it as a
-// table section and an event block. Adding an event does not allocate once the buffers have grown.
+// table section and an event block. Wakes and locks are written by the same flush and are not in `pending`:
+// a kill loses those of the last interval. Adding an event does not allocate once the buffers have grown.
 //
 // A failed write leaves the file as long as it was (the next section is written at the same place), so the
 // run stays readable and later writes, such as totals, are not hidden behind a partial section.
@@ -54,6 +55,15 @@ pub linear struct Writer {
     priv pending: Pending
     priv pack: Packer
     priv order: Vec<u64>
+    priv wakes: Option<std.os.Fd>     // made with the first rows written
+    priv wakes_len: u64
+    pub wakes_bytes: u64              // the most `wakes` may hold, WAKES_MAX
+    priv wakes_full: bool
+    priv wakes_cut: Option<u64>       // the earliest end of a wait whose row was not written for space
+    priv wake_seq: u32                // number of the last section of rows
+    priv rows: Vec<Wake>              // not yet written
+    priv locks: Vec<Lock>             // not yet written
+    priv first_lock: u64
 }
 
 /// write all of `bytes` at `at`
@@ -93,6 +103,8 @@ pub fn Writer.create(dir: str, meta: Meta) -> Writer needs { std.sys.Fs, bh_sys.
         segment_bytes: SEGMENT, seq: 0u32, epoch: 0u32, files: [], nodes: [], sites: [], first_file: 1u64
         first_node: 1u32, first_site: 0u32, cols, threads: Map.new(), gone: [], coder: Coder.new(), filling: 1u64
         pending: Pending.open(dir), pack, order: Vec.with_capacity(EVENTS_MAX)
+        wakes: .None, wakes_len: 0u64, wakes_bytes: WAKES_MAX, wakes_full: false, wakes_cut: .None, wake_seq: 0u32
+        rows: [], locks: [], first_lock: 0u64
     }
     w.restart_pending()
     w
@@ -156,6 +168,33 @@ pub fn Writer.add_site(mut w: Writer, site: Site) -> u32 needs { std.sys.Fs, bh_
     made?
     number
 }
+
+/// a word that threads wait on. Returns its number, from 0 over the whole run.
+pub fn Writer.add_lock(mut w: Writer, l: Lock) -> u32 {
+    let number = (w.first_lock + w.locks.len()).to_u32()
+    w.locks.push(l)
+    number
+}
+
+/// How one wait ended. `wait_site` and `waker_site` are sites of the current epoch (`waker_site` may be NO_SITE),
+/// `lock` a number `add_lock` gave or NO_LOCK. The row is written at the next flush; it is not counted, which
+/// `wake_counts` is for.
+pub fn Writer.add_wake(mut w: Writer, row: Wake) needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError } {
+    if w.wakes_full {
+        w.cut_wake(wake_end(row))
+        return
+    }
+    w.rows.push(row)
+    if w.rows.len() >= WAKES_HELD { let _ = w.flush_held()? }
+}
+
+priv fn Writer.cut_wake(mut w: Writer, end_ns: u64) {
+    w.wakes_cut = .Some(std.num.min(w.wakes_cut ?? end_ns, end_ns))
+}
+
+/// None while every row has been written. Else rows are no longer written, for they took WAKES_MAX bytes, and
+/// this is the earliest end of a wait whose row is missing: every wait over before then has its row.
+pub fn Writer.wakes_dropped_from(w: Writer) -> Option<u64> { w.wakes_cut }
 
 /// say who the thread with this index is, before its first event. It is written with its events, so that
 /// a reader has its numbers even when the run ends before `threads` lists it.
@@ -228,12 +267,12 @@ priv fn Writer.flush_held(mut w: Writer) -> u64 needs { std.sys.Fs, bh_sys.Sys }
     w.flush(w.cols.lo, w.cols.hi)?
 }
 
-/// Write what was added since the last flush: the table entries to `stacks`, then the events as one block
-/// covering `from_ns` to `to_ns`. Returns the bytes the block took. When a write fails, the events are
-/// dropped and the table entries are kept for the next flush.
+/// Write what was added since the last flush: locks and table entries to `stacks`, the events as one block
+/// covering `from_ns` to `to_ns`, then the wakes. Returns the bytes the block took. When a write fails, the
+/// events and wakes are dropped and the table entries and locks are kept for the next flush.
 pub fn Writer.flush(mut w: Writer, from_ns: u64, to_ns: u64) -> u64 needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError } {
     let n = w.cols.thread.len()
-    if n == 0u64 && w.files.is_empty() && w.nodes.is_empty() && w.sites.is_empty() {
+    if n == 0u64 && w.files.is_empty() && w.nodes.is_empty() && w.sites.is_empty() && w.rows.is_empty() && w.locks.is_empty() {
         w.forget_gone()
         return 0u64
     }
@@ -246,6 +285,7 @@ pub fn Writer.flush(mut w: Writer, from_ns: u64, to_ns: u64) -> u64 needs { std.
     w.cols.blocked.clear()
     w.cols.lo = 0u64
     w.cols.hi = 0u64
+    w.rows.clear()
     w.forget_gone()
     // only now is it on disk; a kill before this line is told apart by the block's number
     w.restart_pending()
@@ -258,7 +298,47 @@ priv fn Writer.forget_gone(mut w: Writer) {
 }
 
 priv fn Writer.write_held(mut w: Writer, from_ns: u64, to_ns: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    // what rows and events refer to goes first
+    if !w.locks.is_empty() { w.write_locks()? }
     if !w.files.is_empty() || !w.nodes.is_empty() || !w.sites.is_empty() { w.write_table()? }
+    // the rows are written even when the block cannot be
+    let block = try w.write_block(from_ns, to_ns)
+    let rows = try w.write_wakes()
+    let size = block?
+    rows?
+    size
+}
+
+priv fn Writer.write_locks(mut w: Writer) needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.pack.begin()
+    put_locks(mut w.pack.raw, w.first_lock, w.locks.view_of())
+    w.keep(LOCKS)?
+    w.first_lock += w.locks.len()
+    w.locks.clear()
+}
+
+priv fn Writer.write_wakes(mut w: Writer) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if w.rows.is_empty() { return }
+    by_time(mut w.rows)
+    put_wakes(mut w.pack, w.wake_seq + 1u32, w.epoch, w.rows)
+    w.pack.seal(WAKES)
+    if w.wakes_full || w.wakes_len + w.pack.out.len() > w.wakes_bytes {
+        w.wakes_full = true
+        for i in 0u64..w.rows.len() { w.cut_wake(wake_end(w.rows[i])) }
+        return
+    }
+    if w.wakes is .None {
+        let fd = std.sys.Fs.open(wakes_name(w.dir), .CreateNew)?
+        // there is none to close
+        if std.mem.replace(mut w.wakes, .Some(move fd)) is .Some(old) { std.sys.Fs.close_quiet(move old) }
+    }
+    if w.wakes is .Some(fd) {
+        w.wakes_len = append(fd, w.wakes_len, w.pack.out.view_of())?
+    }
+    w.wake_seq += 1u32
+}
+
+priv fn Writer.write_block(mut w: Writer, from_ns: u64, to_ns: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     if w.cols.thread.is_empty() { return 0u64 }
     w.encode_block(from_ns, to_ns)
     let size = w.pack.out.len()
@@ -370,6 +450,19 @@ pub fn Writer.totals(mut w: Writer, epoch: u32, counts: [Counts], buckets: [Buck
     flushed?
 }
 
+/// The sums of the wakes of `epoch` since it began, dropped rows included, with that epoch's site numbers. A later
+/// call replaces an earlier one. Like `totals`, every row counted must have been added; a reader of a run cut
+/// short adds the rows that came after the last sums.
+pub fn Writer.wake_counts(mut w: Writer, epoch: u32, list: [WakeCount])
+    needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError }
+{
+    let flushed = try { let _ = w.flush_held()? }
+    w.pack.begin()
+    put_wake_counts(mut w.pack.raw, epoch, w.wake_seq, list)
+    w.keep(WAKE_COUNTS)?
+    flushed?
+}
+
 // Each of these adds to what was written before. A thread or process is named by its index, and what was
 // written last for an index stands.
 
@@ -429,9 +522,10 @@ pub fn Writer.close(move w: Writer) needs { std.sys.Fs, bh_sys.Sys } {
     let empty = w.cols.thread.is_empty() && w.files.is_empty() && w.nodes.is_empty() && w.sites.is_empty()
     if empty && w.pending.at != 0u64 { std.sys.Fs.remove(pending_name(w.dir)) ?? () }
     w.pending.close()
-    let Writer { stacks, events, .. } = move w
+    let Writer { stacks, events, wakes, .. } = move w
     std.sys.Fs.close_quiet(move stacks)
     if move events is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
+    if move wakes is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
 }
 
 /// write the final record, remove `pending` and close. The files are closed even when a write fails.

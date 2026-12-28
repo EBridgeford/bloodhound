@@ -817,10 +817,323 @@ test "a run of another format is refused in words" {
         std.sys.Fs.write("$dir/stacks", pack.out.clone())?
         let got = try read(dir)
         if got is .Err(e) {
-            assert "$e".contains("format 2, this one reads 3")
+            assert "$e".contains("format 2, this one reads 3 to 4")
         } else {
             assert false
         }
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+// Wakes.
+
+/// what a run should hold of its wakes, keyed by what sites and locks mean rather than by their numbers
+priv struct WakeModel {
+    rows: Vec<str> = []
+    ends: Vec<u64> = []       // when each row's wait was over
+    sums: Map<str, WakeCount>
+    keys: Vec<str> = []       // those of `sums`
+}
+
+priv fn wake_model() -> WakeModel { WakeModel { sums: Map.new() } }
+
+priv fn waker_text(nodes: [Node], sites: [Site], s: u32) -> str {
+    if s == NO_SITE { "-" } else { site_key(nodes, sites[s.to_u64()]) }
+}
+
+priv fn lock_text(locks: [Lock], l: u32) -> str {
+    if l == NO_LOCK { return "-" }
+    let k = locks[l.to_u64()]
+    "${k.process} ${k.addr} ${k.file} ${k.offset}"
+}
+
+priv fn row_line(w: Wake, wait: str, waker: str, lock: str) -> str {
+    "${w.t_ns} ${w.thread} ${w.dur_ns} ${w.how} ${w.waker} ${w.wake_ns} [$lock] [$wait] [$waker]"
+}
+
+priv fn a_lock(n: u64) -> Lock { Lock { process: (n % 3u64).to_u32(), addr: MAX - n, file: (n % 2u64).to_u32(), offset: n * 4096u64 } }
+
+/// one epoch's sums as a recorder holds them
+priv struct WakeTable { locks: Vec<Lock> = [], sums: Vec<WakeCount> = [] }
+
+priv fn WakeTable.count(mut s: WakeTable, w: Wake) {
+    for i in 0u64..s.sums.len() {
+        let c = s.sums[i]
+        if c.wait_site == w.wait_site && c.waker_site == w.waker_site && c.how == w.how && c.lock == w.lock {
+            s.sums[i].n += 1u64
+            s.sums[i].ns = c.ns.saturating_add(w.dur_ns)
+            s.sums[i].max_ns = std.num.max(c.max_ns, w.dur_ns)
+            return
+        }
+    }
+    s.sums.push(one_wake(w))
+}
+
+/// add a random wake of a wait starting at `t_ns`, now and then with a new lock or the edges of the numbers
+priv fn add_random_wake(mut w: Writer, t: Table, mut s: WakeTable, mut m: WakeModel, mut r: Rng, t_ns: u64)
+    needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError }
+{
+    if s.locks.is_empty() || r.below(20u64) == 0u64 {
+        let l = a_lock(r.below(1000u64))
+        assert w.add_lock(l).to_u64() == s.locks.len()
+        s.locks.push(l)
+    }
+    let waker = if r.below(3u64) == 0u64 { NO_THREAD } else { r.below(5u64).to_u32() }
+    let dur = if r.below(50u64) == 0u64 { MAX } else { r.below(100000u64) }
+    let row = Wake {
+        thread: r.below(5u64).to_u32(), t_ns, dur_ns: dur, how: r.below(8u64).to_u8(), waker
+        wake_ns: if waker != NO_THREAD { t_ns + r.below(1000u64) } else if r.below(10u64) == 0u64 { MAX } else { 0u64 }
+        lock: if r.below(3u64) == 0u64 { NO_LOCK } else { r.below(s.locks.len()).to_u32() }
+        wait_site: r.below(t.sites.len()).to_u32()
+        waker_site: if waker == NO_THREAD || r.below(4u64) == 0u64 { NO_SITE } else { r.below(t.sites.len()).to_u32() }
+    }
+    w.add_wake(row)?
+    s.count(row)
+    let wait = site_key(t.nodes.view_of(), t.sites[row.wait_site.to_u64()])
+    let by = waker_text(t.nodes.view_of(), t.sites.view_of(), row.waker_site)
+    let lock = lock_text(s.locks.view_of(), row.lock)
+    m.rows.push(row_line(row, wait, by, lock))
+    m.ends.push(wake_end(row))
+    let key = "${row.how} [$lock] [$wait] [$by]"
+    if m.sums.lookup(key.clone()) is .Some(c) {
+        let more = WakeCount { n: c.n + 1u64, ns: c.ns.saturating_add(row.dur_ns), max_ns: std.num.max(c.max_ns, row.dur_ns), ..c }
+        m.sums.insert(key, more)
+    } else {
+        m.sums.insert(key.clone(), one_wake(row))
+        m.keys.push(key)
+    }
+}
+
+/// three epochs, four flushes each
+priv fn write_wakes_run(dir: str, seed: u64, ending: Ending, most: u64) -> WakeModel
+    needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError }
+{
+    let r = Rng { s: seed * 2654435761u64 + 1u64 }
+    let m = wake_model()
+    with_writer(dir) { mut w =>
+    // the locks name processes 0 to 2
+    w.processes([process_named(1u32, "a"), process_named(2u32, "b"), process_named(3u32, "c")][..])?
+    let s = WakeTable {}
+    let from = 0u64
+    for epoch in 0u64..3u64 {
+        let t = Table { epoch: epoch.to_u32() }
+        s.sums.clear()
+        for k in 0u64..4u64 {
+            t.grow(mut r, 25u64)
+            t.write(mut w)?
+            let n = 1u64 + r.below(most)
+            for i in 0u64..n { add_random_wake(mut w, t, mut s, mut m, mut r, from + (i * 7919u64) % 1000000u64)? }
+            let _ = w.flush(from, from + 1000000u64)?
+            from += 2000000u64
+            if ending == .HalfTotals && k == 1u64 { w.wake_counts(t.epoch, s.sums.view_of())? }
+        }
+        if ending == .Whole { w.wake_counts(t.epoch, s.sums.view_of())? }
+    }
+    assert w.wakes_dropped_from().is_none()
+    if ending == .Whole { finish_record(mut w)? }
+    }?
+    m
+}
+
+priv fn check_wake_sums(run: Run, m: WakeModel) {
+    assert run.wake_counts.len() == m.keys.len()
+    for i in 0u64..run.wake_counts.len() {
+        let c = run.wake_counts[i]
+        let wait = site_key(run.nodes.view_of(), run.sites[c.wait_site.to_u64()])
+        let by = waker_text(run.nodes.view_of(), run.sites.view_of(), c.waker_site)
+        let key = "${c.how} [${lock_text(run.locks.view_of(), c.lock)}] [$wait] [$by]"
+        if m.sums.lookup(key) is .Some(want) {
+            assert c.n == want.n && c.ns == want.ns && c.max_ns == want.max_ns
+        } else {
+            assert false
+        }
+    }
+}
+
+priv fn row_lines(run: Run, list: Vec<Wake>) -> Vec<str> {
+    let last = 0u64
+    let out: Vec<str> = []
+    for w in list {
+        assert w.t_ns >= last
+        last = w.t_ns
+        let wait = site_key(run.nodes.view_of(), run.sites[w.wait_site.to_u64()])
+        let by = waker_text(run.nodes.view_of(), run.sites.view_of(), w.waker_site)
+        out.push(row_line(w, wait, by, lock_text(run.locks.view_of(), w.lock)))
+    }
+    out
+}
+
+priv fn sorted_text(v: Vec<str>) -> str {
+    let c = v.clone()
+    c.sort()
+    std.text.join(c, "\n")
+}
+
+priv fn check_wake_rows(run: Run, m: WakeModel) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let got = wakes(run, 0u64, MAX)?
+    assert got.cut == ""
+    assert sorted_text(row_lines(run, got.list)) == sorted_text(m.rows)
+}
+
+test "wakes: round trip over epochs, sums made again from the rows where they are missing" {
+    provide { std.sys.Host, bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child } {
+        let tmp = scratch()?
+        for seed in 1u64..4u64 {
+            for (ending, name) in [(Ending.Whole, "whole"), (Ending.NoTotals, "none"), (Ending.HalfTotals, "half")] {
+                let dir = "$tmp/$name$seed"
+                let m = write_wakes_run(dir, seed, ending, 60u64)?
+                let run = read(dir)?
+                assert run.cut == ""
+                check_wake_sums(run, m)
+                check_wake_rows(run, m)?
+                // the epochs one at a time add up to the same
+                let seen = 0u64
+                let _ = scan(dir) { move e => for i in 0u64..e.wakes.len() { seen += e.wakes[i].n } }?
+                assert seen == m.rows.len()
+            }
+        }
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+test "wakes: a window holds the waits going on in it" {
+    provide { std.sys.Host, bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child } {
+        let tmp = scratch()?
+        let dir = "$tmp/r"
+        let _ = write_wakes_run(dir, 5u64, .Whole, 60u64)?
+        let run = read(dir)?
+        let all = wakes(run, 0u64, MAX)?.list
+        for (lo, hi) in [(0u64, 0u64), (500000u64, 2500000u64), (9000000u64, 9100000u64), (MAX, MAX)] {
+            let want: Vec<Wake> = [x for x in all if x.t_ns <= hi && wake_end(x) >= lo]
+            let got = wakes(run, lo, hi)?.list
+            assert got.len() == want.len()
+            assert std.text.join(row_lines(run, got), "\n") == std.text.join(row_lines(run, want), "\n")
+        }
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+@timeout(ms: 180000)
+test "wakes: the rows file cut at any byte, and any byte of it flipped" {
+    provide { std.sys.Host, bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child } {
+        let tmp = scratch()?
+        let dir = "$tmp/r"
+        let m = write_wakes_run(dir, 6u64, .Whole, 4u64)?
+        let path = "$dir/wakes"
+        let whole = file_bytes(path)?
+        let starts = boundaries(whole.view_of())
+        for n in 0u64..whole.len() + 1u64 {
+            std.sys.Fs.write(path, whole.view_of()[0u64..n].to_vec())?
+            let run = read(dir)?
+            let at_boundary = starts.contains(n)
+            assert !run.cut.contains("wakes: cut or damaged") == at_boundary
+            // the sums are in `stacks`; the rows are those of the sections that are whole
+            check_wake_sums(run, m)
+            let got = wakes(run, 0u64, MAX)?
+            assert (got.cut == "") == at_boundary
+            assert got.list.len() <= m.rows.len()
+            if n == whole.len() { assert got.list.len() == m.rows.len() }
+        }
+        for i in 0u64..whole.len() {
+            let bad = whole.clone()
+            bad[i] = bad[i] ^ 255u8
+            std.sys.Fs.write(path, bad)?
+            let run = read(dir)?
+            let got = wakes(run, 0u64, MAX)?
+            assert got.cut != ""
+            assert got.list.len() < m.rows.len()
+        }
+        std.sys.Fs.remove("$path")?
+        let run = read(dir)?
+        assert run.cut == "" && wakes(run, 0u64, MAX)?.list.is_empty()
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+test "wakes: past the most bytes rows stop, the sums go on, and the writer says from when" {
+    provide { std.sys.Host, bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child } {
+        let tmp = scratch()?
+        let dir = "$tmp/r"
+        let r = Rng { s: 9u64 }
+        let m = wake_model()
+        let from_ns = 0u64
+        with_writer(dir) { mut w =>
+        w.processes([process_named(1u32, "a"), process_named(2u32, "b"), process_named(3u32, "c")][..])?
+        w.wakes_bytes = 3000u64
+        let s = WakeTable {}
+        let t = Table { epoch: 0u32 }
+        t.grow(mut r, 25u64)
+        t.write(mut w)?
+        for k in 0u64..30u64 {
+            for i in 0u64..20u64 { add_random_wake(mut w, t, mut s, mut m, mut r, k * 1000000u64 + i)? }
+            let _ = w.flush(k * 1000000u64, k * 1000000u64 + 100u64)?
+        }
+        w.wake_counts(0u32, s.sums.view_of())?
+        if w.wakes_dropped_from() is .Some(x) { from_ns = x } else { assert false }
+        finish_record(mut w)?
+        }?
+        assert std.sys.Fs.stat("$dir/wakes")?.len <= 3000u64
+        let run = read(dir)?
+        assert run.cut == ""
+        check_wake_sums(run, m)
+        let got = wakes(run, 0u64, MAX)?
+        assert got.cut == "" && !got.list.is_empty() && got.list.len() < m.rows.len()
+        // every wait over before the time given has its row
+        let early = 0u64
+        for end in m.ends { if end < from_ns { early += 1u64 } }
+        let have = 0u64
+        for x in got.list { if wake_end(x) < from_ns { have += 1u64 } }
+        assert have == early
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+test "wakes: a killed writer loses at most the rows since its last flush, and many rows force one" {
+    provide { std.sys.Host, bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child } {
+        let tmp = scratch()?
+        let dir = "$tmp/r"
+        let r = Rng { s: 13u64 }
+        let m = wake_model()
+        let flushed = 0u64
+        with_writer(dir) { mut w =>
+        let s = WakeTable {}
+        let t = Table { epoch: 0u32 }
+        t.grow(mut r, 25u64)
+        t.write(mut w)?
+        for i in 0u64..40000u64 { add_random_wake(mut w, t, mut s, mut m, mut r, i * 1000u64)? }
+        flushed = 40000u64 / WAKES_HELD * WAKES_HELD
+        }?
+        // nothing was finished: the rows of the two forced flushes are there, and the sums made from them
+        let run = read(dir)?
+        assert run.cut == ""
+        let got = wakes(run, 0u64, MAX)?
+        assert got.cut == "" && got.list.len() == flushed && flushed == 32768u64
+        let n = 0u64
+        for c in run.wake_counts { n += c.n }
+        assert n == flushed
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+test "a run of the format before this one reads, with no wakes" {
+    provide { std.sys.Host, bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child } {
+        let tmp = scratch()?
+        let dir = "$tmp/r"
+        std.sys.Fs.make_dir_all(dir)?
+        let pack = Packer.new()
+        pack.begin()
+        put_meta(mut pack.raw, meta())
+        // the version is the first number
+        let old = std.bytes.Bytes.new()
+        put_int(mut old, VERSION_READ)
+        for i in 1u64..pack.raw.len() { old.push_byte(pack.raw.byte(i)) }
+        pack.raw.clear()
+        for i in 0u64..old.len() { pack.raw.push_byte(old.byte(i)) }
+        pack.seal(META)
+        std.sys.Fs.write("$dir/stacks", pack.out)?
+        let run = read(dir)?
+        assert run.cut == "" && run.meta.cwd == "/w" && run.locks.is_empty() && run.wake_counts.is_empty()
+        assert wakes(run, 0u64, MAX)?.list.is_empty()
         std.sys.Fs.remove_tree(tmp)?
     }
 }

@@ -90,6 +90,9 @@ fn small_run() -> bh_runlog.Run {
 layer RunSource.Fake(run: bh_runlog.Run, events: Vec<bh_runlog.Event>): RunSource {
     fn run(dir: str) -> bh_runlog.Run fails { LoadError } { run.clone() }
     fn on_disk() -> bool { false }
+    fn wakes(_run: bh_runlog.Run, _from_ns: u64, _to_ns: u64) -> bh_runlog.Wakes fails { LoadError } {
+        bh_runlog.Wakes { list: [], cut: "" }
+    }
     fn events(_run: bh_runlog.Run, from_ns: u64, to_ns: u64) -> bh_runlog.Events fails { LoadError } {
         bh_runlog.Events { list: [e for e in events if e.t_ns <= to_ns && bh_runlog.end_of(e) >= from_ns], cut: "" }
     }
@@ -142,8 +145,30 @@ fn big_run() -> bh_runlog.Run {
         r.processes.push(process(pid, if i == 0u64 { 1u32 } else { 100u32 }, i * 1000u64))
         r.threads.push(thread(pid, pid, i * 1000u64, 20_000_000u64, 3u64))
     }
+    // 4,000 combinations of how waits ended, over 500 locks
+    for i in 0..4000u64 {
+        let wait = (mix(i) % 2000u64) * 20u64 + 14u64 + i % 3u64
+        r.wake_counts.push(bh_runlog.WakeCount {
+            wait_site: wait.to_u32(), waker_site: (mix(i + 7u64) % 2000u64 * 20u64 + 17u64).to_u32(), how: (i % 8u64).to_u8()
+            lock: (i % 500u64).to_u32(), n: 3u64, ns: 1000u64 + mix(i), max_ns: 900u64
+        })
+    }
+    for i in 0..500u64 {
+        r.locks.push(bh_runlog.Lock { process: (i % 1300u64).to_u32(), addr: 0x7f00_0000_0000u64 + i * 64u64, file: 0u32, offset: i * 64u64 })
+    }
     r.end = .Some(finished(10_000_000_000u64, 10_000_000_000u64))
     r
+}
+
+/// a row for every wait of `big_events`
+fn big_rows() -> Vec<bh_runlog.Wake> {
+    [
+        bh_runlog.Wake {
+            thread: e.thread, t_ns: e.t_ns, dur_ns: e.dur_ns, how: (e.thread % 8u32).to_u8(), waker: (e.thread + 1u32) % 1300u32
+            wake_ns: e.t_ns + 900u64, lock: e.thread % 500u32, wait_site: e.site, waker_site: (mix(e.t_ns) % 2000u64 * 20u64 + 17u64).to_u32()
+        }
+        for e in big_events() if bh_runlog.is_wait(e.kind)
+    ]
 }
 
 fn big_events() -> Vec<bh_runlog.Event> {

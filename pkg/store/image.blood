@@ -281,6 +281,7 @@ priv fn Image.header(mut im: Image) {
     im.put_u32(40u64, 1u64)                       // schema cookie
     im.put_u32(44u64, 4u64)                       // schema format
     im.put_u32(56u64, 1u64)                       // UTF-8
+    im.put_u32(60u64, TOTALS_FORMAT.to_u64())     // user_version
     im.put_u32(92u64, 1u64)                       // the page count above is current
     im.put_u32(96u64, 3046000u64)
 }

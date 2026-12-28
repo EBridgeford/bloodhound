@@ -2,8 +2,8 @@ namespace bh_store
 
 // What `query --schema` says: every table and its columns in short, and more about one of them when asked.
 
-priv const HEAD: str = r#"Times are ns. NULL: not recorded. Queries only read; several statements may be split by ";".
-f12 (function), w3 (wait): the same in every run. t1 (thread), p1 (process), s1 (stack): within one run.
+priv const HEAD: str = r#"Times are ns. NULL: not recorded. Read-only; ";" splits statements.
+f12 (function), w3 (wait): the same in every run. t1 (thread), p1 (process), s1 (stack), k1 (lock): within one run.
 Every table but functions and waits starts with column run. `query --schema TABLE` says more.
 "#
 
@@ -19,9 +19,11 @@ priv fn short(t: u64) -> str {
         7 => ("", "counted: 'exact' or 'partial'")
         8 => ("exact", "")
         9 => ("exact", "")
-        11 => ("exact", "the 100 longest waits")
-        13 => ("", "total_ns of a 'sample' is SAMPLED; kind: 'sample', 'pushed off CPU', 'blocked', 'call'; path: outermost first, ' > '")
-        14 => ("exact", "kind also start, end, exec; over 1000000 rows needs --from, --to")
+        11 => ("exact", "100 longest waits")
+        13 => ("", "function, place: the waker's")
+        14 => ("", "futex words")
+        15 => ("", "a sample's total_ns is SAMPLED; kind: 'sample', 'pushed off CPU', 'blocked', 'call'; path: outermost first, ' > '")
+        16 => ("exact", "kind also start, end, exec; over 1000000 rows needs --from, --to")
         _ => ("", "")
     }
     let columns: Vec<str> = []
@@ -58,8 +60,10 @@ priv fn long(t: u64) -> str {
         9 => "Exact. parent is a process ID."
         10 => "What was recorded less than whole, and when. 'cut': what could not be read back."
         11 => "The 100 longest waits, exact. t_ns: when in the run it began."
-        13 => "Read from the run's files. id is within the run. total_ns of a sample is SAMPLED. path is outermost first, joined with ' > '."
-        _ => "Every event in order, read from the run's files. --from and --to limit it, and past 1000000 events a range is needed. kind: those of stacks, and start, end, exec. stack is a stacks.id."
+        13 => "How waits in futex, wait4 and waitid ended. how: 'thread', 'thread exit' (pthread_join), 'child exit', 'timeout', 'signal', 'one of several' (threads could have), 'not traced', 'not seen' (the kernel, or outside the run). A waker is named only when proved. function, place: where it made its call. lock: a locks.id."
+        14 => "Words threads waited on with futex. waits, total_ns: waits on it. name: symbol+offset in a binary's writable data, else NULL. A lock taken without waiting is not seen."
+        15 => "Read from the run's files. id is within the run. total_ns of a sample is SAMPLED. path is outermost first, joined with ' > '."
+        _ => "Every event in order, read from the run's files. --from and --to limit it, and past 1000000 events a range is needed. kind: those of stacks, and start, end, exec. stack is a stacks.id. how, woken_by (a thread), woken_at (when it made its call), waker_function, lock: of a wait, as in wakes."
     }
 }
 

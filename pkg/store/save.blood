@@ -19,7 +19,7 @@ priv fn whole(run: bh_runlog.Run) -> bh_runlog.Epoch {
     bh_runlog.Epoch {
         number: 0u32, files, main: main_program(run), nodes: run.nodes.clone()
         node_addr_ids: Vec.filled(run.nodes.len(), 0u32), sites: run.sites.clone(), counts: run.counts.clone()
-        buckets: run.buckets.clone(), waits: run.slowest.clone()
+        buckets: run.buckets.clone(), waits: run.slowest.clone(), wakes: run.wake_counts.clone()
     }
 }
 

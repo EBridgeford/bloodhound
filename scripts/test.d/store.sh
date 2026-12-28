@@ -53,6 +53,8 @@ under "query top functions" 30
 under "query join" 30
 under "query waits" 30
 under "query events, 1 s window" 70
+under "query wakes" 30
+under "query events by how, 1 s window" 70
 under "query stacks" 80
 under "query join, 3 runs" 90
 under "query events, 3 runs" 210
