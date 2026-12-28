@@ -1,0 +1,316 @@
+namespace bh_record
+
+// Callers of a program built without frame pointers: the kernel copies the registers and the top of the user stack
+// with a record, and the unwind tables of the mapped files say where each caller's return address is in the copy.
+// A walk that leaves the copy is joined to the thread's last whole stack, when that has the same return address at
+// the same place in the stack; otherwise the stack is cut.
+
+/// frames kept of one stack
+const MOST_FRAMES: u64 = HEADROOM - 16u64
+/// threads whose last whole stack is remembered
+const THREADS: u64 = 512u64
+/// cached rules; emptied when three quarters full
+const RULE_SLOTS: u64 = 32768u64
+const NO_RULE: u32 = 4294967295u32
+const UNUSABLE: u64 = 18446744073709551615u64
+const TRIM_EVERY: u64 = 256u64
+
+/// the registers the walk starts from
+@derive(Copy)
+pub struct Regs { ip: u64, sp: u64, bp: u64 }
+
+/// the rules at one address, and the function they belong to
+@derive(Copy)
+pub struct Rule {
+    step: bh_remote.Step
+    slot: u64      // the file's table, for expressions
+}
+
+/// a return address and where in the stack it was
+@derive(Copy)
+pub struct Link { at: u64, ra: u64 }
+
+struct Prev { tid: u32, links: Vec<Link> }
+
+@derive(Copy)
+struct Opened { slot: u64, serial: u64 }
+
+pub struct Deep {
+    on: bool
+    tables: bh_remote.Tables
+    files: Vec<Opened>     // by file number; serial 0 not opened yet
+    tab: Tab
+    rules: Vec<Rule>
+    misses: u64
+    regs: Vec<u64>         // for DWARF expressions
+    last: Vec<Prev>        // by thread id modulo THREADS
+    links: Vec<Link>       // of the walk in hand
+}
+
+pub fn Deep.new(on: bool) -> Deep {
+    let d = Deep {
+        on, tables: bh_remote.Tables.new(), files: [], tab: Tab.new(if on { RULE_SLOTS } else { 2u64 }), rules: [],
+        misses: 0u64, regs: Vec.filled(bh_unwind.NREGS, 0u64), last: [], links: Vec.with_capacity(HEADROOM)
+    }
+    if on {
+        for _ in 0u64..THREADS { d.last.push(Prev { tid: 0u32, links: [] }) }
+    }
+    d
+}
+
+/// remember the rules at the normalized address `addr`
+pub fn Deep.learn(mut d: Deep, addr: u64, r: Option<Rule>) {
+    if d.tab.used * 4u64 >= RULE_SLOTS * 3u64 {
+        d.tab.clear()
+        d.rules.clear()
+    }
+    let k = d.tab.slot(addr)
+    if r is .Some(rule) {
+        d.tab.put(k, addr, d.rules.len().to_u32())
+        d.rules.push(rule)
+    } else {
+        d.tab.put(k, addr, NO_RULE)
+    }
+}
+
+/// the table of file number `file`
+fn Deep.table(mut d: Deep, procs: Procs, file: u64) -> Option<u64> needs { bh_remote.Files } {
+    if file == 0u64 || file > procs.files.len() { return .None }
+    while d.files.len() < file { d.files.push(Opened { slot: 0u64, serial: 0u64 }) }
+    let i = file - 1u64
+    let have = d.files[i]
+    if have.serial == UNUSABLE { return .None }
+    if bh_remote.Tables.holds(d.tables, have.slot, have.serial) { return .Some(have.slot) }
+    let path = procs.files[i].path.clone()
+    let got = if path == "[vdso]" {
+        bh_remote.Tables.open_vdso(mut d.tables, d.misses)
+    } else {
+        bh_remote.Tables.open(mut d.tables, path, d.misses)
+    }
+    if got is .Some(slot) {
+        d.files[i] = Opened { slot, serial: d.tables.files[slot].serial }
+        return .Some(slot)
+    }
+    d.files[i] = Opened { slot: 0u64, serial: UNUSABLE }
+    .None
+}
+
+/// the rules at normalized address `addr`, read from the file's unwind table on first use
+fn Deep.rule(mut d: Deep, procs: Procs, addr: u64) -> Option<Rule> needs { bh_remote.Files } {
+    if bh_runlog.addr_file(addr) == 0u64 { return .None }
+    let k = d.tab.slot(addr)
+    if d.tab.keys[k] == addr {
+        let v = d.tab.vals[k]
+        return if v == NO_RULE { .None } else { .Some(d.rules[v.to_u64()]) }
+    }
+    d.misses += 1u64
+    let got = Option<Rule>.None
+    if d.table(procs, bh_runlog.addr_file(addr)) is .Some(slot) {
+        if bh_remote.File.code_address(d.tables.files[slot], bh_runlog.addr_offset(addr)) is .Some(pc) {
+            if bh_remote.File.step(mut d.tables.files[slot], pc) is .Some(step) { got = .Some(Rule { step, slot }) }
+        }
+    }
+    d.learn(addr, got)
+    got
+}
+
+/// keep the tables within their room; ids of expressions die with what is dropped
+fn Deep.trim(mut d: Deep) needs { bh_remote.Files } {
+    if d.misses < TRIM_EVERY { return }
+    d.misses = 0u64
+    let before = bh_remote.Tables.bytes(d.tables)
+    bh_remote.Tables.trim(mut d.tables)
+    if bh_remote.Tables.bytes(d.tables) < before {
+        d.tab.clear()
+        d.rules.clear()
+    }
+}
+
+/// the 8 bytes of the copy at stack address `at`; the copy starts at `base`
+priv fn word(stack: [u8], base: u64, at: u64) -> Option<u64> {
+    if at < base || at - base > stack.len() || stack.len() - (at - base) < 8u64 { return .None }
+    .Some(u64_at(stack, at - base))
+}
+
+fn Deep.evaluate(mut d: Deep, rule: Rule, id: u64, r: Regs, cfa: u64, stack: [u8], base: u64) -> Option<u64> {
+    d.regs[bh_unwind.REG_RSP] = r.sp
+    d.regs[bh_unwind.REG_RBP] = r.bp
+    d.regs[bh_unwind.RA_COLUMN] = r.ip
+    let known = (1u64 << bh_unwind.REG_RSP) | (1u64 << bh_unwind.REG_RBP) | (1u64 << bh_unwind.RA_COLUMN)
+    let slot = rule.slot
+    if slot >= d.tables.files.len() || id >= d.tables.files[slot].exprs.len() { return .None }
+    let n = d.tables.files[slot].exprs[id].len()
+    match try bh_unwind.eval_expr(d.tables.files[slot].exprs[id], 0u64, n, d.regs, known, stack, base, cfa) {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+/// How a walk over a copy ended: `next` is where the next return address is, when that is known.
+@derive(Copy)
+struct WalkEnd { whole: bool, next: u64 }
+
+/// Walk from `start` into `ips` (the pc, then return addresses) and `links`.
+@overflow(wrap)
+fn Deep.walk(mut d: Deep, procs: Procs, proc: u32, start: Regs, stack: [u8], mut ips: Vec<u64>) -> WalkEnd needs { bh_remote.Files } {
+    let base = start.sp
+    let r = start
+    let bp_known = true
+    let is_ret = false
+    ips.clear()
+    d.links.clear()
+    ips.push(r.ip)
+    let cut = WalkEnd { whole: false, next: 0u64 }
+    loop {
+        if ips.len() >= MOST_FRAMES { return cut }
+        let .Some(rule) = d.rule(procs, procs.norm(proc, if is_ret { r.ip - 1u64 } else { r.ip })) else { return cut }
+        let s = rule.step
+        if s.ra is .Gone { break }
+        let cfa = 0u64
+        match s.cfa {
+            .Reg { reg, off } => {
+                if reg == bh_unwind.REG_RSP {
+                    cfa = r.sp + off.to_u64()
+                } else if reg == bh_unwind.REG_RBP && bp_known {
+                    cfa = r.bp + off.to_u64()
+                } else {
+                    return cut
+                }
+            },
+            .Expr { id } => {
+                let .Some(v) = d.evaluate(rule, id, r, 0u64, stack, base) else { return cut }
+                cfa = v
+            },
+            .Unknown => return cut,
+        }
+        if !s.signal && cfa <= r.sp { return cut }
+        let at = 0u64
+        match s.ra {
+            .At { off } => at = cfa + off.to_u64(),
+            .Expr { id } => {
+                let .Some(v) = d.evaluate(rule, id, r, cfa, stack, base) else { return cut }
+                at = v
+            },
+            _ => return cut,
+        }
+        let .Some(ra) = word(stack, base, at) else { return WalkEnd { whole: false, next: at } }
+        let bp = r.bp
+        match s.rbp {
+            .Same => {},
+            .At { off } => {
+                if word(stack, base, cfa + off.to_u64()) is .Some(v) {
+                    bp = v
+                    bp_known = true
+                } else {
+                    bp_known = false
+                }
+            },
+            .Expr { id } => {
+                bp_known = false
+                if d.evaluate(rule, id, r, cfa, stack, base) is .Some(a) {
+                    if word(stack, base, a) is .Some(v) {
+                        bp = v
+                        bp_known = true
+                    }
+                }
+            },
+            .Gone | .Unsupported => bp_known = false,
+        }
+        // the outermost frame: nothing, or what the program's entry finds there (its argument count)
+        if ra < 4096u64 { break }
+        ips.push(ra)
+        d.links.push(Link { at, ra })
+        // a signal frame gives the context it interrupted, which may be on another stack
+        if s.signal && (cfa < base || cfa - base > stack.len()) { return cut }
+        r = Regs { ip: ra, sp: cfa, bp }
+        is_ret = !s.signal
+    }
+    WalkEnd { whole: true, next: 0u64 }
+}
+
+/// The part of the last whole stack above the cut, when it has the same return address at the same place, and
+/// after it the next one where this walk expects it.
+fn Deep.join(mut d: Deep, tid: u32, next: u64, mut ips: Vec<u64>) -> bool {
+    let i = tid.to_u64() % THREADS
+    let n = d.links.len()
+    if n == 0u64 || next == 0u64 || d.last[i].tid != tid { return false }
+    let cut = d.links[n - 1u64]
+    let have = d.last[i].links.len()
+    for k in 0u64..have {
+        let link = d.last[i].links[k]
+        if link.at != cut.at || link.ra != cut.ra { continue }
+        if k + 1u64 >= have || d.last[i].links[k + 1u64].at != next { return false }
+        for j in (k + 1u64)..have {
+            if ips.len() >= MOST_FRAMES { return false }
+            ips.push(d.last[i].links[j].ra)
+            d.links.push(d.last[i].links[j])
+        }
+        return true
+    }
+    false
+}
+
+fn Deep.remember(mut d: Deep, tid: u32) {
+    let i = tid.to_u64() % THREADS
+    d.last[i].tid = tid
+    d.last[i].links.clear()
+    for k in 0u64..d.links.len() { d.last[i].links.push(d.links[k]) }
+}
+
+/// The stack of thread `tid` into `ips`, innermost first: the pc, then return addresses. `stack` is the copy,
+/// from the stack pointer. False when the stack is cut.
+pub fn Deep.unwind(mut d: Deep, procs: Procs, proc: u32, tid: u32, start: Regs, stack: [u8], mut ips: Vec<u64>) -> bool
+    needs { bh_remote.Files }
+{
+    d.trim()
+    let ended = d.walk(procs, proc, start, stack, mut ips)
+    let whole = ended.whole || d.join(tid, ended.next, mut ips)
+    if whole { d.remember(tid) }
+    whole
+}
+
+/// The sample was taken at `pc`, a little before the interrupt whose registers started the walk. Where a call or
+/// a return lies between the two, keep what is above the function of `pc`.
+pub fn Deep.sampled_at(mut d: Deep, procs: Procs, proc: u32, pc: u64, mut ips: Vec<u64>) needs { bh_remote.Files } {
+    if ips.len() == 0u64 {
+        ips.push(pc)
+        return
+    }
+    if ips[0u64] == pc { return }
+    let addr = procs.norm(proc, pc)
+    let .Some(rule) = d.rule(procs, addr) else {
+        ips[0u64] = pc
+        return
+    }
+    let .Some(vaddr) = bh_remote.File.code_address(d.tables.files[rule.slot], bh_runlog.addr_offset(addr)) else {
+        ips[0u64] = pc
+        return
+    }
+    // the function's bounds in the addresses the run uses
+    let lo = addr - (vaddr - rule.step.lo)
+    let hi = lo + (rule.step.hi - rule.step.lo)
+    let keep = 0u64    // the first frame above the sampled function
+    for k in 0u64..ips.len() {
+        let at = procs.norm(proc, if k == 0u64 { ips[k] } else { ips[k] - 1u64 })
+        if at >= lo && at < hi {
+            keep = k + 1u64
+            break
+        }
+    }
+    if keep == 0u64 {
+        // it has returned: the interrupted frame is its caller
+        ips.push(0u64)
+        let j = ips.len() - 1u64
+        while j > 0u64 {
+            ips[j] = ips[j - 1u64]
+            j -= 1u64
+        }
+        // a frame after the first is looked up one byte back, as a return address
+        ips[1u64] += 1u64
+    } else {
+        let n = ips.len() - keep
+        for k in 0u64..n { ips[k + 1u64] = ips[keep + k] }
+        ips.truncate(n + 1u64)
+    }
+    ips[0u64] = pc
+}
