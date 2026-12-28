@@ -1,0 +1,218 @@
+namespace bh_runlog
+
+// `pending`: what the writer holds and has not yet put in a section, in a file mapped into its memory, so that
+// it survives the writer being killed. Each record is stored first and the byte count in the header second, so
+// a record the kill cut in two is never counted. README.md has the layout.
+
+priv const PENDING_MAGIC: u64 = 3544385890265393218u64   // "BHPEND01"
+priv const PENDING_HEADER: u64 = 64u64
+priv const PENDING_SIZE: u64 = 1048576u64
+priv const USED_AT: u64 = 32u64
+/// the file number a `BlockInfo` carries for the events still in `pending`
+pub const PENDING_FILE: u32 = 4294967295u32
+
+priv const REC_EVENT: u64 = 1u64
+priv const REC_NODE: u64 = 2u64
+priv const REC_SITE: u64 = 3u64
+priv const REC_THREAD: u64 = 4u64
+priv const REC_FILE: u64 = 5u64
+
+priv const EVENT_LEN: u64 = 40u64
+priv const SMALL_LEN: u64 = 16u64
+
+priv fn pending_name(dir: str) -> str { "$dir/pending" }
+
+/// the mapping, or nothing (`at` 0) when it could not be made
+struct Pending {
+    at: u64
+    used: u64
+    rec: std.bytes.Bytes    // one record being built, reused
+    word: std.bytes.Bytes
+}
+
+fn Pending.off() -> Pending { Pending { at: 0u64, used: 0u64, rec: std.bytes.Bytes.zeroed(EVENT_LEN), word: std.bytes.Bytes.zeroed(8u64) } }
+
+/// make and map the file. Any failure leaves no file and no mapping.
+fn Pending.open(dir: str) -> Pending needs { std.sys.Fs, bh_sys.Sys } {
+    let p = Pending.off()
+    let path = pending_name(dir)
+    let made: Result<u64, std.sys.IoError> = try {
+        let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+        defer std.sys.Fs.close_quiet(move fd)
+        // written rather than left as a hole, so that storing into the mapping needs no new space
+        let zeros = std.bytes.Bytes.zeroed(PENDING_SIZE)
+        std.sys.Fs.write_all(fd, zeros.view_of())?
+        let at = bh_sys.Sys.mmap(fd.borrow().raw_fd(), PENDING_SIZE, bh_sys.PROT_READ | bh_sys.PROT_WRITE, bh_sys.MAP_SHARED, 0u64)
+        if at < 0i64 { 0u64 } else { at.to_u64() }
+    }
+    if made is .Ok(at) { p.at = at }
+    if p.at == 0u64 {
+        std.sys.Fs.remove(path) ?? ()
+    } else {
+        p.store(0u64, PENDING_MAGIC)
+    }
+    p
+}
+
+fn Pending.close(mut p: Pending) needs { bh_sys.Sys } {
+    if p.at != 0u64 { let _ = bh_sys.Sys.munmap(p.at, PENDING_SIZE) }
+    p.at = 0u64
+}
+
+fn Pending.store(mut p: Pending, off: u64, v: u64) needs { bh_sys.Sys } {
+    p.word.put_u64_le(0u64, v)
+    let _ = bh_sys.Sys.poke(p.at + off, p.word.view_of())
+}
+
+fn Pending.fits(p: Pending, len: u64) -> bool { PENDING_HEADER + p.used + len <= PENDING_SIZE }
+
+/// forget the records, then say what the next ones follow. The count goes first: a kill in between leaves
+/// an empty `pending`, whatever the other words say.
+fn Pending.reset(mut p: Pending, seq: u32, epoch: u32, file: u64, node: u32, site: u32) needs { bh_sys.Sys } {
+    if p.at == 0u64 { return }
+    p.used = 0u64
+    p.store(USED_AT, 0u64)
+    p.store(8u64, seq.to_u64() | (epoch.to_u64() << 32u64))
+    p.store(16u64, file | (node.to_u64() << 32u64))
+    p.store(24u64, site.to_u64())
+}
+
+/// put bytes after the records, then count them
+fn Pending.append(mut p: Pending, bytes: [u8]) needs { bh_sys.Sys } {
+    if p.at == 0u64 || !p.fits(bytes.len()) { return }
+    let _ = bh_sys.Sys.poke(p.at + PENDING_HEADER + p.used, bytes)
+    p.used += bytes.len()
+    p.store(USED_AT, p.used)
+}
+
+fn Pending.commit(mut p: Pending, len: u64) needs { bh_sys.Sys } {
+    if p.at == 0u64 || !p.fits(len) { return }
+    let _ = bh_sys.Sys.poke(p.at + PENDING_HEADER + p.used, p.rec.view_of()[0u64..len])
+    p.used += len
+    p.store(USED_AT, p.used)
+}
+
+fn Pending.event(mut p: Pending, e: Event, blocked_ns: u64) needs { bh_sys.Sys } {
+    p.rec.put_u64_le(0u64, REC_EVENT | (e.kind.to_u64() << 8u64) | (e.thread.to_u64() << 32u64))
+    p.rec.put_u64_le(8u64, e.t_ns)
+    p.rec.put_u64_le(16u64, e.dur_ns)
+    p.rec.put_u64_le(24u64, blocked_ns)
+    p.rec.put_u64_le(32u64, e.site.to_u64())
+    p.commit(EVENT_LEN)
+}
+
+fn Pending.small(mut p: Pending, a: u64, b: u64) needs { bh_sys.Sys } {
+    p.rec.put_u64_le(0u64, a)
+    p.rec.put_u64_le(8u64, b)
+    p.commit(SMALL_LEN)
+}
+
+fn Pending.node(mut p: Pending, n: Node) needs { bh_sys.Sys } {
+    p.small(REC_NODE | (n.parent.to_u64() << 32u64), n.addr)
+}
+
+fn Pending.site(mut p: Pending, s: Site) needs { bh_sys.Sys } {
+    p.small(REC_SITE | (s.what.to_u64() << 8u64) | (s.call.to_u64() << 16u64) | (s.node.to_u64() << 32u64), s.leaf)
+}
+
+fn Pending.thread(mut p: Pending, index: u32, tid: u32, pid: u32) needs { bh_sys.Sys } {
+    p.small(REC_THREAD | (index.to_u64() << 32u64), tid.to_u64() | (pid.to_u64() << 32u64))
+}
+
+priv fn file_record(f: File) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(REC_FILE | (f.path.len() << 32u64))
+    b.push_u64_le(f.build_id.len())
+    b.push_u64_le(f.size)
+    b.push_u64_le(f.mtime_ns)
+    b.push_str(f.path)
+    b.push_str(f.build_id)
+    while b.len() % 8u64 != 0u64 { b.push_byte(0u8) }
+    b
+}
+
+/// who a thread index stands for
+@derive(Copy)
+struct Ident { index: u32, tid: u32, pid: u32 }
+
+/// `pending` read back. Files, nodes and sites are numbered on from the `first_*` numbers.
+struct Left {
+    seq: u32 = 0u32          // the last block written when the first record was made
+    epoch: u32 = 0u32
+    used: u64 = 0u64
+    first_file: u64 = 0u64
+    first_node: u64 = 0u64
+    first_site: u64 = 0u64
+    files: Vec<File> = []
+    nodes: Vec<Node> = []
+    sites: Vec<Site> = []
+    threads: Vec<Ident> = []
+    events: Vec<Event> = []
+    blocked: Vec<u64> = []   // of each event
+}
+
+priv fn word(b: [u8], at: u64) -> u64 {
+    let v = 0u64
+    for i in 0u64..8u64 { v = v | (b[at + i].to_u64() << (i * 8u64)) }
+    v
+}
+
+priv fn low32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
+
+priv fn text_at(b: [u8], at: u64, n: u64) -> Option<str> {
+    let s = try { std.text.from_utf8_slice(b[at..at + n])? } catch { _ => { return .None } }
+    .Some(s)
+}
+
+/// what a `pending` file holds, up to the first record that is not whole; none when it is not one
+priv fn parse_pending(b: [u8]) -> Option<Left> {
+    if b.len() < PENDING_HEADER || word(b, 0u64) != PENDING_MAGIC { return .None }
+    let used = std.num.min(word(b, USED_AT), b.len() - PENDING_HEADER)
+    let l = Left {
+        seq: low32(word(b, 8u64)), epoch: low32(word(b, 8u64) >> 32u64), used
+        first_file: word(b, 16u64) & 0xFFFF_FFFFu64, first_node: word(b, 16u64) >> 32u64, first_site: word(b, 24u64) & 0xFFFF_FFFFu64
+    }
+    let at = PENDING_HEADER
+    let end = PENDING_HEADER + used
+    while end - at >= SMALL_LEN {
+        let a = word(b, at)
+        let kind = a & 255u64
+        let high = a >> 32u64
+        if kind == REC_EVENT {
+            if end - at < EVENT_LEN { break }
+            l.events.push(Event { thread: low32(high), kind: ((a >> 8u64) & 255u64).to_u8(), t_ns: word(b, at + 8u64), dur_ns: word(b, at + 16u64), site: low32(word(b, at + 32u64)) })
+            l.blocked.push(word(b, at + 24u64))
+            at += EVENT_LEN
+        } else if kind == REC_NODE {
+            l.nodes.push(Node { parent: low32(high), addr: word(b, at + 8u64) })
+            at += SMALL_LEN
+        } else if kind == REC_SITE {
+            l.sites.push(Site { node: low32(high), leaf: word(b, at + 8u64), what: ((a >> 8u64) & 255u64).to_u8(), call: ((a >> 16u64) & 0xFFFFu64).to_u16() })
+            at += SMALL_LEN
+        } else if kind == REC_THREAD {
+            let w = word(b, at + 8u64)
+            l.threads.push(Ident { index: low32(high), tid: low32(w), pid: low32(w >> 32u64) })
+            at += SMALL_LEN
+        } else if kind == REC_FILE {
+            if end - at < 32u64 { break }
+            let path_len = high
+            let id_len = word(b, at + 8u64)
+            if path_len > end - at || id_len > end - at { break }
+            let len = 32u64 + (path_len + id_len + 7u64) / 8u64 * 8u64
+            if len > end - at { break }
+            let path = text_at(b, at + 32u64, path_len)
+            let build_id = text_at(b, at + 32u64 + path_len, id_len)
+            if path is .Some(p) {
+                if build_id is .Some(id) {
+                    l.files.push(File { path: p.clone(), build_id: id.clone(), size: word(b, at + 16u64), mtime_ns: word(b, at + 24u64) })
+                    at += len
+                    continue
+                }
+            }
+            break
+        } else {
+            break
+        }
+    }
+    .Some(l)
+}

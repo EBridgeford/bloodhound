@@ -4,6 +4,7 @@ Package {
     entry: "bh_runlog_tool.main"
     caps: [.Fs, .Env, .Stdio]
     deps: [
-        Dep { name: "bh_runlog", source: .Path { path: "../runlog" }, caps: [.Fs] }
+        Dep { name: "bh_runlog", source: .Path { path: "../runlog" }, caps: [.Fs], allow_ffi: true }
+        Dep { name: "bh_sys", source: .Path { path: "../sys" }, allow_ffi: true }
     ]
 }

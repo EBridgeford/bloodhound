@@ -97,7 +97,7 @@ pub struct Run {
     pub slowest: Vec<Event>    // up to 100 longest waits, longest first
     pub threads: Vec<Thread>, pub processes: Vec<Process>
     pub reductions: Vec<Reduction>, pub losses: Vec<Loss>
-    pub blocks: Vec<BlockInfo> // event blocks still on disk, in time order
+    pub blocks: Vec<BlockInfo> // event blocks still on disk, in time order; the last may be in `pending` (file PENDING_FILE)
     pub site_map: Vec<Vec<u32>> // epoch -> its own site number -> index in `sites`
     pub end: Option<Final>     // none when the profiler did not finish
     pub cut: str               // what the reader had to leave out, "" when nothing

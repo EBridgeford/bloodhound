@@ -1,14 +1,33 @@
 namespace bh_runlog
 
-// Writing a run. Nothing here allocates for each event: blocks are encoded and compressed in reused buffers.
+// Writing a run. What the caller adds is held in memory, mirrored in `pending`, until `flush` writes it as a
+// table section and an event block. Adding an event does not allocate once the buffers have grown.
 //
 // A failed write leaves the file as long as it was (the next section is written at the same place), so the
 // run stays readable and later writes, such as totals, are not hidden behind a partial section.
 
 priv const SEGMENT: u64 = 8388608u64
+/// events held before a flush is forced; `pending` has room for fewer when the tables are large
+priv const EVENTS_MAX: u64 = 24576u64
 
 @derive(Copy)
 priv struct Segment { number: u64, len: u64 }
+
+/// the events not yet written
+priv struct Columns {
+    thread: Vec<u32>
+    kind: Vec<u8>
+    t_ns: Vec<u64>
+    dur_ns: Vec<u64>
+    site: Vec<u32>
+    blocked: Vec<u64>
+    lo: u64
+    hi: u64
+}
+
+/// a thread as last added, and the filling of `pending` that already names it
+@derive(Copy)
+priv struct Who { tid: u32, pid: u32, named: u64 }
 
 pub linear struct Writer {
     priv dir: str
@@ -19,9 +38,18 @@ pub linear struct Writer {
     priv next_number: u64
     pub segment_bytes: u64            // a new events file starts before one would pass this
     priv seq: u32                     // number of the last block written
-    priv epoch: u32                   // the table being added to, and how much of it is written
-    priv nodes: u32
-    priv sites: u32
+    priv epoch: u32
+    // what was added since the last flush, and the numbers the first of each has
+    priv files: Vec<File>
+    priv nodes: Vec<Node>
+    priv sites: Vec<Site>
+    priv first_file: u64
+    priv first_node: u32
+    priv first_site: u32
+    priv cols: Columns
+    priv threads: Vec<Who>
+    priv filling: u64
+    priv pending: Pending
     priv pack: Packer
     priv order: Vec<u64>
 }
@@ -44,7 +72,7 @@ priv fn append(fd: std.os.Fd, len: u64, section: [u8]) -> u64 needs { std.sys.Fs
 }
 
 /// start a run in `dir`, which is made if it is not there. A run already there is not overwritten.
-pub fn Writer.create(dir: str, meta: Meta) -> Writer needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn Writer.create(dir: str, meta: Meta) -> Writer needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?
     let pack = Packer.new()
     pack.begin()
@@ -53,11 +81,23 @@ pub fn Writer.create(dir: str, meta: Meta) -> Writer needs { std.sys.Fs } fails 
     let stacks = std.sys.Fs.open(stacks_name(dir), .CreateNew)?
     errdefer std.sys.Fs.close_quiet(move stacks)
     let stacks_len = append(stacks, 0u64, pack.out.view_of())?
-    Writer {
-        dir: dir.clone(), stacks, stacks_len, events: .None, segments: [], next_number: 0u64
-        segment_bytes: SEGMENT, seq: 0u32, epoch: 0u32, nodes: 1u32, sites: 0u32, pack, order: []
+    let cols = Columns {
+        thread: Vec.with_capacity(EVENTS_MAX), kind: Vec.with_capacity(EVENTS_MAX), t_ns: Vec.with_capacity(EVENTS_MAX)
+        dur_ns: Vec.with_capacity(EVENTS_MAX), site: Vec.with_capacity(EVENTS_MAX), blocked: Vec.with_capacity(EVENTS_MAX)
+        lo: 0u64, hi: 0u64
     }
+    let w = Writer {
+        dir: dir.clone(), stacks, stacks_len, events: .None, segments: [], next_number: 0u64
+        segment_bytes: SEGMENT, seq: 0u32, epoch: 0u32, files: [], nodes: [], sites: [], first_file: 1u64
+        first_node: 1u32, first_site: 0u32, cols, threads: [], filling: 1u64, pending: Pending.open(dir)
+        pack, order: Vec.with_capacity(EVENTS_MAX)
+    }
+    w.restart_pending()
+    w
 }
+
+/// whether what is added survives a kill before the next flush. False when `pending` could not be mapped.
+pub fn Writer.has_pending(w: Writer) -> bool { w.pending.at != 0u64 }
 
 /// seal what was put in the packer and add it to `stacks`
 priv fn Writer.keep(mut w: Writer, kind: u8) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -65,100 +105,147 @@ priv fn Writer.keep(mut w: Writer, kind: u8) needs { std.sys.Fs } fails { std.sy
     w.stacks_len = append(w.stacks, w.stacks_len, w.pack.out.view_of())?
 }
 
-/// What was added to `epoch`'s table since the last call. Files are numbered from 1 across the whole run.
-/// Within an epoch nodes are numbered from 1 (0 is the root and is never passed) and sites from 0, both in the
-/// order given. An epoch other than the last one starts an empty table. After a failure the same items are
-/// still unwritten and must be passed again.
-pub fn Writer.table(mut w: Writer, epoch: u32, files: [File], nodes: [Node], sites: [Site])
-    needs { std.sys.Fs } fails { std.sys.IoError }
-{
-    let same = epoch == w.epoch
-    let first_node = if same { w.nodes } else { 1u32 }
-    let first_site = if same { w.sites } else { 0u32 }
-    w.pack.begin()
-    put_int(mut w.pack.raw, epoch.to_u64())
-    put_int(mut w.pack.raw, files.len())
-    for i in 0u64..files.len() {
-        put_text(mut w.pack.raw, files[i].path)
-        put_text(mut w.pack.raw, files[i].build_id)
-        put_int(mut w.pack.raw, files[i].size)
-        put_int(mut w.pack.raw, files[i].mtime_ns)
+/// empty `pending`, then put back what a failed flush left unwritten
+priv fn Writer.restart_pending(mut w: Writer) needs { bh_sys.Sys } {
+    w.filling += 1u64
+    w.pending.reset(w.seq, w.epoch, w.first_file, w.first_node, w.first_site)
+    for i in 0u64..w.files.len() {
+        let rec = file_record(w.files[i])
+        w.pending.append(rec.view_of())
     }
-    put_int(mut w.pack.raw, first_node.to_u64())
-    put_int(mut w.pack.raw, nodes.len())
-    for i in 0u64..nodes.len() { put_int(mut w.pack.raw, delta(first_node.to_u64() + i, nodes[i].parent.to_u64())) }
-    let last = 0u64
-    for i in 0u64..nodes.len() {
-        put_int(mut w.pack.raw, delta(last, nodes[i].addr))
-        last = nodes[i].addr
-    }
-    put_int(mut w.pack.raw, first_site.to_u64())
-    put_int(mut w.pack.raw, sites.len())
-    for i in 0u64..sites.len() { put_int(mut w.pack.raw, sites[i].node.to_u64()) }
-    last = 0u64
-    for i in 0u64..sites.len() {
-        put_int(mut w.pack.raw, delta(last, sites[i].leaf))
-        last = sites[i].leaf
-    }
-    for i in 0u64..sites.len() { w.pack.raw.push_byte(sites[i].what) }
-    for i in 0u64..sites.len() { put_int(mut w.pack.raw, sites[i].call.to_u64()) }
-    w.keep(TABLE)?
-    w.epoch = epoch
-    w.nodes = first_node + nodes.len().to_u32()
-    w.sites = first_site + sites.len().to_u32()
+    for i in 0u64..w.nodes.len() { w.pending.node(w.nodes[i]) }
+    for i in 0u64..w.sites.len() { w.pending.site(w.sites[i]) }
 }
 
-/// Write one block of events of `epoch`, covering `from_ns` to `to_ns`, and return the bytes it took.
-/// `thread` is the thread's index in the list given to `threads`; `dur` of a sample is its weight.
-pub fn Writer.block(
-    mut w: Writer, epoch: u32, from_ns: u64, to_ns: u64,
-    thread: [u32], kind: [u8], t_ns: [u64], dur_ns: [u64], site: [u32]
-) -> u64 needs { std.sys.Fs } fails { std.sys.IoError }
-    requires kind.len() == thread.len() && t_ns.len() == thread.len() && dur_ns.len() == thread.len()
-        && site.len() == thread.len() && thread.len() <= 0xFFFF_FFFFu64
+/// flush when `len` more bytes would not fit in `pending`
+priv fn Writer.make_room(mut w: Writer, len: u64) needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError } {
+    if w.pending.at != 0u64 && !w.pending.fits(len) { let _ = w.flush_held()? }
+}
+
+// Adding. Within an epoch nodes are numbered from 1 (0 is the root and is never added) and sites from 0, both
+// in the order added; files are numbered from 1 over the whole run. Each call returns the number it gave.
+// A call writes to disk only when `pending` is full; the item is added even when that write fails.
+
+pub fn Writer.add_file(mut w: Writer, move file: File) -> u64 needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError } {
+    let rec = file_record(file)
+    let made = try w.make_room(rec.len())
+    let number = w.first_file + w.files.len()
+    w.pending.append(rec.view_of())
+    w.files.push(file)
+    made?
+    number
+}
+
+pub fn Writer.add_node(mut w: Writer, parent: u32, addr: u64) -> u32 needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError } {
+    let made = try w.make_room(SMALL_LEN)
+    let number = w.first_node + w.nodes.len().to_u32()
+    let n = Node { parent, addr }
+    w.pending.node(n)
+    w.nodes.push(n)
+    made?
+    number
+}
+
+pub fn Writer.add_site(mut w: Writer, site: Site) -> u32 needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError } {
+    let made = try w.make_room(SMALL_LEN)
+    let number = w.first_site + w.sites.len().to_u32()
+    w.pending.site(site)
+    w.sites.push(site)
+    made?
+    number
+}
+
+/// say who the thread with this index is, before its first event. It is written with its events, so that
+/// a reader has its numbers even when the run ends before `threads` lists it.
+pub fn Writer.add_thread(mut w: Writer, index: u32, tid: u32, pid: u32) {
+    if index.to_u64() >= THREAD_MAX { return }
+    while w.threads.len() <= index.to_u64() { w.threads.push(Who { tid: 0u32, pid: 0u32, named: 0u64 }) }
+    w.threads[index.to_u64()] = Who { tid, pid, named: 0u64 }
+}
+
+/// an event of the current epoch. `thread` is the thread's index in the list given to `threads`, `site` a
+/// site of the epoch or NO_SITE; `dur_ns` of a sample is its weight. Calls are added with `add_call`.
+pub fn Writer.add_event(mut w: Writer, thread: u32, kind: u8, t_ns: u64, dur_ns: u64, site: u32)
+    needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError }
 {
-    let n = thread.len()
-    if n == 0u64 { return 0u64 }
-    // group by thread, keeping each thread's events in the order given
-    w.order.clear()
-    for i in 0u64..n { w.order.push((thread[i].to_u64() << 32u64) | i) }
-    std.slice.sort_u64(mut w.order.items.slice_mut(0u64, n))
+    w.put_event(Event { thread, kind, t_ns, dur_ns, site }, 0u64)?
+}
 
-    let lo = from_ns
-    let hi = to_ns
-    w.pack.begin()
-    let groups = 0u64
-    for k in 0u64..n {
-        if k == 0u64 || w.order[k] >> 32u64 != w.order[k - 1u64] >> 32u64 { groups += 1u64 }
-    }
-    put_int(mut w.pack.raw, groups)
-    let start = 0u64
-    for k in 0u64..n {
-        if k + 1u64 == n || w.order[k + 1u64] >> 32u64 != w.order[k] >> 32u64 {
-            put_int(mut w.pack.raw, w.order[k] >> 32u64)
-            put_int(mut w.pack.raw, k + 1u64 - start)
-            start = k + 1u64
-        }
-    }
-    for k in 0u64..n { w.pack.raw.push_byte(kind[w.order[k] & 0xFFFF_FFFFu64]) }
-    for k in 0u64..n { put_int(mut w.pack.raw, dur_ns[w.order[k] & 0xFFFF_FFFFu64]) }
-    let last = from_ns
-    for k in 0u64..n {
-        let i = w.order[k] & 0xFFFF_FFFFu64
-        if k == 0u64 || w.order[k] >> 32u64 != w.order[k - 1u64] >> 32u64 { last = from_ns }
-        put_int(mut w.pack.raw, delta(last, t_ns[i]))
-        let e = Event { thread: thread[i], kind: kind[i], t_ns: t_ns[i], dur_ns: dur_ns[i], site: site[i] }
-        let end = end_of(e)
-        if e.t_ns < lo { lo = e.t_ns }
-        if end > hi { hi = end }
-        last = end
-    }
-    for k in 0u64..n { put_site(mut w.pack.raw, site[w.order[k] & 0xFFFF_FFFFu64]) }
-    let seq = w.seq + 1u32
-    let body_raw = w.pack.raw.len()
-    put_block_head(mut w.pack.head, BlockHead { seq, epoch, from_ns, to_ns, lo_ns: lo, hi_ns: hi, events: n.to_u32(), body_raw })
-    w.pack.seal(BLOCK)
+/// a system call that took `dur_ns`, of which it was blocked `blocked_ns`
+pub fn Writer.add_call(mut w: Writer, thread: u32, t_ns: u64, dur_ns: u64, blocked_ns: u64, site: u32)
+    needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError }
+{
+    w.put_event(Event { thread, kind: CALL, t_ns, dur_ns, site }, blocked_ns)?
+}
 
+priv fn Writer.put_event(mut w: Writer, e: Event, blocked_ns: u64) needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError } {
+    let made: Result<(), std.sys.IoError> = .Ok(())
+    if w.cols.thread.len() >= EVENTS_MAX || (w.pending.at != 0u64 && !w.pending.fits(EVENT_LEN + SMALL_LEN)) {
+        made = try { let _ = w.flush_held()? }
+    }
+    let t = e.thread.to_u64()
+    if t < w.threads.len() && w.threads[t].named != w.filling {
+        w.pending.thread(e.thread, w.threads[t].tid, w.threads[t].pid)
+        w.threads[t].named = w.filling
+    }
+    let end = end_of(e)
+    if w.cols.thread.is_empty() {
+        w.cols.lo = e.t_ns
+        w.cols.hi = end
+    } else {
+        if e.t_ns < w.cols.lo { w.cols.lo = e.t_ns }
+        if end > w.cols.hi { w.cols.hi = end }
+    }
+    w.cols.thread.push(e.thread)
+    w.cols.kind.push(e.kind)
+    w.cols.t_ns.push(e.t_ns)
+    w.cols.dur_ns.push(e.dur_ns)
+    w.cols.site.push(e.site)
+    w.cols.blocked.push(blocked_ns)
+    w.pending.event(e, blocked_ns)
+    made?
+}
+
+/// Start the table of `epoch`, empty: what follows is numbered in it. The epoch before is flushed; when
+/// that fails the epoch is unchanged.
+pub fn Writer.begin_epoch(mut w: Writer, epoch: u32) needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError } {
+    if epoch == w.epoch { return }
+    let _ = w.flush_held()?
+    w.epoch = epoch
+    w.first_node = 1u32
+    w.first_site = 0u32
+    w.restart_pending()
+}
+
+/// flush over the time the events held cover
+priv fn Writer.flush_held(mut w: Writer) -> u64 needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError } {
+    w.flush(w.cols.lo, w.cols.hi)?
+}
+
+/// Write what was added since the last flush: the table entries to `stacks`, then the events as one block
+/// covering `from_ns` to `to_ns`. Returns the bytes the block took. When a write fails, the events are
+/// dropped and the table entries are kept for the next flush.
+pub fn Writer.flush(mut w: Writer, from_ns: u64, to_ns: u64) -> u64 needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError } {
+    let n = w.cols.thread.len()
+    if n == 0u64 && w.files.is_empty() && w.nodes.is_empty() && w.sites.is_empty() { return 0u64 }
+    let done = try w.write_held(from_ns, to_ns)
+    w.cols.thread.clear()
+    w.cols.kind.clear()
+    w.cols.t_ns.clear()
+    w.cols.dur_ns.clear()
+    w.cols.site.clear()
+    w.cols.blocked.clear()
+    w.cols.lo = 0u64
+    w.cols.hi = 0u64
+    // only now is it on disk; a kill before this line is told apart by the block's number
+    w.restart_pending()
+    done?
+}
+
+priv fn Writer.write_held(mut w: Writer, from_ns: u64, to_ns: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !w.files.is_empty() || !w.nodes.is_empty() || !w.sites.is_empty() { w.write_table()? }
+    if w.cols.thread.is_empty() { return 0u64 }
+    w.encode_block(from_ns, to_ns)
     let size = w.pack.out.len()
     w.room(size)?
     let last_seg = w.segments.len() - 1u64
@@ -166,8 +253,96 @@ pub fn Writer.block(
     if w.events is .Some(fd) {
         w.segments[last_seg].len = append(fd, len, w.pack.out.view_of())?
     }
-    w.seq = seq
+    w.seq += 1u32
     size
+}
+
+priv fn Writer.write_table(mut w: Writer) needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.pack.begin()
+    put_int(mut w.pack.raw, w.epoch.to_u64())
+    put_int(mut w.pack.raw, w.files.len())
+    for i in 0u64..w.files.len() {
+        put_text(mut w.pack.raw, w.files[i].path)
+        put_text(mut w.pack.raw, w.files[i].build_id)
+        put_int(mut w.pack.raw, w.files[i].size)
+        put_int(mut w.pack.raw, w.files[i].mtime_ns)
+    }
+    let first_node = w.first_node.to_u64()
+    put_int(mut w.pack.raw, first_node)
+    put_int(mut w.pack.raw, w.nodes.len())
+    for i in 0u64..w.nodes.len() { put_int(mut w.pack.raw, delta(first_node + i, w.nodes[i].parent.to_u64())) }
+    let last = 0u64
+    for i in 0u64..w.nodes.len() {
+        put_int(mut w.pack.raw, delta(last, w.nodes[i].addr))
+        last = w.nodes[i].addr
+    }
+    put_int(mut w.pack.raw, w.first_site.to_u64())
+    put_int(mut w.pack.raw, w.sites.len())
+    for i in 0u64..w.sites.len() { put_int(mut w.pack.raw, w.sites[i].node.to_u64()) }
+    last = 0u64
+    for i in 0u64..w.sites.len() {
+        put_int(mut w.pack.raw, delta(last, w.sites[i].leaf))
+        last = w.sites[i].leaf
+    }
+    for i in 0u64..w.sites.len() { w.pack.raw.push_byte(w.sites[i].what) }
+    for i in 0u64..w.sites.len() { put_int(mut w.pack.raw, w.sites[i].call.to_u64()) }
+    w.keep(TABLE)?
+    w.first_file += w.files.len()
+    w.first_node += w.nodes.len().to_u32()
+    w.first_site += w.sites.len().to_u32()
+    w.files.clear()
+    w.nodes.clear()
+    w.sites.clear()
+}
+
+/// encode the events held as the next block, in `pack.out`
+priv fn Writer.encode_block(mut w: Writer, from_ns: u64, to_ns: u64) {
+    let n = w.cols.thread.len()
+    // group by thread, keeping each thread's events in the order given
+    w.order.clear()
+    for i in 0u64..n { w.order.push((w.cols.thread[i].to_u64() << 32u64) | i) }
+    std.slice.sort_u64(mut w.order.items.slice_mut(0u64, n))
+
+    w.pack.begin()
+    let groups = 0u64
+    for k in 0u64..n {
+        if k == 0u64 || w.order[k] >> 32u64 != w.order[k - 1u64] >> 32u64 { groups += 1u64 }
+    }
+    let lo = std.num.min(from_ns, w.cols.lo)
+    let hi = std.num.max(to_ns, w.cols.hi)
+    put_block_head(mut w.pack.head, BlockHead {
+        seq: w.seq + 1u32, epoch: w.epoch, from_ns, to_ns, lo_ns: lo, hi_ns: hi, events: n.to_u32()
+    })
+    put_int(mut w.pack.head, groups)
+    put_int(mut w.pack.raw, groups)
+    let start = 0u64
+    for k in 0u64..n {
+        if k + 1u64 == n || w.order[k + 1u64] >> 32u64 != w.order[k] >> 32u64 {
+            let thread = w.order[k] >> 32u64
+            put_int(mut w.pack.raw, thread)
+            put_int(mut w.pack.raw, k + 1u64 - start)
+            start = k + 1u64
+            let who = if thread < w.threads.len() { w.threads[thread] } else { Who { tid: 0u32, pid: 0u32, named: 0u64 } }
+            put_int(mut w.pack.head, thread)
+            put_int(mut w.pack.head, who.tid.to_u64())
+            put_int(mut w.pack.head, who.pid.to_u64())
+        }
+    }
+    for k in 0u64..n { w.pack.raw.push_byte(w.cols.kind[w.order[k] & 0xFFFF_FFFFu64]) }
+    for k in 0u64..n { put_int(mut w.pack.raw, w.cols.dur_ns[w.order[k] & 0xFFFF_FFFFu64]) }
+    let last = from_ns
+    for k in 0u64..n {
+        let i = w.order[k] & 0xFFFF_FFFFu64
+        if k == 0u64 || w.order[k] >> 32u64 != w.order[k - 1u64] >> 32u64 { last = from_ns }
+        put_int(mut w.pack.raw, delta(last, w.cols.t_ns[i]))
+        last = end_of(Event { thread: 0u32, kind: w.cols.kind[i], t_ns: w.cols.t_ns[i], dur_ns: w.cols.dur_ns[i], site: 0u32 })
+    }
+    for k in 0u64..n { put_site(mut w.pack.raw, w.cols.site[w.order[k] & 0xFFFF_FFFFu64]) }
+    for k in 0u64..n {
+        let i = w.order[k] & 0xFFFF_FFFFu64
+        if w.cols.kind[i] == CALL { put_int(mut w.pack.raw, w.cols.blocked[i]) }
+    }
+    w.pack.seal(BLOCK)
 }
 
 /// have an events file open with room for `size` more bytes
@@ -186,11 +361,13 @@ priv fn Writer.room(mut w: Writer, size: u64) needs { std.sys.Fs } fails { std.s
 }
 
 /// The counts of `epoch` since it began: `counts[i]` belongs to its site i. A later call replaces an earlier
-/// one. Call it when every event counted has been passed to `block`: a reader that finds a run cut short adds
-/// the events of the blocks written after the last totals.
+/// one. Every event counted must have been added; what is held is flushed first, so that a reader that finds
+/// a run cut short can add the events that came after the last totals.
 pub fn Writer.totals(mut w: Writer, epoch: u32, counts: [Counts], buckets: [Bucket])
-    needs { std.sys.Fs } fails { std.sys.IoError }
+    needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError }
 {
+    // the totals are written even when the block cannot be
+    let flushed = try { let _ = w.flush_held()? }
     w.pack.begin()
     put_int(mut w.pack.raw, epoch.to_u64())
     put_int(mut w.pack.raw, w.seq.to_u64())
@@ -218,6 +395,7 @@ pub fn Writer.totals(mut w: Writer, epoch: u32, counts: [Counts], buckets: [Buck
         put_int(mut w.pack.raw, buckets[i].ns)
     }
     w.keep(TOTALS)?
+    flushed?
 }
 
 priv fn has_count(c: Counts) -> bool { c.n != 0u64 || c.ns != 0u64 || c.max_ns != 0u64 || c.blocked_ns != 0u64 }
@@ -254,15 +432,19 @@ pub fn Writer.slowest(mut w: Writer, list: [SlowWait]) needs { std.sys.Fs } fail
     w.keep(SLOWEST)?
 }
 
-/// close the files without a final record, as when the profiler gives up
-pub fn Writer.close(move w: Writer) needs { std.sys.Fs } {
+/// Close the files without a final record, as when the profiler gives up. What was not flushed stays in
+/// `pending`, where a reader finds it.
+pub fn Writer.close(move w: Writer) needs { std.sys.Fs, bh_sys.Sys } {
+    let empty = w.cols.thread.is_empty() && w.files.is_empty() && w.nodes.is_empty() && w.sites.is_empty()
+    if empty && w.pending.at != 0u64 { std.sys.Fs.remove(pending_name(w.dir)) ?? () }
+    w.pending.close()
     let Writer { stacks, events, .. } = move w
     std.sys.Fs.close_quiet(move stacks)
     if move events is .Some(fd) { std.sys.Fs.close_quiet(move fd) }
 }
 
-/// write the final record and close. The files are closed even when the write fails.
-pub fn Writer.finish(move w: Writer, last: Final) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// write the final record, remove `pending` and close. The files are closed even when a write fails.
+pub fn Writer.finish(move w: Writer, last: Final) needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError } {
     let out = w
     let result = try out.record_final(last)
     out.close()
@@ -270,8 +452,10 @@ pub fn Writer.finish(move w: Writer, last: Final) needs { std.sys.Fs } fails { s
 }
 
 /// the final record alone, for a caller that closes later
-pub fn Writer.record_final(mut w: Writer, last: Final) needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn Writer.record_final(mut w: Writer, last: Final) needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError } {
+    let flushed = try { let _ = w.flush_held()? }
     w.pack.begin()
     put_final(mut w.pack.raw, last)
     w.keep(FINAL)?
+    flushed?
 }

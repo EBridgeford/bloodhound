@@ -1,0 +1,128 @@
+namespace bh_runlog
+
+// What a killed writer left: the contents of `pending`, and threads and processes that no list names yet.
+
+/// what the blocks and `pending` say of a thread
+@derive(Copy)
+struct Seen {
+    tid: u32, pid: u32
+    lo_ns: u64, hi_ns: u64
+    blocked_ns: u64, pushed_ns: u64, samples: u64, stops: u64   // of the events after the last totals
+}
+
+fn Reading.see(mut r: Reading, who: Ident, lo_ns: u64, hi_ns: u64) {
+    let s = r.seen.lookup(who.index) ?? Seen { tid: who.tid, pid: who.pid, lo_ns, hi_ns, blocked_ns: 0u64, pushed_ns: 0u64, samples: 0u64, stops: 0u64 }
+    s.tid = who.tid
+    s.pid = who.pid
+    s.lo_ns = std.num.min(s.lo_ns, lo_ns)
+    s.hi_ns = std.num.max(s.hi_ns, hi_ns)
+    r.seen.insert(who.index, s)
+}
+
+fn Reading.tally(mut r: Reading, e: Event) {
+    if r.seen.lookup(e.thread) is .Some(old) {
+        let s = old
+        if e.kind == SAMPLE { s.samples += 1u64 }
+        if e.kind == PUSHED { s.pushed_ns = s.pushed_ns.saturating_add(e.dur_ns) }
+        if is_wait(e.kind) { s.blocked_ns = s.blocked_ns.saturating_add(e.dur_ns) }
+        if e.kind == PUSHED || is_wait(e.kind) { s.stops += 1u64 }
+        r.seen.insert(e.thread, s)
+    }
+}
+
+/// Add what `pending` holds to what was read. Its table entries may already be in `stacks`, and its events
+/// in a block, when the writer was killed between writing them and emptying `pending`.
+fn Reading.pending(mut r: Reading, move l: Left) {
+    if l.files.is_empty() && l.nodes.is_empty() && l.sites.is_empty() && l.events.is_empty() { return }
+    let e = try { r.epoch(l.epoch)? } catch { Bad {} => {
+        r.notes.push("pending: damaged")
+        return
+    } }
+    let slot = l.epoch.to_u64()
+    let fits = true
+    for i in 0u64..l.files.len() {
+        let number = l.first_file + i
+        if number == r.run.files.len() + 1u64 {
+            let f = l.files[i]
+            r.run.files.push(File { path: f.path.clone(), build_id: f.build_id.clone(), size: f.size, mtime_ns: f.mtime_ns })
+        } else if number > r.run.files.len() {
+            fits = false
+        }
+    }
+    for i in 0u64..l.nodes.len() {
+        let number = l.first_node + i
+        let have = r.epochs[e].node_map.len()
+        if number < have { continue }
+        if number > have || l.nodes[i].parent.to_u64() >= have {
+            fits = false
+            break
+        }
+        r.node(slot, l.nodes[i])
+    }
+    for i in 0u64..l.sites.len() {
+        let number = l.first_site + i
+        let have = r.run.site_map[slot].len()
+        if number < have { continue }
+        if number > have || l.sites[i].node.to_u64() >= r.epochs[e].node_map.len() {
+            fits = false
+            break
+        }
+        r.site(slot, l.sites[i])
+    }
+    if !fits { r.notes.push("pending: its table does not follow the one in stacks") }
+
+    // a block numbered past `seq` was written from these events
+    let n = r.seqs.len()
+    if l.events.is_empty() || (n > 0u64 && r.seqs[n - 1u64] > l.seq) || l.seq == 4294967295u32 { return }
+    let lo = l.events[0u64].t_ns
+    let hi = end_of(l.events[0u64])
+    for i in 1u64..l.events.len() {
+        lo = std.num.min(lo, l.events[i].t_ns)
+        hi = std.num.max(hi, end_of(l.events[i]))
+    }
+    for i in 0u64..l.threads.len() {
+        if l.threads[i].index.to_u64() < THREAD_MAX { r.see(l.threads[i], lo, hi) }
+    }
+    r.run.blocks.push(BlockInfo {
+        file: PENDING_FILE, offset: l.seq.to_u64(), size: l.used.to_u32(), epoch: l.epoch
+        from_ns: lo, to_ns: hi, events: l.events.len().to_u32()
+    })
+    r.seqs.push(l.seq + 1u32)
+}
+
+/// give every thread index the events use a thread, and its process one, when the lists are older than they
+fn Reading.recover_threads(mut r: Reading) {
+    let have = r.run.threads.len()
+    let top = have
+    let seen: Vec<u32> = []
+    for k in r.seen.keys() { seen.push(k) }
+    for k in seen { top = std.num.max(top, k.to_u64() + 1u64) }
+    if top == have { return }
+    let found = 0u64
+    let listed = Set.new<u32>()
+    for i in 0u64..r.run.processes.len() { let _ = listed.insert(r.run.processes[i].pid) }
+    let extra: Vec<Process> = []
+    for i in have..top {
+        let none = Seen { tid: 0u32, pid: 0u32, lo_ns: 0u64, hi_ns: 0u64, blocked_ns: 0u64, pushed_ns: 0u64, samples: 0u64, stops: 0u64 }
+        let known = r.seen.lookup(i.to_u32())
+        let s = known ?? none
+        if s.tid != 0u32 { found += 1u64 }
+        r.run.threads.push(Thread {
+            tid: s.tid, pid: s.pid, name: "", start_ns: s.lo_ns, end_ns: s.hi_ns, run_ns: 0u64
+            blocked_ns: s.blocked_ns, pushed_ns: s.pushed_ns, samples: s.samples, stops: s.stops
+        })
+        if s.pid == 0u32 { continue }
+        if listed.insert(s.pid) {
+            extra.push(Process { pid: s.pid, ppid: 0u32, name: "", exe: "", args: [], start_ns: s.lo_ns, end_ns: s.hi_ns })
+        } else {
+            for p in 0u64..extra.len() {
+                if extra[p].pid == s.pid {
+                    extra[p].start_ns = std.num.min(extra[p].start_ns, s.lo_ns)
+                    extra[p].end_ns = std.num.max(extra[p].end_ns, s.hi_ns)
+                }
+            }
+        }
+    }
+    for p in move extra { r.run.processes.push(p) }
+    if found > 0u64 { r.notes.push("$found threads are known only from events: their names and whole times are not recorded") }
+}
