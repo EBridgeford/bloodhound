@@ -235,6 +235,7 @@ def frameless(label, program, args, want, cut=0):
     check(r["exit"] == 0, f"{label}: exit {r['exit']}")
     sound(r, label)
     check(counter(r, "cut_stacks") == cut, f"{label}: cut_stacks {counter(r, 'cut_stacks')}, not {cut}")
+    check(counter(r, "joined_stacks") == 0, f"{label}: joined_stacks {counter(r, 'joined_stacks')}, though every stack fits the copy")
     t = r["truth"][0]
     got = {f: under(r, path, f) for f in want}
     for f, ns in want.items():
