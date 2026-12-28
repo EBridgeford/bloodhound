@@ -31,13 +31,14 @@ pub struct Limit {
     level: u64             // sampling runs 1 in 2^level of the time
     tracing: bool
     closed: bool
+    asked: bool            // the calls were asked for, so tracing stays on whatever it costs
     over_off: u64
     mark_cpu: u64
     mark_samples: u64
 }
 
 pub fn Limit.new() -> Limit {
-    Limit { level: 0u64, tracing: true, closed: false, over_off: 0u64, mark_cpu: 0u64, mark_samples: 0u64 }
+    Limit { level: 0u64, tracing: true, closed: false, asked: false, over_off: 0u64, mark_cpu: 0u64, mark_samples: 0u64 }
 }
 
 pub fn estimate(seen: Seen, own_ns: u64) -> u64 {
@@ -58,7 +59,7 @@ pub fn Limit.check(mut l: Limit, cpu_ns: u64, own_ns: u64, seen: Seen) {
         l.mark_cpu = cpu_ns
         l.mark_samples = seen.samples
     }
-    if l.closed { return }
+    if l.closed || l.asked { return }
     let total = estimate(seen, own_ns)
     let most = allowed(cpu_ns, TOTAL_SHARE)
     if l.tracing {

@@ -46,12 +46,14 @@ priv fn command(args: Vec<str>) -> bsqlite.OwnedVal { some_text(std.text.join(ar
 priv fn run_row(name: str, run: bh_runlog.Run, totals: Totals, samples: u64, mut rows: Rows) {
     let wall: Option<u64> = .None
     let own: Option<u64> = .None
+    let cost: Option<u64> = .None
     let code: bsqlite.OwnedVal = .Null
     let signal: bsqlite.OwnedVal = .Null
     let futex: bsqlite.OwnedVal = .Null
     if run.end is .Some(e) {
         wall = .Some(e.wall_ns)
         own = .Some(e.own_cpu_ns)
+        cost = .Some(e.est_cost_ns)
         let status = std.num.max(e.status, 0i32).to_u64()
         if status & 0x7Fu64 == 0 { code = int((status >> 8u64) & 0xFFu64) } else { signal = int(status & 0x7Fu64) }
         if !run.meta.traced.contains(FUTEX) {
@@ -59,6 +61,12 @@ priv fn run_row(name: str, run: bh_runlog.Run, totals: Totals, samples: u64, mut
         } else if e.wall_ns > 0 {
             futex = share(std.num.min(e.traced_ns, e.wall_ns), e.wall_ns)
         }
+    }
+    // cut short: as far as the events reach
+    if run.end.is_none() {
+        let last = 0u64
+        for b in run.blocks { last = std.num.max(last, b.to_ns) }
+        if last > 0 { wall = .Some(last) }
     }
     let short = 0u64
     let short_ns = 0u64
@@ -78,7 +86,7 @@ priv fn run_row(name: str, run: bh_runlog.Run, totals: Totals, samples: u64, mut
         counter(run, "instructions"), counter(run, "cycles"), counter(run, "cache_misses"), counter(run, "branch_misses")
         counter(run, "page_faults"), counter(run, "read_calls"), counter(run, "read_bytes"), counter(run, "write_calls")
         counter(run, "write_bytes"), futex, int(short), int(short_ns), int(short_samples)
-        int(lost_records(run.losses)), if lost_records(run.losses) == 0 { int(0u64) } else { counter(run, "lost_call_records") }, opt_int(own), int(if complete { 1u64 } else { 0u64 })
+        int(lost_records(run.losses)), if lost_records(run.losses) == 0 { int(0u64) } else { counter(run, "lost_call_records") }, opt_int(own), opt_int(cost), int(if complete { 1u64 } else { 0u64 })
     ])
 }
 

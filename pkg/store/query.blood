@@ -172,7 +172,11 @@ priv fn query_rows(rows: Rows, named: Vec<bool>, sql: str, limit: u64) -> Table 
     let which: Vec<u64> = [t for t in 0..TABLES if named[t]]
     let image = sqlite_image(rows, which)
     let db: bsqlite.Database = try { bsqlite.Database.open_memory(image.view_of(), .Reader)? } catch {
-        e => fail Error.BadSql { message: bsqlite.error_text(e) }
+        e => {
+            let text = bsqlite.error_text(e)
+            if text == "query exceeds resource limit" { text = "the answer is too large: select fewer columns or rows, or limit events with --from and --to" }
+            fail Error.BadSql { message: text }
+        }
     }
     defer bsqlite.Database.close(move db)
     run_select(mut db, sql, limit)?
