@@ -11,11 +11,25 @@ if [ -e "$HOME/.local/state/btrfs-space-warning" ]; then
     cat "$HOME/.local/state/btrfs-space-warning"
     exit 1
 fi
+# A long recording made up, without the kernel: 300,000 short threads and processes. What the recorder holds must
+# not grow with the threads and table epochs gone by.
+loaded() {
+    blood build bh_record_tool.main --release -o "$1/rt" >"$1/build.log" 2>&1 || { cat "$1/build.log"; fail "build"; }
+    "$1/rt" load "$1/load" 300000 >"$1/load.out" || fail "load"
+    awk 'NR > 1 && $1 == 20000 { t = $1; m = $2; e = $3 }
+         NR > 1 { last_t = $1; last_m = $2; last_e = $3; bytes = $4 }
+         END {
+             grew = last_m - m
+             printf "record: ok: load: %d threads, %d epochs: %.1f MB held, grew %.1f kB per 1,000 threads and %.1f kB per epoch after 20,000; stacks %.0f bytes a thread\n",
+                 last_t, last_e, last_m / 1e6, grew / 1e3 / ((last_t - t) / 1000), grew / 1e3 / (last_e - e), bytes / last_t
+             exit !(grew < 2000000 && last_e - e >= 8)
+         }' "$1/load.out" || { cat "$1/load.out" | tail -20; fail "memory grows with a long recording"; }
+}
 command -v python3 >/dev/null || { echo "record: skipped: no python3 for the checker"; exit 0; }
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-blood build bh_record_tool.main --release -o "$work/rt" >"$work/build.log" 2>&1 || { cat "$work/build.log"; fail "build"; }
+loaded "$work"
 scripts/known/build >"$work/known.log" 2>&1 || { cat "$work/known.log"; fail "known programs"; }
 python3 -I - "$work" "$PWD/out/known" <<'EOF'
 import json, os, signal, subprocess, sys, time
