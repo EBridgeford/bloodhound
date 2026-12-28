@@ -20,7 +20,7 @@ priv fn run_select(mut db: bsqlite.Database, sql: str, limit: u64) -> Table need
     let rows: Vec<Vec<Cell>> = []
     let shown = std.num.min(set.rows.len(), limit)
     for i in 0..shown { rows.push([cell(v) for v in set.rows[i].vals]) }
-    Table { columns, rows, left_out: set.rows.len() - shown }
+    Table { columns, rows, left_out: set.rows.len() - shown, missing: "" }
 }
 
 priv fn sql_message(e: bsqlite.Error) -> str {

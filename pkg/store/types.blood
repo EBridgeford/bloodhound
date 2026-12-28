@@ -3,7 +3,8 @@ namespace bh_store
 @derive(Show)
 pub enum Cell { Null, Int(i64), Real(f64), Text(str) }
 
-pub struct Table { pub columns: Vec<str>, pub rows: Vec<Vec<Cell>>, pub left_out: u64 }
+/// `missing` says which part of the runs' own files could not be read, "" when all of it was.
+pub struct Table { pub columns: Vec<str>, pub rows: Vec<Vec<Cell>>, pub left_out: u64, pub missing: str }
 
 @derive(Show)
 pub enum Error {

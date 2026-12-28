@@ -7,7 +7,7 @@ Package {
     deps: [
         Dep { name: "bh_sys", source: .Path { path: "../sys" }, allow_ffi: true }
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
-        Dep { name: "bh_runlog", source: .Path { path: "../runlog" }, caps: [.Fs] }
-        Dep { name: "bh_store", source: .Path { path: "../store" }, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "bh_runlog", source: .Path { path: "../runlog" }, allow_ffi: true, caps: [.Fs] }
+        Dep { name: "bh_store", source: .Path { path: "../store" }, caps: [.Clock, .Env, .Fs, .Scheduler, .Stdio] }
     ]
 }
