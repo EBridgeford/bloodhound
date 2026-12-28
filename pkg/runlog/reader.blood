@@ -343,10 +343,11 @@ pub fn read(dir: str) -> Run needs { std.sys.Fs } fails { std.sys.IoError } {
     }
     // a run still being written moves things from `pending` to the events files and `stacks`, so they are
     // read in that order: what moved in between is then found twice, and told apart, rather than missed
-    let left: Option<Left> = if std.sys.Fs.exists(pending_name(dir))? {
-        parse_pending(std.sys.Fs.read(pending_name(dir))?.view_of())
-    } else {
-        .None
+    let left: Option<Left> = try { parse_pending(std.sys.Fs.read(pending_name(dir))?.view_of()) } catch {
+        std.sys.IoError { kind, path } => {
+            if kind != .NotFound { fail std.sys.IoError { kind, path } }
+            .None
+        }
     }
     let numbers: Vec<u64> = []
     for entry in std.sys.Fs.list(dir)? {

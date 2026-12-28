@@ -18,10 +18,12 @@ priv fn event(mut j: std.json.Writer, e: bh_runlog.Event) {
 
 pub fn dump(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
     let run = bh_runlog.read(dir)?
-    let all = bh_runlog.events(run, 0u64, 18446744073709551615u64)?
+    let found = bh_runlog.events(run, 0u64, 18446744073709551615u64)?
+    let all = found.list.clone()
     let j = std.json.Writer.new()
     j.object { mut j =>
         j.field_str("cut", run.cut)
+        j.field_str("events_cut", found.cut)
         j.field_array("args") { mut j => for a in run.meta.args { j.str(a) } }
         j.field_str("cwd", run.meta.cwd)
         j.field_u64("started", run.meta.started_unix_ns)

@@ -1,21 +1,27 @@
 namespace bh_runlog_tool
 
 // bh_runlog_tool gen DIR SEED    write a run of random data
+// bh_runlog_tool victim DIR SEED write a run until killed (also DIR.added, the events added so far)
+// bh_runlog_tool verify DIR      check the run a killed victim left
 // bh_runlog_tool dump DIR        print what `read` and `events` give, as JSON
-// bh_runlog_tool bench DIR       write a large run and time writing and reading it (CPU time of this thread)
+// bh_runlog_tool bench DIR       write large runs and time writing and reading them (CPU time of this thread)
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child, std.sys.Host } {
         let args = std.os.args()
         try {
             if args.len() == 3u64 && args[0u64] == "gen" {
                 generate(args[1u64], std.num.parse_u64(args[2u64]) ?? 1u64)?
+            } else if args.len() == 3u64 && args[0u64] == "victim" {
+                victim(args[1u64], std.num.parse_u64(args[2u64]) ?? 1u64)?
+            } else if args.len() == 2u64 && args[0u64] == "verify" {
+                return verify(args[1u64])?
             } else if args.len() == 2u64 && args[0u64] == "dump" {
                 dump(args[1u64])?
             } else if args.len() == 2u64 && args[0u64] == "bench" {
                 bench(args[1u64])?
             } else {
-                std.sys.Stdio.eprintln("usage: bh_runlog_tool gen DIR SEED | dump DIR | bench DIR")
+                std.sys.Stdio.eprintln("usage: bh_runlog_tool gen DIR SEED | victim DIR SEED | verify DIR | dump DIR | bench DIR")
                 return 2u8
             }
             0u8

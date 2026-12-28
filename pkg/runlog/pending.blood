@@ -4,7 +4,7 @@ namespace bh_runlog
 // it survives the writer being killed. Each record is stored first and the byte count in the header second, so
 // a record the kill cut in two is never counted. README.md has the layout.
 
-priv const PENDING_MAGIC: u64 = 3544385890265393218u64   // "BHPEND01"
+priv const PENDING_MAGIC: u64 = 0x3130_444E_4550_4842u64   // the bytes "BHPEND01"
 priv const PENDING_HEADER: u64 = 64u64
 priv const PENDING_SIZE: u64 = 1048576u64
 priv const USED_AT: u64 = 32u64
@@ -160,7 +160,7 @@ priv fn word(b: [u8], at: u64) -> u64 {
 priv fn low32(v: u64) -> u32 { (v & 0xFFFF_FFFFu64).to_u32() }
 
 priv fn text_at(b: [u8], at: u64, n: u64) -> Option<str> {
-    let s = try { std.text.from_utf8_slice(b[at..at + n])? } catch { _ => { return .None } }
+    let s = try { std.text.from_utf8_slice(b[at..at + n])? } catch { std.Malformed { .. } => { return .None } }
     .Some(s)
 }
 

@@ -90,39 +90,44 @@ fn Reading.pending(mut r: Reading, move l: Left) {
     r.seqs.push(l.seq + 1u32)
 }
 
-/// give every thread index the events use a thread, and its process one, when the lists are older than they
+/// give every thread index the events use a thread, and every thread a process, when the lists are older
+priv fn Reading.recover_processes(mut r: Reading) {
+    let listed = Set.new<u32>()
+    for i in 0u64..r.run.processes.len() { let _ = listed.insert(r.run.processes[i].pid) }
+    let extra: Vec<Process> = []
+    let at: Map<u32, u64> = Map.new()
+    for i in 0u64..r.run.threads.len() {
+        let pid = r.run.threads[i].pid
+        let start_ns = r.run.threads[i].start_ns
+        let end_ns = r.run.threads[i].end_ns
+        if pid == 0u32 { continue }
+        if at.lookup(pid) is .Some(p) {
+            extra[p].start_ns = std.num.min(extra[p].start_ns, start_ns)
+            extra[p].end_ns = std.num.max(extra[p].end_ns, end_ns)
+        } else if !listed.contains(pid) {
+            at.insert(pid, extra.len())
+            extra.push(Process { pid, ppid: 0u32, name: "", exe: "", args: [], start_ns, end_ns })
+        }
+    }
+    for p in move extra { r.run.processes.push(p) }
+}
+
 fn Reading.recover_threads(mut r: Reading) {
     let have = r.run.threads.len()
     let top = have
     let seen: Vec<u32> = []
     for k in r.seen.keys() { seen.push(k) }
     for k in seen { top = std.num.max(top, k.to_u64() + 1u64) }
-    if top == have { return }
     let found = 0u64
-    let listed = Set.new<u32>()
-    for i in 0u64..r.run.processes.len() { let _ = listed.insert(r.run.processes[i].pid) }
-    let extra: Vec<Process> = []
     for i in have..top {
         let none = Seen { tid: 0u32, pid: 0u32, lo_ns: 0u64, hi_ns: 0u64, blocked_ns: 0u64, pushed_ns: 0u64, samples: 0u64, stops: 0u64 }
-        let known = r.seen.lookup(i.to_u32())
-        let s = known ?? none
+        let s = r.seen.lookup(i.to_u32()) ?? none
         if s.tid != 0u32 { found += 1u64 }
         r.run.threads.push(Thread {
             tid: s.tid, pid: s.pid, name: "", start_ns: s.lo_ns, end_ns: s.hi_ns, run_ns: 0u64
             blocked_ns: s.blocked_ns, pushed_ns: s.pushed_ns, samples: s.samples, stops: s.stops
         })
-        if s.pid == 0u32 { continue }
-        if listed.insert(s.pid) {
-            extra.push(Process { pid: s.pid, ppid: 0u32, name: "", exe: "", args: [], start_ns: s.lo_ns, end_ns: s.hi_ns })
-        } else {
-            for p in 0u64..extra.len() {
-                if extra[p].pid == s.pid {
-                    extra[p].start_ns = std.num.min(extra[p].start_ns, s.lo_ns)
-                    extra[p].end_ns = std.num.max(extra[p].end_ns, s.hi_ns)
-                }
-            }
-        }
     }
-    for p in move extra { r.run.processes.push(p) }
+    r.recover_processes()
     if found > 0u64 { r.notes.push("$found threads are known only from events: their names and whole times are not recorded") }
 }

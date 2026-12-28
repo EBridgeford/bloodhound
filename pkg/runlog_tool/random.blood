@@ -84,10 +84,23 @@ pub fn Columns.fill(mut c: Columns, mut r: Rng, mut t: Table, from: u64, span: u
     }
 }
 
-pub fn Columns.write(c: Columns, mut w: bh_runlog.Writer, epoch: u32, from: u64, to: u64) -> u64
-    needs { std.sys.Fs } fails { std.sys.IoError }
+/// add the events one by one, as a recorder does; a call spent half its time blocked
+pub fn Columns.add(c: Columns, mut w: bh_runlog.Writer) needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError } {
+    for i in 0u64..c.thread.len() {
+        if c.kind[i] == bh_runlog.CALL {
+            w.add_call(c.thread[i], c.t_ns[i], c.dur_ns[i], c.dur_ns[i] / 2u64, c.site[i])?
+        } else {
+            w.add_event(c.thread[i], c.kind[i], c.t_ns[i], c.dur_ns[i], c.site[i])?
+        }
+    }
+}
+
+/// add nodes `from..to` and sites `sites_from..sites_to` of the current epoch's table
+pub fn Table.declare(t: Table, mut w: bh_runlog.Writer, from: u64, to: u64, sites_from: u64, sites_to: u64)
+    needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError }
 {
-    w.block(epoch, from, to, c.thread.view_of(), c.kind.view_of(), c.t_ns.view_of(), c.dur_ns.view_of(), c.site.view_of())?
+    for i in from..to { let _ = w.add_node(t.nodes[i].parent, t.nodes[i].addr)? }
+    for i in sites_from..sites_to { let _ = w.add_site(t.sites[i])? }
 }
 
 pub fn meta() -> bh_runlog.Meta {
@@ -105,44 +118,52 @@ pub fn last_record() -> bh_runlog.Final {
     }
 }
 
-/// a run of a few epochs; seeds divisible by 3 end without final totals, as a killed profiler would
-pub fn generate(dir: str, seed: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// a run of a few epochs. Seeds divisible by 3 end as a killed profiler would: without final totals, with
+/// events still in `pending` and a thread list older than the events.
+pub fn generate(dir: str, seed: u64) needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError } {
     let w = bh_runlog.Writer.create(dir, meta())?
     let result = try fill_run(mut w, seed)
     w.close()
     result?
 }
 
-priv fn fill_run(mut w: bh_runlog.Writer, seed: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn fill_run(mut w: bh_runlog.Writer, seed: u64) needs { std.sys.Fs, bh_sys.Sys } fails { std.sys.IoError } {
     let r = rng(seed)
     w.segment_bytes = 6000u64
-    let files = [bh_runlog.File { path: "/bin/p${i}", build_id: "0af${i}", size: 1000u64 + i, mtime_ns: i } for i in 0u64..4u64]
     let c = columns()
     let from = 0u64
     let killed = seed % 3u64 == 0u64
     let epochs = 1u64 + r.below(3u64)
+    for i in 0u64..5u64 { w.add_thread(i.to_u32(), 100u32 + i.to_u32(), 100u32 + (i / 3u64).to_u32()) }
     for epoch in 0u64..epochs {
         let e = epoch.to_u32()
         // few addresses, so that epochs share paths
         let t = table(mut r, 40u64, 90u64, 5u64)
-        let none: Vec<bh_runlog.File> = []
-        let new_files: [bh_runlog.File] = if epoch == 0u64 { files.view_of() } else { none.view_of() }
-        w.table(e, new_files, t.nodes.view_of()[0u64..20u64], t.sites.view_of()[0u64..20u64])?
-        w.table(e, none.view_of(), t.nodes.view_of()[20u64..40u64], t.sites.view_of()[20u64..90u64])?
+        w.begin_epoch(e)?
+        if epoch == 0u64 {
+            for i in 0u64..4u64 {
+                let _ = w.add_file(bh_runlog.File { path: "/bin/p${i}", build_id: "0af${i}", size: 1000u64 + i, mtime_ns: i })?
+            }
+        }
+        t.declare(mut w, 0u64, 20u64, 0u64, 20u64)?
+        let _ = w.flush(from, from)?
+        t.declare(mut w, 20u64, 40u64, 20u64, 90u64)?
         for k in 0u64..6u64 {
             let n = 1u64 + r.below(400u64)
             c.fill(mut r, mut t, from, 500000000u64, n, 5u64)
-            let _ = c.write(mut w, e, from, from + 500000000u64)?
+            c.add(mut w)?
+            // the last block of a killed run is left in `pending`
+            if !killed || epoch + 1u64 < epochs || k < 5u64 { let _ = w.flush(from, from + 500000000u64)? }
             from += 500000000u64
             if k == 2u64 { w.totals(e, t.counts.view_of(), t.buckets.view_of())? }
         }
         if !killed || epoch + 1u64 < epochs { w.totals(e, t.counts.view_of(), t.buckets.view_of())? }
     }
     let threads = [
-        bh_runlog.Thread { tid: 100u32 + i.to_u32(), pid: 100u32, name: "t${i}", start_ns: i, end_ns: from, run_ns: r.below(from), blocked_ns: r.below(from), pushed_ns: r.below(from), samples: r.below(5000u64), stops: r.below(5000u64) }
+        bh_runlog.Thread { tid: 100u32 + i.to_u32(), pid: 100u32 + (i / 3u64).to_u32(), name: "t${i}", start_ns: i, end_ns: from, run_ns: r.below(from), blocked_ns: r.below(from), pushed_ns: r.below(from), samples: r.below(5000u64), stops: r.below(5000u64) }
         for i in 0u64..5u64
     ]
-    w.threads(threads[..])?
+    w.threads(threads[0u64..if killed { 2u64 } else { 5u64 }])?
     let procs = [bh_runlog.Process { pid: 100u32, ppid: 1u32, name: "p", exe: "/bin/p0", args: ["p", "-v"], start_ns: 0u64, end_ns: from }]
     w.processes(procs[..])?
     let reductions = [bh_runlog.Reduction { t_ns: 5u64, end_ns: 9u64, what: "sample_rate", detail: "500 a second" }]

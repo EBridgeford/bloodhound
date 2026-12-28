@@ -6,5 +6,4 @@ Package {
     deps: [
         Dep { name: "bh_sys", source: .Path { path: "../sys" }, allow_ffi: true }
     ]
-    ffi: Ffi { symbols: ["mmap", "munmap", "memcpy"] }
 }
