@@ -62,7 +62,7 @@ def header(data, at):
     if len(data) - at < 16 or data[at:at + 2] != b"BH" or data[at + 3] != 0:
         return None
     stored, raw, crc = (int.from_bytes(data[at + i:at + i + 4], "little") for i in (4, 8, 12))
-    if not 1 <= data[at + 2] <= 10:
+    if not 1 <= data[at + 2] <= 12:
         return None
     return data[at + 2], stored, raw, crc
 
@@ -266,7 +266,7 @@ def decode(path):
     for kind, content in sections(stacks):
         c = Cur(content)
         if kind == 1:
-            assert c.int() == 3, "version"
+            assert c.int() in (3, 4), "version"
             r["args"] = c.list(c.text)
             r["cwd"], r["started"], r["sampler"] = c.text(), c.int(), c.text()
             c.int(), c.int()
@@ -350,6 +350,8 @@ def decode(path):
             slow = c.list(lambda: (c.int(), [c.int(), c.byte(), c.int(), c.int(), c.site()]))
         elif kind == 10:
             r["end"] = [c.int(), c.int(), c.int(), c.int(), c.list(lambda: [c.text(), c.int()])] + [c.int() for _ in range(5)]
+        elif kind in (11, 12):
+            continue    # sums of wakes and locks: bh_runlog's own tests read them
         else:
             raise AssertionError(f"kind {kind} in stacks")
         c.done()

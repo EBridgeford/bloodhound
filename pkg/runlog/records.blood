@@ -28,7 +28,8 @@ priv fn empty_meta() -> Meta {
 }
 
 priv fn get_meta(mut c: Cur) -> Meta fails { Bad } {
-    if c.int()? != VERSION { fail Bad {} }
+    let version = c.int()?
+    if version < VERSION_READ || version > VERSION { fail Bad {} }
     let args = c.texts()?
     let cwd = c.text()?
     let started_unix_ns = c.int()?
