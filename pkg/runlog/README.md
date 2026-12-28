@@ -2,38 +2,53 @@
 
 Writes and reads a run directory (docs/profiler-design.md). The data types are in `types.blood`.
 
-    let w = Writer.create(dir, meta)?
-    w.table(epoch, new_files, new_nodes, new_sites)?      // before the first block that uses them
-    w.block(epoch, from_ns, to_ns, thread, kind, t_ns, dur_ns, site)?
-    w.totals(epoch, counts, buckets)?                     // cumulative for the epoch
+    let w = Writer.create(dir, meta)?               // w.has_pending() says whether a kill can be survived
+    w.add_thread(index, tid, pid)                   // before the thread's first event
+    w.add_file(file)?  w.add_node(parent, addr)?  w.add_site(site)?     // each returns the number given
+    w.add_event(thread, kind, t_ns, dur_ns, site)?  w.add_call(thread, t_ns, dur_ns, blocked_ns, site)?
+    w.flush(from_ns, to_ns)?                        // at least every half second
+    w.begin_epoch(epoch)?                           // the tables filled up: start the next, empty
+    w.totals(epoch, counts, buckets)?               // cumulative for the epoch
     w.threads(..)? w.processes(..)? w.reductions(..)? w.losses(..)? w.slowest(..)?
-    w.finish(last)?                                       // or w.close()
+    w.finish(last)?                                 // or w.close()
 
     let run = read(dir)?
-    let list = events(run, from_ns, to_ns)?
+    let found = events(run, from_ns, to_ns)?        // found.list, found.cut
+
+Writing needs `std.sys.Fs` and `bh_sys.Sys`; reading only `std.sys.Fs`. A package that depends on this one and
+writes runs says `allow_ffi: true` on its `Dep`s for `bh_runlog` and `bh_sys` and provides `bh_sys.Sys.Live`, `Raw` and `Child`.
 
 ## What a writer must keep to
 
 - **Numbering.** Files are numbered from 1 over the whole run. Within an epoch, nodes are numbered from 1 (the root, 0,
-  is never passed) and sites from 0, in the order passed to `table`. If `table` fails, pass the same items again.
-- **Threads.** An event's `thread` is an index into the list given to `threads`.
+  is never added) and sites from 0, in the order added.
+- **Threads.** An event's `thread` is an index (below 4,194,304) into the list given to `threads`.
 - **Samples.** A sample's `dur_ns` is its weight in cycles; it is added to `Counts.ns`.
-- **Totals and blocks.** Call `totals` only when every event counted so far has been passed to `block`. A reader adds
-  the events of later blocks of that epoch to the last totals.
+- **Totals.** Add every event counted before calling `totals`. It flushes first, so a reader that finds a run cut short
+  adds the events of later blocks and of `pending` to the last totals.
 - **Histograms.** Only waits (kinds 2 to 4) have buckets; use `bucket_of`.
 - **Lists.** Each of `threads`, `processes`, `reductions`, `losses`, `slowest` writes the whole list; the last one wins.
+- **Adding** costs no system call and, once the buffers have grown, no allocation. It writes to disk only when
+  `pending` is full (1 MiB, about 25,000 events).
 
 A failed write is a `std.sys.IoError`. The file keeps the length it had, so later writes (to `stacks`, after an event
-block failed) stay readable.
+block failed) stay readable. A failed `flush` drops the events it held and keeps the table entries for the next one.
+An `add_*` call that fails has still added its item.
 
 ## What a reader gets
 
 - Epochs are joined: nodes with the same parent and address are one node; sites with the same node, leaf, what and call
   are one site. Counts add (`max_ns` is the largest).
-- `run.cut` says what was left out: a section that is cut short or fails its checksum ends its file there. A missing
-  final record is `run.end == .None`.
-- Totals rebuilt from blocks lack the time blocked inside calls (events do not carry it), and `cut` says so. Waits in
-  those blocks are also added to `slowest`.
+- `run.cut` says what was left out: a section of `stacks` that is cut short or fails its checksum, or a block whose head
+  does, ends its file there. A missing final record is `run.end == .None`.
+- `read` reads each block's head only. A block whose events fail the checksum is found by `events` (`found.cut`), or by
+  `read` when it has to count them; the other blocks are unaffected.
+- What a killed writer left in `pending` is part of the run: its table entries, and its events as a last block with
+  `file == PENDING_FILE`. Nothing is counted twice when the kill fell between writing and emptying `pending`.
+- Every thread index in the events has a thread with its `tid` and `pid`, and every such `pid` a process, even when the
+  lists are older than the events. Those made up this way have empty names; their times are those of the events a
+  reader counted, `run_ns` is 0, and `cut` says how many there are.
+- Waits in blocks and `pending` counted after the last totals are also added to `slowest`.
 - `events` returns those going on in `[from_ns, to_ns]`, both ends included: `t_ns <= to_ns` and end `>= from_ns`,
   where the end is `t_ns` for a sample and `t_ns + dur_ns` otherwise. They are in order of `t_ns`, then thread. A site
   the reader has no table for is `NO_SITE`.
@@ -41,10 +56,11 @@ block failed) stay readable.
 
 ## Files
 
-| Name | Sections |
+| Name | Holds |
 |---|---|
-| `stacks` | kinds 1, 2, 4 to 10 |
-| `events.0000`, `events.0001`, ... | kind 3 only; a new file starts before one would pass 8 MiB |
+| `stacks` | sections of kinds 1, 2, 4 to 10 |
+| `events.0000`, `events.0001`, ... | sections of kind 3 only; a new file starts before one would pass 8 MiB |
+| `pending` | what has been added since the last flush (below); removed by `finish` |
 | `events.tmp` | only while `drop_middle` rewrites a file; readers ignore it |
 
 Numbers are never reused, so after dropping there are gaps.
@@ -57,9 +73,9 @@ Numbers are never reused, so after dropping there are gaps.
 | 2 | 1 | kind |
 | 3 | 1 | 0 |
 | 4 | 4 | stored size, little-endian |
-| 8 | 4 | raw size, little-endian (of all frames together) |
+| 8 | 4 | size of the zstd frame's content, little-endian |
 | 12 | 4 | CRC-32C of the stored bytes, little-endian |
-| 16 | stored size | zstd frames: one, or two for kind 3 |
+| 16 | stored size | one zstd frame; for kind 3 a head first (below) |
 
 The checksum does not cover the header. A damaged header shows as a wrong magic, an unknown kind, a size that does not
 fit, or content that does not parse to exactly its end.
@@ -75,7 +91,7 @@ fit, or content that does not parse to exactly its end.
 
 ## Kinds
 
-**1 meta** (first section of `stacks`): `int` version (1); list of `text` args; `text` cwd; `int` started_unix_ns;
+**1 meta** (first section of `stacks`): `int` version (2); list of `text` args; `text` cwd; `int` started_unix_ns;
 `text` sampler; `int` period; `int` outside_after_ns; list of `int` traced; list of `text` missing.
 
 **2 table**: `int` epoch; list of files (`text` path, `text` build_id, `int` size, `int` mtime_ns);
@@ -84,12 +100,15 @@ then nodes: `int` number of the first, `int` count n, n times `diff(own number, 
 then sites: `int` number of the first, `int` count m, m times `int` node, m times leaf as `diff(previous leaf, leaf)`
 starting from 0, m `byte` what, m times `int` call. The columns follow one another.
 
-**3 event block**: two frames.
-Frame 1: `int` seq (1, 2, ... in the order written), `int` epoch, `int` from_ns, `diff(from, to)`, `diff(from, lo)`,
-`diff(from, hi)` (lo and hi widen from and to to the events), `int` events n, `int` raw size of frame 2.
-Frame 2: `int` groups, then for each `int` thread and `int` count (the counts add up to n); then in that order, by
+**3 event block**: the stored bytes are: the head's length (4 bytes, little-endian), the head, the CRC-32C of the
+head (4 bytes, little-endian), then the zstd frame.
+Head, not compressed: `int` seq (1, 2, ... in the order written), `int` epoch, `int` from_ns, `diff(from, to)`,
+`diff(from, lo)`, `diff(from, hi)` (lo and hi widen from and to to the events), `int` events n; then a list, for
+each thread with events in the block, of `int` index, `int` tid, `int` pid.
+Frame: `int` groups, then for each `int` thread and `int` count (the counts add up to n); then in that order, by
 column: n `byte` kind; n `int` dur_ns; n start times as `diff(end of the group's previous event, t_ns)`, the first
-of a group from `from_ns` (end as for `events` above, capped at 2^64-1); n `site`.
+of a group from `from_ns` (end as for `events` above, capped at 2^64-1); n `site`; then for each event of kind
+CALL only, in the same order, `int` blocked_ns.
 
 **4 totals**: `int` epoch; `int` seq of the last block counted; list of sites with a count: `int` gap (site number
 minus one more than the previous entry's, the first from 0), `int` n, ns, max_ns, blocked_ns; then list of buckets:
@@ -109,20 +128,44 @@ samples, stops.
 **10 final**: `int` status (the 32 bits of the wait status), wall_ns, user_ns, kernel_ns; list of counters (`text` name,
 `int` value); `int` traced_ns, own_cpu_ns, est_cost_ns, records, samples.
 
+## pending
+
+A file of 1 MiB mapped into the writer's memory. All numbers are little-endian and fixed in size; unused bytes are 0.
+The header is 64 bytes: at 0 the 8 bytes `BHPEND01`; at 8 seq (u32), the number of the last block written when the
+records were started, and at 12 their epoch (u32); at 16 the number of the first file (u32) and at 20 of the first
+node (u32) the records add; at 24 of the first site (u32); at 32 used (u64), the bytes of records that count.
+
+Records follow one another from byte 64, each stored before `used` is raised over it. A record starts with a u64
+whose low byte is its type:
+
+| Type | First u64 | Then |
+|---|---|---|
+| 1 event | type, kind << 8, thread << 32 | u64 t_ns, dur_ns, blocked_ns, site (40 bytes) |
+| 2 node | type, parent << 32 | u64 addr |
+| 3 site | type, what << 8, call << 16, node << 32 | u64 leaf |
+| 4 thread | type, index << 32 | u32 tid, u32 pid |
+| 5 file | type, path length << 32 | u64 build_id length, size, mtime_ns; path and build_id bytes, padded to 8 |
+
+A thread record precedes the thread's first event. To empty `pending`, `used` is set to 0 first, then the rest.
+
+A reader takes the table entries whose numbers `stacks` does not already have. It takes the events only when no block
+on disk has a number above seq (the kill fell before the block was written); they then count as block seq + 1.
+
 ## Dropping
 
 `drop_middle(bytes_wanted, keep)` takes the oldest events files other than the oldest and the newest. A block holding an
 event equal to one of `keep` in thread, kind, t_ns and dur_ns stays; the file is rewritten with those blocks, or removed.
-It returns the bytes freed and the lost intervals (`from_ns`, `to_ns` as written).
+It returns the bytes freed and the lost intervals (`from_ns`, `to_ns` as written). A block that cannot be read goes.
 
 ## Cost
 
-CPU time of one thread, on a shared machine, so rough (`bh_runlog_tool bench DIR`): 40,000 nodes, 60,000 sites, 100
-blocks of 7,500 events each. Writing blocks: 0.08 to 0.13 % of one core at 15,000 events a second, 8.7 bytes an event
-for random data. `read`: 11 to 17 ms. `events` of one second: 0.9 ms. `read` checks every event block's checksum, so it
-grows with the run: 37 ms with 1,000 blocks (65 MB).
+CPU time of one thread on a shared machine, so rough (`bh_runlog_tool bench DIR`): 40,000 nodes, 60,000 sites, blocks of
+7,500 events. `add_event`/`add_call` 17 to 30 ns, `add_node` 10 to 25 ns, `add_site` 10 to 17 ns. Adding and flushing
+together: 0.10 to 0.18 % of one core at 15,000 events a second, 9.1 bytes an event for random data. `read`: 11 to 12 ms
+with 100 blocks and 17 to 19 ms with 1,000. `events` of one second: 0.9 to 1.4 ms.
 
 ## Checks
 
-`blood test pkg/runlog`, and `scripts/known/check_runlog.py TOOL`, which decodes runs from this description alone and
-compares with `bh_runlog_tool dump`.
+`blood test pkg/runlog`, and `scripts/test.d/runlog.sh`: `scripts/known/check_runlog.py TOOL` decodes runs from this
+description alone and compares with `bh_runlog_tool dump`; with `--kill 200` it kills a writer (`kill -9`) at random
+moments and checks each run.

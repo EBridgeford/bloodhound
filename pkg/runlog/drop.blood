@@ -46,19 +46,29 @@ priv fn sort_blocks(b: [u8], wanted: Set<WaitKey>) -> (Vec<u8>, Vec<Gap>) {
     let stay: Vec<u8> = []
     let gaps: Vec<Gap> = []
     let at = 0u64
-    while section_at(b, at) is .Some(h) {
+    while header_at(b, at) is .Some(h) {
+        if h.stored > b.len() - at - HEADER { break }
         let end = at + HEADER + h.stored
         if h.kind == BLOCK {
             let stored = b[at + HEADER..end]
-            let (head, events) = try { block_events(stored, h.raw)? } catch { Bad {} => { break } }
             let held = false
-            for i in 0u64..events.len() {
-                if is_wait(events[i].kind) && wanted.contains(key_of(events[i])) { held = true }
+            if section_at(b, at) is .Some(_) {
+                let decoded = try block_events(stored, h.raw)
+                if move decoded is .Ok(got) {
+                    let (_, events, _) = got
+                    for i in 0u64..events.len() {
+                        if is_wait(events[i].kind) && wanted.contains(key_of(events[i])) { held = true }
+                    }
+                }
             }
             if held {
                 for i in at..end { stay.push(b[i]) }
             } else {
-                gaps.push(Gap { from_ns: head.from_ns, to_ns: head.to_ns })
+                let head = try block_head(stored)
+                if move head is .Ok(got) {
+                    let (of, _, _) = got
+                    gaps.push(Gap { from_ns: of.from_ns, to_ns: of.to_ns })
+                }
             }
         }
         at = end

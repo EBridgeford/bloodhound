@@ -11,3 +11,10 @@ Blood 0.0.25.
    `let w = Writer.create(dir, meta)?; errdefer w.close(); w.work()?; w.finish(last)?` is refused with
    `use_after_move` at the `errdefer`. The code uses `let r = try w.work(); w.close(); r?`, or `defer` when the
    value is never moved otherwise.
+
+3. **A dependent package without `allow_ffi` refuses the dependency's own tests.** `bh_runlog` depends on `bh_sys`
+   with `allow_ffi: true` and its tests `provide { bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child, .. }`. While another
+   workspace member (`bh_runlog_tool`) depended on `bh_runlog` without `allow_ffi: true`, `blood test pkg/runlog`
+   refused each of those tests with `cannot provide bh_sys.Sys.Live: package does not declare capability .Ffi`.
+   The message names neither the other package nor `allow_ffi` on it, and its advice (add `ffi` to this package's
+   manifest) changes nothing. Adding `allow_ffi: true` to the dependent's `Dep` fixes it.

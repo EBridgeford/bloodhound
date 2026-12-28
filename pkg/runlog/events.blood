@@ -1,48 +1,87 @@
 namespace bh_runlog
 
-// Events back from disk, decoding only the blocks asked for.
+// Events back from disk, decoding only the blocks asked for. A block's checksum is checked here.
 
-/// Read and decode the given blocks, in order. A block that is no longer as it was read is passed over.
-priv fn each_block(dir: str, blocks: [BlockInfo], take: |BlockInfo, Vec<Event>| -> ())
+/// what `events` found. `cut` says which blocks it had to leave out, "" when none.
+pub struct Events { pub list: Vec<Event>, pub cut: str }
+
+/// read `size` bytes at `at` onto the end of `into`, or as many as there are
+priv fn read_span(fd: std.os.Fd, at: u64, size: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let start = into.len()
+    while into.len() - start < size {
+        let had = into.len() - start
+        if std.sys.Fs.read_at(fd, at + had, size - had, mut into)? == 0u64 { break }
+    }
+}
+
+/// the events still in `pending`, if it is as it was when the run was read
+priv fn pending_events(dir: str, b: BlockInfo) -> Option<(Vec<Event>, Vec<u64>)> needs { std.sys.Fs } {
+    let bytes = try { std.sys.Fs.read(pending_name(dir))? } catch { std.sys.IoError { .. } => { return .None } }
+    if parse_pending(bytes.view_of()) is .Some(left) {
+        let n = b.events.to_u64()
+        if left.seq.to_u64() != b.offset || left.events.len() < n { return .None }
+        let Left { events, blocked, .. } = move left
+        events.truncate(n)
+        blocked.truncate(n)
+        return .Some((events, blocked))
+    }
+    .None
+}
+
+/// Read and decode the given blocks, in order. Returns a note for each that could not be.
+priv fn each_block(dir: str, blocks: [BlockInfo], take: |BlockInfo, Vec<Event>, Vec<u64>| -> ()) -> Vec<str>
     needs { std.sys.Fs } fails { std.sys.IoError }
 {
+    let notes: Vec<str> = []
     let buf = std.bytes.Bytes.new()
     let i = 0u64
     while i < blocks.len() {
         let file = blocks[i].file
+        if file == PENDING_FILE {
+            let b = blocks[i]
+            i += 1u64
+            if pending_events(dir, b) is .Some(got) {
+                let (events, blocked) = got
+                take(b, events, blocked)
+            } else {
+                notes.push("pending changed since the run was read, ${b.events} events left out")
+            }
+            continue
+        }
         let fd = std.sys.Fs.open(events_name(dir, file.to_u64()), .Read)?
         defer std.sys.Fs.close_quiet(move fd)
         while i < blocks.len() && blocks[i].file == file {
             let b = blocks[i]
             i += 1u64
             buf.clear()
-            let size = b.size.to_u64()
-            while buf.len() < size {
-                let got = std.sys.Fs.read_at(fd, b.offset + buf.len(), size - buf.len(), mut buf)?
-                if got == 0u64 { break }
-            }
+            read_span(fd, b.offset, b.size.to_u64(), mut buf)?
             let bytes = buf.view_of()
+            let good = false
             if section_at(bytes, 0u64) is .Some(h) {
-                if h.kind != BLOCK { continue }
-                let decoded = try block_events(bytes[HEADER..HEADER + h.stored], h.raw)
-                if move decoded is .Ok(pair) {
-                    let (_, events) = pair
-                    take(b, events)
+                if h.kind == BLOCK {
+                    let decoded = try block_events(bytes[HEADER..HEADER + h.stored], h.raw)
+                    if move decoded is .Ok(got) {
+                        let (_, events, blocked) = got
+                        take(b, events, blocked)
+                        good = true
+                    }
                 }
             }
+            if !good { notes.push("events file $file: damaged block at byte ${b.offset}, ${b.events} events left out") }
         }
     }
+    notes
 }
 
 /// The events of `run` that were going on between `from_ns` and `to_ns` (both included), over all threads, in
 /// time order. Sites are indexes of `run.sites`.
-pub fn events(run: Run, from_ns: u64, to_ns: u64) -> Vec<Event> needs { std.sys.Fs } fails { std.sys.IoError } {
+pub fn events(run: Run, from_ns: u64, to_ns: u64) -> Events needs { std.sys.Fs } fails { std.sys.IoError } {
     let want: Vec<BlockInfo> = []
     for i in 0u64..run.blocks.len() {
         if run.blocks[i].from_ns <= to_ns && run.blocks[i].to_ns >= from_ns { want.push(run.blocks[i]) }
     }
     let out: Vec<Event> = []
-    each_block(run.dir, want.view_of()) { b, list =>
+    let notes = each_block(run.dir, want.view_of()) { b, list, _ =>
         for i in 0u64..list.len() {
             let e = list[i]
             if e.t_ns <= to_ns && end_of(e) >= from_ns {
@@ -53,5 +92,5 @@ pub fn events(run: Run, from_ns: u64, to_ns: u64) -> Vec<Event> needs { std.sys.
     out.sort_by { (a: Event, b: Event) -> std.Ordering =>
         if a.t_ns != b.t_ns { a.t_ns.cmp(b.t_ns) } else { a.thread.cmp(b.thread) }
     }
-    out
+    Events { list: out, cut: std.text.join(notes, "; ") }
 }

@@ -18,12 +18,12 @@ priv const LOSSES: u8 = 8u8
 priv const SLOWEST: u8 = 9u8
 priv const FINAL: u8 = 10u8
 
-priv const VERSION: u64 = 1u64
+priv const VERSION: u64 = 2u64
 
 /// buffers reused for every section written, so that writing does not allocate once they have grown
 struct Packer {
     raw: std.bytes.Bytes
-    head: std.bytes.Bytes      // the small first frame of an event block
+    head: std.bytes.Bytes      // the uncompressed head of an event block
     out: Vec<u8>
     scratch: std.compress.zstd.CompressScratch
 }
@@ -31,7 +31,7 @@ struct Packer {
 fn Packer.new() -> Packer {
     Packer {
         raw: std.bytes.Bytes.with_capacity(65536u64)
-        head: std.bytes.Bytes.with_capacity(64u64)
+        head: std.bytes.Bytes.with_capacity(256u64)
         out: Vec.with_capacity(65536u64)
         scratch: std.compress.zstd.CompressScratch.new()
     }
@@ -45,12 +45,14 @@ fn Packer.begin(mut p: Packer) {
     for _ in 0u64..HEADER { p.out.push(0u8) }
 }
 
-/// compress what is in `head`, then `raw`, as the zstd frames of this section
-fn Packer.frames(mut p: Packer) {
-    if !p.head.is_empty() {
-        let _ = std.compress.zstd.compress_with_scratch_into(p.head.view_of(), mut p.scratch, mut p.out)
-    }
-    let _ = std.compress.zstd.compress_with_scratch_into(p.raw.view_of(), mut p.scratch, mut p.out)
+/// the head of an event block as it is, then its own checksum, so that it can be read alone
+fn Packer.put_head(mut p: Packer) {
+    if p.head.is_empty() { return }
+    let len = p.head.len()
+    for i in 0u64..4u64 { p.out.push(((len >> (i * 8u64)) & 255u64).to_u8()) }
+    for i in 0u64..len { p.out.push(p.head.byte(i)) }
+    let crc = std.hash.crc32c(p.head.view_of()).to_u64()
+    for i in 0u64..4u64 { p.out.push(((crc >> (i * 8u64)) & 255u64).to_u8()) }
 }
 
 priv fn put_le(mut out: Vec<u8>, at: u64, v: u64) {
@@ -59,8 +61,9 @@ priv fn put_le(mut out: Vec<u8>, at: u64, v: u64) {
 
 /// compress and fill in the header; `out` is then the whole section
 fn Packer.seal(mut p: Packer, kind: u8) {
-    p.frames()
-    let raw_len = p.head.len() + p.raw.len()
+    p.put_head()
+    let _ = std.compress.zstd.compress_with_scratch_into(p.raw.view_of(), mut p.scratch, mut p.out)
+    let raw_len = p.raw.len()
     let stored = p.out.len() - HEADER
     let crc = std.hash.crc32c(p.out.view_of()[HEADER..p.out.len()])
     p.out[0u64] = 66u8
@@ -80,14 +83,23 @@ priv fn get_le(b: [u8], at: u64) -> u64 {
 @derive(Copy)
 priv struct Head { kind: u8, stored: u64, raw: u64, crc: u64 }
 
-/// the header at `at`, if it is one and its section is complete and unchanged
-priv fn section_at(b: [u8], at: u64) -> Option<Head> {
+/// the header at `at`, if it is one, whether or not all it describes is there
+priv fn header_at(b: [u8], at: u64) -> Option<Head> {
     if b.len() - at < HEADER { return .None }
     if b[at] != 66u8 || b[at + 1u64] != 72u8 || b[at + 3u64] != 0u8 { return .None }
     let h = Head { kind: b[at + 2u64], stored: get_le(b, at + 4u64), raw: get_le(b, at + 8u64), crc: get_le(b, at + 12u64) }
-    if h.kind < META || h.kind > FINAL || h.raw > RAW_MAX || h.stored > b.len() - at - HEADER { return .None }
-    if std.hash.crc32c(b[at + HEADER..at + HEADER + h.stored]).to_u64() != h.crc { return .None }
+    if h.kind < META || h.kind > FINAL || h.raw > RAW_MAX || h.stored > RAW_MAX { return .None }
     .Some(h)
+}
+
+/// the header at `at`, if its section is complete and unchanged
+priv fn section_at(b: [u8], at: u64) -> Option<Head> {
+    if header_at(b, at) is .Some(h) {
+        if h.stored > b.len() - at - HEADER { return .None }
+        if std.hash.crc32c(b[at + HEADER..at + HEADER + h.stored]).to_u64() != h.crc { return .None }
+        return .Some(h)
+    }
+    .None
 }
 
 priv fn inflate(b: [u8], max: u64) -> Vec<u8> fails { Bad } {

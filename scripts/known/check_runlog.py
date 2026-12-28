@@ -7,20 +7,28 @@
 compare with what bh_runlog reads.
 
 usage: check_runlog.py TOOL [DIR...]
+       check_runlog.py TOOL --kill N [SEED]
 TOOL is a built bh_runlog_tool. Without DIR it makes random runs (whole, killed, cut and damaged) itself.
+With --kill it kills a writer (kill -9) at N random moments and checks what each leaves.
 """
 import json
 import os
+import random
 import shutil
+import signal
+import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 import zstandard
 
 NO_SITE = 0xFFFFFFFF
 M64 = (1 << 64) - 1
-SAMPLE, WAIT_TRACED, WAIT_LAST, CALL = 0, 2, 4, 5
+SAMPLE, PUSHED, WAIT_TRACED, WAIT_LAST, CALL = 0, 1, 2, 4, 5
+PENDING_FILE = 0xFFFFFFFF
+THREAD_MAX = 1 << 22
 
 CRC = []
 for i in range(256):
@@ -48,18 +56,48 @@ def frames(data):
     return out
 
 
+def header(data, at):
+    """(kind, stored, raw, crc) of the section header at `at`, or None"""
+    if len(data) - at < 16 or data[at:at + 2] != b"BH" or data[at + 3] != 0:
+        return None
+    stored, raw, crc = (int.from_bytes(data[at + i:at + i + 4], "little") for i in (4, 8, 12))
+    if not 1 <= data[at + 2] <= 10:
+        return None
+    return data[at + 2], stored, raw, crc
+
+
 def sections(data):
-    """(kind, frames, offset, size) until the end or the first section that is not whole"""
+    """(kind, content) of `stacks` until the end or the first section that is not whole"""
     at = 0
-    while len(data) - at >= 16 and data[at:at + 2] == b"BH" and data[at + 3] == 0:
-        kind = data[at + 2]
-        stored, raw, crc = (int.from_bytes(data[at + i:at + i + 4], "little") for i in (4, 8, 12))
+    while head := header(data, at):
+        kind, stored, raw, crc = head
         body = data[at + 16:at + 16 + stored]
-        if not 1 <= kind <= 10 or len(body) != stored or crc32c(body) != crc:
+        if len(body) != stored or crc32c(body) != crc:
             return
         parts = frames(body)
-        assert sum(map(len, parts)) == raw, "raw size"
-        yield kind, parts, at, 16 + stored
+        assert len(parts) == 1 and len(parts[0]) == raw, "raw size"
+        yield kind, parts[0]
+        at += 16 + stored
+
+
+def blocks_of(data):
+    """(head, events or None when damaged, offset, size) of an events file, up to the first bad head"""
+    at = 0
+    while head := header(data, at):
+        kind, stored, raw, crc = head
+        body = data[at + 16:at + 16 + stored]
+        if kind != 3 or len(body) != stored or stored < 8:
+            return
+        n = int.from_bytes(body[:4], "little")
+        if n > stored - 8 or crc32c(body[4:4 + n]) != int.from_bytes(body[4 + n:8 + n], "little"):
+            return
+        b = block_head(body[4:4 + n])
+        events = None
+        if crc32c(body) == crc:
+            (content,) = frames(body[8 + n:])
+            assert len(content) == raw, "raw size"
+            events = block_events(b, content)
+        yield b, events, at, 16 + stored
         at += 16 + stored
 
 
@@ -99,19 +137,25 @@ class Cur:
         assert self.i == len(self.b), "bytes left over"
 
 
-def block(parts):
-    h = Cur(parts[0])
+def block_head(data):
+    h = Cur(data)
     seq, epoch, start = h.int(), h.int(), h.int()
     h.diff(start)
     lo, hi = h.diff(start), h.diff(start)
-    n, body = h.int(), h.int()
+    n = h.int()
+    threads = h.list(lambda: (h.int(), h.int(), h.int()))
     h.done()
-    assert body == len(parts[1])
-    c = Cur(parts[1])
+    return dict(seq=seq, epoch=epoch, start=start, lo=lo, hi=hi, n=n, threads=threads)
+
+
+def block_events(b, data):
+    """[thread, kind, t, dur, site, blocked] for each event"""
+    c = Cur(data)
     threads = []
     for _ in range(c.int()):
         t, k = c.int(), c.int()
         threads += [t] * k
+    n, start = b["n"], b["start"]
     assert len(threads) == n
     kinds = [c.byte() for _ in range(n)]
     durs = [c.int() for _ in range(n)]
@@ -121,12 +165,64 @@ def block(parts):
         if i == 0 or threads[i] != threads[i - 1]:
             last = start
         t = c.diff(last)
-        last = t if kinds[i] == SAMPLE else min(M64, t + durs[i])
-        events.append([threads[i], kinds[i], t, durs[i], 0])
+        last = end_of(kinds[i], t, durs[i])
+        events.append([threads[i], kinds[i], t, durs[i], 0, 0])
     for e in events:
         e[4] = c.site()
+    for e in events:
+        if e[1] == CALL:
+            e[5] = c.int()
     c.done()
-    return dict(seq=seq, epoch=epoch, lo=lo, hi=hi, events=events)
+    return events
+
+
+def end_of(kind, t, dur):
+    return t if kind == SAMPLE else min(M64, t + dur)
+
+
+def pending(path):
+    """what `pending` holds up to the first record that is not whole, or None"""
+    try:
+        with open(os.path.join(path, "pending"), "rb") as f:
+            data = f.read()
+    except FileNotFoundError:
+        return None
+    if len(data) < 64 or data[:8] != b"BHPEND01":
+        return None
+
+    def word(at):
+        return struct.unpack_from("<Q", data, at)[0]
+
+    used = min(word(32), len(data) - 64)
+    p = dict(seq=word(8) & 0xFFFFFFFF, epoch=word(8) >> 32, used=used, file=word(16) & 0xFFFFFFFF,
+             node=word(16) >> 32, site=word(24) & 0xFFFFFFFF, files=[], nodes=[], sites=[], threads=[], events=[])
+    at, end = 64, 64 + used
+    while end - at >= 16:
+        a = word(at)
+        kind, high = a & 255, a >> 32
+        if kind == 1 and end - at >= 40:
+            p["events"].append([high, (a >> 8) & 255, word(at + 8), word(at + 16), word(at + 32) & 0xFFFFFFFF, word(at + 24)])
+            at += 40
+        elif kind == 2:
+            p["nodes"].append((high, word(at + 8)))
+            at += 16
+        elif kind == 3:
+            p["sites"].append((high, word(at + 8), (a >> 8) & 255, (a >> 16) & 0xFFFF))
+            at += 16
+        elif kind == 4:
+            p["threads"].append((high, word(at + 8) & 0xFFFFFFFF, word(at + 8) >> 32))
+            at += 16
+        elif kind == 5 and end - at >= 32:
+            n, m = high, word(at + 8)
+            size = 32 + (n + m + 7) // 8 * 8
+            if size > end - at:
+                break
+            text = data[at + 32:at + 32 + n + m]
+            p["files"].append([text[:n].decode(), text[n:].decode(), word(at + 16), word(at + 24)])
+            at += size
+        else:
+            break
+    return p
 
 
 def decode(path):
@@ -135,17 +231,39 @@ def decode(path):
              processes=[], reductions=[], losses=[], blocks=[], events=[])
     node_ids, site_ids, buckets, epochs = {}, {}, {}, {}
     slow = []
+    seen = {}
+
+    def see(t, tid, pid, lo, hi):
+        if t >= THREAD_MAX:
+            return
+        s = seen.setdefault(t, dict(lo=lo, hi=hi, blocked=0, pushed=0, samples=0, stops=0))
+        s.update(tid=tid, pid=pid, lo=min(s["lo"], lo), hi=max(s["hi"], hi))
+
+    def add_node(e, local, a):
+        parent = e["nodes"][local]
+        if (parent, a) not in node_ids:
+            node_ids[(parent, a)] = len(r["nodes"])
+            r["nodes"].append([parent, a])
+        e["nodes"].append(node_ids[(parent, a)])
+
+    def add_site(e, node, leaf, what, call):
+        key = (e["nodes"][node], leaf, what, call)
+        if key not in site_ids:
+            site_ids[key] = len(r["sites"])
+            r["sites"].append([*key, 0, 0, 0, 0])
+        e["sites"].append(site_ids[key])
+
+    left = pending(path)
 
     def epoch(n):
         return epochs.setdefault(n, dict(nodes=[0], sites=[], upto=0, totals=None))
 
     with open(os.path.join(path, "stacks"), "rb") as f:
         stacks = f.read()
-    for kind, parts, _, _ in sections(stacks):
-        assert len(parts) == 1
-        c = Cur(parts[0])
+    for kind, content in sections(stacks):
+        c = Cur(content)
         if kind == 1:
-            assert c.int() == 1, "version"
+            assert c.int() == 2, "version"
             r["args"] = c.list(c.text)
             r["cwd"], r["started"], r["sampler"] = c.text(), c.int(), c.text()
             c.int(), c.int()
@@ -161,12 +279,7 @@ def decode(path):
             a = 0
             for local in parents:
                 a = c.diff(a)
-                key = (e["nodes"][local], a)
-                parent = key[0]
-                if key not in node_ids:
-                    node_ids[key] = len(r["nodes"])
-                    r["nodes"].append([parent, a])
-                e["nodes"].append(node_ids[key])
+                add_node(e, local, a)
             first, m = c.int(), c.int()
             assert first == len(e["sites"])
             nodes = [c.int() for _ in range(m)]
@@ -176,12 +289,8 @@ def decode(path):
                 leaves.append(leaf)
             whats = [c.byte() for _ in range(m)]
             calls = [c.int() for _ in range(m)]
-            for node, leaf, what, call in zip(nodes, leaves, whats, calls):
-                key = (e["nodes"][node], leaf, what, call)
-                if key not in site_ids:
-                    site_ids[key] = len(r["sites"])
-                    r["sites"].append([*key, 0, 0, 0, 0])
-                e["sites"].append(site_ids[key])
+            for site in zip(nodes, leaves, whats, calls):
+                add_site(e, *site)
         elif kind == 4:
             e = epoch(c.int())
             e["upto"] = c.int()
@@ -224,12 +333,31 @@ def decode(path):
     for number in numbers:
         with open(os.path.join(path, "events.%04d" % number), "rb") as f:
             data = f.read()
-        for kind, parts, at, size in sections(data):
-            assert kind == 3
-            b = block(parts)
-            b.update(file=number, at=at, size=size)
+        for b, events, at, size in blocks_of(data):
+            b.update(file=number, at=at, size=size, events=events)
             blocks.append(b)
+            for t, tid, pid in b["threads"]:
+                see(t, tid, pid, b["lo"], b["hi"])
     blocks.sort(key=lambda b: b["seq"])
+
+    if left and (left["files"] or left["nodes"] or left["sites"] or left["events"]):
+        e = epoch(left["epoch"])
+        for i, f in enumerate(left["files"]):
+            if left["file"] + i == len(r["files"]) + 1:
+                r["files"].append(f)
+        for i, (parent, a) in enumerate(left["nodes"]):
+            if left["node"] + i == len(e["nodes"]):
+                add_node(e, parent, a)
+        for i, site in enumerate(left["sites"]):
+            if left["site"] + i == len(e["sites"]):
+                add_site(e, *site)
+        if left["events"] and not (blocks and blocks[-1]["seq"] > left["seq"]):
+            lo = min(x[2] for x in left["events"])
+            hi = max(end_of(x[1], x[2], x[3]) for x in left["events"])
+            for t, tid, pid in left["threads"]:
+                see(t, tid, pid, lo, hi)
+            blocks.append(dict(file=PENDING_FILE, at=left["seq"], size=left["used"], seq=left["seq"] + 1,
+                               epoch=left["epoch"], lo=lo, hi=hi, n=len(left["events"]), events=left["events"]))
 
     for number, e in epochs.items():
         if e["totals"] is None:
@@ -247,13 +375,23 @@ def decode(path):
 
     rebuilt = []
     for b in blocks:
-        r["blocks"].append([b["file"], b["at"], b["size"], b["epoch"], b["lo"], b["hi"], len(b["events"])])
+        r["blocks"].append([b["file"], b["at"], b["size"], b["epoch"], b["lo"], b["hi"], b["n"]])
         late = b["seq"] > epochs.get(b["epoch"], {}).get("upto", 0)
-        for t, kind, start, dur, local in b["events"]:
+        for t, kind, start, dur, local, blocked in b["events"] or []:
             site = site_of(b["epoch"], local)
             r["events"].append([t, kind, start, dur, site])
-            if late and kind <= CALL and site != NO_SITE:
-                count(site, 1, dur, dur, 0)
+            if not late:
+                continue
+            if s := seen.get(t):
+                s["samples"] += kind == SAMPLE
+                if kind == PUSHED:
+                    s["pushed"] += dur
+                if WAIT_TRACED <= kind <= WAIT_LAST:
+                    s["blocked"] += dur
+                if kind == PUSHED or WAIT_TRACED <= kind <= WAIT_LAST:
+                    s["stops"] += 1
+            if kind <= CALL and site != NO_SITE:
+                count(site, 1, dur, dur, blocked)
                 if WAIT_TRACED <= kind <= WAIT_LAST:
                     bucket(site, max(dur.bit_length() - 1, 0), 1, dur)
                     rebuilt.append((b["epoch"], [t, kind, start, dur, local]))
@@ -264,13 +402,26 @@ def decode(path):
     for n, e in slow + rebuilt:
         once.setdefault((-e[3], e[2], e[0], e[1]), e[:4] + [site_of(n, e[4])])
     r["slowest"] = [once[k] for k in sorted(once)][:100]
+
+    # threads and processes the lists are too old to have
+    for t in range(len(r["threads"]), max(seen, default=-1) + 1):
+        s = seen.get(t, dict(tid=0, pid=0, lo=0, hi=0, blocked=0, pushed=0, samples=0, stops=0))
+        r["threads"].append([s["tid"], s["pid"], "", s["lo"], s["hi"], 0, s["blocked"], s["pushed"], s["samples"], s["stops"]])
+    listed = {p[0] for p in r["processes"]}
+    extra = {}
+    for t in r["threads"]:
+        pid, start, end = t[1], t[3], t[4]
+        if pid and pid not in listed:
+            p = extra.setdefault(pid, [pid, 0, "", "", [], start, end])
+            p[5], p[6] = min(p[5], start), max(p[6], end)
+    r["processes"] += extra.values()
     return r
 
 
-def compare(tool, path, label):
+def compare(tool, path, label, quiet=False):
     ours = json.loads(subprocess.run([tool, "dump", path], check=True, capture_output=True).stdout)
     theirs = decode(path)
-    cut = ours.pop("cut")
+    cut = "; ".join(x for x in (ours.pop("cut"), ours.pop("events_cut")) if x)
     # order among events that start together on a thread is not defined
     for d in (ours, theirs):
         d["events"].sort(key=lambda e: (e[2], e[0], e[1], e[3], e[4]))
@@ -279,7 +430,8 @@ def compare(tool, path, label):
             raise SystemExit(f"{label}: {key} differs:\n  ours   {str(ours.get(key))[:300]}\n  theirs {str(theirs.get(key))[:300]}")
     samples = sum(s[4] for s in ours["sites"] if s[2] == SAMPLE)
     total = sum(s[5] for s in ours["sites"])
-    print(f"{label}: same: {len(ours['nodes'])} nodes, {len(ours['sites'])} sites, {len(ours['events'])} events, "
+    if not quiet:
+        print(f"{label}: same: {len(ours['nodes'])} nodes, {len(ours['sites'])} sites, {len(ours['events'])} events, "
           f"{len(ours['blocks'])} blocks, {samples} samples, ns summed over sites {total}" + (f", cut: {cut}" if cut else ""))
     return cut
 
@@ -299,10 +451,58 @@ def flip(data):
     return data
 
 
+def kill(tool, times, seed):
+    """kill -9 a writer at random moments; `verify` checks each run, and every tenth is decoded here as well"""
+    rng = random.Random(seed)
+    with tempfile.TemporaryDirectory() as tmp:
+        started = time.monotonic()
+        subprocess.run([tool, "victim", os.path.join(tmp, "whole"), "1"], check=True)
+        length = time.monotonic() - started
+        killed = empty = in_pending = decoded = 0
+        least, most = None, 0
+        i = 0
+        while killed < times:
+            i += 1
+            assert i < 20 * times, "the writer ends before it can be killed"
+            run = os.path.join(tmp, f"k{i}")
+            child = subprocess.Popen([tool, "victim", run, str(i)])
+            time.sleep(rng.uniform(0, length))
+            child.send_signal(signal.SIGKILL)
+            if child.wait() != -signal.SIGKILL:
+                assert child.returncode == 0, f"writer {i} failed: {child.returncode}"
+                continue
+            stacks = os.path.join(run, "stacks")
+            if not os.path.exists(run + ".added") or not os.path.exists(stacks) or not os.path.getsize(stacks):
+                empty += 1  # killed before there was a run
+                continue
+            with open(run + ".added", "rb") as f:
+                if len(f.read()) < 8:
+                    empty += 1
+                    continue
+            killed += 1
+            done = subprocess.run([tool, "verify", run], capture_output=True, text=True)
+            if done.returncode or not done.stdout.startswith("ok "):
+                raise SystemExit(f"kill {i} (seed {seed}): {done.stdout[:600]}{done.stderr[:600]}")
+            added = int(done.stdout.split()[1])
+            least, most = added if least is None else min(least, added), max(most, added)
+            left = pending(run)
+            in_pending += bool(left and left["events"])
+            if killed % 10 == 0 and added < 100000:
+                compare(tool, run, f"kill {i}", quiet=True)
+                decoded += 1
+            shutil.rmtree(run)
+        print(f"killed {killed} writers: every run read, {least} to {most} events added, none lost or twice, "
+              f"totals equal; {in_pending} left events in pending; {decoded} also decoded here; "
+              f"{empty} more were killed before there was a run")
+
+
 def main():
     if len(sys.argv) < 2:
         raise SystemExit(__doc__)
     tool = os.path.abspath(sys.argv[1])
+    if len(sys.argv) > 2 and sys.argv[2] == "--kill":
+        kill(tool, int(sys.argv[3]), int(sys.argv[4]) if len(sys.argv) > 4 else 1)
+        return
     if len(sys.argv) > 2:
         for d in sys.argv[2:]:
             compare(tool, d, d)
