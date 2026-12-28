@@ -1,0 +1,15 @@
+{
+ "case": "accesslog",
+ "language": "C",
+ "cause": "In build B struct counts is no longer aligned to 128 bytes, so the counters of neighbouring threads, 48 bytes each, share cache lines. Every increment in count_entries makes the threads take the line from each other (false sharing): the same instructions take many more cycles.",
+ "key_functions": [
+  "count_entries"
+ ],
+ "kind": "memory: false sharing between threads",
+ "must_name": "count_entries is slower in B although it does the same work (same instructions, more cycles/time), in the per-thread counter updates, attributed to threads contending for the same cache line (false sharing) or cache-line bouncing between CPUs.",
+ "wrong_if": [
+  "says count_entries is called more often or has more entries",
+  "blames a lock or barrier wait",
+  "blames parsing (sscanf) or loading"
+ ]
+}

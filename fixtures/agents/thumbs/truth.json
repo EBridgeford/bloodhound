@@ -1,0 +1,16 @@
+{
+ "case": "thumbs",
+ "language": "Rust",
+ "cause": "In build B work_one keeps the shared state locked while it renders the picture, instead of locking only to take a job and to store the result. The four workers render one at a time and spend most of their time waiting for the lock; CPU time is about the same.",
+ "key_functions": [
+  "work_one",
+  "render"
+ ],
+ "kind": "waiting: a lock held too long",
+ "must_name": "The workers wait on a lock/mutex (in work_one) and so run one at a time: the lock is held across the rendering.",
+ "wrong_if": [
+  "says rendering does more work or is slower per picture",
+  "says the threads are pinned to one CPU or short of CPUs",
+  "blames I/O or sleeping"
+ ]
+}

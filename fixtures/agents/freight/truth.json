@@ -1,0 +1,15 @@
+{
+ "case": "freight",
+ "language": "Blood",
+ "cause": "In build B route_for puts the parcel weight into the key of the route cache, although the route depends only on the two depots. Almost every order misses the cache, so cheapest_route runs for nearly every order instead of about 144 times.",
+ "key_functions": [
+  "route_for",
+  "cheapest_route"
+ ],
+ "kind": "missed cache: results recomputed",
+ "must_name": "B spends the added time computing routes (cheapest_route / relax) again and again: it runs far more often because the cached route is not reused (route_for).",
+ "wrong_if": [
+  "says each route search is harder or the grid or order count is larger",
+  "says only that the map or allocation is slow, without the extra route computations"
+ ]
+}

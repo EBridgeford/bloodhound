@@ -1,0 +1,206 @@
+namespace freight
+
+// Quotes parcel shipments between depots on a road grid: the cheapest route, then the tariff for the parcel.
+
+@derive(Copy)
+priv struct Order { id: u64, from: u64, to: u64, grams: u64, express: bool }
+
+@derive(Copy)
+priv struct Route { toll: u64, hops: u64 }
+
+priv struct Ledger { quoted: u64, revenue: u64, hops: u64, express: u64, longest: u64, digest: u64 }
+
+@overflow(wrap)
+priv fn hash(x: u64) -> u64 {
+    let a = (x ^ (x >> 31)) * 0x7FB5D329728EA185u64
+    let b = (a ^ (a >> 27)) * 0x81DADEF4BC2DD44Du64
+    b ^ (b >> 33)
+}
+
+priv fn side() -> u64 {
+    24
+}
+
+priv fn depot_count() -> u64 {
+    12
+}
+
+priv fn order_count() -> u64 {
+    60000
+}
+
+// The toll of entering each cell of the grid.
+priv fn road_map() -> Vec<u64> {
+    let tolls: Vec<u64> = []
+    for cell in 0..side() * side() {
+        let h = hash(cell + 17)
+        let toll = if h % 11 == 0 { 40 + (h >> 8) % 50 } else { 1 + (h >> 8) % 9 }
+        tolls.push(toll)
+    }
+    tolls
+}
+
+priv fn depot_cell(depot: u64) -> u64 {
+    hash(depot * 977 + 5) % (side() * side())
+}
+
+priv fn relax(tolls: Vec<u64>, mut best: Vec<u64>, mut hops: Vec<u64>, from: u64, next: u64) -> bool {
+    let cost = best[from] + tolls[next]
+    if cost < best[next] {
+        best[next] = cost
+        hops[next] = hops[from] + 1
+        return true
+    }
+    false
+}
+
+// Sweeps the grid until no cell can be reached more cheaply.
+@inline(never)
+priv fn cheapest_route(tolls: Vec<u64>, from: u64, to: u64) -> Route {
+    let width = side()
+    let cells = width * width
+    let best: Vec<u64> = Vec.filled<u64>(cells, 1000000000u64)
+    let hops: Vec<u64> = Vec.filled<u64>(cells, 0)
+    best[from] = 0
+    let changed = true
+    while changed {
+        changed = false
+        for at in 0..cells {
+            let x = at % width
+            if x > 0 && relax(tolls, mut best, mut hops, at, at - 1) {
+                changed = true
+            }
+            if x + 1 < width && relax(tolls, mut best, mut hops, at, at + 1) {
+                changed = true
+            }
+            if at >= width && relax(tolls, mut best, mut hops, at, at - width) {
+                changed = true
+            }
+            if at + width < cells && relax(tolls, mut best, mut hops, at, at + width) {
+                changed = true
+            }
+        }
+    }
+    Route { toll: best[to], hops: hops[to] }
+}
+
+priv fn route_for(tolls: Vec<u64>, mut known: Map<u64, Route>, o: Order) -> Route {
+    let key = (o.from * depot_count() + o.to) * 100000 + o.grams
+    if known.lookup(key) is .Some(route) {
+        return route
+    }
+    let route = cheapest_route(tolls, depot_cell(o.from), depot_cell(o.to))
+    known.insert(key, route)
+    route
+}
+
+priv fn order(id: u64) -> Order {
+    let h = hash(id + 101)
+    Order {
+        id: id,
+        from: h % depot_count(),
+        to: (h >> 12) % depot_count(),
+        grams: 100 + (h >> 24) % 30000,
+        express: (h >> 56) % 5 == 0,
+    }
+}
+
+priv fn weight_charge(grams: u64) -> u64 {
+    if grams <= 1000 {
+        350
+    } else if grams <= 5000 {
+        620
+    } else if grams <= 15000 {
+        1100
+    } else {
+        1100 + (grams - 15000) / 100 * 9
+    }
+}
+
+priv fn price(o: Order, r: Route) -> u64 {
+    let base = weight_charge(o.grams) + r.toll * 7 + r.hops * 3
+    if o.express { base * 160 / 100 } else { base }
+}
+
+@overflow(wrap)
+priv fn record(mut ledger: Ledger, o: Order, r: Route, amount: u64) {
+    ledger.quoted += 1
+    ledger.revenue += amount
+    ledger.hops += r.hops
+    if o.express {
+        ledger.express += 1
+    }
+    if r.hops > ledger.longest {
+        ledger.longest = r.hops
+    }
+    ledger.digest = hash(ledger.digest ^ (amount * 1000003 + o.id))
+}
+
+priv fn label(o: Order, amount: u64) -> str {
+    let id = o.id
+    let from = o.from
+    let to = o.to
+    let grams = o.grams
+    "parcel $id from depot $from to depot $to weight $grams g charge $amount"
+}
+
+// The check number printed under the label's barcode.
+@inline(never)
+@overflow(wrap)
+priv fn check_number(text: str, previous: u64) -> u64 {
+    let b: [u8] = text
+    let h = previous
+    for round in 0..380u64 {
+        for i in 0..b.len() {
+            h = (h ^ (b[i].to_u64() + round)) * 0x100000001B3u64
+        }
+    }
+    h
+}
+
+priv fn depot_lines(mut out: str, totals: Vec<u64>) {
+    for depot in 0..totals.len() {
+        let amount = totals[depot]
+        out.push("depot=$depot revenue=$amount\n")
+    }
+}
+
+priv fn progress_line(mut out: str, ledger: Ledger) {
+    let quoted = ledger.quoted
+    let revenue = ledger.revenue
+    let express = ledger.express
+    out.push("quoted=$quoted revenue=$revenue express=$express\n")
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let tolls = road_map()
+        let known = Map.new<u64, Route>()
+        let ledger = Ledger { quoted: 0, revenue: 0, hops: 0, express: 0, longest: 0, digest: 1 }
+        let totals: Vec<u64> = Vec.filled<u64>(depot_count(), 0)
+        let out: str = ""
+        let check = 14695981039346656037u64
+        for id in 0..order_count() {
+            let next = order(id)
+            let route = route_for(tolls, mut known, next)
+            let amount = price(next, route)
+            record(mut ledger, next, route, amount)
+            totals[next.from] += amount
+            check = check_number(label(next, amount), check)
+            if id % 10000 == 9999 {
+                progress_line(mut out, ledger)
+            }
+        }
+        depot_lines(mut out, totals)
+        let hops = ledger.hops
+        let longest = ledger.longest
+        let digest = ledger.digest
+        out.push("hops=$hops longest=$longest digest=$digest check=$check\n")
+        std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    }
+}
+
+test "heavier parcels cost more past the last step" {
+    assert weight_charge(1000) == 350
+    assert weight_charge(15200) == 1118
+}

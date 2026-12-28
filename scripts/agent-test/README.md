@@ -18,6 +18,9 @@ python3 scripts/agent-test/record.py --bloodhound /path/to/bloodhound
 python3 scripts/agent-test/test_harness.py          # the harness itself, against a stub
 ```
 
+A "no change" case is only fair if both builds execute the same instructions (within 0.1%, `check.py --detail`) and take the
+same time within the spread: check with `check.py --runs 15`.
+
 Record on a quiet machine: `record.py` prints the load and says when it is high. It takes builds A and B in turn:
 `bloodhound run` into a home of its own for each case, and for the comparison arm `perf stat -r 5` and
 `perf record -F 1000 -e cycles:u -g --user-callchains -m 64`. `--arm` and `--runs` limit it.
