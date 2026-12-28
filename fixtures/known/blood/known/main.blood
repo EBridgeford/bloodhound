@@ -1,0 +1,184 @@
+namespace known
+
+// The Blood twins: `split [1|8]` and `recurse`. The truth goes to $KNOWN_TRUTH or stderr.
+
+pub shareable extern service Libc {
+    fn c_clock_gettime(clk: i32, @ptr mut ts: [u8]) -> i32 = "clock_gettime"
+    fn c_gettid() -> i32 = "gettid"
+    fn c_getpid() -> i32 = "getpid"
+}
+
+const MONOTONIC: i32 = 1i32
+const PROCESS_CPU: i32 = 2i32
+const THREAD_CPU: i32 = 3i32
+const UNIT: u64 = 262144u64
+
+fn clock(id: i32) -> u64 needs { Libc } {
+    let ts = std.bytes.Bytes.zeroed(16u64)
+    let _ = Libc.c_clock_gettime(id, mut ts.slice_mut(0u64, 16u64))
+    let rd = std.bytes.Reader.new(ts.view_of())
+    let sec = rd.u64_le() ?? 0u64
+    sec * 1000000000u64 + (rd.u64_le() ?? 0u64)
+}
+
+@overflow(wrap)
+@inline(always)
+fn spin(units: u64, seed: u64) -> u64 {
+    let x = seed
+    for i in 0..units * UNIT {
+        x = (x * 6364136223846793005u64 + i).black_box()
+    }
+    x
+}
+
+@inline(never)
+pub fn part_a(x: u64) -> u64 { spin(50u64, x + 1u64) }
+@inline(never)
+pub fn part_b(x: u64) -> u64 { spin(30u64, x + 2u64) }
+@inline(never)
+pub fn part_c(x: u64) -> u64 { spin(15u64, x + 3u64) }
+@inline(never)
+pub fn part_d(x: u64) -> u64 { spin(5u64, x + 4u64) }
+@inline(never)
+pub fn leaf_deep(x: u64) -> u64 { spin(30u64, x + 5u64) }
+@inline(never)
+pub fn leaf_mutual(x: u64) -> u64 { spin(20u64, x + 6u64) }
+@inline(never)
+pub fn leaf_top(x: u64) -> u64 { spin(10u64, x + 7u64) }
+
+@derive(Copy)
+struct Done { tid: i32, a: u64, b: u64, c: u64, d: u64, cpu: u64, life: u64 }
+
+@overflow(wrap)
+fn split_thread(rounds: u64, created: u64) -> Done needs { Libc } {
+    let done = Done { tid: Libc.c_gettid(), a: 0u64, b: 0u64, c: 0u64, d: 0u64, cpu: 0u64, life: 0u64 }
+    let keep = 0u64
+    for r in 0..rounds {
+        let t0 = clock(THREAD_CPU)
+        keep = keep + part_a(r)
+        let t1 = clock(THREAD_CPU)
+        keep = keep + part_b(r)
+        let t2 = clock(THREAD_CPU)
+        keep = keep + part_c(r)
+        let t3 = clock(THREAD_CPU)
+        keep = keep + part_d(r)
+        let t4 = clock(THREAD_CPU)
+        done.a = done.a + (t1 - t0)
+        done.b = done.b + (t2 - t1)
+        done.c = done.c + (t3 - t2)
+        done.d = done.d + (t4 - t3)
+    }
+    let _ = keep.black_box()
+    done.cpu = clock(THREAD_CPU)
+    done.life = clock(MONOTONIC) - created
+    done
+}
+
+fn split_body(n: u64, rounds: u64) -> Vec<Done> needs { Libc, std.tasks.Tasks } {
+    if n == 1u64 {
+        let out = std.Vec.with_capacity<Done>(1u64)
+        out.push(split_thread(rounds, clock(MONOTONIC)))
+        return out
+    }
+    let created = std.Vec.filled<u64>(n, clock(MONOTONIC))
+    std.tasks.par_map(created.view_of(), |at: u64| split_thread(rounds, at))
+}
+
+fn split_truth(n: u64) -> str needs { Libc, std.tasks.Tasks } {
+    let rounds = if n == 1u64 { 60u64 } else { 160u64 / n }
+    let done = split_body(n, rounds)
+    let a = 0u64
+    let b = 0u64
+    let c = 0u64
+    let d = 0u64
+    let threads = ""
+    for t in done {
+        a = a + t.a
+        b = b + t.b
+        c = c + t.c
+        d = d + t.d
+        if !threads.is_empty() { threads.push(",") }
+        threads.push("{\"tid\":${t.tid},\"cpu_ns\":${t.cpu},\"life_ns\":${t.life}}")
+    }
+    "\"prog\":\"split\",\"funcs\":{\"part_a\":$a,\"part_b\":$b,\"part_c\":$c,\"part_d\":$d},\"threads\":[$threads]"
+}
+
+@derive(Copy)
+struct Spent { deep: u64, mutual: u64, top: u64 }
+
+@inline(never)
+@overflow(wrap)
+pub fn down(n: u64, x: u64, mut spent: Spent) -> u64 needs { Libc } {
+    if n == 0u64 {
+        let t = clock(THREAD_CPU)
+        let r = leaf_deep(x)
+        spent.deep = spent.deep + (clock(THREAD_CPU) - t)
+        return r
+    }
+    down(n - 1u64, x + 1u64, mut spent) + 1u64
+}
+
+@inline(never)
+@overflow(wrap)
+pub fn even_step(n: u64, x: u64, mut spent: Spent) -> u64 needs { Libc } {
+    if n == 0u64 {
+        let t = clock(THREAD_CPU)
+        let r = leaf_mutual(x)
+        spent.mutual = spent.mutual + (clock(THREAD_CPU) - t)
+        return r
+    }
+    odd_step(n - 1u64, x + 1u64, mut spent) + 1u64
+}
+
+@inline(never)
+@overflow(wrap)
+pub fn odd_step(n: u64, x: u64, mut spent: Spent) -> u64 needs { Libc } {
+    even_step(n - 1u64, x + 3u64, mut spent) + 2u64
+}
+
+@overflow(wrap)
+fn recurse_truth() -> str needs { Libc } {
+    let spent = Spent { deep: 0u64, mutual: 0u64, top: 0u64 }
+    let keep = 0u64
+    for r in 0..60u64 {
+        keep = keep + down(2000u64, r, mut spent)
+        keep = keep + even_step(2000u64, r, mut spent)
+        let t = clock(THREAD_CPU)
+        keep = keep + leaf_top(r)
+        spent.top = spent.top + (clock(THREAD_CPU) - t)
+    }
+    let _ = keep.black_box()
+    let deep = spent.deep
+    let mutual = spent.mutual
+    let top = spent.top
+    "\"prog\":\"recurse\",\"funcs\":{\"leaf_deep\":$deep,\"leaf_mutual\":$mutual,\"leaf_top\":$top},\"under\":{\"down\":$deep,\"even_step\":$mutual,\"odd_step\":$mutual}"
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    provide { Libc } {
+        provide { std.tasks.PoolTasks } {
+            let start = clock(MONOTONIC)
+            let args = std.os.args()
+            let mode = args.get_cloned(0u64) ?? ""
+            let body = if mode == "split" {
+                let n = if args.len() > 1u64 { std.num.parse_u64(args[1u64])? } else { 1u64 }
+                split_truth(std.num.clamp(n, 1u64, 64u64))
+            } else if mode == "recurse" {
+                recurse_truth()
+            } else {
+                std.sys.Stdio.eprintln("usage: known split [N] | recurse")
+                return 2u8
+            }
+            let pid = Libc.c_getpid()
+            let life = clock(MONOTONIC) - start
+            let cpu = clock(PROCESS_CPU)
+            let line = "{\"pid\":$pid,$body,\"lifetime_ns\":$life,\"cpu_ns\":$cpu}\n"
+            match std.sys.Env.var("KNOWN_TRUTH") {
+                .Some(path) => std.sys.write_text(path, line)?,
+                .None => std.sys.Stdio.eprintln(line),
+            }
+            std.sys.Stdio.write_out(std.bytes.of_str("$mode done\n").view_of())?
+            0u8
+        }
+    }
+}
