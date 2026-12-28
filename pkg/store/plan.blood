@@ -10,6 +10,7 @@ priv struct Plan {
     conds: Vec<Cond> = []          // column is one of the values
     path_has: Vec<str> = []        // instr(path, x) > 0
     lazy_path: bool = false        // path is only selected: write it for the returned rows alone
+    no_path: bool = false          // nothing in the query can read path
 }
 
 priv fn is_word(t: Vec<Token>, i: u64, w: str) -> bool { i < t.len() && t[i].kind == .Word && t[i].text == w }
@@ -92,8 +93,18 @@ priv fn condition(t: Vec<Token>, i: u64, end: u64, mut plan: Plan) {
     plan.conds.push(Cond { column: col, values })
 }
 
+/// No word `path`, and no `*` standing for columns.
+priv fn path_unread(t: Vec<Token>) -> bool {
+    for i in 0..t.len() {
+        if (t[i].kind == .Word || t[i].kind == .Name) && (t[i].text == "path" || t[i].text == "natural") { return false }
+        if i > 0 && is_punct(t[i], "*") && (is_word(t, i - 1, "select") || is_word(t, i - 1, "all") || is_word(t, i - 1, "distinct")
+            || is_punct(t[i - 1], ",") || is_punct(t[i - 1], ".")) { return false }
+    }
+    true
+}
+
 priv fn make_plan(t: Vec<Token>) -> Plan {
-    let plan = Plan {}
+    let plan = Plan { no_path: path_unread(t) }
     if !is_word(t, 0, "select") { return plan }
     let d = depths(t)
     let from = 0u64

@@ -39,7 +39,7 @@ pub struct Summary {
     pub samples: Option<u64>, pub sampler: Option<str>
     pub functions: Vec<FnRow>, pub more_functions: u64, pub more_functions_share: f64
     pub waits: Vec<WaitRow>, pub more_waits: u64, pub more_waits_ns: u64
-    pub calls_are: str
+    pub calls_are: str, pub calls_partial: bool
     pub calls: Vec<CallRow>, pub more_calls: u64, pub futex_traced: Option<f64>
     pub busiest: Vec<ProcRow>, pub more_processes: u64
     pub short_threads: Option<u64>, pub short_threads_ns: Option<u64>, pub short_threads_samples: Option<u64>
@@ -124,11 +124,13 @@ pub fn summary_of(run: str, caps: Caps) -> Summary needs { Store } fails { Query
         if i < keep { waits.push(wait_row(t, i, w)) } else { rest_ns = rest_ns + (t.num(i, 4u64) ?? 0u64) }
     }
 
-    let c = ask(run, "SELECT c.call,c.function,f.name,sum(c.count),sum(c.total_ns),sum(c.blocked_ns) FROM calls c LEFT JOIN functions f ON f.id=c.function WHERE c.run=${at} GROUP BY c.call,c.function,f.name ORDER BY sum(c.total_ns) DESC,sum(c.count) DESC,c.function")?
+    let c = ask(run, "SELECT c.call,c.function,f.name,sum(c.count),sum(c.total_ns),sum(c.blocked_ns),sum(c.counted!='exact') FROM calls c LEFT JOIN functions f ON f.id=c.function WHERE c.run=${at} GROUP BY c.call,c.function,f.name ORDER BY sum(c.total_ns) DESC,sum(c.count) DESC,c.function")?
     let calls = Vec.new<CallRow>()
     let others = false
+    let partial = false
     for i in 0u64..c.len() {
         if c.str_at(i, 0u64) != "futex" { others = true }
+        if (c.num(i, 6u64) ?? 0u64) > 0u64 { partial = true }
         if i < caps.calls { calls.push(call_row(c, i, w)) }
     }
     let more_calls = c.len() - calls.len()
@@ -179,6 +181,7 @@ pub fn summary_of(run: str, caps: Caps) -> Summary needs { Store } fails { Query
         functions, more_functions, more_functions_share: more_share
         waits, more_waits: t.len() - keep, more_waits_ns: rest_ns
         calls_are: if others { "system" } else { "futex" }
+        calls_partial: partial
         calls, more_calls, futex_traced: traced
         busiest, more_processes
         short_threads: r.num(0u64, 23u64), short_threads_ns: r.num(0u64, 24u64), short_threads_samples: r.num(0u64, 25u64)
@@ -308,7 +311,7 @@ pub fn summary_text(s: Summary) -> str {
     }
     if !s.calls.is_empty() || s.more_calls > 0u64 {
         let part = partial_note(s.futex_traced)
-        let how = if part.is_empty() { "exact" } else { part }
+        let how = if !part.is_empty() { part } else if s.calls_partial { "partial" } else { "exact" }
         out.push("${s.calls_are} calls by place, ${how}:")
         for c in s.calls { out.push(call_line(c)) }
         if s.more_calls > 0u64 { out.push("  ${count(s.more_calls)} more") }

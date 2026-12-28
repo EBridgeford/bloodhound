@@ -141,6 +141,8 @@ test "stacks: conditions pushed to the loader and late paths give the same rows"
         expect(ask(home, [], "SELECT s.path, s.id FROM stacks AS s WHERE s.id = 's2'")?, "main > work > hash|s2\n")
         expect(ask(home, [], "SELECT * FROM stacks WHERE id = 's2'")?, "r1|s2|f2|-|sample|-|30|225000000|main > work > hash\n")
         expect(ask(home, [], "SELECT path FROM stacks WHERE run = 'r7'")?, "")
+        expect(ask(home, [], "SELECT count(*) FROM stacks")?, "5\n")
+        expect(ask(home, [], "SELECT kind, count(*) FROM stacks GROUP BY kind ORDER BY kind")?, "blocked|1\ncall|1\nsample|3\n")
         expect(ask(home, [], "SELECT DISTINCT path FROM stacks WHERE kind IN ('blocked', 'call')")?, "$lock\n")
     }
 }

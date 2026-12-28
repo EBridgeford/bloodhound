@@ -3,22 +3,21 @@ namespace bh_store
 // Names from ELF symbol tables alone: functions, with no files, lines or inlined frames.
 // A stand-in until bh_names is connected here.
 
+priv fn unnamed_all(n: u64, why: str) -> Vec<Named> { [Named { frames: [], missing: why.clone() } for _ in 0..n] }
+
 priv fn symbol_frames(file: bh_runlog.File, offsets: [u64]) -> Vec<Named> needs { std.sys.Fs } {
-    let none = |why: str| -> Vec<Named> { [Named { frames: [], missing: why.clone() } for _ in offsets] }
     let meta = match try std.sys.Fs.stat(file.path) {
         .Ok(m) => m
-        .Err(_) => return none("the file is gone")
+        .Err(_) => return unnamed_all(offsets.len(), "the file is gone")
     }
     if meta.len != file.size || std.num.max(meta.modified.ns, 0i64).to_u64() != file.mtime_ns {
-        return none("the file changed since the run")
+        return unnamed_all(offsets.len(), "the file changed since the run")
     }
-    let elf = match try bh_elf.Elf.open(file.path) {
-        .Ok(e) => e
-        .Err(_) => return none("the file cannot be read as ELF")
-    }
+    let opened: Option<bh_elf.Elf> = try bh_elf.Elf.open(file.path)
+    let .Some(elf) = move opened else { return unnamed_all(offsets.len(), "the file cannot be read as ELF") }
     let table = match try bh_elf.SymbolTable.functions(elf) {
         .Ok(t) => t
-        .Err(_) => return none("its symbols cannot be read")
+        .Err(_) => return unnamed_all(offsets.len(), "its symbols cannot be read")
     }
     let out: Vec<Named> = []
     for off in offsets {

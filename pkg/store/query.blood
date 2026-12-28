@@ -159,7 +159,7 @@ priv fn derive(
             let events = events_of(run, window)?
             event_rows(name, run, stored, events, tree.of_site, plan, mut rows)
         }
-        if named[STACKS] { stack_rows(name, run, stored, move tree, plan, mut texts, mut rows) }
+        if named[STACKS] { stack_rows(name, run, stored, move tree, plan, mut texts, mut rows)? }
     } catch {
         LoadError { message } => fail damaged(dir, message)
         e => fail e

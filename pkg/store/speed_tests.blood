@@ -51,6 +51,7 @@ fn measure(home: str) needs { std.sys.Fs, std.sys.Stdio } fails { Error, std.sys
         timed_query(store, ["r1"], .None, "query waits", "SELECT w.place, t.total_ns FROM waits w JOIN wait_times t ON t.wait = w.id ORDER BY t.total_ns DESC LIMIT 10")?
         timed_query(store, ["r1"], .Some(1_000_000_000u64), "query events, 1 s window", "SELECT kind, count(*) FROM events GROUP BY kind")?
         timed_query(store, ["r1"], .Some(1_000_000_000u64), "query stacks", "SELECT path, total_ns FROM stacks ORDER BY total_ns DESC LIMIT 10")?
+        timed_query(store, ["r1"], .None, "query stacks by path text", "SELECT count(*) FROM stacks WHERE path LIKE '%number_1%'")?
         timed_query(store, ["r1", "r2", "r3"], .None, "query join, 3 runs", "SELECT c.run, f.name, c.self_share FROM cpu c JOIN functions f ON f.id = c.function ORDER BY c.self_samples DESC LIMIT 10")?
         timed_query(store, ["r1", "r2", "r3"], .Some(1_000_000_000u64), "query events, 3 runs", "SELECT run, count(*) FROM events GROUP BY run")?
     }
