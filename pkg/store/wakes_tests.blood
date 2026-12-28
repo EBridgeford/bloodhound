@@ -1,0 +1,243 @@
+namespace bh_store
+
+// How waits ended, on runs made by hand, and the names of locks, on a binary made here.
+
+fn woken(thread: u32, t_ns: u64, dur_ns: u64, how: u8, waker: u32, lock: u32, waker_site: u32) -> bh_runlog.Wake {
+    let wake_ns = if waker == bh_runlog.NO_THREAD { 0u64 } else { t_ns + dur_ns - 1u64 }
+    bh_runlog.Wake { thread, t_ns, dur_ns, how, waker, wake_ns, lock, wait_site: 2u32, waker_site }
+}
+
+fn lock_at(process: u32, addr: u64) -> bh_runlog.Lock { bh_runlog.Lock { process, addr, file: 0u32, offset: addr } }
+
+/// the eight ways a wait ends, each by a wait of the thread at index 0 at site 2; the waker's call is at site 6,
+/// in `deep` called from `main`. Lock records 0 and 2 are one lock.
+fn woken_rows_of_test() -> Vec<bh_runlog.Wake> {
+    let none = bh_runlog.NO_THREAD
+    let free = bh_runlog.NO_LOCK
+    let no_site = bh_runlog.NO_SITE
+    [
+        woken(0u32, 1000u64, 100u64, bh_runlog.BY_THREAD, 1u32, 0u32, 6u32)
+        woken(0u32, 2000u64, 200u64, bh_runlog.BY_THREAD, 1u32, 2u32, 6u32)
+        woken(0u32, 3000u64, 300u64, bh_runlog.BY_THREAD_EXIT, 1u32, free, no_site)
+        woken(0u32, 4000u64, 400u64, bh_runlog.BY_CHILD_EXIT, 1u32, free, no_site)
+        woken(0u32, 5000u64, 9000u64, bh_runlog.BY_TIMEOUT, none, 1u32, no_site)
+        woken(0u32, 20000u64, 600u64, bh_runlog.BY_SIGNAL, none, free, no_site)
+        woken(0u32, 30000u64, 700u64, bh_runlog.BY_SEVERAL, none, 0u32, no_site)
+        woken(0u32, 40000u64, 800u64, bh_runlog.NOT_TRACED, none, free, no_site)
+        woken(0u32, 50000u64, 900u64, bh_runlog.NOT_SEEN, none, free, no_site)
+    ]
+}
+
+/// one sum for each way of the rows
+fn sums_of(rows: Vec<bh_runlog.Wake>) -> Vec<bh_runlog.WakeCount> {
+    let out: Vec<bh_runlog.WakeCount> = []
+    for w in rows {
+        let found = false
+        for i in 0..out.len() {
+            let c = out[i]
+            if c.wait_site == w.wait_site && c.waker_site == w.waker_site && c.how == w.how && c.lock == w.lock {
+                out[i].n += 1u64
+                out[i].ns += w.dur_ns
+                out[i].max_ns = std.num.max(c.max_ns, w.dur_ns)
+                found = true
+            }
+        }
+        if !found {
+            out.push(bh_runlog.WakeCount { wait_site: w.wait_site, waker_site: w.waker_site, how: w.how, lock: w.lock, n: 1u64, ns: w.dur_ns, max_ns: w.dur_ns })
+        }
+    }
+    out
+}
+
+fn woken_run() -> bh_runlog.Run {
+    let r = small_run()
+    r.sites.push(site(1u32, 6, bh_runlog.CALL, 202u16))     // 6: the waker's call
+    r.counts.push(counts(2, 20))
+    let rows = woken_rows_of_test()
+    // the wait site has these and no others
+    let ns = 0u64
+    for w in rows { ns += w.dur_ns }
+    r.counts[2] = bh_runlog.Counts { n: rows.len(), ns, max_ns: 9000u64, blocked_ns: 0u64 }
+    r.buckets = []
+    r.wake_counts = sums_of(rows)
+    r.locks = [lock_at(0u32, 0x7000u64), lock_at(1u32, 0x8000u64), lock_at(0u32, 0x7000u64)]
+    r
+}
+
+fn woken_events() -> Vec<bh_runlog.Event> {
+    let out: Vec<bh_runlog.Event> = [
+        bh_runlog.Event { thread: 1u32, kind: bh_runlog.SAMPLE, t_ns: 10u64, dur_ns: 100u64, site: 0u32 }
+    ]
+    for w in woken_rows_of_test() {
+        out.push(bh_runlog.Event { thread: w.thread, kind: bh_runlog.WAIT_TRACED, t_ns: w.t_ns, dur_ns: w.dur_ns, site: w.wait_site })
+        // a wait with no row, at the time of one but of another thread
+        if w.t_ns == 1000u64 { out.push(bh_runlog.Event { thread: 1u32, kind: bh_runlog.WAIT_TRACED, t_ns: 1000u64, dur_ns: 100u64, site: 2u32 }) }
+    }
+    out
+}
+
+layer RunSource.Woken(run: bh_runlog.Run, events: Vec<bh_runlog.Event>, rows: Vec<bh_runlog.Wake>): RunSource {
+    fn run(dir: str) -> bh_runlog.Run fails { LoadError } { run.clone() }
+    fn on_disk() -> bool { false }
+    fn events(_run: bh_runlog.Run, from_ns: u64, to_ns: u64) -> bh_runlog.Events fails { LoadError } {
+        bh_runlog.Events { list: [e for e in events if e.t_ns <= to_ns && bh_runlog.end_of(e) >= from_ns], cut: "" }
+    }
+    fn wakes(_run: bh_runlog.Run, from_ns: u64, to_ns: u64) -> bh_runlog.Wakes fails { LoadError } {
+        bh_runlog.Wakes { list: [w for w in rows if w.t_ns <= to_ns && w.t_ns + w.dur_ns >= from_ns], cut: "" }
+    }
+}
+
+fn ask_woken(home: str, runs: Vec<str>, sql: str) -> str needs { std.sys.Fs } fails { Error } {
+    provide { RunSource.Woken(woken_run(), woken_events(), woken_rows_of_test()), Resolver.Small } {
+        show(Store.open(home).query(runs, .None, .None, sql, 100)?)
+    }
+}
+
+test "wakes and locks: every way a wait ends, sums equal the rows" {
+    provide { std.sys.MemFs } {
+        let _ = store_small("/h", "r1", woken_run())?
+        expect(ask_woken("/h", [], "SELECT w.wait, w.how, f.name, w.place, w.lock, w.count, w.total_ns, w.max_ns FROM wakes w LEFT JOIN functions f ON f.id = w.function ORDER BY w.total_ns, w.how")?,
+            "w1|thread|deep|deep < main|k2|2|300|200\nw1|thread exit|-|-|-|1|300|300\nw1|child exit|-|-|-|1|400|400\nw1|signal|-|-|-|1|600|600\nw1|one of several|-|-|k2|1|700|700\nw1|not traced|-|-|-|1|800|800\nw1|not seen|-|-|-|1|900|900\nw1|timeout|-|-|k1|1|9000|9000\n")
+        // k1 has the most time; the two records of one address are one lock
+        expect(ask_woken("/h", [], "SELECT id, process, name, address, waits, total_ns FROM locks ORDER BY id")?,
+            "k1|p2|-|0x8000|1|9000\nk2|p1|-|0x7000|3|1000\n")
+        // a wait has at least as many in `wait_times` as `wakes` tells of, and sums equal the rows
+        expect(ask_woken("/h", [], "SELECT t.count, (SELECT sum(count) FROM wakes k WHERE k.wait = t.wait) FROM wait_times t WHERE stack_is = 'exact'")?, "9|9\n")
+        expect(ask_woken("/h", [], "SELECT sum(count), sum(total_ns) FROM wakes")?, "9|13000\n")
+        expect(ask_woken("/h", [], "SELECT count(how), sum(dur_ns) FROM events WHERE how IS NOT NULL")?, "9|13000\n")
+        expect(ask_woken("/h", [], "SELECT how, count(*) FROM events WHERE how = 'thread' GROUP BY how")?, "thread|2\n")
+    }
+}
+
+test "events say how each wait ended, and conditions on it pushed to the loader give the same rows" {
+    provide { std.sys.MemFs } {
+        let _ = store_small("/h", "r1", woken_run())?
+        expect(ask_woken("/h", [], "SELECT t_ns, thread, how, woken_by, woken_at, f.name, lock FROM events e LEFT JOIN functions f ON f.id = e.waker_function WHERE t_ns <= 5000")?,
+            "10|t1|-|-|-|-|-\n1000|t2|thread|t1|1099|deep|k2\n1000|t1|-|-|-|-|-\n2000|t2|thread|t1|2199|deep|k2\n3000|t2|thread exit|t1|3299|-|-\n4000|t2|child exit|t1|4399|-|-\n5000|t2|timeout|-|-|-|k1\n")
+        let from = "SELECT t_ns, how, woken_by, lock FROM events"
+        let conditions = [
+            ("how = 'timeout'", "5000|timeout|-|k1\n"), ("woken_by = 't1' AND how = 'child exit'", "4000|child exit|t1|-\n")
+            ("lock IN ('k1', 'k9')", "5000|timeout|-|k1\n"), ("how = 'never'", "")
+        ]
+        for (condition, want) in conditions {
+            let pushed = ask_woken("/h", [], "$from WHERE $condition")?
+            expect(ask_woken("/h", [], "$from WHERE ($condition) OR 1 = 0")?, pushed)
+            expect(pushed, want)
+        }
+        let waker = ask_woken("/h", [], "SELECT id FROM functions WHERE name = 'deep'")?.trim()
+        expect(ask_woken("/h", [], "SELECT t_ns FROM events WHERE waker_function = '$waker'")?, "1000\n2000\n")
+        expect(ask_woken("/h", [], "SELECT * FROM events WHERE how = 'not seen'")?, "r1|50000|t2|blocked|900|f6|w1|s3|not seen|-|-|-|-\n")
+    }
+}
+
+/// A totals.db as one made before there were wakes and locks: neither table, and no format number.
+fn old_totals(home: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let db = store_small(home, name, small_run())?
+    let image = sqlite_image(db.rows, [t for t in 0..STORED if t != WAKES && t != LOCKS])
+    for i in 60u64..64u64 { image[i] = 0u8 }
+    std.sys.Fs.write("$home/runs/$name/totals.db", image)?
+}
+
+test "totals made by an older version: no wakes, no error, and their format says which they are" {
+    provide { std.sys.MemFs } {
+        let _ = store_small("/h", "r1", woken_run())?
+        old_totals("/h", "r2")?
+        expect(ask_woken("/h", ["r2"], "SELECT count(*) FROM wakes")?, "0\n")
+        expect(ask_woken("/h", ["r2"], "SELECT * FROM locks")?, "")
+        expect(ask_woken("/h", ["r1", "r2"], "SELECT run, count(*) FROM wakes GROUP BY run")?, "r1|8\n")
+        expect(ask_woken("/h", ["r2", "r1"], "SELECT run, count(*) FROM locks GROUP BY run")?, "r1|2\n")
+        expect(ask_woken("/h", ["r2", "r1"], "SELECT count(*) FROM runs")?, "2\n")
+        provide { RunSource.Woken(woken_run(), woken_events(), []), Resolver.Small } {
+            let store = Store.open("/h")
+            assert store.format("r1")? == TOTALS_FORMAT
+            assert store.format("r2")? == 0u32
+        }
+    }
+}
+
+// An ELF file with a writable segment of 0x10000 bytes at `base`, a read-only one 0x100000 above, and these
+// symbols: a Rust static at base+0x2000 (40 bytes), a global at base+0x2040 (4), a function at base+0x2080 and a
+// constant at base+0x100000.
+fn elf_with_objects(base: u64) -> Vec<u8> {
+    let names = std.bytes.Bytes.new()
+    names.push_byte(0u8)
+    let symbols = std.bytes.Bytes.new()
+    for _ in 0..24u64 { symbols.push_byte(0u8) }
+    let list = [
+        ("_ZN4jobq5QUEUE17h0123456789abcdefE", base + 0x2000u64, 40u64, 0x01u8, 1u64), ("stats", base + 0x2040u64, 4u64, 0x11u8, 1u64)
+        ("work", base + 0x2080u64, 64u64, 0x12u8, 1u64), ("table", base + 0x100000u64, 64u64, 0x11u8, 1u64)
+    ]
+    for (name, value, size, info, section) in list {
+        symbols.push_u32_le(names.len().to_u32())
+        symbols.push_byte(info)
+        symbols.push_byte(0u8)
+        symbols.push_byte(section.to_u8())
+        symbols.push_byte(0u8)
+        symbols.push_u64_le(value)
+        symbols.push_u64_le(size)
+        names.push_str(name)
+        names.push_byte(0u8)
+    }
+    let section_names = std.bytes.Bytes.new()
+    section_names.push_str("\0.symtab\0.strtab\0.shstrtab\0")
+
+    let at_symbols = 64u64 + 2u64 * 56u64
+    let at_names = at_symbols + symbols.len()
+    let at_section_names = at_names + names.len()
+    let at_sections = (at_section_names + section_names.len() + 7u64) / 8u64 * 8u64
+
+    let f = std.bytes.Bytes.new()
+    f.push_str("\u{7f}ELF")
+    for b in [2u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8] { f.push_byte(b) }
+    for x in [2u64, 62u64] { f.push_u16_le(x.to_u16()) }
+    f.push_u32_le(1u32)
+    for x in [0u64, 64u64, at_sections] { f.push_u64_le(x) }
+    f.push_u32_le(0u32)
+    for x in [64u64, 56u64, 2u64, 64u64, 4u64, 3u64] { f.push_u16_le(x.to_u16()) }
+    for (flags, vaddr, memsz) in [(6u32, base, 0x10000u64), (4u32, base + 0x100000u64, 0x1000u64)] {
+        f.push_u32_le(1u32)
+        f.push_u32_le(flags)
+        for x in [0u64, vaddr, vaddr, 0u64, memsz, 0x1000u64] { f.push_u64_le(x) }
+    }
+    for b in symbols.view_of() { f.push_byte(b) }
+    for b in names.view_of() { f.push_byte(b) }
+    for b in section_names.view_of() { f.push_byte(b) }
+    while f.len() < at_sections { f.push_byte(0u8) }
+    for _ in 0..64u64 { f.push_byte(0u8) }
+    for (name, kind, at, size, link, entry) in [
+        (1u32, 2u32, at_symbols, symbols.len(), 2u32, 24u64), (9u32, 3u32, at_names, names.len(), 0u32, 0u64)
+        (17u32, 3u32, at_section_names, section_names.len(), 0u32, 0u64)
+    ] {
+        f.push_u32_le(name)
+        f.push_u32_le(kind)
+        for x in [0u64, 0u64, at, size] { f.push_u64_le(x) }
+        f.push_u32_le(link)
+        f.push_u32_le(0u32)
+        for x in [1u64, entry] { f.push_u64_le(x) }
+    }
+    f.into_vec()
+}
+
+test "a lock is named by the writable symbol that covers it, and only in the file the run saw" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/w")?
+        for (base, path) in [(0u64, "/w/pie"), (0x400000u64, "/w/fixed")] {
+            let bytes = elf_with_objects(base)
+            std.sys.Fs.write(path, bytes)?
+            let st = std.sys.Fs.stat(path)?
+            let file = bh_runlog.File { path: path.clone(), build_id: "", size: st.len, mtime_ns: std.num.max(st.modified.ns, 0i64).to_u64() }
+            // offsets are from the start of the image
+            let locks: Vec<bh_runlog.Lock> = [
+                bh_runlog.Lock { process: 0u32, addr: 1u64, file: 1u32, offset: o }
+                for o in [0x2000u64, 0x2008u64, 0x2040u64, 0x2028u64, 0x2080u64, 0x100000u64]
+            ]
+            locks.push(bh_runlog.Lock { process: 0u32, addr: 1u64, file: 0u32, offset: 0x2000u64 })
+            locks.push(bh_runlog.Lock { process: 0u32, addr: 1u64, file: 2u32, offset: 0x2000u64 })
+            let got = lock_names([file.clone()], locks)
+            expect(std.text.join(got, ","), "jobq::QUEUE,jobq::QUEUE+8,stats,,,,,")
+            // changed since the run
+            let changed = bh_runlog.File { size: st.len + 1u64, path: path.clone(), build_id: "", mtime_ns: file.mtime_ns }
+            expect(std.text.join(lock_names([changed], locks), ","), ",,,,,,,")
+        }
+    }
+}

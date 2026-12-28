@@ -156,6 +156,7 @@ priv fn build_rows(home: str, name: str, run: bh_runlog.Run, move b: Builder) ->
     }
     wait_rows(name, b, place_id, mut rows)
     call_rows(name, run, b, fid, mut rows)
+    woken_rows(name, run, b, place_id, fid, mut rows)
     run_row(name, run, totals, b.cpu.samples, mut rows)
     thread_rows(name, run, mut rows)
     slowest_rows(name, run, b, place_id, mut rows)

@@ -43,7 +43,7 @@ fn measure(home: str) needs { std.sys.Fs, std.sys.Stdio } fails { Error, std.sys
         report("save and first join, in memory", since)
         assert t.rows.len() == 10
     }
-    provide { RunSource.Fake(run, big_events()), Resolver.Big } {
+    provide { RunSource.Woken(run, big_events(), big_rows()), Resolver.Big } {
         let store = Store.open(home)
         timed_query(store, ["r1"], .None, "query one table", "SELECT * FROM runs")?
         timed_query(store, ["r1"], .None, "query top functions", "SELECT function, self_share FROM cpu ORDER BY self_samples DESC LIMIT 10")?
@@ -52,6 +52,9 @@ fn measure(home: str) needs { std.sys.Fs, std.sys.Stdio } fails { Error, std.sys
         timed_query(store, ["r1"], .Some(1_000_000_000u64), "query events, 1 s window", "SELECT kind, count(*) FROM events GROUP BY kind")?
         timed_query(store, ["r1"], .Some(1_000_000_000u64), "query stacks", "SELECT path, total_ns FROM stacks ORDER BY total_ns DESC LIMIT 10")?
         timed_query(store, ["r1"], .None, "query stacks by path text", "SELECT count(*) FROM stacks WHERE path LIKE '%number_1%'")?
+        timed_query(store, ["r1"], .None, "query wakes", "SELECT w.how, f.name, w.total_ns FROM wakes w JOIN functions f ON f.id = w.function ORDER BY w.total_ns DESC LIMIT 10")?
+        timed_query(store, ["r1"], .Some(1_000_000_000u64), "query events by how, 1 s window", "SELECT woken_by, count(*) FROM events WHERE how = 'timeout' GROUP BY woken_by")?
+        report("size of totals.db in KiB: ${std.sys.Fs.stat("$home/runs/r1/totals.db")?.len / 1024u64}", cpu_us())
         timed_query(store, ["r1", "r2", "r3"], .None, "query join, 3 runs", "SELECT c.run, f.name, c.self_share FROM cpu c JOIN functions f ON f.id = c.function ORDER BY c.self_samples DESC LIMIT 10")?
         timed_query(store, ["r1", "r2", "r3"], .Some(1_000_000_000u64), "query events, 3 runs", "SELECT run, count(*) FROM events GROUP BY run")?
     }

@@ -1,0 +1,81 @@
+namespace bh_store
+
+// The name of the word a lock is: a data symbol of the file it lies in.
+
+/// a data object of a binary, at its link address
+@derive(Copy)
+priv struct Object { at: u64, size: u64, global: bool, symbol: u64 }
+
+priv struct Data {
+    segments: Vec<bh_elf.Segment>
+    base: u64                        // the link address of the file's offset 0
+    objects: Vec<Object>
+    names: Vec<str>
+}
+
+priv fn no_data() -> Data { Data { segments: [], base: 0u64, objects: [], names: [] } }
+
+/// What the file says of its data; nothing when it is not the one the run saw, or cannot be read.
+priv fn data_of(f: bh_runlog.File) -> Data needs { std.sys.Fs } {
+    let out = no_data()
+    let .Some(bytes) = bh_names.recorded_bytes(f.path, f.build_id, f.size, f.mtime_ns) else { return out }
+    let elf = match try bh_elf.Elf.parse(bytes) {
+        .Ok(e) => e
+        .Err(_) => return out
+    }
+    out.segments = bh_elf.Elf.segments(elf)
+    // the image starts where the file's offset 0 is, or would be, mapped
+    let lowest = std.u64.MAX
+    for p in out.segments {
+        if p.kind == bh_elf.PT_LOAD && p.vaddr < lowest && p.vaddr >= p.offset {
+            lowest = p.vaddr
+            out.base = p.vaddr - p.offset
+        }
+    }
+    // a stripped file still has the objects it exports, in .dynsym
+    let full = try bh_elf.Elf.symbols(elf)
+    if full is .Ok(list) { out.keep(list) }
+    let dynamic = try bh_elf.Elf.dynamic_symbols(elf)
+    if dynamic is .Ok(list) { out.keep(list) }
+    out
+}
+
+priv fn Data.keep(mut d: Data, symbols: Vec<bh_elf.Symbol>) {
+    for s in symbols {
+        if s.kind != bh_elf.STT_OBJECT || s.size == 0u64 || s.shndx == bh_elf.SHN_UNDEF || s.name.is_empty() { continue }
+        d.objects.push(Object { at: s.value, size: s.size, global: s.bind != bh_elf.STB_LOCAL, symbol: d.names.len() })
+        d.names.push(s.name.clone())
+    }
+}
+
+/// `symbol+offset` of the object holding the word `offset` into the image, "" when the word is not in the file's
+/// writable data or no symbol covers it. Of several objects the smallest, then an exported one.
+priv fn Data.name_of(d: Data, offset: u64) -> str {
+    let at = d.base.saturating_add(offset)
+    let writable = false
+    for p in d.segments {
+        if p.kind == bh_elf.PT_LOAD && (p.flags & 2u32) != 0u32 && at >= p.vaddr && at - p.vaddr < p.memsz { writable = true }
+    }
+    if !writable { return "" }
+    let found: Option<Object> = .None
+    for o in d.objects {
+        if at < o.at || at - o.at >= o.size { continue }
+        let better = if found is .Some(x) { o.size < x.size || (o.size == x.size && o.global && !x.global) } else { true }
+        if better { found = .Some(o) }
+    }
+    let .Some(o) = found else { return "" }
+    let name = bh_names.display(d.names[o.symbol], false)
+    if at == o.at { name } else { "$name+${at - o.at}" }
+}
+
+/// The name of each lock, "" where it has none. Each file is read once.
+priv fn lock_names(files: Vec<bh_runlog.File>, locks: Vec<bh_runlog.Lock>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = ["" for _ in locks]
+    for n in 1..=files.len() {
+        let mine: Vec<u64> = [i for i in 0..locks.len() if locks[i].file.to_u64() == n]
+        if mine.is_empty() { continue }
+        let data = data_of(files[n - 1])
+        for i in mine { out[i] = data.name_of(locks[i].offset) }
+    }
+    out
+}

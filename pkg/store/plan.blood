@@ -11,6 +11,7 @@ priv struct Plan {
     path_has: Vec<str> = []        // instr(path, x) > 0
     lazy_path: bool = false        // path is only selected: write it for the returned rows alone
     no_path: bool = false          // nothing in the query can read path
+    no_wakes: bool = false         // nothing in the query can read how a wait ended
 }
 
 priv fn is_word(t: Vec<Token>, i: u64, w: str) -> bool { i < t.len() && t[i].kind == .Word && t[i].text == w }
@@ -72,7 +73,8 @@ priv fn condition(t: Vec<Token>, i: u64, end: u64, mut plan: Plan) {
         return
     }
     let .Some((col, k)) = column_at(t, i) else { return }
-    if col != "run" && col != "function" && col != "wait" && col != "kind" && col != "call" && col != "thread" { return }
+    let known: Vec<str> = ["run", "function", "wait", "kind", "call", "thread", "how", "woken_by", "waker_function", "lock"]
+    if !known.contains(col) { return }
     let values: Vec<str> = []
     if k + 2 == end && is_punct(t[k], "=") && t[k + 1].kind == .Text {
         values.push(t[k + 1].text.clone())
@@ -93,10 +95,10 @@ priv fn condition(t: Vec<Token>, i: u64, end: u64, mut plan: Plan) {
     plan.conds.push(Cond { column: col, values })
 }
 
-/// No word `path`, and no `*` standing for columns.
-priv fn path_unread(t: Vec<Token>) -> bool {
+/// None of the words `columns`, and no `*` standing for columns.
+priv fn unread(t: Vec<Token>, columns: Vec<str>) -> bool {
     for i in 0..t.len() {
-        if (t[i].kind == .Word || t[i].kind == .Name) && (t[i].text == "path" || t[i].text == "natural") { return false }
+        if (t[i].kind == .Word || t[i].kind == .Name) && (columns.contains(t[i].text) || t[i].text == "natural") { return false }
         if i > 0 && is_punct(t[i], "*") && (is_word(t, i - 1, "select") || is_word(t, i - 1, "all") || is_word(t, i - 1, "distinct")
             || is_punct(t[i - 1], ",") || is_punct(t[i - 1], ".")) { return false }
     }
@@ -104,7 +106,9 @@ priv fn path_unread(t: Vec<Token>) -> bool {
 }
 
 priv fn make_plan(t: Vec<Token>) -> Plan {
-    let plan = Plan { no_path: path_unread(t) }
+    let plan = Plan {
+        no_path: unread(t, ["path"]), no_wakes: unread(t, ["how", "woken_by", "woken_at", "waker_function", "lock"])
+    }
     if !is_word(t, 0, "select") { return plan }
     let d = depths(t)
     let from = 0u64

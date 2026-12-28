@@ -296,7 +296,7 @@ test "sqlite_master lists every table a query can name" {
     provide { std.sys.MemFs } {
         let _ = store_small("/h", "r1", small_run())?
         let got = ask("/h", ["r1"], "select count(*) from sqlite_master where type = 'table'")?
-        expect(got, "14\n")
+        expect(got, "16\n")
         expect(ask("/h", ["r1"], "select name from sqlite_master where name in ('events','stacks','_frames') order by name")?, "events\nstacks\n")
     }
 }
