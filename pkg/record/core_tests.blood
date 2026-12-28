@@ -316,9 +316,14 @@ test "tracing over the budget runs part of the time, then not at all" {
     l.check(3000u64 * MS, 0u64, Seen { samples: 0u64, switches: 0u64, enters: 40000u64, exits: 40000u64 })
     assert l.tracing
     // switches alone are over the budget: turning tracing off is not enough
-    for i in 0u64..40u64 {
-        l.check(3000u64 * MS + i, 0u64, Seen { samples: 0u64, switches: 2000000u64, enters: 40000u64, exits: 40000u64 })
-    }
+    let seen = Seen { samples: 0u64, switches: 2000000u64, enters: 40000u64, exits: 40000u64 }
+    l.check(3001u64 * MS, 0u64, seen)
+    // a burst that is over: still over the budget, but it will be made up for
+    seen.switches = 2000100u64
+    l.check(8100u64 * MS, 0u64, seen)
+    assert !l.tracing && !l.closed
+    seen.switches = 4000000u64
+    l.check(8200u64 * MS, 0u64, seen)
     assert l.closed
 }
 

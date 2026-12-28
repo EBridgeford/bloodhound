@@ -26,8 +26,9 @@ pub const START_NS: u64 = 30000000u64
 pub const MAX_LEVEL: u64 = 3u64
 /// CPU time over which the cost of samples at the current rate is judged
 const JUDGE_NS: u64 = 100000000u64
-/// checks with tracing off and still over budget before the trace events are closed
-const CLOSE_AFTER: u64 = 20u64
+/// CPU time of the program with tracing off, and costing more than its share even so, before the trace events are
+/// closed: they stay closed, so a burst that later time makes up for must not do it.
+const CLOSE_AFTER_NS: u64 = 5000000000u64
 
 /// records seen so far, by kind
 @derive(Copy)
@@ -40,13 +41,14 @@ pub struct Limit {
     off: bool              // nothing is limited: the cost itself is being measured
     asked: bool            // the calls were asked for, so tracing stays on whatever it costs
     copies: bool           // records carry copies of the stack, which cost more
-    over_off: u64
+    off_since: u64         // CPU time when tracing went off, and the cost by then
+    off_cost: u64
     mark_cpu: u64
     mark_samples: u64
 }
 
 pub fn Limit.new() -> Limit {
-    Limit { level: 0u64, tracing: true, closed: false, off: false, asked: false, copies: false, over_off: 0u64, mark_cpu: 0u64, mark_samples: 0u64 }
+    Limit { level: 0u64, tracing: true, closed: false, off: false, asked: false, copies: false, off_since: 0u64, off_cost: 0u64, mark_cpu: 0u64, mark_samples: 0u64 }
 }
 
 fn Limit.sample_price(l: Limit) -> u64 { if l.copies { PRICE_SAMPLE_COPY } else { PRICE_SAMPLE } }
@@ -76,12 +78,15 @@ pub fn Limit.check(mut l: Limit, cpu_ns: u64, own_ns: u64, seen: Seen) {
     let total = l.estimate(seen, own_ns)
     let most = allowed(cpu_ns, TOTAL_SHARE)
     if l.tracing {
-        if total > most { l.tracing = false }
+        if total > most {
+            l.tracing = false
+            l.off_since = cpu_ns
+            l.off_cost = total
+        }
     } else if total <= most / 10u64 * 9u64 {
         l.tracing = true
-        l.over_off = 0u64
-    } else if total > most {
-        l.over_off += 1u64
-        if l.over_off >= CLOSE_AFTER { l.closed = true }
+    } else {
+        let off = cpu_ns.saturating_sub(l.off_since)
+        if off >= CLOSE_AFTER_NS && total - l.off_cost > off / 1000u64 * TOTAL_SHARE { l.closed = true }
     }
 }
