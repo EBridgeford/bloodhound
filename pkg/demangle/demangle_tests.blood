@@ -93,15 +93,62 @@ test "legacy hash is split off" {
 }
 
 test "legacy hash edge cases follow rustc-demangle" {
+    // Names are what rustc-demangle 0.1.28 prints with `{:#}`; the hash is the element it drops.
+    assert demangle("_ZN3fooE").name == "foo"
+    assert demangle("_ZN3foo3barE").name == "foo::bar"
+    assert demangle("_ZN3foo20h05af221e174051e9abcE").name == "foo"
+    assert demangle("_ZN3foo5h05afE").name == "foo"
+    assert demangle("_ZN17h05af221e174051e93fooE").name == "h05af221e174051e9::foo"
+    assert demangle("_ZN3foo16ffaf221e174051e9E").name == "foo::ffaf221e174051e9"
+    assert demangle("_ZN3foo17hg5af221e174051e9E").name == "foo::hg5af221e174051e9"
+    // Any number of hex digits after "h" is a hash, in the last element only.
+    assert demangle("_ZN3foo20h05af221e174051e9abcE").hash == "h05af221e174051e9abc"
+    assert demangle("_ZN3foo5h05afE").hash == "h05af"
+    assert demangle("_ZN3fooE").hash == ""
+    assert demangle("_ZN17h05af221e174051e93fooE").hash == ""
+    assert demangle("_ZN3foo16ffaf221e174051e9E").hash == ""
+    assert demangle("_ZN3foo17hg5af221e174051e9E").hash == ""
 }
 
 test "legacy dollar escapes" {
+    // rustc-demangle 0.1.28's names.
+    assert demangle("_ZN4$$RP$$E").name == ")"
+    assert demangle("_ZN8$$RF$$testE").name == "&test"
+    assert demangle("_ZN8$$BP$$test4foobE").name == "*test::foob"
+    assert demangle("_ZN9$$u20$$test4foobE").name == " test::foob"
+    assert demangle("_ZN35Bar$$LT$$$$u5b$$u32$$u3b$$$$u20$$4$$u5d$$$$GT$$E").name == "Bar<[u32; 4]>"
+    assert demangle("_ZN13test$$u20$$test4foobE").name == "test test::foob"
+    assert demangle("_ZN12test$$BP$$test4foobE").name == "test*test::foob"
+    assert demangle("_ZN8$$SP$$testE").name == "@test"
+    assert demangle("_ZN13$$LP$$a$$C$$b$$RP$$E").name == "(a,b)"
+    // An unknown, unfinished, non-lowercase or control-character escape ends the decoding of its element.
+    assert demangle("_ZN6a$$XX$$bE").name == "a$$XX$$b"
+    assert demangle("_ZN4a$$u7E").name == "a$$u7"
+    assert demangle("_ZN8a$$u7B$$b.E").name == "a$$u7B$$b."
+    assert demangle("_ZN7a$$u1f$$bE").name == "a$$u1f$$b"
+    assert demangle("_ZN7a$$u7f$$bE").name == "a$$u7f$$b"
+    assert demangle("_ZN7a$$u9f$$bE").name == "a$$u9f$$b"
+    assert demangle("_ZN7a$$ua0$$bE").name == "a b"
+    // ".." is "::", a single "." stays.
+    assert demangle("_ZN4a..bE").name == "a::b"
+    assert demangle("_ZN3a.bE").name == "a.b"
 }
 
 test "legacy elements beginning with underscore" {
+    // Only the "_" before a leading escape is dropped (rustc-demangle 0.1.28's names).
+    assert demangle("_ZN13_$$LT$$test$$GT$$E").name == "<test>"
+    assert demangle("_ZN28_$$u7b$$$$u7b$$closure$$u7d$$$$u7d$$E").name == "{{closure}}"
+    assert demangle("_ZN15__STATIC_FMTSTRE").name == "__STATIC_FMTSTR"
+    assert demangle("_ZN4_abcE").name == "_abc"
 }
 
 test "legacy trait impls and generics" {
+    // rustc-demangle 0.1.28's test symbols and names.
+    assert demangle("_ZN71_$$LT$$Test$$u20$$$$u2b$$$$u20$$$$u27$$static$$u20$$as$$u20$$foo..Bar$$LT$$Test$$GT$$$$GT$$3barE").name == "<Test + 'static as foo::Bar<Test>>::bar"
+    assert demangle("_ZN151_$$LT$$alloc..boxed..Box$$LT$$alloc..boxed..FnBox$$LT$$A$$C$$$$u20$$Output$$u3d$$R$$GT$$$$u20$$$$u2b$$$$u20$$$$u27$$a$$GT$$$$u20$$as$$u20$$core..ops..function..FnOnce$$LT$$A$$GT$$$$GT$$9call_once17h69e8f44b3723e1caE").name == "<alloc::boxed::Box<alloc::boxed::FnBox<A, Output=R> + 'a> as core::ops::function::FnOnce<A>>::call_once"
+    assert demangle("_ZN88_$$LT$$core..result..Result$$LT$$$$u21$$$$C$$$$u20$$E$$GT$$$$u20$$as$$u20$$std..process..Termination$$GT$$6report17hfc41d0da4a40b3e8E").name == "<core::result::Result<!, E> as std::process::Termination>::report"
+    assert demangle("_ZN11issue_609253foo37Foo$$LT$$issue_60925..llv$$u6d$$..Foo$$GT$$3foo17h059a991a004536adE").name == "issue_60925::foo::Foo<issue_60925::llvm::Foo>::foo"
+    assert demangle("_ZN38_$$LT$$core..option..Option$$LT$$T$$GT$$$$GT$$6unwrap18_MSG_FILE_LINE_COL17haf7cb8d5824ee659E").name == "<core::option::Option<T>>::unwrap::_MSG_FILE_LINE_COL"
 }
 
 test "legacy utf8 identifiers" {
@@ -117,6 +164,21 @@ test "legacy ThinLTO and LLVM suffixes" {
 }
 
 test "legacy malformed input is not Rust" {
+    // rustc-demangle 0.1.28 refuses these and prints them as they are.
+    let syms = ["test", "_ZN4test", "_ZNfooE", "_ZN9999999999999999999999E", "_ZN5fooE", "ZN4test", "_ZN3foéE"]
+    let i: u64 = 0u64
+    while i < syms.len() {
+        let d = demangle(syms[i])
+        assert d.name == syms[i]
+        assert d.lang != .Rust
+        assert d.hash == ""
+        assert language_of(syms[i]) != .Rust
+        i = i + 1u64
+    }
+    // A suffix that is not symbol-like is not Rust either; it is read as a C++ clone suffix, as llvm-cxxfilt does.
+    let s = demangle("_ZN3fooE.llvm moocow")
+    assert s.lang == .Cpp
+    assert s.name == "foo (.llvm moocow)"
 }
 
 test "legacy does not trap on hostile input" {
@@ -145,14 +207,57 @@ test "blood names with a second hash component" {
 }
 
 test "malformed blood names come back raw" {
+    // README: `blood$$<path>$$<hash>`, the path dotted identifiers, the hash hex digits.
+    let syms = [
+        "blood$$", "blood$$$$2776b17225ef918a", "blood$$std.rt.f$$", "blood$$std.rt.f$$12g4", "blood$$std.rt.f g$$12ab",
+        "blood$$std.rt.f-g$$12ab",
+    ]
+    let i: u64 = 0u64
+    while i < syms.len() {
+        let d = demangle(syms[i])
+        assert d.name == syms[i]
+        assert d.lang == .Blood
+        assert d.hash == ""
+        i = i + 1u64
+    }
 }
 
 namespace bh_demangle
 
 test "itanium subset" {
+    // llvm-cxxfilt's names (LLVM 21).
+    assert demangle("_ZN3foo3barEv").name == "foo::bar()"
+    assert demangle("_ZN3foo3barEiPc").name == "foo::bar(int, char*)"
+    assert demangle("_ZNSt6vectorIiSaIiEE9push_backERKi").name == "std::vector<int, std::allocator<int>>::push_back(int const&)"
+    assert demangle("_ZN1AC1Ev").name == "A::A()"
+    assert demangle("_ZN1AD1Ev").name == "A::~A()"
+    assert demangle("_ZN1AplERKS_").name == "A::operator+(A const&)"
+    assert demangle("_ZNK1A1fEv").name == "A::f() const"
+    assert demangle("_ZN12_GLOBAL__N_13fooEv").name == "(anonymous namespace)::foo()"
+    assert demangle("_Z3maxIiET_S0_S0_").name == "int max<int>(int, int)"
+    assert demangle("_ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE6appendEPKc").name == "std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char>>::append(char const*)"
+    assert demangle("_ZN3foo3barB5cxx11Ev").name == "foo::bar[abi:cxx11]()"
+    assert demangle("_ZSt4cout").name == "std::cout"
+    assert demangle("_ZN3foo3barEv.cold").name == "foo::bar() (.cold)"
+    assert demangle("_Z3foov").hash == ""
 }
 
 test "itanium languages and raw fallbacks" {
+    // "_Z" and "__Z" (Mach-O) names are C++; the name is llvm-cxxfilt's.
+    assert demangle("_Z3foov").lang == .Cpp
+    assert demangle("_Z3foov").name == "foo()"
+    assert demangle("__Z3foov").name == "foo()"
+    assert demangle("__Z3foov").lang == .Cpp
+    // README: vtables, typeinfo, lambdas, local names and guard variables are not decoded; nor is a cut name.
+    let syms = ["_ZTV1A", "_ZTI1A", "_ZZ4mainENKUlvE_clEv", "_ZGVZ1fvE1x", "_Z", "_Z3fo"]
+    let i: u64 = 0u64
+    while i < syms.len() {
+        let d = demangle(syms[i])
+        assert d.name == syms[i]
+        assert d.lang == .Cpp
+        assert language_of(syms[i]) == .Cpp
+        i = i + 1u64
+    }
 }
 
 test "plain C names stay as they are" {
@@ -160,6 +265,15 @@ test "plain C names stay as they are" {
 }
 
 test "unknown names come back raw" {
+    let syms = ["", ".fn_2776b17225ef918a5eb989e3e46480c7", "two words", "?x", "1abc", "memcpy@@GLIBC_2.14", "[unknown]"]
+    let i: u64 = 0u64
+    while i < syms.len() {
+        let d = demangle(syms[i])
+        assert d.name == syms[i]
+        assert d.lang == .Unknown
+        assert d.hash == ""
+        i = i + 1u64
+    }
 }
 
 test "language_of classifies cheaply" {
@@ -218,4 +332,119 @@ test "itanium vendor and cv qualifiers match llvm-cxxfilt" {
     assert demangle("_Z1fPrVKi").name == "f(int const volatile restrict*)"
     assert demangle("_Z1fPVKiS_S0_").name == "f(int const volatile*, int const volatile, int const volatile*)"
     assert demangle("_Z1fU11objcproto1AP11objc_object").name == "_Z1fU11objcproto1AP11objc_object"
+}
+
+// Expected names below are llvm-cxxfilt's (LLVM 21). Symbols of libLLVM, then small ones for one rule each.
+test "itanium empty and filled argument packs" {
+    assert demangle("_ZN4llvm11PassManagerINS_8FunctionENS_15AnalysisManagerIS1_JEEEJEE3runERS1_RS3_").name == "llvm::PassManager<llvm::Function, llvm::AnalysisManager<llvm::Function>>::run(llvm::Function&, llvm::AnalysisManager<llvm::Function>&)"
+    assert demangle("_ZN4llvm6detail9PassModelINS_8FunctionENS_15InstCombinePassENS_15AnalysisManagerIS2_JEEEJEE3runERS2_RS5_").name == "llvm::detail::PassModel<llvm::Function, llvm::InstCombinePass, llvm::AnalysisManager<llvm::Function>>::run(llvm::Function&, llvm::AnalysisManager<llvm::Function>&)"
+    assert demangle("_ZN1aIJilEE1fEv").name == "a<int, long>::f()"
+    assert demangle("_ZN1fIJEEEvDpOT_").name == "void f<>()"
+    assert demangle("_Z1fIJRiOlEEvDpOT_").name == "void f<int&, long&&>(int&, long&&)"
+    assert demangle("_Z1fIJicEEvDpRKT_").name == "void f<int, char>(int const&, char const&)"
+}
+
+test "itanium substitutions are not recorded twice" {
+    assert demangle("_ZN4llvm4jsoneqERKNS0_5ValueES3_").name == "llvm::json::operator==(llvm::json::Value const&, llvm::json::Value const&)"
+    assert demangle("_ZN4llvm10getCoverTyENS_3LLTES0_").name == "llvm::getCoverTy(llvm::LLT, llvm::LLT)"
+}
+
+test "itanium template parameters" {
+    assert demangle("_Z1fIRiEvOT_").name == "void f<int&>(int&)"
+    assert demangle("_Z1fIiEPT_S0_").name == "int* f<int>(int)"
+    assert demangle("_Z1fIiLi3EEvRAT0__T_").name == "void f<int, 3>(int (&) [3])"
+    assert demangle("_Z1fIiLi3EEv1AIT_XT0_EE").name == "void f<int, 3>(A<int, 3>)"
+}
+
+test "itanium constructors, destructors, conversions and ABI tags" {
+    assert demangle("_ZN1AIiEC1IlEET_").name == "A<int>::A<long>(long)"
+    assert demangle("_ZN1AIN1B1CEED0Ev").name == "A<B::C>::~A()"
+    assert demangle("_ZNSsC1Ev").name == "std::basic_string<char, std::char_traits<char>, std::allocator<char>>::basic_string()"
+    assert demangle("_ZN1AcvPKcEv").name == "A::operator char const*()"
+    assert demangle("_ZNK4llvm5Twine3strB5cxx11Ev").name == "llvm::Twine::str[abi:cxx11]() const"
+    assert demangle("_ZN3fooB3tagC1Ev").name == "foo[abi:tag]::foo()"
+}
+
+test "itanium function, array and member pointer types" {
+    assert demangle("_Z1fRKPFviE").name == "f(void (* const&)(int))"
+    assert demangle("_Z1fPFPFvvEiE").name == "f(void (* (*)(int))())"
+    assert demangle("_Z1fIiEPFvvEv").name == "void (*f<int>())()"
+    assert demangle("_Z1fPFvvEPS_").name == "f(void (*)(), void (*)())"
+    assert demangle("_Z1fPA2_A3_i").name == "f(int (*) [2][3])"
+    assert demangle("_Z1fRA5_i").name == "f(int (&) [5])"
+    assert demangle("_Z1fPA_i").name == "f(int (*) [])"
+    assert demangle("_Z1fM1Ai").name == "f(int A::*)"
+    assert demangle("_Z1fM1AKDoFvvE").name == "f(void (A::*)() const noexcept)"
+    assert demangle("_Z1fM1AFvvRE").name == "f(void (A::*)() &)"
+    assert demangle("_Z1fSt8functionIFviEE").name == "f(std::function<void (int)>)"
+}
+
+test "itanium literals, qualifiers, thunks and clone suffixes" {
+    assert demangle("_Z1fILi5ELj5ELl5ELm5ELin5EEvv").name == "void f<5, 5u, 5l, 5ul, -5>()"
+    assert demangle("_Z1fILc65ELs1EL1E3ELb1EEvv").name == "void f<(char)65, (short)1, (E)3, true>()"
+    assert demangle("_Z1fDnDiDs").name == "f(std::nullptr_t, char32_t, char16_t)"
+    assert demangle("_ZNVK1A1fEv").name == "A::f() const volatile"
+    assert demangle("_ZNKR1A1fEv").name == "A::f() const &"
+    assert demangle("_ZNK1AIN1B1CEE1fEv").name == "A<B::C>::f() const"
+    assert demangle("_ZThn8_N1A1fEv").name == "non-virtual thunk to A::f()"
+    assert demangle("_ZTv0_n24_N1A1fEv").name == "virtual thunk to A::f()"
+    assert demangle("_Z3foov.cold").name == "foo() (.cold)"
+}
+
+test "an anonymous namespace is C++, not legacy Rust" {
+    let d = demangle("_ZN12_GLOBAL__N_13DAE2IDE")
+    assert d.lang == .Cpp
+    assert d.name == "(anonymous namespace)::DAE::ID"
+}
+
+// None of these is a valid name, or one we decode: each stays as it is.
+test "itanium names that are not decoded stay raw" {
+    let syms = [
+        "_ZN4llvm4dbgsE0", "_ZN4llvm7VPValeD0Ev", "_ZN05clang1fEv", "_ZN1AC0Ev", "_ZN1AD3Ev", "_ZN1AC2C2Ev",
+        "_ZN1aNS_1bEv", "_ZN1a1bS_1cEv", "_ZNSt1aSt1bEv", "_ZNE", "_ZN1AIiEIiE1fEv", "_ZNIiE1fEv",
+        "_Z1fvi", "_Z1fPFviiE0", "_ZNlsC1Ev", "_ZN1Als1BEv", "_Z1fT_", "_Z1fIiEvT0_", "_Z1fDpi",
+        "_Z1fIXplLi1ELi2EEEvv", "_ZZ4mainENKUlvE_clEv",
+    ]
+    let i: u64 = 0u64
+    while i < syms.len() {
+        assert demangle(syms[i]).name == syms[i]
+        i = i + 1u64
+    }
+}
+
+// A few bytes can name an earlier type many times over, or nest deeply: the work and the output stay bounded.
+test "itanium hostile symbols are bounded" {
+    // Each level names the one before twice: 2^20 ints would be printed.
+    let bomb = "_Z1f1aIiE"
+    let seq = "0123456789ABCDEFGHIJ"
+    let i: u64 = 0u64
+    while i < seq.len() {
+        let s = seq[i..i + 1u64].clone()
+        bomb.push("S_IS")
+        bomb.push(s.clone())
+        bomb.push("_S")
+        bomb.push(s)
+        bomb.push("_E")
+        i = i + 1u64
+    }
+    assert demangle(bomb).name == bomb
+    // The first levels alone are fine.
+    assert demangle("_Z1f1aIiES_IS0_S0_E").name == "f(a<int>, a<a<int>, a<int>>)"
+
+    let deep = "_Z1f"
+    let k: u64 = 0u64
+    while k < 2000u64 {
+        deep.push("PF")
+        k = k + 1u64
+    }
+    assert demangle(deep).name == deep
+
+    let params = "_Z1fIJ"
+    let m: u64 = 0u64
+    while m < 100000u64 {
+        params.push("i")
+        m = m + 1u64
+    }
+    params.push("EEvDpT_DpT_DpT_DpT_DpT_DpT_DpT_DpT_")
+    assert demangle(params).name.len() <= 2u64 * MAX_OUT
 }

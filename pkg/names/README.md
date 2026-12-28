@@ -22,6 +22,10 @@ its frames innermost first and `missing` (`Missing.sentence`). The call never fa
 
 ## Cache
 
+The cache holds names as the binary spells them; `function` is demangled at each answer, so a change of
+`bh_demangle` needs no new `FORMAT`. (A run's `totals.db` and `$BLOODHOUND_HOME/ids` do keep demangled names: after
+such a change an old run's function and the same one in a new run have two names and two IDs in `diff`.)
+
 `CACHE/KEY/`, KEY the build id, else `device-inode-size-mtime`:
 
 | File | Holds |

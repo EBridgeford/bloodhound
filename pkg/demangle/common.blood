@@ -142,7 +142,8 @@ pub fn hex_str(v: u64) -> str {
 // The state of one demangling pass. `src` is the text being read and `pos` is the next byte to read.
 // `out` is the printed name; `quiet` > 0 suppresses printing (rustc-demangle's skipping_printing).
 // `bound` counts the binder lifetimes in scope. `steps` and `depth` bound the work.
-// The Itanium parser also uses `subs` (substitution candidates), `last_src`, `last_templ` and `cv`.
+// The Itanium parser also uses `subs` (substitution candidates), `targs` (what T_ stands for), what the
+// last name parsed left behind (`last_targs`, `last_templ`, `no_ret`, `cv`) and `sub_bytes`.
 pub struct Printer {
     src: str,
     pos: u64,
@@ -152,8 +153,11 @@ pub struct Printer {
     bound: u64,
     out: std.bytes.Bytes,
     subs: Vec<str>,
-    last_src: str,
+    targs: Vec<str>,
+    last_targs: Vec<str>,
     last_templ: bool,
+    no_ret: bool,
+    sub_bytes: u64,
     cv: str,
 }
 
@@ -167,8 +171,11 @@ pub fn Printer.new(src: str) -> Printer {
         bound: 0u64,
         out: std.bytes.Bytes.with_capacity(64u64),
         subs: Vec.new(),
-        last_src: "",
+        targs: Vec.new(),
+        last_targs: Vec.new(),
         last_templ: false,
+        no_ret: false,
+        sub_bytes: 0u64,
         cv: "",
     }
 }

@@ -17,7 +17,8 @@ pub fn language_of(sym: str) -> Lang {
     let base = cut_llvm(sym)
     if base.starts_with(r#"blood$"#) { return .Blood }
     if v0_prefix_len(base) > 0u64 { return .Rust }
-    if legacy_start(base) > 0u64 {
+    // rustc has no anonymous namespaces: such a name is C++'s, though it has the legacy shape.
+    if legacy_start(base) > 0u64 && find_str(base, "12_GLOBAL__N_") == base.len() {
         let ok = try legacy_shape(base)
         match ok {
             .Ok(_) => return .Rust,
