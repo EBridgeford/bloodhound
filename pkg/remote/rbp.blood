@@ -26,7 +26,7 @@ fn spend(mut t: Target, n: u64) fails { Unsure } {
     t.spent += n
 }
 
-fn depth(mut t: Target, mut tables: Tables, slot: u64, lo: u64, hi: u64, pc: u64) -> Depth needs { std.os.Libc } fails { Unsure } {
+fn depth(mut t: Target, mut tables: Tables, slot: u64, lo: u64, hi: u64, pc: u64) -> Depth needs { Files } fails { Unsure } {
     if tables.files[slot].depths.lookup(pc) is .Some(d) { return d }
     let d = Depth { above: 0u64, align: 0u64, below: 0u64, bad: .TooLarge }
     if hi - lo <= MAX_FUNCTION {
@@ -41,7 +41,7 @@ fn depth(mut t: Target, mut tables: Tables, slot: u64, lo: u64, hi: u64, pc: u64
 
 // Whether `saved` is exactly the rbp of the function that ra returns into, given its rsp at that call.
 @overflow(wrap)
-fn caller_fits(mut t: Target, mut tables: Tables, ra: u64, sp: u64, saved: u64) -> bool needs { std.os.Libc } fails { Unsure } {
+fn caller_fits(mut t: Target, mut tables: Tables, ra: u64, sp: u64, saved: u64) -> bool needs { Files } fails { Unsure } {
     let l = Place { slot: 0u64, bias: 0u64 }
     if Target.locate(mut t, mut tables, ra - 1u64) is .Some(x) { l = x } else { return false }
     let s = Step { lo: 0u64, hi: 0u64, cfa: .Unknown, rbp: .Same, ra: .Same, signal: false }
@@ -56,7 +56,7 @@ fn uses_rbp(s: Step) -> bool {
     false
 }
 
-fn caller_uses_rbp(mut t: Target, mut tables: Tables, ra: u64) -> bool needs { std.os.Libc } {
+fn caller_uses_rbp(mut t: Target, mut tables: Tables, ra: u64) -> bool needs { Files } {
     if Target.locate(mut t, mut tables, ra - 1u64) is .Some(l) {
         if step_at(mut tables, l, ra - 1u64) is .Some(s) { return uses_rbp(s) }
     }
@@ -67,7 +67,7 @@ fn caller_uses_rbp(mut t: Target, mut tables: Tables, ra: u64) -> bool needs { s
 // several values that all pass, the lowest is taken only if the call into the function is confirmed, and the
 // returned reason says the stack is not proved.
 @overflow(wrap)
-pub fn recover_rbp(mut t: Target, mut tables: Tables, l: Place, s: Step, mut fr: Frame, stack_end: u64) -> Option<str> needs { std.os.Libc } fails { Unsure } {
+pub fn recover_rbp(mut t: Target, mut tables: Tables, l: Place, s: Step, mut fr: Frame, stack_end: u64) -> Option<str> needs { Files } fails { Unsure } {
     let d = depth(mut t, mut tables, l.slot, s.lo, s.hi, fr.pc - l.bias)?
     if d.bad != .None { fail Unsure { reason: Depth.why(d) } }
     let entry = s.lo + l.bias
@@ -136,7 +136,7 @@ pub struct Start {
 
 // The frame-pointer prologues below pc from which pc is reached, nearest first (at most 3). Found once per pc.
 @overflow(wrap)
-fn starts(mut t: Target, mut tables: Tables, slot: u64, pc: u64) -> Vec<Start> needs { std.os.Libc } fails { Unsure } {
+fn starts(mut t: Target, mut tables: Tables, slot: u64, pc: u64) -> Vec<Start> needs { Files } fails { Unsure } {
     if tables.files[slot].starts.get_cloned(pc) is .Some(v) { return v }
     spend(mut t, 1u64)?
     let found: Vec<Start> = Vec.new()
@@ -180,7 +180,7 @@ fn starts(mut t: Target, mut tables: Tables, slot: u64, pc: u64) -> Vec<Start> n
 // candidate is taken only on proof: with rbp known, rsp at this call must be where its prologue puts it; with
 // rbp unknown, the call before [rbp+8] must go directly to it. Returns the start's link address and sets rbp.
 @overflow(wrap)
-pub fn undescribed_start(mut t: Target, mut tables: Tables, l: Place, mut fr: Frame, stack_end: u64) -> Option<u64> needs { std.os.Libc } fails { Unsure } {
+pub fn undescribed_start(mut t: Target, mut tables: Tables, l: Place, mut fr: Frame, stack_end: u64) -> Option<u64> needs { Files } fails { Unsure } {
     let found = starts(mut t, mut tables, l.slot, fr.pc - l.bias)?
     for i in 0u64..found.len() {
         let g = found[i].at

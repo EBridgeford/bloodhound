@@ -141,7 +141,7 @@ fn usage() -> u8 needs { std.sys.Stdio } {
 
 pub fn main() -> u8 {
     provide {
-        bh_traceid.Probe.Live, bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child, std.sys.Host, std.os.Libc
+        bh_traceid.Probe.Live, bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child, std.sys.Host, bh_remote.Files
     } {
         let args = std.os.args()
         if args.len() < 4u64 { return usage() }

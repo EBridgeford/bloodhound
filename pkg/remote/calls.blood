@@ -10,7 +10,7 @@ pub const CALL_SIGNAL: u64 = 4u64     // no call: the address is a signal trampo
 
 // Follows a PLT stub ([endbr64] [bnd] jmp *got(%rip)) at runtime address a.
 @overflow(wrap)
-fn through_stub(mut t: Target, mut tables: Tables, a: u64) -> u64 needs { std.os.Libc } {
+fn through_stub(mut t: Target, mut tables: Tables, a: u64) -> u64 needs { Files } {
     if Target.locate(mut t, mut tables, a) is .Some(l) {
         let d = File.at_vaddr(tables.files[l.slot], a - l.bias, 16u64)
         let i = if le(d, 0u64, 4u64) == 0xfa1e0ff3u64 { 4u64 } else { 0u64 }
@@ -25,7 +25,7 @@ fn through_stub(mut t: Target, mut tables: Tables, a: u64) -> u64 needs { std.os
 
 // Whether control entering the function at `from` reaches `entry` by direct tail jumps.
 @overflow(wrap)
-fn tail_reaches(mut t: Target, mut tables: Tables, from: u64, entry: u64, depth: u64) -> bool needs { std.os.Libc } {
+fn tail_reaches(mut t: Target, mut tables: Tables, from: u64, entry: u64, depth: u64) -> bool needs { Files } {
     let l = Place { slot: 0u64, bias: 0u64 }
     if Target.locate(mut t, mut tables, from) is .Some(x) { l = x } else { return false }
     let lo = from - l.bias
@@ -67,7 +67,7 @@ fn tail_reaches(mut t: Target, mut tables: Tables, from: u64, entry: u64, depth:
 }
 
 @overflow(wrap)
-fn judge(mut t: Target, mut tables: Tables, ra: u64, entry: u64) -> u64 needs { std.os.Libc } {
+fn judge(mut t: Target, mut tables: Tables, ra: u64, entry: u64) -> u64 needs { Files } {
     if Target.locate(mut t, mut tables, ra) is .Some(at) {
         if step_at(mut tables, at, ra) is .Some(s) {
             if s.signal { return CALL_SIGNAL }
@@ -98,7 +98,7 @@ fn judge(mut t: Target, mut tables: Tables, ra: u64, entry: u64) -> u64 needs { 
 }
 
 // What the call ending at runtime address ra is, judged against the callee's entry (0: any).
-pub fn call_at(mut t: Target, mut tables: Tables, ra: u64, entry: u64) -> u64 needs { std.os.Libc } {
+pub fn call_at(mut t: Target, mut tables: Tables, ra: u64, entry: u64) -> u64 needs { Files } {
     if t.verdicts.lookup((ra, entry)) is .Some(v) { return v }
     let v = judge(mut t, mut tables, ra, entry)
     // a verdict reached with a table missing is not a fact

@@ -69,7 +69,7 @@ pub fn Reader.stats(r: Reader) -> Stats {
 }
 
 // Drops what is known about a process: after exec or exit.
-pub fn Reader.forget(mut r: Reader, pid: u32) needs { std.os.Libc } {
+pub fn Reader.forget(mut r: Reader, pid: u32) needs { Files } {
     if r.targets.remove(pid) is .Some(t) {
         let gone = t
         Target.close(mut gone)
@@ -81,20 +81,20 @@ pub fn Reader.forget(mut r: Reader, pid: u32) needs { std.os.Libc } {
     for k in keys { drop_thread(mut r, k) }
 }
 
-fn drop_thread(mut r: Reader, key: u64) needs { std.os.Libc } {
+fn drop_thread(mut r: Reader, key: u64) needs { Files } {
     if r.threads.remove(key) is .Some(t) {
         close_fd(t.call)
         close_fd(t.stat)
     }
 }
 
-fn drop_all_threads(mut r: Reader) needs { std.os.Libc } {
+fn drop_all_threads(mut r: Reader) needs { Files } {
     let keys: Vec<u64> = Vec.new()
     for k in r.threads.keys_view() { keys.push(k) }
     for k in keys { drop_thread(mut r, k) }
 }
 
-fn thread_of(mut r: Reader, pid: u32, tid: u32) -> Option<Thread> needs { std.os.Libc } {
+fn thread_of(mut r: Reader, pid: u32, tid: u32) -> Option<Thread> needs { Files } {
     let key = (pid.to_u64() << 32u64) | tid.to_u64()
     if r.threads.lookup(key) is .Some(t) { return .Some(t) }
     if r.threads.len() >= MAX_THREADS { drop_all_threads(mut r) }
@@ -108,12 +108,12 @@ fn thread_of(mut r: Reader, pid: u32, tid: u32) -> Option<Thread> needs { std.os
     .Some(t)
 }
 
-fn reread(mut r: Reader, fd: i32) -> u64 needs { std.os.Libc } {
+fn reread(mut r: Reader, fd: i32) -> u64 needs { Files } {
     read_at(fd, mut r.text.slice_mut(0u64, 512u64), 0u64)
 }
 
 // How often the thread has been put on a CPU: the third field of schedstat. None if it cannot be read.
-fn run_count(mut r: Reader, fd: i32) -> Option<u64> needs { std.os.Libc } {
+fn run_count(mut r: Reader, fd: i32) -> Option<u64> needs { Files } {
     let n = reread(mut r, fd)
     if n == 0u64 { return .None }
     let d = r.text.view_of()[0u64..n]
@@ -170,7 +170,7 @@ fn finish(mut r: Reader, state: State, nr: u64, reason: str) -> Got {
 }
 
 // The stack of thread tid of process pid into ips, innermost first: the exact pc, then return addresses.
-pub fn Reader.read(mut r: Reader, pid: u32, tid: u32, mut ips: Vec<u64>) -> Got needs { std.os.Libc } {
+pub fn Reader.read(mut r: Reader, pid: u32, tid: u32, mut ips: Vec<u64>) -> Got needs { Files } {
     ips.clear()
     r.counts.reads += 1u64
     let key = (pid.to_u64() << 32u64) | tid.to_u64()
@@ -221,7 +221,7 @@ pub fn Reader.read(mut r: Reader, pid: u32, tid: u32, mut ips: Vec<u64>) -> Got 
     finish(mut r, got.state, at.nr, got.reason)
 }
 
-fn forget_oldest(mut r: Reader) needs { std.os.Libc } {
+fn forget_oldest(mut r: Reader) needs { Files } {
     let oldest = 0u32
     let age = NO_CALL
     r.targets.for_each { pid, t =>
@@ -233,7 +233,7 @@ fn forget_oldest(mut r: Reader) needs { std.os.Libc } {
     Reader.forget(mut r, oldest)
 }
 
-fn attempt(mut t: Target, mut tables: Tables, at: Stopped, mut ips: Vec<u64>) -> Got needs { std.os.Libc } {
+fn attempt(mut t: Target, mut tables: Tables, at: Stopped, mut ips: Vec<u64>) -> Got needs { Files } {
     ips.clear()
     t.unmapped = false
     t.stale = false
@@ -253,7 +253,7 @@ fn attempt(mut t: Target, mut tables: Tables, at: Stopped, mut ips: Vec<u64>) ->
     }
 }
 
-fn read_stack(mut r: Reader, mut t: Target, at: Stopped, mut ips: Vec<u64>) -> Got needs { std.os.Libc } {
+fn read_stack(mut r: Reader, mut t: Target, at: Stopped, mut ips: Vec<u64>) -> Got needs { Files } {
     t.read = r.counts.reads
     t.used = r.counts.reads
     t.spent = 0u64

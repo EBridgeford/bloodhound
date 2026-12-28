@@ -4,7 +4,7 @@ Package {
     entry: "bh_remote.main"
     caps: [.Fs, .Process, .Stdio, .Env, .Clock]
     test_caps: []
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["open", "pread", "fstat", "close"] }
     deps: [
         Dep { name: "bh_unwind", source: .Path { path: "../unwind" } }
         Dep { name: "binfmt", source: .Blood }

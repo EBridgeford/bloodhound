@@ -1,7 +1,7 @@
 namespace bh_main
 
 pub fn main() -> u8 {
-    provide { bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child, std.sys.Host, std.tasks.PoolTasks } {
+    provide { bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child, bh_traceid.Probe.Live, bh_remote.Files, std.sys.Host, std.tasks.PoolTasks } {
         let argv = std.os.args()
         dispatch(argv.view_of())
     }
@@ -18,7 +18,8 @@ fn refuse(msg: str) -> u8 needs { std.sys.Stdio } {
 }
 
 fn dispatch(argv: [str]) -> u8
-    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks, bh_sys.Sys, bh_sys.Raw }
+    needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, bh_remote.Files, std.tasks.Tasks, bh_sys.Sys, bh_sys.Raw,
+        bh_traceid.Probe }
  {
     let line = try { parse(argv)? } catch {
         UsageError { msg } => {
@@ -27,7 +28,7 @@ fn dispatch(argv: [str]) -> u8
         },
     }
     provide { bh_store.RunSource.Disk, bh_store.Resolver.Names("${home_dir()}/names") } {
-        provide { Store.Home(home_dir()), Recorder.Plain } {
+        provide { Store.Home(home_dir()), Recorder.Live(home_dir()) } {
             match line.command {
                 .Run { options, args } => pass_on(run_program(options, args.view_of(), line.json)),
                 _ => try {

@@ -7,7 +7,7 @@ Package {
         Dep { name: "bh_traceid", source: .Path { path: "../traceid" }, allow_ffi: true, caps: [.Fs, .Env, .Stdio] }
         Dep { name: "bh_elf", source: .Path { path: "../elf" } }
         Dep { name: "bh_unwind", source: .Path { path: "../unwind" } }
-        Dep { name: "bh_remote", source: .Path { path: "../remote" }, caps: [.Fs, .Process, .Stdio, .Env, .Clock] }
+        Dep { name: "bh_remote", source: .Path { path: "../remote" }, allow_ffi: true, caps: [.Fs, .Process, .Stdio, .Env, .Clock] }
     ]
     caps: [.Fs, .Env, .Stdio, .Process, .Clock]
     test_caps: [.Fs, .Env, .Stdio]

@@ -32,13 +32,13 @@ pub fn Target.new(pid: u32) -> Target {
     }
 }
 
-pub fn Target.close(mut t: Target) needs { std.os.Libc } {
+pub fn Target.close(mut t: Target) needs { Files } {
     close_fd(t.mem)
     t.mem = -1i32
 }
 
 // Reads the maps and opens the memory again: at first, and after anything that shows they changed.
-pub fn Target.load(mut t: Target) needs { std.os.Libc } {
+pub fn Target.load(mut t: Target) needs { Files } {
     Target.close(mut t)
     let pid = t.pid
     t.mem = open_ro("/proc/$pid/mem")
@@ -68,7 +68,7 @@ pub fn Target.runs(t: Target, addr: u64) -> bool {
 }
 
 // Fills the window from addr, to at most the end of the mapping.
-pub fn Target.fill(mut t: Target, addr: u64) -> bool needs { std.os.Libc } {
+pub fn Target.fill(mut t: Target, addr: u64) -> bool needs { Files } {
     t.len = 0u64
     let end = Target.end_of(t, addr)
     if end <= addr || t.mem < 0i32 { return false }
@@ -81,7 +81,7 @@ pub fn Target.fill(mut t: Target, addr: u64) -> bool needs { std.os.Libc } {
 
 // The 8 bytes of the stack at addr.
 @overflow(wrap)
-pub fn Target.load_word(mut t: Target, addr: u64) -> Option<u64> needs { std.os.Libc } {
+pub fn Target.load_word(mut t: Target, addr: u64) -> Option<u64> needs { Files } {
     if addr < t.lo || addr - t.lo + 8u64 > t.len {
         // a little below too: the slots saved under a frame's top are read after the return address
         let from = if addr >= t.lo + t.len && addr >= 64u64 && Target.end_of(t, addr - 64u64) == Target.end_of(t, addr) { addr - 64u64 } else { addr }
@@ -91,7 +91,7 @@ pub fn Target.load_word(mut t: Target, addr: u64) -> Option<u64> needs { std.os.
 }
 
 // A word of the target outside the stack (a GOT slot, code).
-pub fn Target.peek(mut t: Target, addr: u64) -> Option<u64> needs { std.os.Libc } {
+pub fn Target.peek(mut t: Target, addr: u64) -> Option<u64> needs { Files } {
     if read_at(t.mem, mut t.word.slice_mut(0u64, 8u64), addr) != 8u64 { return .None }
     .Some(le(t.word, 0u64, 8u64))
 }
@@ -109,11 +109,11 @@ pub struct Place {
 }
 
 // The inode of a file, or 0.
-fn inode_of(path: str) -> u64 needs { std.os.Libc } {
+fn inode_of(path: str) -> u64 needs { Files } {
     let fd = open_ro(path)
     if fd < 0i32 { return 0u64 }
     let st = std.sys.zero_stat()
-    let ino = match try std.os.Libc.fstat(fd, mut st) {
+    let ino = match try Files.stat_of(fd, mut st) {
         .Ok(_) => std.sys.stat_ino(st),
         .Err(_) => 0u64,
     }
@@ -122,7 +122,7 @@ fn inode_of(path: str) -> u64 needs { std.os.Libc } {
 }
 
 // Opens the file of region i and finds or builds its table. NO_FILE if it cannot be had.
-fn open_region(mut t: Target, mut tables: Tables, i: u64) -> u64 needs { std.os.Libc } {
+fn open_region(mut t: Target, mut tables: Tables, i: u64) -> u64 needs { Files } {
     let path = t.maps[i].path.clone()
     let pid = t.pid
     if path == "[vdso]" {
@@ -141,7 +141,7 @@ fn open_region(mut t: Target, mut tables: Tables, i: u64) -> u64 needs { std.os.
         let fd = open_ro(if attempt == 0u64 { "/proc/$pid/root$path" } else { "/proc/$pid/exe" })
         if fd < 0i32 { continue }
         let st = std.sys.zero_stat()
-        let ok = match try std.os.Libc.fstat(fd, mut st) {
+        let ok = match try Files.stat_of(fd, mut st) {
             .Ok(_) => std.sys.stat_ino(st) == t.maps[i].ino,
             .Err(_) => false,
         }
@@ -159,7 +159,7 @@ fn open_region(mut t: Target, mut tables: Tables, i: u64) -> u64 needs { std.os.
 // Whether the target's memory before addr holds what the file has there. A mapping replaced since the maps
 // were read (dlclose then dlopen, exec) does not.
 @overflow(wrap)
-fn same_code(mut t: Target, tables: Tables, at: Place, addr: u64) -> bool needs { std.os.Libc } {
+fn same_code(mut t: Target, tables: Tables, at: Place, addr: u64) -> bool needs { Files } {
     let want = 0u64
     if t.code.lookup(addr) is .Some(w) {
         want = w
@@ -176,7 +176,7 @@ fn same_code(mut t: Target, tables: Tables, at: Place, addr: u64) -> bool needs 
 
 // The file and bias of an executable address. None sets `stale` or `pending` where that is why.
 @overflow(wrap)
-pub fn Target.locate(mut t: Target, mut tables: Tables, addr: u64) -> Option<Place> needs { std.os.Libc } {
+pub fn Target.locate(mut t: Target, mut tables: Tables, addr: u64) -> Option<Place> needs { Files } {
     let i = 0u64
     if region_of(t.maps, addr) is .Some(k) { i = k } else { return .None }
     if !t.maps[i].exec { return .None }
@@ -215,6 +215,6 @@ pub fn Target.locate(mut t: Target, mut tables: Tables, addr: u64) -> Option<Pla
 
 // The unwind rules at a located address.
 @overflow(wrap)
-pub fn step_at(mut tables: Tables, at: Place, addr: u64) -> Option<Step> needs { std.os.Libc } {
+pub fn step_at(mut tables: Tables, at: Place, addr: u64) -> Option<Step> needs { Files } {
     File.step(mut tables.files[at.slot], addr - at.bias)
 }

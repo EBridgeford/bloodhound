@@ -9,7 +9,7 @@ pub struct Outside { reader: bh_remote.Reader, ips: Vec<u64> }
 
 pub fn Outside.new() -> Outside { Outside { reader: bh_remote.Reader.new(), ips: Vec.with_capacity(HEADROOM) } }
 
-pub fn Outside.look(mut o: Outside, mut core: Core, w: Want, start_ns: u64) needs { std.os.Libc, bh_sys.Sys } {
+pub fn Outside.look(mut o: Outside, mut core: Core, w: Want, start_ns: u64) needs { bh_remote.Files, bh_sys.Sys } {
     let got = o.reader.read(w.pid, w.tid, mut o.ips)
     let end = bh_sys.mono_ns().saturating_sub(start_ns)
     let exact = got.state == .Exact
@@ -18,4 +18,4 @@ pub fn Outside.look(mut o: Outside, mut core: Core, w: Want, start_ns: u64) need
 }
 
 /// the process exec'd or ended
-pub fn Outside.forget(mut o: Outside, pid: u32) needs { std.os.Libc } { o.reader.forget(pid) }
+pub fn Outside.forget(mut o: Outside, pid: u32) needs { bh_remote.Files } { o.reader.forget(pid) }

@@ -20,7 +20,7 @@ const POLL_GONE: u64 = 24u64
 /// Run `args` and record it under `o.home`. Fails only when the program could not be started: when it cannot be
 /// recorded it runs all the same, and the outcome says why.
 pub fn record(o: Options, args: Vec<str>) -> Outcome
-    needs { bh_sys.Sys, bh_sys.Raw, bh_traceid.Probe, std.sys.Fs, std.sys.Env, std.os.Libc } fails { NotStarted }
+    needs { bh_sys.Sys, bh_sys.Raw, bh_traceid.Probe, std.sys.Fs, std.sys.Env, bh_remote.Files } fails { NotStarted }
 {
     if args.len() == 0u64 { fail NotStarted { program: "", reason: "no program named" } }
     let program = args[0u64].clone()
@@ -38,7 +38,7 @@ pub fn record(o: Options, args: Vec<str>) -> Outcome
 }
 
 fn start(o: Options, exe: str, args: Vec<str>, signals: i32) -> Outcome
-    needs { bh_sys.Sys, bh_sys.Raw, bh_traceid.Probe, std.sys.Fs, std.sys.Env, std.os.Libc } fails { NotStarted }
+    needs { bh_sys.Sys, bh_sys.Raw, bh_traceid.Probe, std.sys.Fs, std.sys.Env, bh_remote.Files } fails { NotStarted }
 {
     let spawned = try bh_sys.spawn_held(exe.clone(), args.clone(), bh_sys.inherited_env())
     let held = match move spawned {
@@ -246,7 +246,7 @@ priv fn merge(
     }
 }
 
-priv fn forget_gone(mut o: Outside, mut d: Decoder, mut core: Core) needs { std.os.Libc } {
+priv fn forget_gone(mut o: Outside, mut d: Decoder, mut core: Core) needs { bh_remote.Files } {
     for p in d.execed { o.forget(p) }
     d.execed.clear()
     for p in core.ended { o.forget(p) }
@@ -297,7 +297,7 @@ priv fn check_disk(mut w: bh_runlog.Writer, mut told: Told, mut g: Governor, mut
 priv fn watch(
     o: Options, exe: str, args: Vec<str>, move held: bh_sys.HeldChild, mut s: Session, move writer: bh_runlog.Writer,
     dir: str, signals: i32
-) -> Outcome needs { std.sys.Fs, std.os.Libc, bh_sys.Sys, bh_sys.Raw } {
+) -> Outcome needs { std.sys.Fs, bh_remote.Files, bh_sys.Sys, bh_sys.Raw } {
     let w = writer
     let pid = held.pid
     let parts = exe.split("/")

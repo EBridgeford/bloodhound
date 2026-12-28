@@ -115,7 +115,7 @@ pub fn Tables.holds(t: Tables, slot: u64, serial: u64) -> bool {
 
 // The slot of an open file's table, building its head on the first use. The descriptor is taken: kept in the
 // table or closed.
-pub fn Tables.from_fd(mut t: Tables, fd: i32, key: str, mtime: u64) -> u64 needs { std.os.Libc } {
+pub fn Tables.from_fd(mut t: Tables, fd: i32, key: str, mtime: u64) -> u64 needs { Files } {
     if t.slot_of.lookup(key.clone()) is .Some(s) {
         if t.files[s].mtime == mtime {
             close_fd(fd)
@@ -131,7 +131,7 @@ pub fn Tables.from_fd(mut t: Tables, fd: i32, key: str, mtime: u64) -> u64 needs
 }
 
 // The vDSO, which has no file: its image is read from the target once.
-pub fn Tables.from_image(mut t: Tables, move image: Vec<u8>, key: str) -> u64 needs { std.os.Libc } {
+pub fn Tables.from_image(mut t: Tables, move image: Vec<u8>, key: str) -> u64 needs { Files } {
     if t.slot_of.lookup(key.clone()) is .Some(s) { return s }
     let f = empty_file()
     f.key = key.clone()
@@ -143,7 +143,7 @@ pub fn Tables.known(t: Tables, key: str) -> Option<u64> {
     t.slot_of.lookup(key.clone())
 }
 
-fn add(mut t: Tables, move f: File) -> u64 needs { std.os.Libc } {
+fn add(mut t: Tables, move f: File) -> u64 needs { Files } {
     t.next += 1u64
     t.built += 1u64
     f.serial = t.next
@@ -155,7 +155,7 @@ fn add(mut t: Tables, move f: File) -> u64 needs { std.os.Libc } {
     slot
 }
 
-fn drop_slot(mut t: Tables, s: u64) needs { std.os.Libc } {
+fn drop_slot(mut t: Tables, s: u64) needs { Files } {
     close_fd(t.files[s].fd)
     let _ = t.slot_of.remove(t.files[s].key.clone())
     t.files[s] = empty_file()
@@ -175,7 +175,7 @@ fn shed(mut f: File) {
 
 // Brings all tables together within the limit: the least recently used go first. A table that is the only one
 // left loses its caches instead, so that a large program is not read in again and again.
-pub fn Tables.trim(mut t: Tables) needs { std.os.Libc } {
+pub fn Tables.trim(mut t: Tables) needs { Files } {
     loop {
         let total = 0u64
         let live = 0u64
@@ -197,7 +197,7 @@ pub fn Tables.trim(mut t: Tables) needs { std.os.Libc } {
 }
 
 // n bytes at file offset off; shorter at the end of the file.
-pub fn File.bytes(f: File, off: u64, n: u64) -> Vec<u8> needs { std.os.Libc } {
+pub fn File.bytes(f: File, off: u64, n: u64) -> Vec<u8> needs { Files } {
     if f.fd >= 0i32 { return bytes_at(f.fd, off, n) }
     let have = if off >= f.image.len() { 0u64 } else if f.image.len() - off < n { f.image.len() - off } else { n }
     let out: Vec<u8> = Vec.with_capacity(have)
@@ -213,7 +213,7 @@ fn offset_of(segs: [Seg], vaddr: u64) -> Option<u64> {
 }
 
 // n bytes at link address vaddr.
-pub fn File.at_vaddr(f: File, vaddr: u64, n: u64) -> Vec<u8> needs { std.os.Libc } {
+pub fn File.at_vaddr(f: File, vaddr: u64, n: u64) -> Vec<u8> needs { Files } {
     match offset_of(f.segs, vaddr) {
         .Some(o) => File.bytes(f, o, n),
         .None => Vec.new(),
@@ -222,7 +222,7 @@ pub fn File.at_vaddr(f: File, vaddr: u64, n: u64) -> Vec<u8> needs { std.os.Libc
 
 // The load segments and the place of .eh_frame_hdr, from the program headers. A file that is not x86-64 ELF, or
 // that has neither, stays in the cache with no rules.
-fn load_head(mut f: File) needs { std.os.Libc } {
+fn load_head(mut f: File) needs { Files } {
     let eh = File.bytes(f, 0u64, 64u64)
     if eh.len() < 64u64 || le(eh, 0u64, 4u64) != 0x464c457fu64 || eh[4u64] != 2u8 || le(eh, 18u64, 2u64) != 62u64 { return }
     let count = le(eh, 56u64, 2u64)
@@ -245,7 +245,7 @@ fn load_head(mut f: File) needs { std.os.Libc } {
 }
 
 // Whether the search table can be used; reads one more step of it for this read if it is not all there.
-pub fn Tables.ready(mut t: Tables, slot: u64, read: u64) -> bool needs { std.os.Libc } {
+pub fn Tables.ready(mut t: Tables, slot: u64, read: u64) -> bool needs { Files } {
     t.files[slot].used = read
     let have = t.files[slot].hdr_have
     let len = t.files[slot].hdr_len
@@ -287,7 +287,7 @@ pub fn File.function_below(f: File, pc: u64) -> Option<(u64, u64)> {
 }
 
 // The length-prefixed record at link address addr.
-fn record(f: File, addr: u64) -> Vec<u8> needs { std.os.Libc } {
+fn record(f: File, addr: u64) -> Vec<u8> needs { Files } {
     let head = File.at_vaddr(f, addr, 4u64)
     let len = le(head, 0u64, 4u64)
     if len < 8u64 || len > 1048576u64 { return Vec.new() }
@@ -314,7 +314,7 @@ fn saved_of(mut f: File, rule: bh_unwind.RegRule, fde: [u8]) -> Saved {
 
 // Reads and decodes the frame description at fde_addr, and its CIE, for link address pc.
 @overflow(wrap)
-fn decode(mut f: File, fde_addr: u64, pc: u64) -> Step needs { std.os.Libc } fails { bh_unwind.UnwindError } {
+fn decode(mut f: File, fde_addr: u64, pc: u64) -> Step needs { Files } fails { bh_unwind.UnwindError } {
     let fde = record(f, fde_addr)
     if fde.len() < 12u64 { fail .Truncated { at: fde_addr } }
     let cie_addr = fde_addr + 4u64 - le(fde, 4u64, 4u64)
@@ -342,7 +342,7 @@ fn decode(mut f: File, fde_addr: u64, pc: u64) -> Step needs { std.os.Libc } fai
 }
 
 // The rules at link address pc, cached. None: no usable description covers it.
-pub fn File.step(mut f: File, pc: u64) -> Option<Step> needs { std.os.Libc } {
+pub fn File.step(mut f: File, pc: u64) -> Option<Step> needs { Files } {
     if f.row_at.lookup(pc) is .Some(i) {
         if i == 0u64 { return .None }
         return .Some(f.rows[i - 1u64])
