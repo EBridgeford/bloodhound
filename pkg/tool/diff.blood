@@ -61,6 +61,8 @@ pub struct DiffFacts {
     pub spanning: u64
     pub waits: Vec<WaitDiff>, pub more_waits: u64
     pub calls: Vec<CallDiff>, pub more_calls: u64
+    /// Why the counts of a call are not compared: they were not counted for all of every run. Never left out.
+    pub calls_not_compared: Vec<str>
     pub notes: Vec<str>
 }
 
@@ -95,13 +97,15 @@ priv struct RunData {
     counts: Map<str, f64>
     kernel: Map<str, f64>
     traced: Option<f64>
+    // calls whose counts are not those of the whole run
+    partial: Set<str>
 }
 
 fn load(run: str) -> RunData needs { Store } fails { QueryError } {
     let at = quote(run)
     let columns = ""
     for i in 0u64..17u64 { columns = "${columns}${METRICS[i].1}," }
-    let r = ask(run, "SELECT ${columns}samples,futex_traced FROM runs WHERE run=${at}")?
+    let r = ask(run, "SELECT ${columns}samples,futex_traced,lost_call_records FROM runs WHERE run=${at}")?
     if r.len() == 0u64 { fail QueryError { msg: "no such run: ${run}" } }
     let totals = Vec.new<Option<f64>>()
     for i in 0u64..17u64 { totals.push(r.real(0u64, i)) }
@@ -110,8 +114,9 @@ fn load(run: str) -> RunData needs { Store } fails { QueryError } {
     let d = RunData {
         run: run.clone(), tree, samples: r.num(0u64, 17u64) ?? 0u64, program_ns: r.real(0u64, 4u64) ?? 0.0, totals
         own: Map.new(), with: Map.new(), own_share: Map.new(), with_share: Map.new()
-        waits: Map.new(), inexact: Map.new(), counts: Map.new(), kernel: Map.new(), traced: r.real(0u64, 18u64)
+        waits: Map.new(), inexact: Map.new(), counts: Map.new(), kernel: Map.new(), traced: r.real(0u64, 18u64), partial: Set.new()
     }
+    if (d.traced ?? 1.0) < 1.0 || (r.num(0u64, 19u64) ?? 0u64) > 0u64 { d.partial.insert("futex"); () }
     let c = ask(run, "SELECT function,self_ns,total_ns,self_share,total_share FROM cpu WHERE run=${at}")?
     for i in 0u64..c.len() {
         let id = c.str_at(i, 0u64)
@@ -126,11 +131,12 @@ fn load(run: str) -> RunData needs { Store } fails { QueryError } {
         let how = w.str_at(i, 2u64)
         if how != "exact" { d.inexact.insert(w.str_at(i, 0u64), how) }
     }
-    let k = ask(run, "SELECT call,function,sum(count),sum(total_ns-blocked_ns) FROM calls WHERE run=${at} GROUP BY call,function")?
+    let k = ask(run, "SELECT call,function,sum(count),sum(total_ns-blocked_ns),sum(counted!='exact') FROM calls WHERE run=${at} GROUP BY call,function")?
     for i in 0u64..k.len() {
         let key = "${k.str_at(i, 0u64)}\n${k.str_at(i, 1u64)}"
         d.counts.insert(key.clone(), k.real(i, 2u64) ?? 0.0)
         d.kernel.insert(key, k.real(i, 3u64) ?? 0.0)
+        if (k.num(i, 4u64) ?? 0u64) > 0u64 { d.partial.insert(k.str_at(i, 0u64)); () }
     }
     d
 }
@@ -422,12 +428,45 @@ fn kernel_of(runs: [RunData], key: str) -> Option<Side> {
     side(Values { v: each(runs) { r => r.kernel.get(key.clone()) ?? 0.0 }, noise: 0.0 })
 }
 
+fn part_text(x: f64) -> str {
+    if x >= 1.0 { "all, with records lost," } else if x < 0.01 { "under 1 %" } else { "${(x * 100.0).to_u64()} %" }
+}
+
+// How much of its runs a side counted `call` for: "" when all of every run.
+fn share_counted(runs: [RunData], call: str) -> str {
+    if !runs.any({ r => r.partial.contains(call.clone()) }) { return "all" }
+    let low = 1.0
+    let high = 0.0
+    for r in runs {
+        low = std.num.min(low, r.traced ?? 0.0)
+        high = std.num.max(high, r.traced ?? 0.0)
+    }
+    if part_text(low) == part_text(high) { part_text(low) } else { "${part_text(low)} to ${part_text(high)}" }
+}
+
+// Calls that some compared run did not count in full, with why they are not compared.
+fn not_compared(a: [RunData], b: [RunData]) -> Vec<str> {
+    let calls = Set.new<str>()
+    for group in [a, b] {
+        for r in group {
+            for c in r.partial.items_view() { calls.insert(c.clone()); () }
+        }
+    }
+    let list = calls.items_view().to_vec()
+    list.sort()
+    let out = Vec.new<str>()
+    for c in list { out.push("${name(c, 20u64)} counted for ${share_counted(a, c)} of A, ${share_counted(b, c)} of B") }
+    out
+}
+
 fn call_diffs(a: [RunData], b: [RunData], caps: DiffCaps) -> (Vec<CallDiff>, u64) needs { Store } fails { QueryError } {
     // A run that did not record the calls has no count of 0 to compare with.
     if a.any({ r => r.traced.is_none() }) || b.any({ r => r.traced.is_none() }) { return (Vec.new<CallDiff>(), 0u64) }
     let keys = keys_of(a, b) { r => r.counts.keys_view().to_vec() }
     let ranked = Vec.new<Ranked>()
     for key in keys {
+        let made = key.split("\n")[0u64].clone()
+        if a.any({ r => r.partial.contains(made.clone()) }) || b.any({ r => r.partial.contains(made.clone()) }) { continue }
         let .Some(x) = count_of(a, key) else { continue }
         let .Some(y) = count_of(b, key) else { continue }
         let .Some(kx) = kernel_of(a, key) else { continue }
@@ -460,13 +499,8 @@ fn call_diffs(a: [RunData], b: [RunData], caps: DiffCaps) -> (Vec<CallDiff>, u64
 // What limits the comparison: partial counts, reductions, losses and unfinished runs.
 fn notes_of(runs: [str], label: str, data: [RunData]) -> Vec<str> needs { Store } fails { QueryError } {
     let out = Vec.new<str>()
-    let low = 1.0
-    for d in data {
-        low = std.num.min(low, d.traced ?? 1.0)
-    }
     if data.any({ d => d.traced.is_none() }) { out.push("${label}: futex calls by place not recorded") }
     if data.any({ d => d.samples == 0u64 }) { out.push("${label}: a run with no CPU samples: functions not compared there") }
-    if low < 1.0 { out.push("${label}: futex calls ${partial_note(Option.Some(low))} or more: counts are partial") }
     for run in runs {
         let at = quote(run)
         let r = ask(run, "SELECT lost_records,complete,lost_call_records FROM runs WHERE run=${at}")?
@@ -522,7 +556,8 @@ fn diff_facts(a: [str], b: [str], left: [RunData], right: [RunData], changes: Fn
     for r in b { b_runs.push(r.clone()) }
     DiffFacts {
         a_runs, b_runs, whole, run_range: run_range(a.len(), b.len()), within: alike, basis: basis(a.len(), b.len()), not_recorded: missing
-        functions, own_code, more_functions, spanning: changes.spanning, waits, more_waits, calls, more_calls, notes
+        functions, own_code, more_functions, spanning: changes.spanning, waits, more_waits, calls, more_calls
+        calls_not_compared: not_compared(left, right), notes
     }
 }
 
@@ -661,6 +696,7 @@ pub fn diff_text(d: DiffFacts) -> str {
         }
         if d.more_calls > 0u64 { out.push("  ${count(d.more_calls)} more differ") }
     }
+    for c in d.calls_not_compared { out.push("calls by place not compared: ${c}") }
     for n in d.notes { out.push(n.clone()) }
     lines_text(out)
 }

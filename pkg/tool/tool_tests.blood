@@ -454,8 +454,9 @@ test "diff of two groups" {
         assert_lacks(d, "f4 core")
             assert_has(d, "w1 802.5 ms")
             assert_lacks(d, "w2 ")
-            assert_has(d, "futex in f5 jobq::pop: 602 -> 1,810")
-            assert_has(d, "B: futex calls counted for 62 % of the run")
+            // counts of part of a run are no change, however short the text has to be
+            assert_lacks(d, "futex in f5")
+            assert_has(d, "calls by place not compared: futex counted for all of A, 62 % ")
             assert d.len() <= 2000u64
             assert_no_judging(d)
             let one = ran(path, ["diff", "r1", "r3"])
