@@ -22,7 +22,7 @@ pub fn language_of(sym: str) -> Lang   // prefixes and a structure walk; no prin
 
 ## Identity (identity.blood)
 
-The cross-build identity that `bloodhound diff` joins on, stored as the functions table's `key`.
+A cross-build identity for a function. The profiler has its own in `bh_store`; nothing calls this one now.
 
 ```blood
 pub fn strip_clone_suffixes(sym: str) -> str   // .llvm.HEX, .cold, .cold.N, .part.N off the raw symbol, repeated
@@ -35,8 +35,7 @@ pub fn function_key(module: str, sym: str, fallback: str) -> str   // "rfx!rfx::
   function named `cold` (`blood$…$<hash>`) keeps its name because its symbol ends in the hash.
 - `fallback` (the demangled name) keys a frame that has no symbol.
 - Left out of the key: the legacy hash, the v0 disambiguator, the module's path and build-id, and Blood's `$<32 hex>`
-  (stable across edits to other functions and to the function's own body, but it moves with the declaration; see
-  `docs/tables.md`). The tests (`identity_tests.blood`) use real symbols from the identity builds.
+  (stable across edits to other functions and to the function's own body, but it moves with the declaration). The tests (`identity_tests.blood`) use real symbols from the identity builds.
 
 ## Languages
 
@@ -141,15 +140,3 @@ expressions and decltype, ref-qualifiers, and `.cold`/`.isra` clone suffixes.
   raw), as rustc-demangle does.
 - Strings are `str`; output is UTF-8 by construction.
 
-## Re-check: callee names across a caller change (self-optimization item 2)
-
-Two bfx builds, `--release --symbols`, that differ only in their callers: `mixed` passes `buffered_writes(20000001)`
-instead of `20000000`, and `DEFAULT_HOT` is 121 instead of 120. The binaries differ. Each has 913 `blood$...` function
-symbols, and the same 913 exact names: `blood$bfx_bfx.buffered_writes_05f19218...$78f325...`, `...small_writes_f7a9...$f827...`,
-`...hot_spin$11b608...`. Nothing was lost, with or without the trailing `$<32 hex>`. Under `bloodhound top` the
-readable name keeps the `_<40 hex>` after the function name (`bfx.buffered_writes_05f19218...`), and that is the name
-`functions.key` is built from, so `diff` joins it unchanged.
-
-Result: a callee's name keeps its suffix when its callers change. The suffix moves only with the function's own
-declaration (docs/tables.md, the functions key), as the key's design already says. No key change was needed, so item 2
-is closed. A rename or signature change still breaks the join; that is the same as any rename.

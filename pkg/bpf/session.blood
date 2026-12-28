@@ -3,8 +3,8 @@ namespace bh_bpf
 // The eBPF tier: one session per observed process tree. BpfSession.open builds the probe programs in
 // memory (bh_bpfasm, programs.blood), loads them through the kernel's verifier, attaches them and
 // creates the maps; finish reads the maps back, drain reads the per-event spans of the ring, and
-// collectors() says what ran. Its shape follows bh_perf's (open, fds, drain, finish, collectors, close)
-// and it runs on the collector thread the caller owns.
+// collectors() says what ran.
+// It runs on the thread the caller owns.
 //
 // Map fds are immediates in the programs, so a program names only the maps its session created.
 
@@ -335,7 +335,7 @@ pub fn BpfSession.open(target_pid: i32, options: BpfOptions) -> BpfSession needs
     }
     // The block I/O programs (blockio.blood) load on their own: a refusal is that collector's report, not the session's.
     let blk = Vec.new<Loaded>()
-    let block_err = "the events ring is off (aggregate-only or --no-ebpf)"
+    let block_err = "the events ring is off (aggregate-only)"
     if events {
         match try load_block(f.clone(), read_file(BTF_PATH, 67108864u64)?) {
             .Ok(v) => { blk = v },

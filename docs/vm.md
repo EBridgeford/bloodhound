@@ -1,6 +1,6 @@
 # The KVM test VM
 
-bloodhound's eBPF tier needs root (or CAP_BPF and CAP_PERFMON). This host has unprivileged BPF
+The eBPF package (`pkg/bpf`) needs root (or CAP_BPF and CAP_PERFMON). This host has unprivileged BPF
 disabled and sudo needs a password, but `/dev/kvm` is usable. So tests that need root run inside a
 throwaway NixOS VM: `scripts/vm-run` boots it with qemu/KVM, runs one command as root and returns the
 command's stdout, stderr and exit status.
@@ -21,7 +21,7 @@ scripts/vm-run --dir DIR --timeout 120 -- CMD ARGS...
 - `--dir DIR`: the directory shared read-write into the VM. Default: the git top level of the cwd,
   else the cwd. The cwd must lie inside DIR. The command runs with that cwd.
 - `--timeout SECS`: default 300. On timeout the VM is killed and the exit status is 124.
-- `--mem MIB`: guest RAM in MiB (default `VM_MEM`, else 2048). Use `--mem 4096` for the cold W3 eBPF run (see below).
+- `--mem MIB`: guest RAM in MiB (default `VM_MEM`, else 2048).
 - `--cpus N`: guest vCPUs (default `VM_CPUS`, else 2).
 - Options go before `--`. Everything after `--` is the command, passed as argv (no shell splitting).
   Through `just`, quote the command as one argument list (the recipe uses `"$@"`).
@@ -33,12 +33,12 @@ scripts/vm-run --dir DIR --timeout 120 -- CMD ARGS...
 
 Other test scripts call it like any command. A binary built on the host under `out/` runs unchanged:
 
-```sh kvm
-blood build bloodhound.main --release --symbols -o out/bin/bloodhound
-scripts/vm-run -- out/bin/bloodhound run --out runs -- out/fixtures/rfx hot 100
+```text
+blood build bh_bpf_tool.main --release -o out/bh_bpf_tool
+scripts/vm-run -- out/bh_bpf_tool -- out/fixtures/rfx hot 100
 ```
 
-The run directory lands under `runs/` in the working directory, which the VM shares (the fixtures are built by `scripts/build-fixtures`).
+The fixtures are built by `scripts/build-fixtures`.
 
 ## How it works
 
@@ -99,25 +99,6 @@ evaluation is about 3 s, and building the closure depends on the binary cache. T
 `scripts/test.d/vm.sh` takes about 30 s with the VM already built.
 
 A timed-out run (`--timeout 8 -- sleep 60`) returns 124 after about 8 s.
-
-## The W3 eBPF run needs 4 GiB
-
-`bloodhound run` (the eBPF tier is on by default) of a cold `blood build` (W3, `scripts/bloodc/w3`) does not fit the default 2 GiB guest. Observed
-on 2026-12-27 (pin 9d3e4ab, eBPF tier, `--hz 999`):
-
-- `VM_MEM=2048`: the target ran about 100 s, then the observer's RSS grew from 30 MB to 835 MB and it sat in 9p reads
-  (`p9_virtio_zc_request`, state D) until `--timeout` killed the VM. The run looked hung: no `run.json`, no tables.
-  Nothing was deadlocked; the seal needs about 2.4 GB of RSS, more than the guest has.
-- `VM_MEM=4096`: the run finished (exit 0). Target 128.8 s, symbolize 33 s, analyze 35 s; the seal's RSS peaked at
-  about 2.35 GB with MemAvailable near 1.0 GB. Manifest: 973 span spool files, 37.5 MB; perf spool 1,800 files, 363 MB.
-
-So run it as `scripts/vm-run --mem 4096 --timeout 1500 -- ...`.
-
-Before sealing, the observer compares the free memory (`MemAvailable`) with its own RSS plus 256 MiB (`pkg/capture/memfit.blood`).
-When the free memory is below that, it refuses the seal: it prints `seal refused: ...` with the numbers, writes a
-`manifest.json` holding `seal_refused` (the numbers in kB), keeps `capture/` (with `run.json`) and returns status 70. The run
-does not count. Reseal the kept capture with `bloodhound seal <run>/capture` in a bigger guest. The check is a heuristic
-before the seal, not a limit during it: a seal that passes the check can still outgrow the guest.
 
 ## Limits
 

@@ -1,4 +1,4 @@
-# bloodhound: a low-overhead observer for compiled Rust and Blood programs (perf_event + eBPF),
+# bloodhound: a low-overhead observer for compiled Rust and Blood programs (perf_event),
 # written in Blood. Pins the Blood release and LLVM 21 (Blood's clang/lld for linking; llvm-symbolizer,
 # llvm-cxxfilt, llvm-readelf and friends as test oracles only: nothing at runtime uses LLVM).
 {
