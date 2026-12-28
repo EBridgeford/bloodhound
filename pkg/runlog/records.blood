@@ -1,0 +1,215 @@
+namespace bh_runlog
+
+// Each record's encoding next to its decoding.
+
+priv fn put_meta(mut b: std.bytes.Bytes, m: Meta) {
+    put_int(mut b, VERSION)
+    put_int(mut b, m.args.len())
+    for a in m.args { put_text(mut b, a) }
+    put_text(mut b, m.cwd)
+    put_int(mut b, m.started_unix_ns)
+    put_text(mut b, m.sampler)
+    put_int(mut b, m.period)
+    put_int(mut b, m.outside_after_ns)
+    put_int(mut b, m.traced.len())
+    for t in m.traced { put_int(mut b, t.to_u64()) }
+    put_int(mut b, m.missing.len())
+    for s in m.missing { put_text(mut b, s) }
+}
+
+fn Cur.texts(mut c: Cur) -> Vec<str> fails { Bad } {
+    let v: Vec<str> = []
+    for _ in 0u64..c.count()? { v.push(c.text()?) }
+    v
+}
+
+priv fn empty_meta() -> Meta {
+    Meta { args: [], cwd: "", started_unix_ns: 0u64, sampler: "", period: 0u64, outside_after_ns: 0u64, traced: [], missing: [] }
+}
+
+priv fn get_meta(mut c: Cur) -> Meta fails { Bad } {
+    if c.int()? != VERSION { fail Bad {} }
+    let args = c.texts()?
+    let cwd = c.text()?
+    let started_unix_ns = c.int()?
+    let sampler = c.text()?
+    let period = c.int()?
+    let outside_after_ns = c.int()?
+    let traced: Vec<u16> = []
+    for _ in 0u64..c.count()? { traced.push(c.int16()?) }
+    let missing = c.texts()?
+    Meta { args, cwd, started_unix_ns, sampler, period, outside_after_ns, traced, missing }
+}
+
+priv fn put_threads(mut b: std.bytes.Bytes, list: [Thread]) {
+    put_int(mut b, list.len())
+    for i in 0u64..list.len() {
+        put_int(mut b, list[i].tid.to_u64())
+        put_int(mut b, list[i].pid.to_u64())
+        put_text(mut b, list[i].name)
+        put_int(mut b, list[i].start_ns)
+        put_int(mut b, list[i].end_ns)
+        put_int(mut b, list[i].run_ns)
+        put_int(mut b, list[i].blocked_ns)
+        put_int(mut b, list[i].pushed_ns)
+        put_int(mut b, list[i].samples)
+        put_int(mut b, list[i].stops)
+    }
+}
+
+priv fn get_threads(mut c: Cur) -> Vec<Thread> fails { Bad } {
+    let v: Vec<Thread> = []
+    for _ in 0u64..c.count()? {
+        let tid = c.int32()?
+        let pid = c.int32()?
+        let name = c.text()?
+        let start_ns = c.int()?
+        let end_ns = c.int()?
+        let run_ns = c.int()?
+        let blocked_ns = c.int()?
+        let pushed_ns = c.int()?
+        let samples = c.int()?
+        let stops = c.int()?
+        v.push(Thread { tid, pid, name, start_ns, end_ns, run_ns, blocked_ns, pushed_ns, samples, stops })
+    }
+    v
+}
+
+priv fn put_processes(mut b: std.bytes.Bytes, list: [Process]) {
+    put_int(mut b, list.len())
+    for i in 0u64..list.len() {
+        put_int(mut b, list[i].pid.to_u64())
+        put_int(mut b, list[i].ppid.to_u64())
+        put_text(mut b, list[i].name)
+        put_text(mut b, list[i].exe)
+        put_int(mut b, list[i].args.len())
+        for j in 0u64..list[i].args.len() { put_text(mut b, list[i].args[j]) }
+        put_int(mut b, list[i].start_ns)
+        put_int(mut b, list[i].end_ns)
+    }
+}
+
+priv fn get_processes(mut c: Cur) -> Vec<Process> fails { Bad } {
+    let v: Vec<Process> = []
+    for _ in 0u64..c.count()? {
+        let pid = c.int32()?
+        let ppid = c.int32()?
+        let name = c.text()?
+        let exe = c.text()?
+        let args = c.texts()?
+        let start_ns = c.int()?
+        let end_ns = c.int()?
+        v.push(Process { pid, ppid, name, exe, args, start_ns, end_ns })
+    }
+    v
+}
+
+priv fn put_reductions(mut b: std.bytes.Bytes, list: [Reduction]) {
+    put_int(mut b, list.len())
+    for i in 0u64..list.len() {
+        put_int(mut b, list[i].t_ns)
+        put_int(mut b, list[i].end_ns)
+        put_text(mut b, list[i].what)
+        put_text(mut b, list[i].detail)
+    }
+}
+
+priv fn get_reductions(mut c: Cur) -> Vec<Reduction> fails { Bad } {
+    let v: Vec<Reduction> = []
+    for _ in 0u64..c.count()? {
+        let t_ns = c.int()?
+        let end_ns = c.int()?
+        let what = c.text()?
+        let detail = c.text()?
+        v.push(Reduction { t_ns, end_ns, what, detail })
+    }
+    v
+}
+
+priv fn put_losses(mut b: std.bytes.Bytes, list: [Loss]) {
+    put_int(mut b, list.len())
+    for i in 0u64..list.len() {
+        put_int(mut b, list[i].t_ns)
+        put_int(mut b, list[i].records)
+    }
+}
+
+priv fn get_losses(mut c: Cur) -> Vec<Loss> fails { Bad } {
+    let v: Vec<Loss> = []
+    for _ in 0u64..c.count()? {
+        let t_ns = c.int()?
+        let records = c.int()?
+        v.push(Loss { t_ns, records })
+    }
+    v
+}
+
+/// sites are stored plus one, wrapping, so that "no site" takes one byte
+@overflow(wrap)
+priv fn put_site(mut b: std.bytes.Bytes, site: u32) { put_int(mut b, (site + 1u32).to_u64()) }
+
+@overflow(wrap)
+fn Cur.site(mut c: Cur) -> u32 fails { Bad } { c.int32()? - 1u32 }
+
+priv fn put_slowest(mut b: std.bytes.Bytes, list: [SlowWait]) {
+    put_int(mut b, list.len())
+    for i in 0u64..list.len() {
+        let e = list[i].event
+        put_int(mut b, list[i].epoch.to_u64())
+        put_int(mut b, e.thread.to_u64())
+        put_int(mut b, e.kind.to_u64())
+        put_int(mut b, e.t_ns)
+        put_int(mut b, e.dur_ns)
+        put_site(mut b, e.site)
+    }
+}
+
+priv fn get_slowest(mut c: Cur) -> Vec<SlowWait> fails { Bad } {
+    let v: Vec<SlowWait> = []
+    for _ in 0u64..c.count()? {
+        let epoch = c.int32()?
+        let thread = c.int32()?
+        let kind = c.byte()?
+        let t_ns = c.int()?
+        let dur_ns = c.int()?
+        let site = c.site()?
+        v.push(SlowWait { epoch, event: Event { thread, kind, t_ns, dur_ns, site } })
+    }
+    v
+}
+
+priv fn put_final(mut b: std.bytes.Bytes, f: Final) {
+    put_int(mut b, f.status.to_u64() & 0xFFFF_FFFFu64)
+    put_int(mut b, f.wall_ns)
+    put_int(mut b, f.user_ns)
+    put_int(mut b, f.kernel_ns)
+    put_int(mut b, f.counters.len())
+    for i in 0u64..f.counters.len() {
+        put_text(mut b, f.counters[i].name)
+        put_int(mut b, f.counters[i].value)
+    }
+    put_int(mut b, f.traced_ns)
+    put_int(mut b, f.own_cpu_ns)
+    put_int(mut b, f.est_cost_ns)
+    put_int(mut b, f.records)
+    put_int(mut b, f.samples)
+}
+
+priv fn get_final(mut c: Cur) -> Final fails { Bad } {
+    let status = c.int32()?.to_i32()
+    let wall_ns = c.int()?
+    let user_ns = c.int()?
+    let kernel_ns = c.int()?
+    let counters: Vec<Counter> = []
+    for _ in 0u64..c.count()? {
+        let name = c.text()?
+        let value = c.int()?
+        counters.push(Counter { name, value })
+    }
+    let traced_ns = c.int()?
+    let own_cpu_ns = c.int()?
+    let est_cost_ns = c.int()?
+    let records = c.int()?
+    let samples = c.int()?
+    Final { status, wall_ns, user_ns, kernel_ns, counters, traced_ns, own_cpu_ns, est_cost_ns, records, samples }
+}

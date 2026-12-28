@@ -1,0 +1,507 @@
+namespace bh_runlog
+
+priv const MAX: u64 = 18446744073709551615u64
+
+priv struct Rng { s: u64 }
+
+@overflow(wrap)
+fn Rng.next(mut r: Rng) -> u64 {
+    r.s = r.s ^ (r.s << 13u64)
+    r.s = r.s ^ (r.s >> 7u64)
+    r.s = r.s ^ (r.s << 17u64)
+    r.s
+}
+
+fn Rng.below(mut r: Rng, n: u64) -> u64 { r.next() % n }
+
+/// what a run should hold, keyed by what a site means rather than by its number
+priv struct Model {
+    counts: Map<str, Counts>
+    events: Vec<str>
+}
+
+priv fn model() -> Model { Model { counts: Map.new(), events: [] } }
+
+priv fn site_key(nodes: [Node], s: Site) -> str {
+    let key = "${s.leaf} ${s.what} ${s.call}"
+    let n = s.node.to_u64()
+    while n != 0u64 {
+        key.push(" ${nodes[n].addr}")
+        n = nodes[n].parent.to_u64()
+    }
+    key
+}
+
+priv fn event_line(e: Event, site: str) -> str { "${e.t_ns} ${e.thread} ${e.kind} ${e.dur_ns} $site" }
+
+fn Model.count(mut m: Model, key: str, e: Event) {
+    let old = m.counts.lookup(key.clone()) ?? Counts { n: 0u64, ns: 0u64, max_ns: 0u64, blocked_ns: 0u64 }
+    let max_ns = if e.dur_ns > old.max_ns { e.dur_ns } else { old.max_ns }
+    m.counts.insert(key.clone(), Counts { n: old.n + 1u64, ns: old.ns + e.dur_ns, max_ns, blocked_ns: 0u64 })
+}
+
+/// one epoch as a recorder holds it
+priv struct Table {
+    epoch: u32
+    nodes: Vec<Node> = [Node { parent: 0u32, addr: 0u64 }]
+    sites: Vec<Site> = []
+    counts: Vec<Counts> = []
+    buckets: Vec<Bucket> = []
+    nodes_out: u64 = 1u64
+    sites_out: u64 = 0u64
+}
+
+/// grow the table by some random stacks, drawn from few addresses so that epochs share paths
+fn Table.grow(mut t: Table, mut r: Rng, n: u64) {
+    for _ in 0u64..n {
+        let parent = r.below(t.nodes.len()).to_u32()
+        let addr = addr_of(1u64 + r.below(3u64), r.below(6u64))
+        let node = 0u64
+        for i in 1u64..t.nodes.len() {
+            if t.nodes[i].parent == parent && t.nodes[i].addr == addr { node = i }
+        }
+        if node == 0u64 {
+            node = t.nodes.len()
+            t.nodes.push(Node { parent, addr })
+        }
+        let s = Site { node: node.to_u32(), leaf: addr + r.below(2u64), what: r.below(6u64).to_u8(), call: if r.below(2u64) == 0u64 { NO_CALL } else { 202u16 } }
+        let known = false
+        for i in 0u64..t.sites.len() {
+            let o = t.sites[i]
+            if o.node == s.node && o.leaf == s.leaf && o.what == s.what && o.call == s.call { known = true }
+        }
+        if !known {
+            t.sites.push(s)
+            t.counts.push(Counts { n: 0u64, ns: 0u64, max_ns: 0u64, blocked_ns: 0u64 })
+        }
+    }
+}
+
+fn Table.write(mut t: Table, mut w: Writer) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<File> = []
+    w.table(t.epoch, files.view_of(), t.nodes.view_of()[t.nodes_out..t.nodes.len()], t.sites.view_of()[t.sites_out..t.sites.len()])?
+    t.nodes_out = t.nodes.len()
+    t.sites_out = t.sites.len()
+}
+
+/// count an event in the recorder's own totals and in the model
+fn Table.count(mut t: Table, mut m: Model, e: Event) {
+    let s = e.site.to_u64()
+    let key = site_key(t.nodes.view_of(), t.sites[s])
+    m.count(key, e)
+    let old = t.counts[s]
+    t.counts[s] = Counts { n: old.n + 1u64, ns: old.ns + e.dur_ns, max_ns: if e.dur_ns > old.max_ns { e.dur_ns } else { old.max_ns }, blocked_ns: 0u64 }
+    if !is_wait(e.kind) { return }
+    let b = bucket_of(e.dur_ns)
+    for i in 0u64..t.buckets.len() {
+        if t.buckets[i].site == e.site && t.buckets[i].bucket == b {
+            t.buckets[i].n += 1u64
+            t.buckets[i].ns += e.dur_ns
+            return
+        }
+    }
+    t.buckets.push(Bucket { site: e.site, bucket: b, n: 1u64, ns: e.dur_ns })
+}
+
+/// write one block of `n` random events starting at `from`
+fn Table.block(mut t: Table, mut w: Writer, mut m: Model, mut r: Rng, from: u64, n: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let thread: Vec<u32> = []
+    let kind: Vec<u8> = []
+    let t_ns: Vec<u64> = []
+    let dur: Vec<u64> = []
+    let site: Vec<u32> = []
+    for i in 0u64..n {
+        let s = r.below(t.sites.len())
+        let e = Event {
+            thread: r.below(5u64).to_u32(), kind: t.sites[s].what
+            t_ns: from + i * 1000u64 + r.below(500u64), dur_ns: r.below(100000u64), site: s.to_u32()
+        }
+        thread.push(e.thread)
+        kind.push(e.kind)
+        t_ns.push(e.t_ns)
+        dur.push(e.dur_ns)
+        site.push(e.site)
+        m.events.push(event_line(e, site_key(t.nodes.view_of(), t.sites[s])))
+        t.count(mut m, e)
+    }
+    let _ = w.block(t.epoch, from, from + n * 1000u64, thread.view_of(), kind.view_of(), t_ns.view_of(), dur.view_of(), site.view_of())?
+}
+
+fn Table.totals(t: Table, mut w: Writer) needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.totals(t.epoch, t.counts.view_of(), t.buckets.view_of())?
+}
+
+priv fn scratch() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.with_prefix("runlog")?.keep()
+}
+
+/// create a run, let `body` write it, and close it whether or not the body failed
+priv fn with_writer(dir: str, body: (mut Writer) -> () fails E) needs { std.sys.Fs } fails { E, std.sys.IoError } {
+    let w = Writer.create(dir, meta())?
+    defer w.close()
+    body(mut w)?
+}
+
+priv fn finish_record(mut w: Writer) needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.record_final(last_record())?
+}
+
+priv fn meta() -> Meta {
+    Meta { args: ["prog", "-x"], cwd: "/w", started_unix_ns: 123u64, sampler: "timer", period: 1000000u64, outside_after_ns: 5000000u64, traced: [202u16], missing: ["kernel code"] }
+}
+
+priv fn last_record() -> Final {
+    Final { status: 256i32, wall_ns: 9u64, user_ns: 4u64, kernel_ns: 1u64, counters: [Counter { name: "cycles", value: 77u64 }], traced_ns: 8u64, own_cpu_ns: 2u64, est_cost_ns: 3u64, records: 5u64, samples: 6u64 }
+}
+
+/// which of the steps after the last block a test run gets
+@derive(Copy, Eq)
+priv enum Ending { Whole, NoTotals, HalfTotals }
+
+/// three epochs of blocks over tables that share paths
+priv fn write_random(dir: str, seed: u64, ending: Ending, segment: u64, most: u64) -> Model needs { std.sys.Fs } fails { std.sys.IoError } {
+    let r = Rng { s: seed * 2654435761u64 + 1u64 }
+    let m = model()
+    with_writer(dir) { mut w =>
+    w.segment_bytes = segment
+    let from = 0u64
+    for epoch in 0u64..3u64 {
+        let t = Table { epoch: epoch.to_u32() }
+        for k in 0u64..4u64 {
+            t.grow(mut r, 25u64)
+            t.write(mut w)?
+            let n = 1u64 + r.below(most)
+            t.block(mut w, mut m, mut r, from, n)?
+            from += 1000000u64
+            if ending == .HalfTotals && k == 1u64 { t.totals(mut w)? }
+        }
+        if ending == .Whole { t.totals(mut w)? }
+    }
+    if ending == .Whole { finish_record(mut w)? }
+    }?
+    m
+}
+
+priv fn counts_text(c: Counts) -> str { "${c.n} ${c.ns} ${c.max_ns}" }
+
+priv fn check_counts(run: Run, m: Model) {
+    assert run.sites.len() == run.counts.len()
+    let seen = 0u64
+    for i in 0u64..run.sites.len() {
+        let key = site_key(run.nodes.view_of(), run.sites[i])
+        if m.counts.lookup(key) is .Some(want) {
+            assert counts_text(run.counts[i]) == counts_text(want)
+            seen += 1u64
+        } else {
+            assert run.counts[i].n == 0u64
+        }
+    }
+    assert seen == m.counts.len()
+    let in_buckets = 0u64
+    for i in 0u64..run.buckets.len() { in_buckets += run.buckets[i].n }
+    let waits = 0u64
+    for i in 0u64..run.sites.len() {
+        if is_wait(run.sites[i].what) { waits += run.counts[i].n }
+    }
+    assert in_buckets == waits
+}
+
+priv fn check_events(run: Run, m: Model) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let got: Vec<str> = []
+    let last = 0u64
+    for e in events(run, 0u64, MAX)? {
+        assert e.t_ns >= last
+        last = e.t_ns
+        got.push(event_line(e, site_key(run.nodes.view_of(), run.sites[e.site.to_u64()])))
+    }
+    let want = m.events.clone()
+    want.sort()
+    got.sort()
+    assert got.len() == want.len()
+    assert std.text.join(got, "\n") == std.text.join(want, "\n")
+}
+
+priv fn file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+
+/// where each section of a file starts, and the file's length
+priv fn boundaries(b: [u8]) -> Vec<u64> {
+    let v: Vec<u64> = [0u64]
+    let at = 0u64
+    while section_at(b, at) is .Some(h) {
+        at += HEADER + h.stored
+        v.push(at)
+    }
+    assert at == b.len()
+    v
+}
+
+test "round trip over several epochs" {
+    provide { std.sys.Host } {
+        let tmp = scratch()?
+        for seed in 1u64..5u64 {
+            let dir = "$tmp/r$seed"
+            let m = write_random(dir, seed, .Whole, 2000u64, 200u64)?
+            let run = read(dir)?
+            assert run.cut == ""
+            check_counts(run, m)
+            check_events(run, m)?
+            assert run.meta.sampler == "timer" && run.meta.args.len() == 2u64 && run.meta.traced[0u64] == 202u16
+            if run.end is .Some(f) {
+                assert f.status == 256i32 && f.counters[0u64].value == 77u64
+            } else {
+                assert false
+            }
+            // the same path, leaf, what and call is one site; the same parent and address one node
+            let keys = Set.new<str>()
+            for i in 0u64..run.sites.len() { assert keys.insert(site_key(run.nodes.view_of(), run.sites[i])) }
+            let paths = Set.new<str>()
+            for i in 1u64..run.nodes.len() { assert paths.insert("${run.nodes[i].parent} ${run.nodes[i].addr}") }
+            assert run.site_map.len() == 3u64
+        }
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+test "a window holds what was going on in it" {
+    provide { std.sys.Host } {
+        let tmp = scratch()?
+        let dir = "$tmp/r"
+        let _ = write_random(dir, 9u64, .Whole, 2000u64, 200u64)?
+        let run = read(dir)?
+        let all = events(run, 0u64, MAX)?
+        for k in 0u64..20u64 {
+            let from = k * 500000u64
+            let to = from + 300000u64
+            let want = 0u64
+            for e in all {
+                if e.t_ns <= to && end_of(e) >= from { want += 1u64 }
+            }
+            assert events(run, from, to)?.len() == want
+        }
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+test "totals are rebuilt from the blocks when they are missing" {
+    provide { std.sys.Host } {
+        let tmp = scratch()?
+        for (ending, name) in [(Ending.NoTotals, "none"), (Ending.HalfTotals, "half")] {
+            let dir = "$tmp/$name"
+            let m = write_random(dir, 3u64, ending, 2000u64, 200u64)?
+            let run = read(dir)?
+            assert run.end.is_none()
+            check_counts(run, m)
+            check_events(run, m)?
+            assert !run.slowest.is_empty()
+            for i in 1u64..run.slowest.len() { assert run.slowest[i - 1u64].dur_ns >= run.slowest[i].dur_ns }
+        }
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+@timeout(ms: 120000)
+test "a file cut at any byte of its last two sections" {
+    provide { std.sys.Host } {
+        let tmp = scratch()?
+        let dir = "$tmp/r"
+        let m = write_random(dir, 4u64, .Whole, 1000000u64, 20u64)?
+        for name in ["stacks", "events.0000"] {
+            let path = "$dir/$name"
+            let whole = file_bytes(path)?
+            let starts = boundaries(whole.view_of())
+            let from = starts[starts.len() - 3u64]
+            for n in from..whole.len() + 1u64 {
+                std.sys.Fs.write(path, whole.view_of()[0u64..n].to_vec())?
+                let run = read(dir)?
+                let at_boundary = n == from || n == starts[starts.len() - 2u64] || n == whole.len()
+                assert !run.cut.contains("cut or damaged") == at_boundary
+                // the totals and the final record are the last two of `stacks`; the blocks give the totals again
+                if name == "stacks" { check_counts(run, m) }
+                let _ = events(run, 0u64, MAX)?
+            }
+            std.sys.Fs.write(path, whole)?
+        }
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+test "any flipped byte is noticed" {
+    provide { std.sys.Host } {
+        let tmp = scratch()?
+        let dir = "$tmp/r"
+        let m = model()
+        with_writer(dir) { mut w =>
+        let t = Table { epoch: 0u32 }
+        let r = Rng { s: 7u64 }
+        t.grow(mut r, 6u64)
+        t.write(mut w)?
+        t.block(mut w, mut m, mut r, 0u64, 10u64)?
+        t.totals(mut w)?
+        finish_record(mut w)?
+        }?
+        for name in ["stacks", "events.0000"] {
+            let path = "$dir/$name"
+            let whole = file_bytes(path)?
+            for i in 0u64..whole.len() {
+                let bad = whole.clone()
+                bad[i] = bad[i] ^ 255u8
+                std.sys.Fs.write(path, bad)?
+                let run = read(dir)?
+                assert run.cut != ""
+                let _ = events(run, 0u64, MAX)?
+            }
+            std.sys.Fs.write(path, whole)?
+        }
+        assert read(dir)?.cut == ""
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+test "dropping keeps the first file, the newest and the blocks of the slowest waits" {
+    provide { std.sys.Host } {
+        let tmp = scratch()?
+        let dir = "$tmp/r"
+        let r = Rng { s: 11u64 }
+        let before_blocks: Vec<BlockInfo> = []
+        let dropped_bytes = 0u64
+        let gaps: Vec<Gap> = []
+        let m = model()
+        with_writer(dir) { mut w =>
+        w.segment_bytes = 3000u64
+        let t = Table { epoch: 0u32 }
+        t.grow(mut r, 30u64)
+        t.write(mut w)?
+        for k in 0u64..60u64 { t.block(mut w, mut m, mut r, k * 1000000u64, 100u64)? }
+        // one long wait in a block of the middle
+        let _ = w.block(0u32, 60000000u64, 61000000u64, [1u32][..], [WAIT_TRACED][..], [60000001u64][..], [999999u64][..], [0u32][..])?
+        for k in 61u64..120u64 { t.block(mut w, mut m, mut r, k * 1000000u64, 100u64)? }
+        let slow = Event { thread: 1u32, kind: WAIT_TRACED, t_ns: 60000001u64, dur_ns: 999999u64, site: 0u32 }
+        t.count(mut m, slow)
+        t.totals(mut w)?
+
+        for b in read(dir)?.blocks { before_blocks.push(b) }
+        let none = w.drop_middle(0u64, [slow][..])?
+        assert none.bytes == 0u64 && none.gaps.is_empty()
+        let dropped = w.drop_middle(MAX, [slow][..])?
+        dropped_bytes = dropped.bytes
+        for g in dropped.gaps { gaps.push(g) }
+        assert dropped.bytes > 0u64 && !dropped.gaps.is_empty()
+        let again = w.drop_middle(MAX, [slow][..])?
+        assert again.bytes == 0u64
+        finish_record(mut w)?
+        }?
+
+        let after = read(dir)?
+        assert after.cut == ""
+        check_counts(after, m)
+        let first = before_blocks[0u64].file
+        let newest = before_blocks[before_blocks.len() - 1u64].file
+        let kept = 0u64
+        let size_before = 0u64
+        let size_after = 0u64
+        for i in 0u64..before_blocks.len() {
+            let f = before_blocks[i].file
+            if f == first || f == newest { kept += 1u64 }
+            size_before += before_blocks[i].size.to_u64()
+        }
+        for i in 0u64..after.blocks.len() { size_after += after.blocks[i].size.to_u64() }
+        assert after.blocks.len() == kept + 1u64
+        assert size_before - size_after == dropped_bytes
+        let found = events(after, 60000001u64, 60000001u64)?
+        assert found.len() == 1u64 && found[0u64].dur_ns == 999999u64
+        // what was lost is inside the reported ranges, which do not reach the files that stayed
+        for i in 0u64..gaps.len() {
+            let g = gaps[i]
+            assert g.from_ns > before_blocks[0u64].from_ns && g.to_ns <= before_blocks[before_blocks.len() - 1u64].from_ns
+        }
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+test "empty runs" {
+    provide { std.sys.Host } {
+        let tmp = scratch()?
+        let a = "$tmp/a"
+        with_writer(a) { mut w => finish_record(mut w)? }?
+        let run = read(a)?
+        assert run.cut == "" && run.sites.is_empty() && run.blocks.is_empty() && run.nodes.len() == 1u64 && run.end.is_some()
+        assert events(run, 0u64, MAX)?.is_empty()
+        // a run already there is left alone
+        let taken = try { with_writer(a) { mut w => finish_record(mut w)? }? }
+        assert taken.is_err()
+        let b = "$tmp/b"
+        std.sys.Fs.make_dir_all(b)?
+        std.sys.Fs.write("$b/stacks", [])?
+        assert read(b)?.cut != ""
+        std.sys.Fs.write("$b/stacks", [1u8, 2u8, 3u8])?
+        std.sys.Fs.write("$b/events.0000", [66u8, 72u8, 3u8, 0u8, 255u8, 255u8, 255u8, 255u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])?
+        assert read(b)?.cut != ""
+        let missing = try { read("$tmp/no")? }
+        assert missing.is_err()
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+test "65535 files and times at the limits" {
+    provide { std.sys.Host } {
+        let tmp = scratch()?
+        let dir = "$tmp/r"
+        with_writer(dir) { mut w =>
+        let files = [File { path: "/lib/${i}", build_id: "ab", size: MAX - i, mtime_ns: i } for i in 0u64..65535u64]
+        let top = addr_of(65535u64, 0xFFFF_FFFF_FFFFu64)
+        assert addr_file(top) == 65535u64 && addr_offset(top) == 0xFFFF_FFFF_FFFFu64 && top == MAX
+        let nodes = [Node { parent: 0u32, addr: top }, Node { parent: 1u32, addr: 0u64 }]
+        let sites = [Site { node: 2u32, leaf: MAX, what: CALL, call: NO_CALL }]
+        w.table(0u32, files.view_of(), nodes[..], sites[..])?
+        let thread = [4294967295u32, 0u32, 0u32, 0u32]
+        let kind = [END, WAIT_LAST, SAMPLE, CALL]
+        let at = [MAX, MAX - 5u64, 0u64, MAX - 1u64]
+        let dur = [MAX, MAX, MAX, 1u64]
+        let site = [NO_SITE, 0u32, 0u32, 0u32]
+        let _ = w.block(0u32, MAX - 1u64, MAX, thread[..], kind[..], at[..], dur[..], site[..])?
+        }?
+        let run = read(dir)?
+        assert run.cut == "time blocked inside calls is missing for the events after the last totals"
+        assert run.files.len() == 65535u64 && run.files[65534u64].size == MAX - 65534u64
+        assert run.nodes[1u64].addr == MAX && run.sites[0u64].leaf == MAX
+        assert run.counts[0u64].ns == MAX && run.counts[0u64].max_ns == MAX
+        assert run.blocks[0u64].from_ns == 0u64 && run.blocks[0u64].to_ns == MAX
+        let got = events(run, 0u64, MAX)?
+        assert got.len() == 4u64
+        assert got[0u64].t_ns == 0u64 && got[0u64].kind == SAMPLE && got[0u64].dur_ns == MAX
+        assert got[1u64].t_ns == MAX - 5u64 && got[2u64].t_ns == MAX - 1u64 && got[3u64].thread == 4294967295u32
+        assert got[3u64].site == NO_SITE && got[1u64].site == 0u32
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+test "a write that fails leaves a readable run" {
+    provide { std.sys.Host } {
+        let tmp = scratch()?
+        let dir = "$tmp/r"
+        let m = model()
+        with_writer(dir) { mut w =>
+        std.sys.Fs.symlink("/dev/full", "$dir/events.0000")?
+        let t = Table { epoch: 0u32 }
+        let r = Rng { s: 5u64 }
+        t.grow(mut r, 10u64)
+        t.write(mut w)?
+        let written = try { t.block(mut w, mut m, mut r, 0u64, 50u64)? }
+        assert written.is_err()
+        t.totals(mut w)?
+        finish_record(mut w)?
+        }?
+        std.sys.Fs.remove("$dir/events.0000")?
+        let run = read(dir)?
+        assert run.cut == "" && run.end.is_some()
+        check_counts(run, m)
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
+test "buckets are powers of two" {
+    assert bucket_of(0u64) == 0u8 && bucket_of(1u64) == 0u8 && bucket_of(2u64) == 1u8 && bucket_of(3u64) == 1u8
+    assert bucket_of(1024u64) == 10u8 && bucket_of(MAX) == 63u8
+}

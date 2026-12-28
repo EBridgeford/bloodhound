@@ -1,0 +1,70 @@
+namespace bh_runlog
+
+// An event block: one section of two zstd frames. The first, small, says what the block holds, so that a reader
+// can pick blocks without decompressing their events. The second holds the events in columns, grouped by thread.
+
+@derive(Copy)
+priv struct BlockHead {
+    seq: u32, epoch: u32
+    from_ns: u64, to_ns: u64   // the recorder's interval
+    lo_ns: u64, hi_ns: u64     // widened to the earliest start and latest end of its events
+    events: u32, body_raw: u64
+}
+
+priv fn put_block_head(mut b: std.bytes.Bytes, h: BlockHead) {
+    put_int(mut b, h.seq.to_u64())
+    put_int(mut b, h.epoch.to_u64())
+    put_int(mut b, h.from_ns)
+    put_int(mut b, delta(h.from_ns, h.to_ns))
+    put_int(mut b, delta(h.from_ns, h.lo_ns))
+    put_int(mut b, delta(h.from_ns, h.hi_ns))
+    put_int(mut b, h.events.to_u64())
+    put_int(mut b, h.body_raw)
+}
+
+/// the head of the block whose stored bytes are `b`, and where the second frame starts
+priv fn block_head(b: [u8], raw: u64) -> (BlockHead, u64) fails { Bad } {
+    let len = try { std.compress.zstd.scan_frame(b)?.1 } catch { _ => { fail Bad {} } }
+    if len > b.len() { fail Bad {} }
+    let c = Cur { b: inflate(b[0u64..len], 128u64)? }
+    let seq = c.int32()?
+    let epoch = c.int32()?
+    let from_ns = c.int()?
+    let to_ns = undelta(from_ns, c.int()?)
+    let lo_ns = undelta(from_ns, c.int()?)
+    let hi_ns = undelta(from_ns, c.int()?)
+    let events = c.int32()?
+    let body_raw = c.int()?
+    c.done()?
+    if body_raw > raw || raw - body_raw != c.b.len() || events.to_u64() > body_raw { fail Bad {} }
+    (BlockHead { seq, epoch, from_ns, to_ns, lo_ns, hi_ns, events, body_raw }, len)
+}
+
+/// the events of a block in the order they are stored: by thread, each thread's in the order they were given
+priv fn block_events(b: [u8], raw: u64) -> (BlockHead, Vec<Event>) fails { Bad } {
+    let (h, at) = block_head(b, raw)?
+    let c = Cur { b: inflate(b[at..b.len()], h.body_raw)? }
+    if c.b.len() != h.body_raw { fail Bad {} }
+    let n = h.events.to_u64()
+    let v: Vec<Event> = Vec.with_capacity(n)
+    let blank = Event { thread: 0u32, kind: 0u8, t_ns: 0u64, dur_ns: 0u64, site: 0u32 }
+    for _ in 0u64..c.count()? {
+        let thread = c.int32()?
+        let k = c.int()?
+        if k > n - v.len() { fail Bad {} }
+        for _ in 0u64..k { v.push(Event { thread, ..blank }) }
+    }
+    if v.len() != n { fail Bad {} }
+    for i in 0u64..n { v[i].kind = c.byte()? }
+    // times are differences from the end of the thread's previous event, so durations come first
+    for i in 0u64..n { v[i].dur_ns = c.int()? }
+    let last = h.from_ns
+    for i in 0u64..n {
+        if i == 0u64 || v[i].thread != v[i - 1u64].thread { last = h.from_ns }
+        v[i].t_ns = undelta(last, c.int()?)
+        last = end_of(v[i])
+    }
+    for i in 0u64..n { v[i].site = c.site()? }
+    c.done()?
+    (h, v)
+}

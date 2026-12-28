@@ -1,0 +1,100 @@
+namespace bh_runlog
+
+// The frame around every section of both kinds of file: "BH", kind, 0, stored size, raw size, CRC-32C of the
+// stored bytes, then the stored bytes (zstd). README.md has the layout byte by byte.
+
+priv const HEADER: u64 = 16u64
+/// no section we write comes near this; a larger size is damage
+priv const RAW_MAX: u64 = 268435456u64
+
+priv const META: u8 = 1u8
+priv const TABLE: u8 = 2u8
+priv const BLOCK: u8 = 3u8
+priv const TOTALS: u8 = 4u8
+priv const THREADS: u8 = 5u8
+priv const PROCESSES: u8 = 6u8
+priv const REDUCTIONS: u8 = 7u8
+priv const LOSSES: u8 = 8u8
+priv const SLOWEST: u8 = 9u8
+priv const FINAL: u8 = 10u8
+
+priv const VERSION: u64 = 1u64
+
+/// buffers reused for every section written, so that writing does not allocate once they have grown
+struct Packer {
+    raw: std.bytes.Bytes
+    out: Vec<u8>
+    scratch: std.compress.zstd.CompressScratch
+}
+
+fn Packer.new() -> Packer {
+    Packer {
+        raw: std.bytes.Bytes.with_capacity(65536u64)
+        out: Vec.with_capacity(65536u64)
+        scratch: std.compress.zstd.CompressScratch.new()
+    }
+}
+
+/// start a section: room for the header, nothing encoded yet
+fn Packer.begin(mut p: Packer) {
+    p.raw.clear()
+    p.out.clear()
+    for _ in 0u64..HEADER { p.out.push(0u8) }
+}
+
+/// compress what is in `raw` as one more zstd frame of this section
+fn Packer.frame(mut p: Packer) {
+    let _ = std.compress.zstd.compress_with_scratch_into(p.raw.view_of(), mut p.scratch, mut p.out)
+}
+
+priv fn put_le(mut out: Vec<u8>, at: u64, v: u64) {
+    for i in 0u64..4u64 { out[at + i] = ((v >> (i * 8u64)) & 255u64).to_u8() }
+}
+
+/// fill in the header; `out` is then the whole section
+fn Packer.seal(mut p: Packer, kind: u8, raw_len: u64) {
+    let stored = p.out.len() - HEADER
+    let crc = std.hash.crc32c(p.out.view_of()[HEADER..p.out.len()])
+    p.out[0u64] = 66u8
+    p.out[1u64] = 72u8
+    p.out[2u64] = kind
+    put_le(mut p.out, 4u64, stored)
+    put_le(mut p.out, 8u64, raw_len)
+    put_le(mut p.out, 12u64, crc.to_u64())
+}
+
+fn Packer.one(mut p: Packer, kind: u8) {
+    p.frame()
+    let n = p.raw.len()
+    p.seal(kind, n)
+}
+
+priv fn get_le(b: [u8], at: u64) -> u64 {
+    let v = 0u64
+    for i in 0u64..4u64 { v = v | (b[at + i].to_u64() << (i * 8u64)) }
+    v
+}
+
+@derive(Copy)
+priv struct Head { kind: u8, stored: u64, raw: u64, crc: u64 }
+
+/// the header at `at`, if it is one and its section is complete and unchanged
+priv fn section_at(b: [u8], at: u64) -> Option<Head> {
+    if b.len() - at < HEADER { return .None }
+    if b[at] != 66u8 || b[at + 1u64] != 72u8 || b[at + 3u64] != 0u8 { return .None }
+    let h = Head { kind: b[at + 2u64], stored: get_le(b, at + 4u64), raw: get_le(b, at + 8u64), crc: get_le(b, at + 12u64) }
+    if h.kind < META || h.kind > FINAL || h.raw > RAW_MAX || h.stored > b.len() - at - HEADER { return .None }
+    if std.hash.crc32c(b[at + HEADER..at + HEADER + h.stored]).to_u64() != h.crc { return .None }
+    .Some(h)
+}
+
+priv fn inflate(b: [u8], max: u64) -> Vec<u8> fails { Bad } {
+    try { std.compress.zstd.decompress(b, max)? } catch { _ => { fail Bad {} } }
+}
+
+priv fn events_name(dir: str, number: u64) -> str {
+    let pad = if number < 10u64 { "000" } else if number < 100u64 { "00" } else if number < 1000u64 { "0" } else { "" }
+    "$dir/events.$pad$number"
+}
+
+priv fn stacks_name(dir: str) -> str { "$dir/stacks" }

@@ -1,0 +1,86 @@
+namespace bh_runlog
+
+// Integers are LEB128 varints. A difference that may be negative is zig-zag encoded, and differences wrap, so
+// every u64 comes back exactly.
+
+/// bytes that do not follow the format
+@derive(Copy)
+pub struct Bad {}
+
+priv fn put_int(mut b: std.bytes.Bytes, x: u64) {
+    let v = x
+    while v >= 128u64 {
+        b.push_byte(((v & 127u64) | 128u64).to_u8())
+        v = v >> 7u64
+    }
+    b.push_byte(v.to_u8())
+}
+
+/// b - a as a small number when the two are close, whichever is larger
+@overflow(wrap)
+priv fn delta(a: u64, b: u64) -> u64 {
+    let d = b - a
+    (d << 1u64) ^ (0u64 - (d >> 63u64))
+}
+
+@overflow(wrap)
+priv fn undelta(a: u64, z: u64) -> u64 { a + ((z >> 1u64) ^ (0u64 - (z & 1u64))) }
+
+priv fn put_text(mut b: std.bytes.Bytes, s: str) {
+    put_int(mut b, s.len())
+    b.push_str(s)
+}
+
+/// a read position in the uncompressed bytes of one section
+struct Cur { b: Vec<u8>, at: u64 = 0u64 }
+
+fn Cur.byte(mut c: Cur) -> u8 fails { Bad } {
+    if c.at >= c.b.len() { fail Bad {} }
+    let x = c.b[c.at]
+    c.at += 1u64
+    x
+}
+
+fn Cur.int(mut c: Cur) -> u64 fails { Bad } {
+    let v = 0u64
+    let shift = 0u64
+    while true {
+        let x = c.byte()?
+        if shift == 63u64 && x > 1u8 { fail Bad {} }
+        v = v | ((x & 127u8).to_u64() << shift)
+        if x < 128u8 { break }
+        shift += 7u64
+        if shift > 63u64 { fail Bad {} }
+    }
+    v
+}
+
+fn Cur.int32(mut c: Cur) -> u32 fails { Bad } {
+    let v = c.int()?
+    if v > 0xFFFF_FFFFu64 { fail Bad {} }
+    v.to_u32()
+}
+
+fn Cur.int16(mut c: Cur) -> u16 fails { Bad } {
+    let v = c.int()?
+    if v > 0xFFFFu64 { fail Bad {} }
+    v.to_u16()
+}
+
+/// a number of items still to come: each takes a byte or more, so a damaged count cannot make us allocate
+fn Cur.count(mut c: Cur) -> u64 fails { Bad } {
+    let n = c.int()?
+    if n > c.b.len() - c.at { fail Bad {} }
+    n
+}
+
+fn Cur.text(mut c: Cur) -> str fails { Bad } {
+    let n = c.count()?
+    let s = try { std.text.from_utf8_slice(c.b[c.at..c.at + n])? } catch { _ => { fail Bad {} } }
+    c.at += n
+    s
+}
+
+fn Cur.done(c: Cur) fails { Bad } {
+    if c.at != c.b.len() { fail Bad {} }
+}
