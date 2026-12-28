@@ -38,7 +38,7 @@ LLVM_ENABLE_ZSTD), and the Nix clang wrapper injects `-fzero-call-used-regs`, wh
 Found while rebasing the header, section and program-header decoding onto binfmt (`parse_elf64`). Each
 entry: what binfmt does, why it matters here, and what this reader did instead.
 
-**B1. `section_name` accepts a name with no terminating NUL.** `binfmt.section_name` reads through
+**B1 (fixed in 0.0.25). `section_name` accepted a name with no terminating NUL.** `binfmt.section_name` reads through
 `endian.blood`'s `cstr(bytes, at, cap)`, which answers the whole window when no NUL is found within `cap` instead
 of refusing. Repro (`elf_tests.blood`, "binfmt.section_name accepts the unterminated name"): an image whose
 .shstrtab's final NUL is overwritten with `X` gives `section_name(.., 2) == .Some(".shstrtabX")`. This reader

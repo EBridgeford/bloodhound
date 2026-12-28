@@ -227,7 +227,7 @@ pub fn build_processes_bpf(agg: Aggregates, snaps: [ProcSnap], mut recs: Vec<Bpf
                 .None => ("[]", "none"),
             }
         }
-        out.push(ProcImage { end_ns: end, exit_code: code, exit_source: src, comm, argv, argv_source: asrc, ..im })
+        out.push(ProcImage { end_ns: end, exit_code: code, exit_source: src, comm, argv, argv_source: asrc, ..im.clone() })
     }
     out
 }

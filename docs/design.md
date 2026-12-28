@@ -167,9 +167,9 @@ expectations. The agent skill lives in `skill/bloodhound/SKILL.md`.
 
 ## Conventions
 
-- Blood 0.0.23 via the flake devshell (`nix develop -c <cmd>`). `blood check` and `blood test` from the repo
+- Blood 0.0.25 via the flake devshell (`nix develop -c <cmd>`). `blood check` and `blood test` from the repo
   root cover every member; `just test` is the full gate. Read `blood guide <topic>` before guessing syntax.
-- First-party Blood packages via `blood pkg add`, pinned in `package.lock` at the 0.0.23 tag. Record any
+- First-party Blood packages via `blood pkg add`, pinned in `package.lock` at the 0.0.25 tag. Record any
   inadequacy found in a package in `docs/blood-packages.md` with specifics.
 - Every package sets `caps` (least authority); tests get `test_caps`.
 - Pure logic takes `[u8]`/values and is tested with synthetic inputs; only thin edges touch the system.

@@ -122,7 +122,7 @@ pub fn locks_top_cmd(dir: str, w: Window, n: u64) -> u8 needs { std.sys.Fs, std.
     for r in addrs {
         if k < n {
             k = k + 1u64
-            a_out.push(LocksTop { rank: k, ..r })
+            a_out.push(LocksTop { rank: k, ..r.clone() })
         }
     }
     let s_out = Vec.new<LocksTop>()
@@ -130,7 +130,7 @@ pub fn locks_top_cmd(dir: str, w: Window, n: u64) -> u8 needs { std.sys.Fs, std.
     for r in stacks {
         if j < n {
             j = j + 1u64
-            s_out.push(LocksTop { rank: j, ..r })
+            s_out.push(LocksTop { rank: j, ..r.clone() })
         }
     }
     emit(std.json.encode(LocksTopOut { run: dir.clone(), kind: "locks", by: "wait_ms", note: note.clone(), total_wait_ms: total_ns, addrs: a_out, stacks: s_out }))

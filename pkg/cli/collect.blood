@@ -150,7 +150,7 @@ priv fn finish_ebpf(move agg0: bh_model.Aggregates, move sessions: Vec<bh_bpf.Bp
         collectors.push(bh_model.Collector { name: "ebpf.stacks", active: pct <= STACK_LOSS_PCT, detail: "stacks lost ${unexpected} of ${attempts} walks (${bh_analyze.round1(pct)}%): ${eexist + other} syscall spans without a stack (${eexist} refused with EEXIST, another stack held the bucket, ${other} other errors), ${off_eexist + off_other} off-CPU samples without one (${off_eexist} EEXIST, ${off_other} other errors, first ${off_first}), ${stack_reads} stack reads failed. ${off_efault} off-CPU walks failed with EFAULT: expected for a task's first switch before it has user pages, or a kernel thread, and not counted as lost. Inactive above ${STACK_LOSS_PCT}%." })
     }
     for p in probes.clone() {
-        bcap.probes.push(bh_model.ProbeStat { function: p.function, module: p.binary, calls: p.calls, total_ns: p.total_ns, max_ns: p.max_ns, hist: p.hist })
+        bcap.probes.push(bh_model.ProbeStat { function: p.function.clone(), module: p.binary.clone(), calls: p.calls, total_ns: p.total_ns, max_ns: p.max_ns, hist: p.hist.clone() })
     }
     EbpfDone { agg, probes, bpf: bcap, collectors }
 }

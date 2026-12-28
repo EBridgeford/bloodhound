@@ -369,7 +369,7 @@ test "a .shstrtab name with no NUL is Corrupt (binfmt's section_name would accep
     assert parse_err(move stomped) == "Corrupt"
 }
 
-test "binfmt.section_name accepts the unterminated name that read_sections refuses" {
+test "binfmt.section_name no longer accepts an unterminated name (fixed in Blood 0.0.25)" {
     let secs: Vec<TSec> = Vec.new()
     secs.push(sec(".note", 1u32, 2u64, 0u32, 0u32, 0u64, std.bytes.Bytes.zeroed(8u64).into_vec()))
     let img = image(2u16, 62u16, secs)
@@ -379,7 +379,7 @@ test "binfmt.section_name accepts the unterminated name that read_sections refus
     let stomped = img.clone()
     stomped[off + size - 1u64] = 88u8
     let .Some(file) = binfmt.parse_elf64(stomped.view_of()) else { assert false; return }
-    assert binfmt.section_name(stomped.view_of(), file, 2u64) == .Some(".shstrtabX")
+    assert binfmt.section_name(stomped.view_of(), file, 2u64) == .None
 }
 
 // A loadable image: .text (code), the build-id note (a different id per build), and a debug section that is not loaded.

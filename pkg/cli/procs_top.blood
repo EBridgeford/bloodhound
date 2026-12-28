@@ -294,7 +294,7 @@ pub fn processes_top_cmd(dir: str, w: Window, n: u64, filter: str) -> u8 needs {
     for r in mut_rows {
         if k < n {
             k = k + 1u64
-            out.push(ProcTop { rank: k, ..r })
+            out.push(ProcTop { rank: k, ..r.clone() })
         }
     }
     emit(std.json.encode(ProcTopOut { run: dir.clone(), kind: "processes", by: "on_cpu", filter: filter.clone(), run_on_cpu_ms: set.run_on_ns.to_f64() / 1000000.0, total_on_cpu_ms: set.filter_on_ns.to_f64() / 1000000.0, rows: out }))

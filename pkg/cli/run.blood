@@ -112,7 +112,7 @@ priv fn syscall_rows(agg: bh_model.Aggregates) -> Vec<bh_model.SyscallStat> {
 priv fn probe_rows(ps: Vec<bh_bpf.ProbeRow>) -> Vec<bh_model.ProbeStat> {
     let out = Vec.new<bh_model.ProbeStat>()
     for p in ps {
-        out.push(bh_model.ProbeStat { function: p.function, module: p.binary, calls: p.calls, total_ns: p.total_ns, max_ns: p.max_ns, hist: p.hist })
+        out.push(bh_model.ProbeStat { function: p.function.clone(), module: p.binary.clone(), calls: p.calls, total_ns: p.total_ns, max_ns: p.max_ns, hist: p.hist.clone() })
     }
     out
 }

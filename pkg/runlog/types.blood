@@ -1,0 +1,104 @@
+namespace bh_runlog
+
+// The data of one run, as every package sees it. docs/profiler-design.md says what each number means.
+
+/// What happened at a site. Events use the same numbers.
+pub const SAMPLE: u8 = 0u8        // a CPU sample. `ns` holds cycles, the sample's weight
+pub const PUSHED: u8 = 1u8        // pushed off the CPU while it could run
+pub const WAIT_TRACED: u8 = 2u8   // blocked; the stack comes from the traced system call
+pub const WAIT_OUTSIDE: u8 = 3u8  // blocked; the stack was read from outside during the same stop
+pub const WAIT_LAST: u8 = 4u8     // blocked; the stack is only the thread's last CPU sample before it
+pub const CALL: u8 = 5u8          // a traced system call. `ns` is its whole time, `blocked_ns` the part spent blocked
+// events only
+pub const START: u8 = 6u8
+pub const END: u8 = 7u8
+pub const EXEC: u8 = 8u8
+
+pub const NO_CALL: u16 = 65535u16 // no system call is known at the site
+pub const NO_SITE: u32 = 4294967295u32
+
+/// file number << 48 | offset in the file. Files count from 1; 0 means no file is known.
+pub fn addr_of(file: u64, offset: u64) -> u64 { (file << 48u64) | (offset & 0xFFFF_FFFF_FFFFu64) }
+pub fn addr_file(a: u64) -> u64 { a >> 48u64 }
+pub fn addr_offset(a: u64) -> u64 { a & 0xFFFF_FFFF_FFFFu64 }
+
+pub struct File { pub path: str, pub build_id: str, pub size: u64, pub mtime_ns: u64 }
+
+@derive(Copy)
+pub struct Node { pub parent: u32, pub addr: u64 }
+
+@derive(Copy)
+pub struct Site { pub node: u32, pub leaf: u64, pub what: u8, pub call: u16 }
+
+@derive(Copy)
+pub struct Counts { pub n: u64, pub ns: u64, pub max_ns: u64, pub blocked_ns: u64 }
+
+/// waits of a site that lasted at least 2^bucket and less than 2^(bucket+1) ns
+@derive(Copy)
+pub struct Bucket { pub site: u32, pub bucket: u8, pub n: u64, pub ns: u64 }
+
+/// all times in a run count from its start
+pub struct Thread {
+    pub tid: u32, pub pid: u32, pub name: str
+    pub start_ns: u64, pub end_ns: u64    // end is the end of the run if the thread was still alive
+    pub run_ns: u64, pub blocked_ns: u64, pub pushed_ns: u64
+    pub samples: u64, pub stops: u64
+}
+
+pub struct Process {
+    pub pid: u32, pub ppid: u32, pub name: str, pub exe: str
+    pub args: Vec<str>                    // empty when it ended before they could be read
+    pub start_ns: u64, pub end_ns: u64
+}
+
+@derive(Copy)
+pub struct Event { pub thread: u32, pub kind: u8, pub t_ns: u64, pub dur_ns: u64, pub site: u32 }
+
+/// something recorded in less detail from t_ns to end_ns.
+/// `what` is one of: sample_rate, futex_partial, futex_closed, events_dropped, events_stopped
+pub struct Reduction { pub t_ns: u64, pub end_ns: u64, pub what: str, pub detail: str }
+
+/// kernel records that were lost, and when that was noticed
+@derive(Copy)
+pub struct Loss { pub t_ns: u64, pub records: u64 }
+
+pub struct Meta {
+    pub args: Vec<str>, pub cwd: str
+    pub started_unix_ns: u64
+    pub sampler: str          // "precise (AMD IBS)", "cycles", "timer", or "" when there is none
+    pub period: u64           // cycles (or ns for the timer) for each sample at the start
+    pub outside_after_ns: u64 // waits at least this long are read from outside; 0 when off
+    pub traced: Vec<u16>      // system calls traced
+    pub missing: Vec<str>     // what could not be recorded, one plain sentence each
+}
+
+/// a value the kernel counted. Absent counters are not in the list, never 0.
+pub struct Counter { pub name: str, pub value: u64 }
+
+pub struct Final {
+    pub status: i32           // as wait4 gives it
+    pub wall_ns: u64
+    pub user_ns: u64, pub kernel_ns: u64
+    pub counters: Vec<Counter> // instructions, cycles, cache_misses, branch_misses, page_faults, read_calls, read_bytes, write_calls, write_bytes
+    pub traced_ns: u64        // how long system call tracing was on
+    pub own_cpu_ns: u64, pub est_cost_ns: u64
+    pub records: u64, pub samples: u64
+}
+
+@derive(Copy)
+pub struct BlockInfo { pub file: u32, pub offset: u64, pub size: u32, pub epoch: u32, pub from_ns: u64, pub to_ns: u64, pub events: u32 }
+
+/// a whole run, all epochs joined. `counts[i]` belongs to `sites[i]`.
+pub struct Run {
+    pub dir: str
+    pub meta: Meta
+    pub files: Vec<File>
+    pub nodes: Vec<Node>, pub sites: Vec<Site>, pub counts: Vec<Counts>, pub buckets: Vec<Bucket>
+    pub slowest: Vec<Event>    // up to 100 longest waits, longest first
+    pub threads: Vec<Thread>, pub processes: Vec<Process>
+    pub reductions: Vec<Reduction>, pub losses: Vec<Loss>
+    pub blocks: Vec<BlockInfo> // event blocks still on disk, in time order
+    pub site_map: Vec<Vec<u32>> // epoch -> its own site number -> index in `sites`
+    pub end: Option<Final>     // none when the profiler did not finish
+    pub cut: str               // what the reader had to leave out, "" when nothing
+}
