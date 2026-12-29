@@ -72,6 +72,8 @@ another is refused in one sentence.
 | `wait4` by place | Exact while traced | Trace events, with `futex` |
 | Other system calls | Not recorded, and listed as such | With `--calls`: exact count, time and place |
 | Instructions, cycles, cache and branch misses, page faults | Exact | Counters inherited by all threads |
+| Page faults by function | Exact while few, then sampled | The kernel's page fault event, user mode only |
+| Resident memory over time and its peaks | Read at intervals | `/proc/PID/statm` and `VmHWM` of the live processes; the largest process's peak from `wait4` |
 | Callers in a program without frame pointers | Sampled, or exact for a traced call read whole | A copy of the stack (8 KB a sample, 1 KB a call) and unwind tables. One cut short is joined to the thread's last whole stack (`joined_stacks`), or counted in `cut_stacks`. A joined one is never called exact |
 | Threads too short to sample | Exact CPU time, too few samples | Threads that ran under 10 ms: how many, their CPU time, and the samples they got |
 
@@ -107,6 +109,12 @@ the last sample before them or an outside read. One `futex_partial` reduction co
 Every change is a reduction record: when, what, and why. Other kinds of reduction: `counters_multiplexed`, `calls_partial` (the kernel held
 traced calls back), `cut` (an unfinished run: what could not be read back). Stops and starts of threads are never reduced.
 
+**Page faults give way first.** A record costs about 1.5 us of the program's CPU time and 1 us of the recorder's. While all of
+them fit 0.3 % of the program's CPU time and 100 ms more, every fault is recorded. From then on one in 37 of each thread's on
+each CPU is, and stands for 37; once the records have cost 250 ms in all and are still over their share, only in random
+stretches of 50 ms (1 in 2 to 1 in 32), each record weighed up by the same factor. Their ring is 64 pages a CPU and their
+own, so a burst can lose faults and nothing else.
+
 ## Disk limit
 
 250 MB at once, then 69,000 bytes a second on average. When a run is over it, in this order: the sample rate halves; then the oldest
@@ -121,7 +129,7 @@ Without a run the latest is used. Times are ns. Columns are exact unless marked.
 
 | Table | Columns | Kind |
 |---|---|---|
-| `runs` | `run, command, wall_ns, exit_code, signal, processes, threads, running_ns, program_ns, kernel_ns, pushed_off_ns, blocked_ns, samples, sampler, instructions, cycles, cache_misses, branch_misses, page_faults, read_calls, read_bytes, write_calls, write_bytes, futex_traced, short_threads, short_threads_ns, short_threads_samples, lost_records, lost_call_records, own_cpu_ns, est_cost_ns, complete` | Exact, except `program_ns` and `kernel_ns` (kernel's clock tick). NULL means not recorded. `futex_traced` is the share of the run it was on |
+| `runs` | `run, command, wall_ns, exit_code, signal, processes, threads, running_ns, program_ns, kernel_ns, pushed_off_ns, blocked_ns, samples, sampler, instructions, cycles, cache_misses, branch_misses, page_faults, read_calls, read_bytes, write_calls, write_bytes, futex_traced, short_threads, short_threads_ns, short_threads_samples, lost_records, lost_call_records, own_cpu_ns, est_cost_ns, complete, peak_rss` | Exact, except `program_ns` and `kernel_ns` (kernel's clock tick). NULL means not recorded. `futex_traced` is the share of the run it was on. `peak_rss` is the highest sum of resident memory that was read, in bytes |
 | `functions` | `id, name, file, line, module` | |
 | `cpu` | `run, function, self_samples, total_samples, self_share, total_share, self_ns, total_ns` | Sampled. Shares and ns are of program code |
 | `lines` | `run, function, file, line, samples, share` | Sampled |
@@ -130,13 +138,17 @@ Without a run the latest is used. Times are ns. Columns are exact unless marked.
 | `wait_lengths` | `run, wait, from_ns, to_ns, count, total_ns` | Exact |
 | `calls` | `run, call, function, count, total_ns, blocked_ns, counted` | `counted` is `exact` or `partial` |
 | `threads` | `run, id, tid, process, name, start_ns, end_ns, running_ns, pushed_off_ns, blocked_ns, samples, creator` | Exact. `creator` is the thread that made it, NULL when not known |
-| `processes` | `run, id, pid, parent, name, command, start_ns, end_ns, threads, running_ns` | Exact |
+| `processes` | `run, id, pid, parent, name, command, start_ns, end_ns, threads, running_ns, peak_rss` | Exact, except `peak_rss`: the highest resident memory read of it (bytes), NULL when it was never read |
+| `faults` | `run, function, own, total, own_share, total_share, counted, own_range, total_range` | Page faults in program code by function: innermost (`own`) and anywhere on the stack (`total`). `counted` is `exact`, `SAMPLED` or `partial`; the ranges are 95 % ranges of the shares, 0 when every fault was recorded |
+| `memory` | `run, process, t_ns, resident_bytes` | Resident memory at the times it was read. `process` NULL: the sum over the processes |
 | `wakes` | `run, wait, how, function, place, lock, count, total_ns, max_ns` | How waits in `futex`, `wait4` and (with `--calls`) `waitid` ended. `how` is `thread`, `thread exit`, `child exit`, `timeout`, `signal`, `one of several`, `not traced` or `not seen`. `function` and `place` are where the waker made its call; `function` by the rule of `calls.function`. Exact where it names a waker. From the sums, so whole when rows were dropped |
 | `locks` | `run, id, process, name, address, waits, total_ns` | Words that threads waited on with `futex`. `id` is `k1`, `k2` ... by total waiting time, within the run. `name` is a data symbol of a binary and the offset in it (`jobq::QUEUE+8`) for a word in the writable data of a file that is still the recorded one, else NULL. `address` is text, `0x...` |
 | `slowest` | `run, wait, t_ns, thread, dur_ns, stack_is` | Up to 100 longest waits, exact |
 | `stacks` | `run, id, function, wait, kind, call, count, total_ns, path` | `path` is outermost first, joined with ` > ` |
 | `events` | `run, t_ns, thread, kind, dur_ns, function, wait, stack, how, woken_by, woken_at, waker_function, lock` | Every event, in order. The last five are for waits in `wakes`: `woken_by` is a thread, `woken_at` the time of its call |
 | `reductions` | `run, from_ns, to_ns, what, detail` | |
+
+A page fault is in `stacks` (kind `fault`: `count` is the faults, `total_ns` NULL) and in `events` (`dur_ns` is the number of faults the record stands for).
 
 IDs are text in every table (`f12`, `w3`, `t1`, `p1`, `s1`, `k1`). Shares are fractions from 0 to 1. Kinds of events and stacks: `sample`, `pushed off CPU`, `blocked`, `call`,
 and for events `start`, `end`, `exec`. `--from` and `--to` keep events that overlap the range.
@@ -161,6 +173,7 @@ CPU time, so important ones stay short. `t1` (thread) and `p1` (process) count w
     bloodhound show [RUN...] [ID...] [--code]
     bloodhound show [RUN...] [t1] [--from S] [--to S] [--slices N]
     bloodhound show [RUN...] chain [--from S] [--to S] [--slices N]
+    bloodhound show [RUN...] memory [--from S] [--to S] [--slices N]
     bloodhound around ID [RUN]
     bloodhound diff A B            A and B are r1, r1..r5 or r1,r3
     bloodhound query [RUN...] [--from S] [--to S] "SQL"      or query --schema [TABLE]
@@ -171,7 +184,7 @@ CPU time, so important ones stay short. `t1` (thread) and `p1` (process) count w
 - If the profiler cannot work, the program still runs, and one line on stderr says what is missing.
 - `--json` before or after any command's arguments (but before PROGRAM for `run`) gives the same facts as JSON.
 - Exit codes: `run` gives the program's; the others 0, or 2 for a wrong request.
-- The summary is at most 2,048 bytes, `diff` at most 3,000, one `--code` listing at most 3,000, a thread or a chain at most 3,000 (more only when over 20 slices are asked for) and `query --schema` at most 2,048. Rows
+- The summary is at most 2,048 bytes, `diff` at most 3,000, one `--code` listing at most 3,000, a thread, a chain or memory at most 3,000 (more only when over 20 slices are asked for) and `query --schema` at most 2,048. Rows
   left out are counted.
 - `query` prints at most 30 rows as text, or as many as the statement's LIMIT. When rows are left out, the first line says how many, and so does a
   line on stderr. `--json` holds every row.
@@ -214,6 +227,33 @@ Without an ID they mean `t1`, the main thread. It is part of `show` because it a
 - A slice blocked for half its time or more also shows running time of the process's other threads, with their functions, and of other processes
   by program name. It states what ran at the time, not that the thread waited for it.
 - Where the order of events was dropped, the slice says that it is not known.
+
+### Page faults and resident memory
+
+`show memory` (`memory` stands where an ID does) gives the sum of resident memory over the range in about 20 rows, joined where
+it stayed level, each with its change and the faults taken in it, with the function that took most; then the functions by
+faults, the highest sum read with the processes holding it, and the kernel's peak of the largest single process. A function's
+library and compiler-made callees count for it, as in "in parts". `show fN` adds a line with the function's faults. The summary
+adds one line, above 32 MB: the highest sum, when, and the function with most faults. `diff` compares the highest sum.
+
+**What a fault is.** The first touch of a page since it was mapped, or since `madvise` or `fork` took it away; a read from
+the file cache counts too. With transparent huge pages one fault can be 2 MB, so faults are not bytes. Faults taken inside
+system calls (a `read` into fresh memory) are not in this event: the output says how many when the kernel's total shows they
+are a noticeable part. A program that faults and ends before its ring is read loses the records; while every fault is to be
+recorded, the difference from the `page_faults` counter says how many, and `counted` is then `partial`.
+
+**Sampled faults.** Each record stands for the number of faults its event stands for, so sums are unbiased; the range of a
+share treats the records as that many fewer equal ones (the sum of weight times weight less one). Faults in random stretches
+come in clusters, so there the ranges are narrower than the truth. Each count of a thread on a CPU starts at its first fault,
+so up to 36 faults at its end have no record: the total falls short where there are many short threads, and they are
+under-represented. The period is prime, so only a pattern that repeats every 37 faults would be seen at one point of it.
+
+**Resident memory** is read from `statm` every 50 ms, further apart as the run goes on so that at most 2,048 readings are kept.
+With more than 48 live processes the 32 largest are read each time and the others in turn. Shared pages are counted in each
+process that holds them. A process too short to be read has no peak, never 0.
+
+**Cost of starting a recording.** The first fault of a program waits while its files are read, some milliseconds; a burst of
+many thousands of faults in that time can lose records.
 
 ### Who ended a wait
 
