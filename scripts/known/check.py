@@ -1348,23 +1348,25 @@ def check_exact_faults(label, res, want):
     got = faults_by_name(res)
     exact(f"{label}: every fault recorded", ["exact"], sorted({f["counted"] for f in got.values()}))
     for name, pages in want.items():
-        near(f"{label}: faults in {name}", pages, got[name]["own"], PAGES_SLACK, "faults")
+        own = sum(f["own"] for n, f in got.items() if is_function(n, name))
+        near(f"{label}: faults in {name}", pages, own, PAGES_SLACK, "faults")
     check_mem_text(label, res)
 
 
-def check_mem_phases(res):
+def check_mem_phases(res, label="mem phases"):
+    """mem.c's phases, or the same in Rust."""
     truth = res.truth[0]
-    check_exact_faults("mem phases", res, truth["faults"])
+    check_exact_faults(label, res, truth["faults"])
     sums = sorted((r["t_ns"], r["resident_bytes"]) for r in res.tables["memory"] if r["process"] is None)
     before = 0
     for step in truth["steps"]:
         # the last reading in the pause before the program read its own; the two clocks start a moment apart
         read = [b for t, b in sums if before < t <= step["t_ns"]]
-        near(f"mem phases: resident after {step['step']}", step["resident"] / MB, read[-1] / MB if read else None,
+        near(f"{label}: resident after {step['step']}", step["resident"] / MB, read[-1] / MB if read else None,
              1.0, "MB")
         before = step["t_ns"]
     highest = max(s["resident"] for s in truth["steps"])
-    near("mem phases: highest sum", highest / MB, res.tables.run()["peak_rss"] / MB, 1.0, "MB")
+    near(f"{label}: highest sum", highest / MB, res.tables.run()["peak_rss"] / MB, 1.0, "MB")
 
 
 def check_mem_shares(label, res):
@@ -1398,6 +1400,7 @@ def case_mem():
         (["tree"], check_mem_tree),
     ):
         simple(" ".join(["mem", *args]), [exe("mem"), *args], check)
+    simple("mem rust", [exe("mem-rs")], lambda res: check_mem_phases(res, "mem rust"))
 
 
 CASES = {

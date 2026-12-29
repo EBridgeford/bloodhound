@@ -40,6 +40,7 @@ rustc --edition 2021 -C opt-level=3 -C debuginfo=2 -C force-frame-pointers=yes -
 rustc --edition 2021 -C opt-level=3 -C debuginfo=2 -C force-frame-pointers=yes -o "$OUT/leaf-rs" leaf.rs
 rustc --edition 2021 -C opt-level=3 -C debuginfo=2 -C force-frame-pointers=yes -o "$OUT/wakers-rs" wakers.rs
 rustc --edition 2021 -C opt-level=3 -C debuginfo=2 -C force-frame-pointers=yes -o "$OUT/chain-rs" chain.rs
+rustc --edition 2021 -C opt-level=3 -C debuginfo=2 -C force-frame-pointers=yes -o "$OUT/mem-rs" mem.rs
 # a release build as cargo makes it, without frame pointers
 rustc --edition 2021 -C opt-level=3 -C debuginfo=2 -C force-frame-pointers=no -o "$OUT/split-rs-nofp" split.rs
 
