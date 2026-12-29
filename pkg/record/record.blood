@@ -61,7 +61,7 @@ fn start(o: Options, exe: str, args: Vec<str>, signals: i32) -> Outcome
     let session = Session.open(held.pid, ids.found.clone(), deep, o.stops, o.allocs)
     for m in ids.missing { session.missing.push(untraced(m.name, m.reason)) }
     let odd = session.missing.clone()
-    let allocs = Allocations.open(o.allocs && session.usable(), held.pid, exe.clone(), deep, session)
+    let allocs = if o.allocs && session.usable() { Allocations.open(held.pid, exe, deep, session) } else { Allocations.new(false) }
     if !o.calls { session.missing.push("System calls other than futex and wait4 are not recorded.") }
     session.missing.push("Kernel code is not recorded.")
     let out = Outcome {}

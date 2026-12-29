@@ -37,6 +37,7 @@ struct Hit { ip: u64, pid: u32, tid: u32, size: u64, chain: Vec<u64>, sp: u64, b
 priv struct Cpu { leader: i32, points: Vec<i32>, ring: Ring, last: Call, instructions: u64, hits: u64 }
 
 /// Which function was entered, by which thread, asking for what, with what return address and stack pointer.
+@derive(Copy)
 priv struct Call { which: u64, tid: u32, size: u64, ret: u64, sp: u64 }
 
 priv fn no_call() -> Call { Call { which: 4u64, tid: 0u32, size: 0u64, ret: 0u64, sp: 0u64 } }
@@ -101,7 +102,8 @@ fn window_attr() -> std.bytes.Bytes {
     a
 }
 
-fn Allocations.new(asked: bool) -> Allocations {
+/// nothing opened: `asked` says whether the run is to say anything of allocations
+pub fn Allocations.new(asked: bool) -> Allocations {
     Allocations {
         asked, on: false, why: "", cpus: [], program: Program { path: "", dynamic: false, why: "", own: "", entries: [], aligned: "posix_memalign" },
         armed: .None, mapped: "", total: -1i32, scratch: 0u64, deep: false, random: 1u64, armed_at: 0u64, slot_end: 0u64,
@@ -112,11 +114,10 @@ fn Allocations.new(asked: bool) -> Allocations {
 }
 
 /// Open the events on the held child `pid`, which is to run `exe`, with addresses that are set once it has its code.
-pub fn Allocations.open(asked: bool, pid: i32, exe: str, deep: bool, s: Session) -> Allocations
+pub fn Allocations.open(pid: i32, exe: str, deep: bool, s: Session) -> Allocations
     needs { bh_sys.Sys, std.sys.Fs }
 {
-    let a = Allocations.new(asked)
-    if !asked { return a }
+    let a = Allocations.new(true)
     a.deep = deep
     for c in s.counters {
         if c.0 == "instructions" { a.total = c.1 }
@@ -125,7 +126,7 @@ pub fn Allocations.open(asked: bool, pid: i32, exe: str, deep: bool, s: Session)
         a.why = "there is no instruction counter here, which the estimate needs"
         return a
     }
-    a.program = inspect(bh_sys.realpath(exe.clone()))
+    a.program = inspect(bh_sys.realpath(exe))
     let at = bh_sys.Sys.map_anon(4096u64)
     if at <= 0i64 {
         a.why = "no memory for it"
@@ -255,7 +256,7 @@ fn Allocations.random_below(mut a: Allocations, n: u64) -> u64 {
 
 /// `from` is the instruction count the slot before ended with: the slots together have to hold every instruction, so
 /// the count is read once for both.
-fn Allocations.begin_slot(mut a: Allocations, now: u64, cpu_ns: u64, from: u64) needs { bh_sys.Sys } {
+fn Allocations.begin_slot(mut a: Allocations, now: u64, cpu_ns: u64, from: u64) {
     let slot = if now - a.armed_at < EARLY_NS { SLOT_EARLY_NS } else { SLOT_NS }
     let window = std.num.max(slot * a.share / 1000000u64, WINDOW_LEAST_NS)
     a.slot_end = now + slot
@@ -275,7 +276,6 @@ pub fn Allocations.arm(mut a: Allocations, mut core: Core, mut names: Names, mut
 {
     if !a.on { return }
     let limit = bh_sys.mono_ns() + 10u64 * ARM_WITHIN_NS
-    let seen = 0u64
     loop {
         for i in 0u64..s.execs.len() { names.ring(mut core, mut s.execs[i], start_ns) }
         if names.execs > 0u64 { break }
@@ -287,7 +287,7 @@ pub fn Allocations.arm(mut a: Allocations, mut core: Core, mut names: Names, mut
         }
     }
     let link = "/proc/$pid/exe"
-    let exe = bh_sys.realpath(link.clone())
+    let exe = bh_sys.realpath(link)
     if exe != a.program.path && exe != link { a.program = inspect(exe) }
     if !a.program.why.is_empty() {
         a.refuse(a.program.why.clone())
@@ -304,7 +304,7 @@ pub fn Allocations.arm(mut a: Allocations, mut core: Core, mut names: Names, mut
         }
     }
     let (path, start, off) = found ?? ("", 0u64, 0u64)
-    match move arm_at(a.program, path.clone(), start, off) {
+    match move arm_at(a.program, path, start, off) {
         .Some(armed) => a.armed = .Some(armed),
         .None => {
             a.refuse("no symbols for malloc, calloc and realloc in ${base_of(path)}")
@@ -350,7 +350,7 @@ fn Allocations.drain(mut a: Allocations) needs { bh_sys.Raw } {
                 if a.hit_at(a.cpus[i].ring.stage.view_of()[at..at + size]) is .Some(h) {
                     // realloc(NULL) and an aligned allocation of small alignment jump on into malloc: one call, its
                     // hit seen twice with one stack
-                    let before = a.cpus[i].last.clone()
+                    let before = a.cpus[i].last
                     let ret = if h.stack.len() >= 8u64 { std.bytes.load_u64_le(h.stack.view_of(), 0u64) } else { 0u64 }
                     let now = Call { which: h.which, tid: h.tid, size: h.size, ret, sp: h.sp }
                     h.nested = now.which == 0u64 && (before.which == 2u64 || before.which == 3u64) && now.tid == before.tid && now.size == before.size && now.sp == before.sp && now.ret == before.ret
@@ -412,7 +412,7 @@ fn Allocations.hit_at(a: Allocations, b: [u8]) -> Option<Hit> {
 
 /// the addresses of a hit as every process and run writes them, the allocator first; .None for one not to count
 fn Allocations.stack_of(a: Allocations, mut d: Decoder, h: Hit) -> Option<Vec<u64>>
-    needs { std.sys.Fs, bh_remote.Files }
+    needs { bh_remote.Files }
 {
     if h.stack.len() < 8u64 || h.nested { return .None }
     let ret = std.bytes.load_u64_le(h.stack.view_of(), 0u64)
@@ -474,7 +474,7 @@ fn Allocations.look(mut a: Allocations, core: Core) {
 }
 
 /// keep what the slot gave, which ended at the instruction count `end`
-fn Allocations.commit(mut a: Allocations, mut d: Decoder, end: u64) needs { std.sys.Fs, bh_remote.Files } {
+fn Allocations.commit(mut a: Allocations, mut d: Decoder, end: u64) needs { bh_remote.Files } {
     let slot = end.saturating_sub(a.slot_from)
     let (window, hits) = a.window
     let list = std.mem.replace(mut a.hits, [])
@@ -527,7 +527,7 @@ fn Allocations.close_window(mut a: Allocations) needs { bh_sys.Sys, bh_sys.Raw }
 
 /// Open or close the window, or end the slot, as is due at `now`.
 pub fn Allocations.tick(mut a: Allocations, mut core: Core, mut d: Decoder, names: Names, now: u64, start_ns: u64)
-    needs { std.sys.Fs, bh_remote.Files, bh_sys.Sys, bh_sys.Raw }
+    needs { bh_remote.Files, bh_sys.Sys, bh_sys.Raw }
 {
     if !a.on { return }
     a.look(core)
@@ -592,7 +592,7 @@ pub fn Allocations.finish(mut a: Allocations, mut core: Core, mut d: Decoder, na
             a.why = "the program ran too much of itself before the breakpoints were armed, at ${seconds(a.from_ns)}"
         }
         if a.why.is_empty() {
-            let other = other_malloc(core.procs.files.clone(), a.program.path.clone())
+            let other = other_malloc(core.procs.files, a.program.path)
             if !other.is_empty() { a.why = "$other defines malloc too, so calls need not reach the C library that was watched" }
         }
         if !a.why.is_empty() { a.refuse(a.why.clone()) }

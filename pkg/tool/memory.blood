@@ -272,7 +272,7 @@ priv fn memory_lines(m: MemoryFacts, width: u64, functions: u64) -> str {
     if m.largest_process_bytes is .Some(v) {
         out.push("largest single process the program waited for, by the kernel: ${size(v)}")
     }
-    for l in alloc_lines(m.allocations.clone(), functions, width) { out.push(l.clone()) }
+    for l in alloc_lines(m.allocations, functions, width) { out.push(l.clone()) }
     if !m.cut.is_empty() { out.push("not read: ${m.cut}") }
     lines_text(out)
 }

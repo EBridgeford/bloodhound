@@ -92,23 +92,22 @@ priv fn inspect_elf(mut p: Program, e: bh_elf.Elf) fails { bh_elf.ElfError } {
         }
         return
     }
-    p.entries = pick(table, entry_names(p.aligned.clone()))
+    p.entries = pick(table, entry_names(p.aligned))
     if p.entries[0u64].value == 0u64 {
         p.why = "the program is linked statically and has no symbol named malloc (stripped, or another allocator), so there is no address to watch"
     }
 }
 
 priv fn open_elf(path: str) -> Option<bh_elf.Elf> needs { std.sys.Fs } {
-    try { Option.Some(bh_elf.Elf.open(path.clone())?) } catch {
-        _ => Option.None
-    }
+    let opened: Option<bh_elf.Elf> = try bh_elf.Elf.open(path)
+    opened
 }
 
 /// read the executable at `path`
 pub fn inspect(path: str) -> Program needs { std.sys.Fs } {
     let p = Program { path: path.clone(), dynamic: false, why: "", own: "", entries: [], aligned: "posix_memalign" }
     let done: Result<(), bh_elf.ElfError> = try {
-        if open_elf(path.clone()) is .Some(e) { inspect_elf(mut p, e)? } else { p.why = "the program's file is not an ELF file that can be read" }
+        if open_elf(path) is .Some(e) { inspect_elf(mut p, e)? } else { p.why = "the program's file is not an ELF file that can be read" }
     }
     if done is .Err(_) { p.why = "the program's file is not an ELF file that can be read" }
     p
@@ -141,13 +140,13 @@ pub fn code_of(maps: Vec<bh_remote.Region>, p: Program) -> Option<(str, u64, u64
 /// where the functions are in memory, for code of `path` mapped at `start` from offset `off`; .None when the file
 /// lacks one of the first three
 pub fn arm_at(p: Program, path: str, start: u64, off: u64) -> Option<Armed> needs { std.sys.Fs } {
-    let .Some(e) = open_elf(path.clone()) else { return .None }
+    let .Some(e) = open_elf(path) else { return .None }
     let at = e.offset_to_vaddr(off)?
     let entries: Vec<Entry> = []
     if p.dynamic {
         let listed = try e.dynamic_symbols()
         let .Ok(symbols) = listed else { return .None }
-        entries = pick(symbols, entry_names(p.aligned.clone()))
+        entries = pick(symbols, entry_names(p.aligned))
     } else {
         entries = p.entries.clone()
     }
@@ -168,7 +167,7 @@ pub fn other_malloc(files: Vec<bh_runlog.File>, exe: str) -> str needs { std.sys
     for f in files {
         let name = base_of(f.path)
         if f.path == exe || is_libc(f.path) || name.starts_with("ld-") || !name.contains(".so") { continue }
-        let .Some(e) = open_elf(f.path.clone()) else { continue }
+        let .Some(e) = open_elf(f.path) else { continue }
         let listed = try e.dynamic_symbols()
         let .Ok(symbols) = listed else { continue }
         for s in symbols {
