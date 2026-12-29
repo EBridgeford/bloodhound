@@ -149,9 +149,20 @@ test "wait_exited leaves the child a zombie, then wait_child reaps its exit" {
 }
 
 test "an abandoned held child never runs" {
-    provide { Sys.Live, Raw, Child, std.sys.SystemEnv } {
-        let c = spawn_inherit(["sh", "-c", "exit 0"])?
+    provide { Sys.Live, Raw, Child, std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bh-sys")?
+        defer std.r#test.TempDir.close(move dir)?
+        let mark = "${dir.path()}/ran"
+        // the same command leaves its mark once released, so that no mark says it did not run
+        let c = spawn_inherit(["sh", "-c", ": > \"$0\"", mark.clone()])?
         HeldChild.abandon(move c)
+        assert !std.sys.Fs.exists(mark)?
+        let d = spawn_inherit(["sh", "-c", ": > \"$0\"", mark.clone()])?
+        let pid = d.pid
+        let _ = HeldChild.release(move d)?
+        let .Some(e) = wait_child(pid, false)? else { assert false; return }
+        assert e.exit_code == 0u64
+        assert std.sys.Fs.exists(mark)?
     }
 }
 

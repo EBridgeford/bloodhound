@@ -25,19 +25,13 @@ pub struct MemoryView {
     pub faults_recorded: bool
     /// faults the records in the range stand for, and the sum of weight * (weight - 1) over them
     pub placed: u64, pub spread: u64
+    /// the run's faults that no record stands for
+    pub unseen: u64
     /// the run's own: faults in program code by the counter, all of them by the kernel's account, when sampling
     /// began (0 for never) and records lost
     pub in_program: Option<u64>, pub in_all: Option<u64>, pub sampled_from_ns: u64, pub lost: u64
     pub largest_process: Option<u64>
     pub cut: str
-}
-
-priv fn run_counter(run: bh_runlog.Run, name: str) -> Option<u64> {
-    let .Some(e) = run.end else { return .None }
-    for c in e.counters {
-        if c.name == name { return .Some(c.value) }
-    }
-    .None
 }
 
 /// The run from `from_ns` to `to_ns` (0 for its end) in `slices` equal parts.
@@ -130,10 +124,10 @@ priv fn memory_of(run: bh_runlog.Run, stored: Stored, events: bh_runlog.Events, 
     MemoryView {
         from_ns: grid.lo, to_ns: grid.hi, wall_ns: wall, parent: tree.paths.parent, func: tree.paths.func, slices: out,
         before, peak, peak_ns, at_peak_left: total_processes - std.num.min(total_processes, at_peak.len()), at_peak,
-        interval_ns: run_counter(run, "memory_interval_ns"),
-        faults_recorded: run_counter(run, "fault_records").is_some() || placed > 0u64,
-        placed, spread, in_program: run_counter(run, "page_faults"), in_all: run_counter(run, "kernel_faults"),
-        sampled_from_ns: run_counter(run, "faults_sampled_from_ns") ?? 0u64, lost: run_counter(run, "fault_lost") ?? 0u64,
-        largest_process: run_counter(run, "peak_resident_process"), cut: events.cut.clone()
+        interval_ns: counted(run, "memory_interval_ns"),
+        faults_recorded: counted(run, "fault_records").is_some() || placed > 0u64,
+        placed, spread, unseen: unseen_faults(run), in_program: counted(run, "page_faults"), in_all: counted(run, "kernel_faults"),
+        sampled_from_ns: counted(run, "faults_sampled_from_ns") ?? 0u64, lost: counted(run, "fault_lost") ?? 0u64,
+        largest_process: counted(run, "peak_resident_process"), cut: events.cut.clone()
     }
 }

@@ -42,10 +42,10 @@ was taken is the larger part, so a burst moves each byte a bounded number of tim
 
 ## Page faults and resident memory
 
-Two page fault events on each CPU, one for every fault and one with period 37, write into a ring of 64 pages of their own. A
+Three page fault events on each CPU, one for every fault and ones with periods 37 and 599, write into a ring of 64 pages of their own. A
 switch is by enable and disable, which reaches the copies threads inherited; a new period would not. The sample type has no
 `PERF_SAMPLE_PERIOD`: with it the kernel overflows at every fault whatever the period. The weight of a record follows from
-which event wrote it, and from the time the record is of. A merge that takes over 0.5 ms empties the rings again, because
+which event wrote it. A merge that takes over 0.5 ms empties the rings again, because
 the first fault of a program waits for its files to be read. `memory.blood` reads `statm` from the loop.
 
 ## Who ended a wait
@@ -117,7 +117,7 @@ call is not exact. Every measured first frame needed 8 or 16 bytes.
 - Without frame pointers a call's record is about 1.2 KB. A program making 500,000 traced calls a second loses
   some records (stated as lost), and a call deeper than 1 KB of stack is partial.
 - A frame larger than the copy cuts every stack below it.
-- Each thread inherits about seven events for each CPU (two of them page faults: every one, and one in 37), and five counters. On 16 CPUs a program that makes
+- Each thread inherits about seven events for each CPU (three of them page faults: every one, one in 37 and one in 599), and five counters. On 16 CPUs a program that makes
   threads pays for that on each one (measured: about 0.4 ms of CPU a thread).
 - Exact counters are reprogrammed at switches: a program that mostly switches threads pays for them.
 - The thread and process lists grow with the run; past a few tens of thousands of threads stored data passes 16 MB.

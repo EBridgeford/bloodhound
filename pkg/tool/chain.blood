@@ -351,7 +351,7 @@ priv fn chain_unknown_text(u: ChainUnknown, caps: ChainCaps) -> str {
         beside.push("${u.meanwhile[i].name}${many} ${dur(u.meanwhile[i].running_ns)}")
     }
     let left = u.more_meanwhile + (u.meanwhile.len() - std.num.min(u.meanwhile.len(), caps.beside))
-    if left > 0u64 && caps.beside > 0u64 { beside.push("${left} more programs") }
+    if left > 0u64 && caps.beside > 0u64 { beside.push(amount(left, "more program", "more programs")) }
     if !beside.is_empty() { "${line}\n      meanwhile ran: ${std.text.join(beside, ", ")}" }
     else if u.own_threads_ns.is_some() && caps.beside > 0u64 { "${line}\n      meanwhile ran: no thread of the run" }
     else { line }

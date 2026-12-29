@@ -26,7 +26,7 @@ What the numbers mean:
 - Call sites count samples, not calls.
 - A place: the call, then inner functions, caller after `<`. Idle threads block too. "Last sample before": nearest known place only.
 - Without `--calls` only futex and wait4 calls are counted by place, in windows, not scaled up.
-- Page faults are first touches (4 KB or 2 MB), not bytes; many are sampled.
+- Page faults are first touches (4 KB or 2 MB), not bytes; most are sampled.
 - "Not recorded" is not zero.
 
 Numbers only: no judgement or advice.

@@ -1333,7 +1333,7 @@ def faults_by_name(res):
     out = collections.defaultdict(lambda: {"own": 0, "own_share": 0.0, "own_range": 0.0, "counted": None})
     for r in res.tables["faults"]:
         name = str(names.get(str(r["function"])))
-        out[name] = {k: r[k] for k in ("own", "total", "own_share", "own_range", "counted")}
+        out[name] = {k: r[k] for k in ("own", "total", "own_share", "own_range", "total_share", "total_range", "counted")}
     return out
 
 
@@ -1354,10 +1354,10 @@ def check_exact_faults(label, res, want):
     check_mem_text(label, res)
 
 
-def check_mem_phases(res, label="mem phases"):
+def check_mem_phases(res, label="mem phases", faults=None):
     """mem.c's phases, or the same in Rust."""
     truth = res.truth[0]
-    check_exact_faults(label, res, truth["faults"])
+    check_exact_faults(label, res, truth["faults"]) if faults == "exact" else check_mem_shares(label, res)
     sums = sorted((r["t_ns"], r["resident_bytes"]) for r in res.tables["memory"] if r["process"] is None)
     before = 0
     for step in truth["steps"]:
@@ -1371,33 +1371,44 @@ def check_mem_phases(res, label="mem phases"):
 
 
 def check_mem_shares(label, res):
-    """Sampled: the total near the truth, each share within its range (half again, so that a gate does not fail
-    once in twenty)."""
+    """Sampled: the counter's faults near the truth, what the records stand for too, and each share within its
+    range (half again, so that a gate does not fail once in twenty)."""
     want = res.truth[0]["faults"]
     got, made = faults_by_name(res), sum(want.values())
     sampled = json.loads(show(res.home, "memory", "--json"))
-    near(f"{label}: faults stood for", made, sampled["faults"], 0.04 * made, "faults")
+    exact(f"{label}: sampled", False, sampled["exact"])
+    near(f"{label}: faults stood for and without a record", made, sampled["faults"] + sampled["unseen"], 0.02 * made,
+         "faults")
+    near(f"{label}: faults stood for", made, sampled["faults"], 0.06 * made, "faults")
     for name, pages in want.items():
-        near(f"{label}: share of {name}", 100 * pages / made, 100 * got[name]["own_share"],
-             150 * got[name]["own_range"] + 0.5, "points")
+        mine = [f for n, f in got.items() if is_function(n, name)]
+        near(f"{label}: share of {name}", 100 * pages / made, 100 * sum(f["total_share"] for f in mine),
+             150 * max((f["total_range"] for f in mine), default=0) + 0.5, "points")
     check_mem_text(label, res)
 
 
-def check_mem_tree(res):
+def check_mem_large(res):
+    check_mem_shares("mem large", res)
+    exact("mem large: reached 1 in 599", True, any("1 in 599 " in r["detail"] for r in res.tables["reductions"]))
+
+
+def check_mem_tree(res, label="mem tree", faults=None):
     truth = res.truth[0]
-    check_exact_faults("mem tree", res, truth["faults"])
+    check_exact_faults(label, res, truth["faults"]) if faults == "exact" else check_mem_shares(label, res)
     peaks = sorted(r["peak_rss"] or 0 for r in res.tables["processes"])
-    exact("mem tree: two processes with a peak", True, len(peaks) == 2 and peaks[0] > 0)
-    # the child holds its 9,000 pages and the parent's 3,000, which it shares
-    near("mem tree: child's highest", 12000 * 4096 / MB, peaks[-1] / MB, 3.0, "MB")
+    exact(f"{label}: two processes with a peak", True, len(peaks) == 2 and peaks[0] > 0)
+    # the child holds its own pages and the parent's, which it shares
+    near(f"{label}: child's highest", sum(truth["faults"].values()) * 4096 / MB, peaks[-1] / MB, 3.0, "MB")
 
 
 def case_mem():
     for args, check in (
+        (["phases", "small"], lambda res: check_mem_phases(res, "mem phases small", "exact")),
         (["phases"], check_mem_phases),
-        (["large"], lambda res: check_mem_shares("mem large", res)),
+        (["large"], check_mem_large),
         (["beat", "2"], lambda res: check_mem_shares("mem beat 2", res)),
         (["beat", "8"], lambda res: check_mem_shares("mem beat 8", res)),
+        (["tree", "small"], lambda res: check_mem_tree(res, "mem tree small", "exact")),
         (["tree"], check_mem_tree),
     ):
         simple(" ".join(["mem", *args]), [exe("mem"), *args], check)

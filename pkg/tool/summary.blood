@@ -215,7 +215,7 @@ priv fn memory_line(run: str, names: Functions) -> Option<MemoryLine> needs { St
         line.faults_in = "f${f}"
         line.faults_in_name = names.name(f, 60u64)
         line.share = n.to_f64() / whole
-        line.range = fault_range(line.share, (whole + 0.5).to_u64(), faults.spread)
+        line.range = fault_range(line.share, (whole + 0.5).to_u64(), faults.spread, faults.unseen)
     }
     .Some(line)
 }
