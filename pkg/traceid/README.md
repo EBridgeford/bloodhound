@@ -18,7 +18,8 @@ bh_traceid.Ids.release(move ids)
 
 **Release late.** Closing a trace event nobody else holds waits for the kernel (10 to 50 ms each) and makes other
 processes' opens of trace events wait too. While `ids` holds them, opening and closing the same events costs
-microseconds, so release after the recorder has opened its own, or once the target has exited.
+microseconds, so release after the recorder has opened its own, or once the target has exited. `find` may be called at any time,
+also while recording. `held` gives the descriptors, so that a caller can leave the wait of closing them to a child.
 
 ## How an ID is found
 

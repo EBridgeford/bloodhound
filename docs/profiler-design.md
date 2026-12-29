@@ -27,10 +27,18 @@ highest number ever used there.
 | `events.0000`, `events.0001`, ... | Ordered event blocks, 8 MB a file | Middle files, except blocks around the slowest waits |
 | `pending` | The block being filled, memory-mapped, 1 MB at most | Never |
 | `wakes` | How each wait ended, one row each, 8 MB at most; past that rows stop and the sums go on (a `wakes_dropped` reduction) | Never |
-| `totals.db` | SQLite: the totals with names and lines | Can be rebuilt from `stacks` while the binaries exist |
+| `totals.db` | SQLite: the totals with names and lines. Written whole and renamed, not synced | Can be rebuilt from `stacks` while the binaries exist |
 
 The sums of how waits ended and the words waited on are in `stacks`; `bh_record`'s disk budget adds up every file of the
 directory, so `wakes` counts against it like the rest. A kill loses the rows of the last flush interval at most.
+
+`totals.db` is not synced to the disk: it holds nothing the run's own files do not. One that a power cut left empty or
+zeroed is built again when it is next asked for.
+
+**At the end of a run.** Closing the last trace event of a kind waits about 40 ms in the kernel. The recorder does not
+wait: it forks a child that holds those descriptors and nothing below or above them, and ends at once, so the wait is that
+child's exit. It holds no terminal or pipe of the recorder's standard streams. A recording started in those tens of
+milliseconds waits in the kernel when it opens a trace event.
 
 All three kinds of file are a sequence of sections: magic `BH`, kind, stored size, raw size, CRC-32C of the stored bytes, then zstd data. A
 reader stops at the first section that is cut short or fails its checksum and reports how much it left out. A block is written at least

@@ -21,6 +21,9 @@ pub linear struct Ids {
     held: Vec<i32>
 }
 
+/// The descriptors of the counters held. Closing the last one of an event waits in the kernel for tens of milliseconds.
+pub fn Ids.held(ids: Ids) -> Vec<i32> { [fd for fd in ids.held] }
+
 pub fn Ids.release(move ids: Ids) needs { Probe } {
     let Ids { found: _, missing: _, held } = move ids
     for fd in held { Probe.close_event(fd) }
