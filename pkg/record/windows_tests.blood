@@ -1,0 +1,30 @@
+namespace bh_record
+
+test "the share of a window follows what its hits cost" {
+    // 1000 hits in 50 ms of CPU cost 1.4 ms: over the 0.55 ms allowed
+    assert next_share(20000u64, 1000u64, 50000000u64) == 7857u64
+    assert next_share(20000u64, 10u64, 50000000u64) == 40000u64
+    assert next_share(20000u64, 0u64, 0u64) == 40000u64
+    // no CPU time seen
+    assert next_share(20000u64, 5u64, 0u64) == 20000u64
+    assert next_share(SHARE_LEAST, 1000000u64, 50000000u64) == SHARE_LEAST
+    assert next_share(SHARE_MOST, 0u64, 50000000u64) == SHARE_MOST
+}
+
+test "an estimate is scaled by lost samples and by instructions" {
+    assert scaled(10u64, 20u64, 10u64, 1000u64, 100u64) == 10u64 * PARTS * 2u64 * 10u64
+    assert scaled(10u64, 20u64, 0u64, 1000u64, 100u64) == 0u64
+}
+
+priv fn entry(stack: u32, count: u64) -> bh_runlog.AllocEntry { bh_runlog.AllocEntry { stack, count, bytes: count * 2u64 } }
+
+test "windows halve by adding neighbours up" {
+    let got = halved([
+        bh_runlog.AllocWindow { instructions: 5u64, entries: [entry(1u32, 1u64), entry(3u32, 3u64)] },
+        bh_runlog.AllocWindow { instructions: 7u64, entries: [entry(2u32, 2u64), entry(3u32, 4u64)] },
+        bh_runlog.AllocWindow { instructions: 9u64, entries: [] },
+    ])
+    assert got.len() == 2u64 && got[0u64].instructions == 12u64 && got[1u64].instructions == 9u64
+    let x = got[0u64].entries.clone()
+    assert x.len() == 3u64 && x[2u64].stack == 3u32 && x[2u64].count == 7u64 && x[2u64].bytes == 14u64
+}

@@ -6,6 +6,8 @@ namespace bloodhound
 pub struct RecordOptions {
     /// --calls: record every system call.
     pub calls: bool
+    /// --allocs: count allocations through the C library.
+    pub allocs: bool
 }
 
 /// `status` is as wait4 gives it.

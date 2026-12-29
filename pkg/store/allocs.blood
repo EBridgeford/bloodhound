@@ -1,0 +1,128 @@
+namespace bh_store
+
+// The rows of `allocs`, and what a run says of its allocations.
+
+const ALLOC_PARTS: f64 = 16.0
+
+/// what one function did in each window: its own allocations and those made with it on the stack
+struct PerWindow { count: Vec<f64>, bytes: Vec<f64> }
+
+priv fn empty_series(n: u64) -> PerWindow { PerWindow { count: Vec.filled(n, 0.0), bytes: Vec.filled(n, 0.0) } }
+
+/// for each stack: the function it counts for (the innermost of the program's, else the allocator's caller) and all
+/// on it
+struct Owners { own: Vec<u32>, all: Vec<Vec<u32>> }
+
+priv fn owners(mut b: Builder, a: bh_runlog.Allocs) -> Owners {
+    let out = Owners { own: [], all: [] }
+    for i in 0u64..a.stacks.len() {
+        let own = NOBODY
+        let first = NOBODY
+        let all: Vec<u32> = []
+        // the first address is the allocator itself, the second its caller
+        let caller = NOBODY
+        for j in 0u64..a.stacks[i].len() {
+            let at = b.frame_of[b.addrs.number(0u64, a.stacks[i][j])]
+            if j == 1u64 { caller = b.frames.func[b.frames.start(at)] }
+            for k in b.frames.start(at)..b.frames.ends[at.to_u64()].to_u64() {
+                let g = b.frames.func[k]
+                if first == NOBODY { first = g }
+                if own == NOBODY && b.frames.own[k] { own = g }
+                if !all.contains(g) { all.push(g) }
+            }
+        }
+        out.own.push(if own != NOBODY { own } else if caller != NOBODY { caller } else { first })
+        out.all.push(all)
+    }
+    out
+}
+
+/// ask for the names of the allocations' addresses with the others
+priv fn want_allocations(mut b: Builder, run: bh_runlog.Run) {
+    let .Some(a) = run.allocs else { return }
+    for i in 0u64..a.stacks.len() {
+        for addr in a.stacks[i] { let _ = b.want(addr) }
+    }
+}
+
+priv fn real_range(e: Estimate) -> bsqlite.OwnedVal {
+    if e.range is .Some(r) { bsqlite.OwnedVal.Real(r) } else { .Null }
+}
+priv fn rounded(e: Estimate) -> bsqlite.OwnedVal { int((e.value + 0.5).to_u64()) }
+priv fn rounded_range(e: Estimate) -> bsqlite.OwnedVal {
+    if e.range is .Some(r) { int((r + 0.5).to_u64()) } else { .Null }
+}
+
+/// The sums of the whole run, for its row in `runs`: count, its range, bytes, its range, windows. All NULL
+/// without numbers.
+struct AllocTotals { columns: Vec<bsqlite.OwnedVal> }
+
+priv fn no_totals() -> AllocTotals { AllocTotals { columns: [.Null, .Null, .Null, .Null, .Null] } }
+
+/// Rows of `allocs` and of `reductions`, and the totals.
+priv fn alloc_rows(name: str, run: bh_runlog.Run, mut b: Builder, fid: Vec<u32>, mut rows: Rows) -> AllocTotals {
+    let .Some(a) = run.allocs else { return no_totals() }
+    if !a.why.is_empty() {
+        rows.add(REDUCTIONS, [text(name), .Null, .Null, text("allocs_not_counted"), text(a.why)])
+        return no_totals()
+    }
+    rows.add(REDUCTIONS, [text(name), int(a.from_ns), .Null, text("allocs"), text(a.watched)])
+    if !a.own.is_empty() { rows.add(REDUCTIONS, [text(name), .Null, .Null, text("allocs_own"), text(a.own)]) }
+    let n = a.windows.len()
+    let windows = Windows.new([a.windows[i].instructions for i in 0u64..n], a.unseen)
+    let who = owners(mut b, a)
+    // by function number, in order of first sight
+    let at: Map<u32, u64> = Map.new()
+    let funcs: Vec<u32> = []
+    let own: Vec<PerWindow> = []
+    let with: Vec<PerWindow> = []
+    let all = empty_series(n)
+    for k in 0u64..n {
+        for e in a.windows[k].entries {
+            let s = e.stack.to_u64()
+            let count = e.count.to_f64() / ALLOC_PARTS
+            let bytes = e.bytes.to_f64() / ALLOC_PARTS
+            all.count[k] = all.count[k] + count
+            all.bytes[k] = all.bytes[k] + bytes
+            for f in who.all[s] {
+                let i = match at.lookup(f) {
+                    .Some(i) => i,
+                    .None => {
+                        let i = funcs.len()
+                        at.insert(f, i)
+                        funcs.push(f)
+                        own.push(empty_series(n))
+                        with.push(empty_series(n))
+                        i
+                    },
+                }
+                with[i].count[k] = with[i].count[k] + count
+                with[i].bytes[k] = with[i].bytes[k] + bytes
+                if f == who.own[s] {
+                    own[i].count[k] = own[i].count[k] + count
+                    own[i].bytes[k] = own[i].bytes[k] + bytes
+                }
+            }
+        }
+    }
+    let seen = if a.own.is_empty() { "malloc calls" } else { "C library" }
+    for i in 0u64..funcs.len() {
+        let count = windows.total(own[i].count)
+        let bytes = windows.total(own[i].bytes)
+        let size = windows.mean(own[i].bytes, own[i].count)
+        let count_share = windows.share(own[i].count, all.count)
+        let bytes_share = windows.share(own[i].bytes, all.bytes)
+        let total_count = windows.total(with[i].count)
+        let total_bytes = windows.total(with[i].bytes)
+        rows.add(ALLOCS, [
+            text(name), id_text("f", fid[funcs[i].to_u64()].to_u64())
+            rounded(count), rounded_range(count), rounded(bytes), rounded_range(bytes), real_range(size)
+            bsqlite.OwnedVal.Real(count_share.value), real_range(count_share)
+            bsqlite.OwnedVal.Real(bytes_share.value), real_range(bytes_share)
+            rounded(total_count), rounded_range(total_count), rounded(total_bytes), rounded_range(total_bytes), text(seen)
+        ])
+    }
+    let count = windows.total(all.count)
+    let bytes = windows.total(all.bytes)
+    AllocTotals { columns: [rounded(count), rounded_range(count), rounded(bytes), rounded_range(bytes), int(n)] }
+}

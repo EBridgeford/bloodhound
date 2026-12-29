@@ -37,6 +37,7 @@ while IFS= read -r span; do
     case "$span" in
         "bloodhound run PROGRAM ARGS...") args=(run "$RFX" noop) ;;
         "--calls") args=(run --calls "$RFX" noop) ;;
+        "--allocs") args=(run --allocs "$RFX" noop) ;;
         "bloodhound show [RUN...] [ID...]") args=(show) ;;
         "show r1 r2 f1 w1") args=(show r1 r2 f1 w1) ;;
         "show f1 --code") args=(show f1 --code) ;;
@@ -46,7 +47,8 @@ while IFS= read -r span; do
         "query --schema") args=(query --schema) ;;
         "show r1 t1 --from 2 --to 3 --slices 40") args=(show r1 t1 --from 0.2 --to 0.3 --slices 40) ;;
         "bloodhound diff A B" | "diff") args=(diff r1 r2) ;;
-        "diff r1,r3 r2,r4") args=(diff r1,r3 r2,r4) ;;
+        "r1,r3") args=(diff r1,r3 r2,r4) ;;
+        "--schema") args=(query --schema) ;;
         "r1..r5") args=(diff r1..r5 r6..r10) ;;
         "bloodhound around w1 [RUN]" | "around") args=(around w1 r1) ;;
         "show w1") args=(show r1 w1) ;;

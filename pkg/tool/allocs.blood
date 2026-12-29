@@ -1,0 +1,153 @@
+namespace bloodhound
+
+// What `run --allocs` recorded, in the summary, `show memory` and `show f1`. All of it is estimated, and each number
+// has its 95 % range or says that the range is not known.
+
+/// A function's allocations. Own ones are those made in it and in library code it called.
+@derive(std.Json)
+pub struct AllocRow {
+    pub id: str, pub name: str, pub at: str
+    pub count: u64, pub count_range: Option<u64>, pub bytes: u64, pub bytes_range: Option<u64>
+    pub mean_size: f64, pub mean_size_range: Option<f64>
+}
+
+/// The whole run. `count` is .None when nothing was counted, and `why` then says why.
+@derive(std.Json)
+pub struct AllocFacts {
+    pub why: str
+    pub count: Option<u64>, pub count_range: Option<u64>, pub bytes: Option<u64>, pub bytes_range: Option<u64>
+    pub windows: Option<u64>
+    /// the functions with breakpoints, and when counting began
+    pub watched: str, pub from_ns: Option<u64>
+    /// what allocates in this program besides the C library, "" when nothing is known to
+    pub own_allocator: str
+    pub functions: Vec<AllocRow>, pub more_functions: u64
+}
+
+pub const ALLOC_ROWS: u64 = 8u64
+
+/// .None for a run made without --allocs
+pub fn alloc_facts(run: str, rows: u64) -> Option<AllocFacts> needs { Store } fails { QueryError } {
+    let at = quote(run)
+    let notes = ask(run, "SELECT what,detail,from_ns FROM reductions WHERE run=${at} AND what IN ('allocs','allocs_own','allocs_not_counted')")?
+    if notes.len() == 0u64 { return .None }
+    let why = ""
+    let watched = ""
+    let own = ""
+    let from: Option<u64> = .None
+    for i in 0u64..notes.len() {
+        match notes.str_at(i, 0u64) {
+            "allocs" => {
+                watched = name(notes.str_at(i, 1u64), 80u64)
+                from = notes.num(i, 2u64)
+            }
+            "allocs_own" => own = name(notes.str_at(i, 1u64), 40u64)
+            _ => why = name(notes.str_at(i, 1u64), 240u64)
+        }
+    }
+    let r = ask(run, "SELECT alloc_count,alloc_count_range,alloc_bytes,alloc_bytes_range,alloc_windows FROM runs WHERE run=${at}")?
+    let functions = Vec.new<AllocRow>()
+    let more = 0u64
+    if why.is_empty() && rows > 0u64 {
+        let t = ask(run, "SELECT a.function,f.name,f.file,f.line,f.module,a.count,a.count_range,a.bytes,a.bytes_range,a.size_range FROM allocs a JOIN functions f ON f.id=a.function WHERE a.run=${at} AND a.count>0 ORDER BY a.bytes DESC,a.count DESC,a.function")?
+        for i in 0u64..std.num.min(rows, t.len()) {
+            let count = t.num(i, 5u64) ?? 0u64
+            let bytes = t.num(i, 7u64) ?? 0u64
+            functions.push(AllocRow {
+                id: t.str_at(i, 0u64), name: name(t.str_at(i, 1u64), 160u64)
+                at: location(t.str_at(i, 2u64), t.num(i, 3u64), t.str_at(i, 4u64), 40u64)
+                count, count_range: t.num(i, 6u64), bytes, bytes_range: t.num(i, 8u64)
+                mean_size: if count > 0u64 { bytes.to_f64() / count.to_f64() } else { 0.0 }
+                mean_size_range: t.real(i, 9u64)
+            })
+        }
+        more = t.len() - functions.len()
+    }
+    .Some(AllocFacts {
+        why, count: r.num(0u64, 0u64), count_range: r.num(0u64, 1u64), bytes: r.num(0u64, 2u64)
+        bytes_range: r.num(0u64, 3u64), windows: r.num(0u64, 4u64), watched, from_ns: from, own_allocator: own
+        functions, more_functions: more
+    })
+}
+
+/// "12.3 M ±0.1 M", or "±?" where the range is not known
+pub fn estimated_count(v: u64, range: Option<u64>) -> str {
+    match range { .Some(r) => "${large(v.to_f64())} ±${large(r.to_f64())}", .None => "${large(v.to_f64())} ±?" }
+}
+
+pub fn estimated_bytes(v: u64, range: Option<u64>) -> str {
+    match range { .Some(r) => "${size(v)} ±${size(r)}", .None => "${size(v)} ±?" }
+}
+
+priv fn mean_text(f: AllocRow) -> str {
+    let v = size((f.mean_size + 0.5).to_u64())
+    match f.mean_size_range { .Some(r) => "${v} ±${size((r + 0.5).to_u64())}", .None => "${v} ±?" }
+}
+
+/// for a run in whose windows no call was made, which is no count of zero
+priv fn none_seen(a: AllocFacts) -> str {
+    let of = "no call of the C library's allocator seen in ${amount(a.windows ?? 0u64, "window", "windows")}"
+    if a.own_allocator.is_empty() { of } else { "${of}; ${a.own_allocator} allocates by itself, and the program's allocations are NOT counted" }
+}
+
+/// the one line of the summary
+pub fn alloc_line(a: AllocFacts) -> str {
+    if a.count.is_none() { return "allocations: not counted: ${a.why}" }
+    if (a.count ?? 0u64) == 0u64 { return "allocations: ${none_seen(a)}" }
+    let seen = if a.own_allocator.is_empty() { "" } else { "; NOT all of the program's, ${a.own_allocator} allocates by itself" }
+    "allocations through the C library, estimated: ${estimated_count(a.count ?? 0u64, a.count_range)} calls, ${estimated_bytes(a.bytes ?? 0u64, a.bytes_range)}${seen} (show memory)"
+}
+
+/// the registers hold four functions: what else allocates is not seen
+priv fn watched_text(a: AllocFacts) -> str {
+    "watched: ${a.watched} and nothing else (so not memalign, valloc, mmap, or the one of aligned_alloc and posix_memalign not named)"
+}
+
+/// the section of `show memory`, with at most `rows` functions
+pub fn alloc_lines(found: Option<AllocFacts>, rows: u64, width: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    let .Some(a) = found else {
+        out.push("allocations: not recorded; they need run --allocs")
+        return out
+    }
+    let .Some(total) = a.count else {
+        out.push("allocations through the C library: not counted: ${a.why}")
+        return out
+    }
+    if total == 0u64 {
+        out.push("allocations: ${none_seen(a)}")
+        out.push("${watched_text(a)}")
+        return out
+    }
+    let unknown = a.count_range.is_none() || a.bytes_range.is_none()
+    out.push("allocations through the C library, estimated from ${amount(a.windows ?? 0u64, "window", "windows")}: ${estimated_count(total, a.count_range)} calls, ${estimated_bytes(a.bytes ?? 0u64, a.bytes_range)} (± 95 %)")
+    if !a.own_allocator.is_empty() {
+        out.push("${a.own_allocator} allocates by itself: only what reaches the C library is seen, NOT the program's allocations")
+    }
+    if !a.functions.is_empty() {
+        out.push("by function, library code counting for its caller: calls, bytes, mean size")
+    }
+    for i in 0u64..std.num.min(rows, a.functions.len()) {
+        let f = a.functions[i].clone()
+        unknown = unknown || f.count_range.is_none() || f.bytes_range.is_none()
+        out.push("  ${f.id}  ${estimated_count(f.count, f.count_range)}  ${estimated_bytes(f.bytes, f.bytes_range)}  ${mean_text(f)}  ${function_name(f.name, width)}  ${f.at}")
+    }
+    let more = a.more_functions + (a.functions.len() - std.num.min(rows, a.functions.len()))
+    if more > 0u64 { out.push("  ${amount(more, "more function", "more functions")}") }
+    let from = match a.from_ns { .Some(t) => ", from ${dur(t)} on (what ran before is taken to be like the rest)", .None => "" }
+    let range = if unknown { "; ±?: too few windows hold it for a range" } else { "" }
+    out.push("${watched_text(a)}${from}${range}")
+    out
+}
+
+/// the line of `show f1`; "" when the function allocated nothing or the run has no numbers
+pub fn function_allocs(run: str, id: str) -> str needs { Store } fails { QueryError } {
+    let t = ask(run, "SELECT count,count_range,bytes,bytes_range,total_count,total_count_range,total_bytes,total_bytes_range,seen FROM allocs WHERE run=${quote(run)} AND function=${quote(id)}")?
+    if t.len() == 0u64 { return "" }
+    let seen = if t.str_at(0u64, 8u64) == "malloc calls" { "" } else { " (NOT all the program's allocations)" }
+    let own = if (t.num(0u64, 0u64) ?? 0u64) == 0u64 { "none seen" } else {
+        "${estimated_count(t.num(0u64, 0u64) ?? 0u64, t.num(0u64, 1u64))} calls, ${estimated_bytes(t.num(0u64, 2u64) ?? 0u64, t.num(0u64, 3u64))}"
+    }
+    let with = "${estimated_count(t.num(0u64, 4u64) ?? 0u64, t.num(0u64, 5u64))} calls, ${estimated_bytes(t.num(0u64, 6u64) ?? 0u64, t.num(0u64, 7u64))}"
+    "allocations through the C library, estimated${seen}: own ${own}; with callees ${with}"
+}

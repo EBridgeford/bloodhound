@@ -4,19 +4,19 @@ namespace bh_store
 
 priv const HEAD: str = r#"Times are ns. NULL: not recorded. Read-only; ";" splits statements.
 f12 (function), w3 (wait): same in all runs. t1 (thread), p1 (process), s1 (stack), k1 (lock): per run.
-All tables but functions and waits start with column run. `query --schema TABLE` says more.
+All but functions and waits start with column run. See `query --schema TABLE`.
 "#
 
 /// One line for a table: whether its numbers are exact or SAMPLED, and its columns after `run`.
 priv fn short(t: u64) -> str {
     let (mark, note) = match t {
-        0 => ("exact", "program_ns, kernel_ns: split by clock tick; est_cost_ns: estimate")
-        2 => ("SAMPLED", "inlined frames are functions")
-        3 => ("SAMPLED", "innermost frame")
-        4 => ("", "place: up to 3 of the program's functions")
-        5 => ("exact", "stack_is: 'exact' or 'last sample before'")
+        0 => ("exact", "program_ns,kernel_ns: by clock tick")
+        2 => ("SAMPLED", "")
+        3 => ("SAMPLED", "")
+        4 => ("", "up to 3 functions")
+        5 => ("exact", "")
         6 => ("exact", "")
-        7 => ("", "counted: 'exact' or 'partial'")
+        7 => ("", "")
         8 => ("exact", "")
         9 => ("exact", "")
         11 => ("exact", "longest 100")
@@ -24,15 +24,20 @@ priv fn short(t: u64) -> str {
         14 => ("", "")
         15 => ("", "")
         16 => ("", "NULL process: sum")
-        17 => ("", "sample total_ns: SAMPLED; path: outer > inner")
-        18 => ("", "kind also start,end,exec")
+        17 => ("SAMPLED", "total_: with callees")
+        18 => ("", "sample total_ns: SAMPLED")
         _ => ("", "")
     }
     let columns: Vec<str> = []
     for column in table_columns(t).split(", ") {
         let word = column.split(" ")[0].clone()
+        // the columns of allocations are said once for those that differ by `total_` and `_range`
+        if word.starts_with("alloc_") { continue }
+        if t == ALLOCS { continue }
         if word != "run" { columns.push(word) }
     }
+    if t == RUNS { columns.push("alloc_{count,bytes}[_range],alloc_windows") }
+    if t == ALLOCS { columns.push("function,[total_]{count,bytes}[_range],{count,bytes}_share[_range],size_range,seen") }
     let line = table_name(t)
     if !mark.is_empty() {
         line.push("  ")
@@ -66,7 +71,8 @@ priv fn long(t: u64) -> str {
         14 => "Words threads waited on with futex. waits, total_ns: waits on it. name: symbol+offset in a binary's writable data, else NULL. A lock taken without waiting is not seen."
         15 => "Page faults taken in program code (user mode), by function. own: the function innermost; total: anywhere on the stack. counted 'exact': every fault; 'SAMPLED': one in 37 or 599 after a while, own_range and total_range are 95 % ranges of the shares, with the faults no record stands for added; 'partial': records were lost. A fault is a first touch of a page, which may be 4 KB or 2 MB, not bytes."
         16 => "Resident memory read from /proc while the run went on. process NULL: the sum over the processes, shared pages counted in each."
-        17 => "Read from the run's files. id is within the run. total_ns of a sample is SAMPLED. kind: 'sample', 'pushed off CPU', 'blocked', 'call', 'fault'. count of a fault stack: faults; total_ns NULL. path is outermost first, joined with ' > '."
+        17 => "Only of a run made with --allocs. ESTIMATES from hardware breakpoints on the C library's allocator, open in windows. Own: the program's innermost function; total_: it is anywhere on the stack. *_range: half of the 95 % range, NULL when it cannot be told. seen 'C library': the program allocates by other ways too, which are not counted. Mean size: bytes/count, ± size_range."
+        18 => "Read from the run's files. id is within the run. total_ns of a sample is SAMPLED. kind: 'sample', 'pushed off CPU', 'blocked', 'call', 'fault'. count of a fault stack: faults; total_ns NULL. path is outermost first, joined with ' > '."
         _ => "Every event in order, read from the run's files. --from and --to limit it, and past 1000000 events a range is needed. kind: those of stacks, and start, end, exec. A fault's dur_ns is the number of faults it stands for. stack is a stacks.id. how, woken_by (a thread), woken_at (when it made its call), waker_function, lock: of a wait, as in wakes."
     }
 }

@@ -19,10 +19,11 @@ priv const WAKES: u64 = 13
 priv const LOCKS: u64 = 14
 priv const FAULTS: u64 = 15
 priv const MEMORY: u64 = 16
-priv const STORED: u64 = 17
-priv const STACKS: u64 = 17          // made from the run's files when a query names them
-priv const EVENTS: u64 = 18
-priv const TABLES: u64 = 19
+priv const ALLOCS: u64 = 17
+priv const STORED: u64 = 18
+priv const STACKS: u64 = 18          // made from the run's files when a query names them
+priv const EVENTS: u64 = 19
+priv const TABLES: u64 = 20
 
 /// What totals.db is made by: raised when what it holds, or how its names are read, changes. It is the file's
 /// `user_version`; files made before there was one say 0.
@@ -32,14 +33,14 @@ priv fn table_name(t: u64) -> str {
     match t {
         0 => "runs", 1 => "functions", 2 => "cpu", 3 => "lines", 4 => "waits"
         5 => "wait_times", 6 => "wait_lengths", 7 => "calls", 8 => "threads"
-        9 => "processes", 10 => "reductions", 11 => "slowest", 12 => "_frames", 13 => "wakes", 14 => "locks", 15 => "faults", 16 => "memory", 17 => "stacks"
+        9 => "processes", 10 => "reductions", 11 => "slowest", 12 => "_frames", 13 => "wakes", 14 => "locks", 15 => "faults", 16 => "memory", 17 => "allocs", 18 => "stacks"
         _ => "events"
     }
 }
 
 priv fn table_columns(t: u64) -> str {
     match t {
-        0 => "run TEXT, command TEXT, wall_ns INTEGER, exit_code INTEGER, signal INTEGER, processes INTEGER, threads INTEGER, running_ns INTEGER, program_ns INTEGER, kernel_ns INTEGER, pushed_off_ns INTEGER, blocked_ns INTEGER, samples INTEGER, sampler TEXT, instructions INTEGER, cycles INTEGER, cache_misses INTEGER, branch_misses INTEGER, page_faults INTEGER, read_calls INTEGER, read_bytes INTEGER, write_calls INTEGER, write_bytes INTEGER, futex_traced REAL, short_threads INTEGER, short_threads_ns INTEGER, short_threads_samples INTEGER, lost_records INTEGER, lost_call_records INTEGER, own_cpu_ns INTEGER, est_cost_ns INTEGER, complete INTEGER, peak_rss INTEGER"
+        0 => "run TEXT, command TEXT, wall_ns INTEGER, exit_code INTEGER, signal INTEGER, processes INTEGER, threads INTEGER, running_ns INTEGER, program_ns INTEGER, kernel_ns INTEGER, pushed_off_ns INTEGER, blocked_ns INTEGER, samples INTEGER, sampler TEXT, instructions INTEGER, cycles INTEGER, cache_misses INTEGER, branch_misses INTEGER, page_faults INTEGER, read_calls INTEGER, read_bytes INTEGER, write_calls INTEGER, write_bytes INTEGER, futex_traced REAL, short_threads INTEGER, short_threads_ns INTEGER, short_threads_samples INTEGER, lost_records INTEGER, lost_call_records INTEGER, own_cpu_ns INTEGER, est_cost_ns INTEGER, complete INTEGER, peak_rss INTEGER, alloc_count INTEGER, alloc_count_range INTEGER, alloc_bytes INTEGER, alloc_bytes_range INTEGER, alloc_windows INTEGER"
         1 => "id TEXT, name TEXT, file TEXT, line INTEGER, module TEXT"
         2 => "run TEXT, function TEXT, self_samples INTEGER, total_samples INTEGER, self_share REAL, total_share REAL, self_ns INTEGER, total_ns INTEGER"
         3 => "run TEXT, function TEXT, file TEXT, line INTEGER, samples INTEGER, share REAL"
@@ -56,7 +57,8 @@ priv fn table_columns(t: u64) -> str {
         14 => "run TEXT, id TEXT, process TEXT, name TEXT, address TEXT, waits INTEGER, total_ns INTEGER"
         15 => "run TEXT, function TEXT, own INTEGER, total INTEGER, own_share REAL, total_share REAL, counted TEXT, own_range REAL, total_range REAL"
         16 => "run TEXT, process TEXT, t_ns INTEGER, resident_bytes INTEGER"
-        17 => "run TEXT, id TEXT, function TEXT, wait TEXT, kind TEXT, call TEXT, count INTEGER, total_ns INTEGER, path TEXT"
+        17 => "run TEXT, function TEXT, count INTEGER, count_range INTEGER, bytes INTEGER, bytes_range INTEGER, size_range REAL, count_share REAL, count_share_range REAL, bytes_share REAL, bytes_share_range REAL, total_count INTEGER, total_count_range INTEGER, total_bytes INTEGER, total_bytes_range INTEGER, seen TEXT"
+        18 => "run TEXT, id TEXT, function TEXT, wait TEXT, kind TEXT, call TEXT, count INTEGER, total_ns INTEGER, path TEXT"
         _ => "run TEXT, t_ns INTEGER, thread TEXT, kind TEXT, dur_ns INTEGER, function TEXT, wait TEXT, stack TEXT, how TEXT, woken_by TEXT, woken_at INTEGER, waker_function TEXT, lock TEXT"
     }
 }

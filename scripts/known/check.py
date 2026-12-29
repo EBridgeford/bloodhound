@@ -231,7 +231,7 @@ def common(label, res):
     exact(f"{label}: run complete", True, bool(run["complete"]))
     lost = run["lost_records"] or 0
     # sampling page faults is said where they are shown (show memory), not in the summary
-    reduced = [r for r in res.tables["reductions"] if r["what"] != "faults_sampled"]
+    reduced = [r for r in res.tables["reductions"] if r["what"] not in ("faults_sampled", *ALLOC_NOTES)]
     line(f"{label}: lost records (P7)", 0, lost, "-", "shown if any", lost == 0 or "lost" in res.stderr)
     if reduced:
         words = ("reduced", "partial", "dropped", "closed", "stopped", "halved", "rate")
@@ -1415,8 +1415,136 @@ def case_mem():
     simple("mem rust", [exe("mem-rs")], lambda res: check_mem_phases(res, "mem rust"))
 
 
+# ---- run --allocs: estimates with a 95 % range, so each is held against twice its range (4 standard errors) ----
+
+ALLOC_NOTES = ("allocs", "allocs_own", "allocs_not_counted")
+# refusals that say the machine was busy, not anything about the program
+ALLOC_BUSY = ("locked memory", "switching a window took")
+ALLOC_WIDE = 2.0
+
+
+def alloc_run(w, argv, env=None):
+    """A run with --allocs, again while the machine was too busy for it: its result, the run's row, the rows of
+    allocs by function name, and why nothing was counted (None when it was)."""
+    w.env.update(env or {})
+    for _ in range(12):
+        shutil.rmtree(w.home, ignore_errors=True)
+        w.truth.unlink(missing_ok=True)
+        res = profile(w, argv, ["--allocs"])
+        why = next((r["detail"] for r in res.tables["reductions"] if r["what"] == "allocs_not_counted"), None)
+        if why is None or not any(x in why for x in ALLOC_BUSY):
+            break
+        time.sleep(10)
+    names = res.tables.function_names()
+    rows = {str(names.get(str(r["function"]))): r for r in res.tables["allocs"]}
+    return res, res.tables.run(), rows, why
+
+
+def alloc_quantities(truth, run, rows):
+    """(name, truth, estimate, range) of the totals, and of each place its count, bytes and shares."""
+    places = truth["places"]
+    n, b = sum(p[0] for p in places.values()), sum(p[1] for p in places.values())
+    out = [("count", n, run["alloc_count"], run["alloc_count_range"]),
+           ("bytes", b, run["alloc_bytes"], run["alloc_bytes_range"])]
+    for f, (count, size) in places.items():
+        r = next((r for name, r in rows.items() if is_function(name, f)), None)
+        for column, want in (("count", count), ("bytes", size), ("count_share", count / n),
+                             ("bytes_share", size / b)):
+            out.append((f"{f} {column}", want, r and r[column], r and r[f"{column}_range"]))
+    return out
+
+
+def check_alloc_numbers(label, res, run, rows, why, ranged=True):
+    exact(f"{label}: why not counted", None, why)
+    for name, want, got, half in alloc_quantities(res.truth[-1], run, rows):
+        share = "share" in name
+        unit, k = ("points", 100) if share else ("", 1)
+        if got is None or (half is None and ranged):
+            line(f"{label}: {name}", f"{k * want:.2f} {unit}", "no estimate" if got is None else "no range", "-", "-",
+                 False)
+        elif half is not None:
+            near(f"{label}: {name}", k * want, k * got, k * ALLOC_WIDE * half, unit)
+
+
+def check_alloc_text(label, res):
+    text = show(res.home, "memory")
+    exact(f"{label}: show memory says what was estimated", True,
+          "allocations through the C library, estimated from" in text and "watched: malloc" in text)
+    line(f"{label}: show memory size", "<= 3000 B", f"{len(text.encode())} B", "-", 3000, len(text.encode()) <= 3000)
+    exact(f"{label}: the summary has one line of it", 1,
+          len(re.findall(r"(?m)^allocations through the C library, estimated:", res.stderr)))
+
+
+def alloc_case(label, argv, ranged=True, more=None, env=None):
+    with Workdir() as w:
+        res, run, rows, why = alloc_run(w, argv, env)
+        basics(label, res)
+        check_alloc_numbers(label, res, run, rows, why, ranged)
+        if more:
+            more(label, res, run, rows)
+
+
+def alloc_refused(label, argv, reason):
+    """No number anywhere, and the reason."""
+    with Workdir() as w:
+        res, run, rows, why = alloc_run(w, argv)
+        exact(f"{label}: status", 0, res.status)
+        exact(f"{label}: no totals", [None] * 4,
+              [run[c] for c in ("alloc_count", "alloc_count_range", "alloc_bytes", "alloc_bytes_range")])
+        exact(f"{label}: no rows", 0, len(rows))
+        exact(f"{label}: why says '{reason}'", True, reason in str(why))
+        exact(f"{label}: show memory says it", True, "not counted" in show(res.home, "memory"))
+
+
+def alloc_arena(label):
+    with Workdir() as w:
+        res, run, rows, why = alloc_run(w, [exe("alloc"), "arena", "2"])
+        exact(f"{label}: why not counted", None, why)
+        blocks, half = res.truth[0]["blocks"], run["alloc_count_range"]
+        near(f"{label}: calls of malloc are its blocks", blocks, run["alloc_count"], ALLOC_WIDE * half, "")
+
+
+def alloc_blood(label):
+    with Workdir() as w:
+        res, run, rows, why = alloc_run(w, [exe("known-blood"), "split"])
+        exact(f"{label}: the Blood runtime is named", True,
+              any(r["what"] == "allocs_own" and "Blood" in r["detail"] for r in res.tables["reductions"]))
+        exact(f"{label}: its allocations are said not to be counted", True,
+              "NOT" in show(res.home, "memory") or why is not None)
+
+
+def alloc_without(label):
+    with Workdir() as w:
+        res = profile(w, [exe("alloc"), "heap", "1", "0.5", "200"])
+        run = res.tables.run()
+        exact(f"{label}: nothing recorded", [None, 0, 0],
+              [run["alloc_count"], len(res.tables["allocs"]),
+               sum(r["what"] in ALLOC_NOTES for r in res.tables["reductions"])])
+        exact(f"{label}: the summary says nothing of allocations", False, "allocations" in res.stderr)
+        exact(f"{label}: show memory says how to have them", 1, show(res.home, "memory").count("--allocs"))
+
+
+def case_allocs():
+    heap = [exe("alloc"), "heap"]
+    alloc_case("allocs heap 1", [*heap, "1", "3", "200"],
+               more=lambda label, res, run, rows: check_alloc_text(label, res))
+    alloc_case("allocs heap 8", [*heap, "8", "2", "200"])
+    alloc_case("allocs phases", [*heap, "1", "4", "600", "phases"])
+    alloc_case("allocs rust", [exe("alloc-rs"), "3", "200"])
+    alloc_case("allocs short", [*heap, "1", "0.3", "200"], ranged=False)
+    alloc_case("allocs nest", [exe("alloc"), "nest", "2"], ranged=False)
+    guarded("allocs arena", alloc_arena, "allocs arena")
+    guarded("allocs blood", alloc_blood, "allocs blood")
+    guarded("allocs off", alloc_without, "allocs off")
+    alloc_refused("allocs exec", [exe("alloc"), "exec", "1"], "exec'd")
+    alloc_refused("allocs fork and exec", [exe("alloc"), "fork", "1"], "exec'd")
+    alloc_refused("allocs two aligned", [exe("alloc-two"), "heap", "1", "1", "200"], "one of them only")
+    if (BIN / "alloc-static").exists():
+        alloc_refused("allocs stripped static", [exe("alloc-static"), "heap", "1", "1", "200"], "statically")
+
+
 CASES = {
-    "split": case_split, "tiny": case_tiny, "waits": case_waits, "crowd": case_crowd, "pingpong": case_pingpong,
+    "allocs": case_allocs, "split": case_split, "tiny": case_tiny, "waits": case_waits, "crowd": case_crowd, "pingpong": case_pingpong,
     "memory": case_memory, "recurse": case_recurse, "shorts": case_shorts, "deaths": case_deaths, "io": case_io,
     "nofp": case_nofp, "tree": case_tree, "calls_more": case_calls_more, "full_disk": case_full_disk,
     "missing": case_missing, "leaf": case_leaf, "wakers": case_wakers, "contend": case_contend, "phases": case_phases,

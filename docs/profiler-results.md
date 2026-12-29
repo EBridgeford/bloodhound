@@ -127,6 +127,39 @@ The compiler building this repository cold, again and again, for 3,603 s: 20,915
   program stays at 10 to 26 MB in all, flat over the run.
 - The program was built one commit before the last change to the recorder, which concerns the caller of rare samples.
 
+## Allocations (`run --allocs`)
+
+**What was measured** on the desktop (16 CPUs, AMD), at commit afc8f49, 9 interleaved rounds of plain, `run` and
+`run --allocs`. "Added" is the CPU of all processes (program and profiler) with the flag less without, in percent of the
+plain run: median [lowest .. highest].
+
+| Program | C library allocations a CPU second | Added CPU | Added wall |
+|---|---|---|---|
+| five places, 1 thread | 5.4 M | +3.6 [+3.2 .. +4.3] | +2.6 [-2.0 .. +5.0] |
+| the same, 8 threads | 5.3 M each | +3.6 [+3.3 .. +4.3] | +1.3 [-0.9 .. +3.1] |
+| the same, more work between | 0.2 M | +2.5 [+2.1 .. +2.5] | +0.9 [-2.1 .. +4.0] |
+| the same, no work between | 31 M | +5.4 [-4.8 .. +6.5] | +2.6 [-7.1 .. +4.2] |
+| `sqlite3`, one large query | not counted apart | +3.7 [+2.9 .. +5.4] | +0.6 [-4.4 .. +2.0] |
+| `clang -O2`, 2,000 functions, 4.6 s | about 1.7 M | +6.5 [+6.0 .. +6.8] | +5.0 [+4.3 .. +5.8] |
+
+The aim of about 3 % at 5 M a second is **missed by about half a point**, and clearly on `clang`. In two earlier split
+measurements most of the extra CPU was the profiler's own, not the program's: switching windows, reading counters, and
+for `clang` naming the addresses in its large libraries (not measured apart).
+
+**Truth in the stated 95 % range**, 20 runs of each (`scripts/known/allocs_runs.py`); truth is the program's own counters.
+
+| Program | count | bytes | share of count | share of bytes | median range of count |
+|---|---|---|---|---|---|
+| 1 thread, 3 s | 100 % | 96.7 % | 100 % | 97 % | ±2.5 % |
+| 8 threads, 3 s | 100 % | 99.2 % | 100 % | 100 % | ±1.3 % |
+| phases of different rates, 4 s | 99.2 % | 100 % | 100 % | 100 % | ±4.5 % |
+| Rust, 3 s | 97.5 % | 100 % | 98.3 % | 100 % | ±1.8 % |
+| 0.2 s (40 % of quantities have no range) | 98.6 % | 100 % | 98.3 % | 98.3 % | ±6.5 % |
+| nested calls, 2 s | 100 % | 100 % | 100 % | 100 % | ±1.0 % |
+
+The quantities of one run are not independent, so these are not 120 trials each. An exec of the program itself, children
+that exec, both aligned functions, and a stripped static program gave no number in 20 runs of 20.
+
 ## Dropped
 
 - **Call counts from recent branches**: median error 100% at a few thousand calls, for 0.5 to 0.9% more CPU.

@@ -651,6 +651,34 @@ test "what is added to a summary's rows is given up before any row is" {
     assert !caps.ends
 }
 
+const ALLOCATED: str = "UPDATE runs SET alloc_count=1000000, alloc_count_range=20000, alloc_bytes=64000000, alloc_bytes_range=NULL, alloc_windows=50 WHERE run='r2'; UPDATE runs SET alloc_count=3000000, alloc_count_range=20000, alloc_bytes=64000000, alloc_bytes_range=NULL, alloc_windows=50 WHERE run='r1'; INSERT INTO reductions VALUES ('r1',2000000,NULL,'allocs','malloc, calloc'),('r2',2000000,NULL,'allocs','malloc, calloc'); INSERT INTO allocs(run,function,count,total_count,count_range,bytes,total_bytes,bytes_range,size_range,total_count_range,total_bytes_range,seen) VALUES ('r2','f2',1000000,1000000,20000,64000000,64000000,NULL,2.0,20000,NULL,'malloc calls')"
+
+test "allocations: in show memory, the summary and a function, with what is not known said" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = made(dir.path(), ALLOCATED)?
+        let summary = ran(path, ["show", "r2"])
+        assert_has(summary, "allocations through the C library, estimated: 1,000,000 ±20,000 calls, 64.0 MB ±? (show memory)")
+        assert_lacks(summary, "reduced: allocs")
+        let f = ran(path, ["show", "r2", "f2"])
+        assert_has(f, "allocations through the C library, estimated: own 1,000,000 ±20,000 calls, 64.0 MB ±?")
+        let d = ran(path, ["diff", "r1", "r2"])
+        assert_has(d, "allocations (C library, estimated): 3,000,000 ±20,000 -> 1,000,000 ±20,000")
+        assert_has(d, "the range is not known in")
+        assert_lacks(d, "allocs_not_counted")
+    }
+}
+
+test "allocations that were not counted are never a zero" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = made(dir.path(), "INSERT INTO reductions VALUES ('r2',NULL,NULL,'allocs_not_counted','a second program')")?
+        assert_has(ran(path, ["show", "r2"]), "allocations: not counted: a second program")
+    }
+}
+
 test "diff says when the runs' names were read by different versions" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("bh-tool")?
@@ -821,9 +849,9 @@ test "run passes the status on and prints the summary on stderr" {
         let path = made(dir8.path(), "")?
             provide { std.sys.Stdio.Capture } {
                 provide { Store.File(path.clone()), Recorder.Fixed } {
-                    assert run_program(RecordOptions { calls: false }, ["jobq"], false) == 9i32
-                    assert run_program(RecordOptions { calls: false }, ["unprofiled"], false) == 768i32
-                    assert run_program(RecordOptions { calls: false }, ["missing"], false) == 127i32 * 256i32
+                    assert run_program(RecordOptions { calls: false, allocs: false }, ["jobq"], false) == 9i32
+                    assert run_program(RecordOptions { calls: false, allocs: false }, ["unprofiled"], false) == 768i32
+                    assert run_program(RecordOptions { calls: false, allocs: false }, ["missing"], false) == 127i32 * 256i32
                 }
                 let out = std.sys.Stdio.Capture.stdout_bytes()
                 assert out.is_empty()

@@ -239,6 +239,8 @@ priv fn Reading.section(mut r: Reading, kind: u8, move raw: Vec<u8>, take: |move
         get_memory(mut c, mut r.run.memory)?
     } else if kind == PEAKS {
         get_peaks(mut c, mut r.peaks)?
+    } else if kind == ALLOCS {
+        r.run.allocs = .Some(get_allocs(mut c)?)
     } else if kind == SLOWEST {
         // taken before the tables were read
         return
@@ -366,7 +368,7 @@ priv fn walk(dir: str, take: |move Epoch| -> ()) -> (Run, Vec<SlowWait>) needs {
     let r = Reading {
         run: Run {
             dir: dir.clone(), meta: empty_meta(), files: [], nodes: [Node { parent: 0u32, addr: 0u64 }], sites: [], counts: []
-            buckets: [], slowest: [], threads: [], processes: [], reductions: [], losses: [], wake_counts: [], locks: [], memory: [], peaks: [], blocks: [], site_map: []
+            buckets: [], slowest: [], threads: [], processes: [], reductions: [], losses: [], wake_counts: [], locks: [], memory: [], peaks: [], allocs: .None, blocks: [], site_map: []
             end: .None, cut: ""
         }
         done: Set.new(), threads: Map.new(), processes: Map.new(), seen: Map.new(), peaks: Map.new()

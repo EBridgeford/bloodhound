@@ -109,6 +109,27 @@ pub struct MemPeak { pub process: u32, pub bytes: u64 }
 
 pub const NO_PROCESS: u32 = 4294967295u32
 
+/// Allocations at one stack in a window: the estimate for the window's slot, in sixteenths. `stack` is a place in
+/// `Allocs.stacks`.
+@derive(Copy)
+pub struct AllocEntry { pub stack: u32, pub count: u64, pub bytes: u64 }
+
+/// A stretch of the run of `instructions` instructions of user code, with what its open window saw scaled up to it;
+/// the entries are in order of their stacks. Neighbouring stretches are added up in a long run.
+pub struct AllocWindow { pub instructions: u64, pub entries: Vec<AllocEntry> }
+
+/// Allocations through the C library's allocator, of a run made with `--allocs`.
+pub struct Allocs {
+    pub why: str          // why there are no numbers, "" when there are
+    pub own: str          // what allocates besides the C library in this program, "" when nothing is known to
+    pub watched: str      // the functions with breakpoints, separated by ", "
+    pub from_ns: u64      // when counting began
+    pub unseen: u64       // instructions of stretches in which no window could be used
+    /// code addresses, as sites have them: the allocator's function, then the return addresses less one
+    pub stacks: Vec<Vec<u64>>
+    pub windows: Vec<AllocWindow>
+}
+
 /// something recorded in less detail from t_ns to end_ns.
 /// `what` is one of: sample_rate, futex_partial, events_dropped, events_stopped
 pub struct Reduction { pub t_ns: u64, pub end_ns: u64, pub what: str, pub detail: str }
@@ -154,6 +175,7 @@ pub struct Run {
     pub reductions: Vec<Reduction>, pub losses: Vec<Loss>
     pub wake_counts: Vec<WakeCount>, pub locks: Vec<Lock>   // empty in a run of an older version
     pub memory: Vec<MemPoint>, pub peaks: Vec<MemPeak>      // likewise; `process` is a place in `processes`
+    pub allocs: Option<Allocs>  // of a run made with --allocs
     pub blocks: Vec<BlockInfo> // event blocks still on disk, in time order; the last may be in `pending` (file PENDING_FILE)
     pub site_map: Vec<Vec<u32>> // epoch -> its own site number -> index in `sites`
     pub end: Option<Final>     // none when the profiler did not finish

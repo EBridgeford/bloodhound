@@ -25,6 +25,8 @@ cc_ -momit-leaf-frame-pointer -o "$OUT/leaf-c" leaf.c
 for p in waits crowd pingpong memory recurse shorts deaths io tree wakers contend phases chain mem; do
     cc_ -o "$OUT/$p" "$p.c"
 done
+cc_ -o "$OUT/alloc" alloc.c -lm
+cc_ -DTWO_ALIGNED -o "$OUT/alloc-two" alloc.c -lm
 cc_ -o "$OUT/calls-base" calls_more.c
 cc_ -DCALLS=5000 -DITERS=200000 -o "$OUT/calls-often" calls_more.c
 cc_ -DCALLS=500 -DITERS=2000000 -o "$OUT/calls-slow" calls_more.c
@@ -43,6 +45,13 @@ rustc --edition 2021 -C opt-level=3 -C debuginfo=2 -C force-frame-pointers=yes -
 rustc --edition 2021 -C opt-level=3 -C debuginfo=2 -C force-frame-pointers=yes -o "$OUT/mem-rs" mem.rs
 # a release build as cargo makes it, without frame pointers
 rustc --edition 2021 -C opt-level=3 -C debuginfo=2 -C force-frame-pointers=no -o "$OUT/split-rs-nofp" split.rs
+
+# a release build as cargo makes it, for the allocations
+rustc --edition 2021 -C opt-level=3 -C debuginfo=2 -o "$OUT/alloc-rs" alloc.rs
+# statically linked and stripped: nothing names its allocator
+if static=$(nix eval --raw nixpkgs#glibc.static.outPath 2>/dev/null) && nix build --no-link nixpkgs#glibc.static 2>/dev/null; then
+    clang "${CFLAGS[@]}" -static -s -L"$static/lib" -o "$OUT/alloc-static" alloc.c -lm
+fi
 
 (cd blood && blood build known.main --release --symbols -o "$OUT/known-blood")
 (cd blood && blood build wakers.main --release --symbols -o "$OUT/wakers-blood")

@@ -10,9 +10,16 @@ const CMDLINE_MOST: u64 = 8192u64
 @derive(Copy)
 struct Retry { pid: u32, t: u64, tries: u64 }
 
-pub struct Names { waiting: Vec<Retry> }
+pub struct Names {
+    waiting: Vec<Retry>
+    /// programs exec'd by any process of the run, and when the second one was
+    execs: u64
+    exec_at: u64
+    /// a ring of names was full, or said it lost records: an exec may not have been seen
+    lossy: bool
+}
 
-pub fn Names.new() -> Names { Names { waiting: [] } }
+pub fn Names.new() -> Names { Names { waiting: [], execs: 0u64, exec_at: 0u64, lossy: false } }
 
 priv fn program(pid: u32) -> str needs { bh_sys.Sys } {
     let link = "/proc/$pid/exe"
@@ -63,15 +70,20 @@ pub fn Names.again(mut n: Names, mut core: Core) needs { std.sys.Fs, bh_sys.Sys 
 
 /// handle every record of a names ring
 pub fn Names.ring(mut n: Names, mut core: Core, mut r: Ring, start_ns: u64) needs { std.sys.Fs, bh_sys.Sys, bh_sys.Raw } {
-    if r.fill() == 0u64 { return }
+    let got = r.fill()
+    if got == 0u64 { return }
+    if got + 4096u64 > r.size { n.lossy = true }
     while r.lo + 8u64 <= r.hi {
         let size = size_at(r.stage.view_of(), r.lo)
         if size < 8u64 || r.lo + size > r.hi { break }
         let at = r.lo
         let exec = (std.bytes.load_u16_le(r.stage.view_of(), at + 4u64).to_u64() & 0x2000u64) != 0u64
+        if u32_at(r.stage.view_of(), at) == RECORD_LOST { n.lossy = true }
         if u32_at(r.stage.view_of(), at) == RECORD_COMM && exec && size >= 32u64 {
             let pid = u32_at(r.stage.view_of(), at + 8u64)
             let t = record_time(r.stage.view_of(), at).saturating_sub(start_ns)
+            n.execs += 1u64
+            if n.execs == 2u64 { n.exec_at = t }
             n.read(mut core, Retry { pid, t, tries: 0u64 })
         }
         r.lo += size
