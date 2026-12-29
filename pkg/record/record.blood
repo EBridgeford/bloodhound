@@ -208,7 +208,7 @@ struct Ended { status: i32, user_ns: u64, kernel_ns: u64, peak_bytes: u64, minor
 
 /// the faults the kernel has counted for a process so far
 priv fn faults_of(pid: i32) -> u64 needs { std.sys.Fs } {
-    let text = std.sys.Fs.read_text("/proc/$pid/stat") catch { _ => "" }
+    let text = std.sys.Fs.read_text("/proc/$pid/stat") ?? ""
     // the name, in parentheses, may hold spaces: count the fields behind it
     let parts = text.split(") ")
     if parts.len() == 0u64 { return 0u64 }
@@ -216,7 +216,6 @@ priv fn faults_of(pid: i32) -> u64 needs { std.sys.Fs } {
     if words.len() < 10u64 { return 0u64 }
     (std.num.parse_u64(words[7u64]) ?? 0u64) + (std.num.parse_u64(words[9u64]) ?? 0u64)
 }
-
 
 /// reap the program: its status and the CPU time of it and the children it waited for
 priv fn reap(pid: i32) -> Ended needs { bh_sys.Raw } {
