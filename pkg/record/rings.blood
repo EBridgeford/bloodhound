@@ -2,6 +2,9 @@ namespace bh_record
 
 // Copying records out of the rings and handing them on in time order across all rings.
 
+/// the smallest buffer records are copied into
+const STAGE_LEAST: u64 = 16384u64
+
 /// copy what the kernel has written since last time behind what is still held; returns how much
 pub fn Ring.fill(mut r: Ring) -> u64 needs { bh_sys.Raw } {
     let head = bh_sys.load_u64(r.base + bh_sys.PERF_DATA_HEAD)
@@ -19,8 +22,9 @@ pub fn Ring.fill(mut r: Ring) -> u64 needs { bh_sys.Raw } {
         r.hi = keep
     }
     if r.hi + n > r.stage.len() {
-        // at least doubled, so that a burst does not copy what is held over and over
-        let want = std.num.max(r.hi + n + r.size, r.stage.len() * 2u64)
+        // made as large as needed, not before: most rings of a short run never hold much. At least doubled, so that a
+        // burst does not copy what is held over and over.
+        let want = std.num.max(std.num.max(r.hi + n, r.stage.len() * 2u64), STAGE_LEAST)
         r.stage.resize(want, 0u8)
     }
     let start = r.tail % r.size

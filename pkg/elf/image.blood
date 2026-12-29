@@ -58,6 +58,9 @@ pub struct ObjectAt { pub addr: u64, pub size: u64, pub global: bool, pub name: 
 /// files with far more symbols than addresses asked for.
 pub fn objects_at(d: [u8], l: Layout, wanted: [u64]) -> Vec<Option<ObjectAt>> {
     let out: Vec<Option<ObjectAt>> = [Option<ObjectAt>.None for _ in wanted]
+    if wanted.len() == 0u64 { return out }
+    let first = wanted[0u64]
+    let last = wanted[wanted.len() - 1u64]
     for t in l.secs {
         // a stripped file still has the objects it exports, in .dynsym
         if t.kind != SHT_SYMTAB && t.kind != SHT_DYNSYM { continue }
@@ -69,11 +72,13 @@ pub fn objects_at(d: [u8], l: Layout, wanted: [u64]) -> Vec<Option<ObjectAt>> {
         while at + SYM_SIZE <= t.offset + t.size {
             let size = std.bytes.load_u64_le(d, at + 16u64)
             let name = std.bytes.load_u32_le(d, at).to_u64()
-            if d[at + 4u64] % 16u8 == STT_OBJECT && size > 0u64 && rd(d, at + 6u64, 2u64) != 0u64 && name < strs.size
-                && d[strs.offset + name] != 0u8
+            let addr = std.bytes.load_u64_le(d, at + 8u64)
+            // an object that holds none of the addresses is left before its name is looked at
+            if d[at + 4u64] % 16u8 == STT_OBJECT && size > 0u64 && addr <= last && (addr >= first || first - addr < size)
+                && rd(d, at + 6u64, 2u64) != 0u64 && name < strs.size && d[strs.offset + name] != 0u8
             {
                 let found = ObjectAt {
-                    addr: std.bytes.load_u64_le(d, at + 8u64), size, global: d[at + 4u64] / 16u8 != STB_LOCAL
+                    addr, size, global: d[at + 4u64] / 16u8 != STB_LOCAL
                     name: strs.offset + name
                 }
                 keep_holder(wanted, found, mut out)
