@@ -36,6 +36,8 @@ pub struct FunctionFacts {
     pub waits_inside: Vec<InsideWait>, pub more_waits_inside: u64
     pub calls: Vec<CallRow>, pub more_calls: u64, pub calls_counted: str
     pub page_faults: Option<FunctionFaults>
+    /// the line for its allocations, "" without
+    pub allocations: str
 }
 
 /// Whether events of this run were dropped, so that sums over them are of the kept ones only.
@@ -131,7 +133,7 @@ pub fn function_facts(run: str, id: str) -> FunctionFacts needs { Store } fails 
         })
     }
     FunctionFacts {
-        page_faults
+        page_faults, allocations: function_allocs(run, id)?
         id: id.clone(), run: run.clone()
         name: name(raw, 160u64)
         at: location(f.str_at(0u64, 1u64), f.num(0u64, 2u64), f.str_at(0u64, 3u64), 80u64)
@@ -184,6 +186,7 @@ pub fn function_text(f: FunctionFacts) -> str {
         let with = if p.with_callees_range > 0.0 { " ±${fixed(p.with_callees_range * 100.0, 1u64)}" } else { "" }
         out.push("page faults, ${p.counted}: own code ${count(p.own)} (${pct(p.own_share)}${range}), with callees ${count(p.with_callees)} (${pct(p.with_callees_share)}${with})")
     }
+    if !f.allocations.is_empty() { out.push(f.allocations.clone()) }
     if !f.lines.is_empty() {
         out.push("own samples by line: samples, share of own code")
         for l in f.lines {

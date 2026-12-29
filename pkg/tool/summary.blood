@@ -65,6 +65,8 @@ pub struct Summary {
     pub futex_windows: Option<u64>
     pub busiest: Vec<ProcRow>, pub more_processes: u64
     pub memory: Option<MemoryLine>
+    /// of a run made with --allocs: the sums, without functions
+    pub allocations: Option<AllocFacts>
     pub short_threads: Option<u64>, pub short_threads_ns: Option<u64>, pub short_threads_samples: Option<u64>
     pub reduced: Vec<str>, pub lost_records: Option<u64>, pub lost_call_records: Option<u64>, pub profiler_ns: Option<u64>, pub est_cost_ns: Option<u64>, pub unfinished: bool
     pub cut: str
@@ -124,6 +126,7 @@ priv struct Facts {
     calls: Table
     busiest: Vec<ProcRow>
     memory: Option<MemoryLine>
+    allocations: Option<AllocFacts>
     reduced: Vec<str>, cut: str
     windows: Option<u64>
 }
@@ -290,7 +293,7 @@ priv fn gather(run: str) -> Facts needs { Store } fails { QueryError } {
     let busiest = if (r.num(0u64, 3u64) ?? 0u64) > 1u64 { programs(run, r.num(0u64, 6u64))? } else { Vec.new<ProcRow>() }
     let memory = memory_line(run, names)?
     Facts {
-        memory, r, names, own, listed, listed_share, made, parts, smaller
+        memory, allocations: alloc_facts(run, 0u64)?, r, names, own, listed, listed_share, made, parts, smaller
         waits: with_columns(waits, 0u64, places), waits_all, wait_ends, wakes
         calls: with_columns(calls, 1u64, callers), busiest
         reduced: reductions_of(run)?, cut: cut_of(run)?, windows: windows_of(run)?
@@ -442,6 +445,7 @@ priv fn shape(run: str, facts: Facts, caps: Caps) -> Summary {
         calls, more_calls, futex_traced: traced, futex_windows: facts.windows
         busiest, more_processes
         memory: if caps.memory { facts.memory.clone() } else { Option.None }
+        allocations: facts.allocations.clone()
         short_threads: r.num(0u64, 23u64), short_threads_ns: r.num(0u64, 24u64), short_threads_samples: r.num(0u64, 25u64)
         reduced: facts.reduced.clone()
         lost_records: r.num(0u64, 26u64), lost_call_records: r.num(0u64, 28u64)
@@ -514,7 +518,7 @@ pub fn call_row(c: Table, i: u64, width: u64) -> CallRow {
 
 /// One line for each kind of reduction: how often and over what time.
 pub fn reductions_of(run: str) -> Vec<str> needs { Store } fails { QueryError } {
-    let t = ask(run, "SELECT what,count(*),min(from_ns),max(to_ns) FROM reductions WHERE run=${quote(run)} AND what NOT IN ('cut','not_opened','faults_sampled') GROUP BY what ORDER BY what LIMIT 6")?
+    let t = ask(run, "SELECT what,count(*),min(from_ns),max(to_ns) FROM reductions WHERE run=${quote(run)} AND what NOT IN ('cut','not_opened','faults_sampled','allocs','allocs_own','allocs_not_counted') GROUP BY what ORDER BY what LIMIT 6")?
     let out = Vec.new<str>()
     let whole = ask(run, "SELECT detail FROM reductions WHERE run=${quote(run)} AND what='not_opened' LIMIT 3")?
     for i in 0u64..whole.len() { out.push("whole run: ${name(whole.str_at(i, 0u64), 170u64)}") }
@@ -632,6 +636,7 @@ pub fn summary_text(s: Summary) -> str {
         }
         out.push("resident memory at most ${size(m.peak_bytes)}, at ${dur(m.peak_ns)}${faults} (show memory)")
     }
+    if s.allocations is .Some(a) { out.push(alloc_line(a)) }
     if (s.samples ?? 0u64) == 0u64 {
         out.push("program code by function: no samples")
     } else {

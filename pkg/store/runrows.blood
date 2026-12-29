@@ -52,7 +52,7 @@ priv fn peak_of_sum(run: bh_runlog.Run) -> Option<u64> {
 
 priv fn command(args: Vec<str>) -> bsqlite.OwnedVal { some_text(std.text.join(args, " ")) }
 
-priv fn run_row(name: str, run: bh_runlog.Run, totals: Totals, samples: u64, mut rows: Rows) {
+priv fn run_row(name: str, run: bh_runlog.Run, totals: Totals, samples: u64, allocated: AllocTotals, mut rows: Rows) {
     let wall: Option<u64> = .None
     let own: Option<u64> = .None
     let cost: Option<u64> = .None
@@ -87,7 +87,7 @@ priv fn run_row(name: str, run: bh_runlog.Run, totals: Totals, samples: u64, mut
         short_samples += t.samples
     }
     let complete = run.cut.is_empty() && run.end.is_some()
-    rows.add(RUNS, [
+    let row: Vec<bsqlite.OwnedVal> = [
         text(name), command(run.meta.args), opt_int(wall), code, signal
         int(run.processes.len()), int(run.threads.len())
         int(totals.running_ns), opt_int(totals.program_ns), opt_int(totals.kernel_ns)
@@ -96,7 +96,9 @@ priv fn run_row(name: str, run: bh_runlog.Run, totals: Totals, samples: u64, mut
         counter(run, "page_faults"), counter(run, "read_calls"), counter(run, "read_bytes"), counter(run, "write_calls")
         counter(run, "write_bytes"), futex, int(short), int(short_ns), int(short_samples)
         int(lost_records(run.losses)), if lost_records(run.losses) == 0 { int(0u64) } else { counter(run, "lost_call_records") }, opt_int(own), opt_int(cost), int(if complete { 1u64 } else { 0u64 }), opt_int(peak_of_sum(run))
-    ])
+    ]
+    for v in allocated.columns { row.push(v.clone()) }
+    rows.add(RUNS, row)
 }
 
 /// Positions in the order their IDs are given: by start, then number.

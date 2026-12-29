@@ -109,6 +109,7 @@ priv fn name_places(b: Builder) -> Places {
 priv fn build_rows(home: str, name: str, run: bh_runlog.Run, move b: Builder) -> Rows
     needs { std.sys.Fs, Resolver } fails { std.sys.IoError }
 {
+    want_allocations(mut b, run)
     b.count_held()
     let count = b.funcs.name.len()
     let places = name_places(b)
@@ -159,7 +160,8 @@ priv fn build_rows(home: str, name: str, run: bh_runlog.Run, move b: Builder) ->
     wait_rows(name, b, place_id, mut rows)
     call_rows(name, run, b, fid, mut rows)
     woken_rows(name, run, b, place_id, fid, mut rows)
-    run_row(name, run, totals, b.cpu.samples, mut rows)
+    let allocated = alloc_rows(name, run, mut b, fid, mut rows)
+    run_row(name, run, totals, b.cpu.samples, allocated, mut rows)
     thread_rows(name, run, mut rows)
     slowest_rows(name, run, b, place_id, mut rows)
     // What the reader had to leave out is a loss like the others.

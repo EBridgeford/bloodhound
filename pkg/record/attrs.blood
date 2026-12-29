@@ -58,7 +58,7 @@ const BASE: u64 = F_DISABLED | F_INHERIT | F_EXCLUDE_KERNEL_HV | F_ENABLE_ON_EXE
 
 // F_SAMPLE_ID_ALL is for every event, since the kernel stamps a lost record as the event that lost it asks.
 
-priv fn attr(kind: u64, config: u64, period: u64, sample_type: u64, flags: u64) -> std.bytes.Bytes {
+fn attr(kind: u64, config: u64, period: u64, sample_type: u64, flags: u64) -> std.bytes.Bytes {
     let a = std.bytes.Bytes.zeroed(128u64)
     a.put_u32_le(0u64, kind.to_u32())
     a.put_u64_le(8u64, config)

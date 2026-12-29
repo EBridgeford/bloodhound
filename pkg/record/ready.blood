@@ -6,6 +6,7 @@ namespace bh_record
 const SYS_EPOLL_WAIT: i64 = 232i64
 const SYS_EPOLL_CTL: i64 = 233i64
 const SYS_EPOLL_CREATE1: i64 = 291i64
+const SYS_EPOLL_PWAIT2: i64 = 441i64
 const EPOLL_CLOEXEC: i64 = 524288i64
 const CTL_ADD: i64 = 1i64
 const CTL_DEL: i64 = 2i64
@@ -42,6 +43,20 @@ pub fn Ready.add(mut r: Ready, fd: i32) needs { bh_sys.Sys, bh_sys.Raw } {
     e.put_u64_le(4u64, fd.to_i64().to_u64())
     let _ = bh_sys.Sys.poke(r.at, e.view_of())
     let _ = call(SYS_EPOLL_CTL, r.fd.to_i64(), CTL_ADD, fd.to_i64(), r.at.to_i64())
+}
+
+/// as `wait`, to the nanosecond where the kernel can
+pub fn Ready.wait_ns(mut r: Ready, timeout_ns: u64) needs { bh_sys.Sys, bh_sys.Raw } {
+    if r.fd < 0i32 { return r.wait((timeout_ns / 1000000u64 + 1u64).to_i32()) }
+    let spec = std.bytes.Bytes.zeroed(16u64)
+    spec.put_u64_le(0u64, timeout_ns / 1000000000u64)
+    spec.put_u64_le(8u64, timeout_ns % 1000000000u64)
+    // behind the events the kernel writes
+    let _ = bh_sys.Sys.poke(r.at + ROOM - 16u64, spec.view_of())
+    // epoll_pwait2 with no signal mask
+    let got = call(SYS_EPOLL_PWAIT2, r.fd.to_i64(), r.at.to_i64(), MOST.to_i64(), (r.at + ROOM - 16u64).to_i64())
+    r.n = if got > 0i64 { std.num.min(got.to_u64(), MOST) } else { 0u64 }
+    if r.n > 0u64 { let _ = bh_sys.Sys.peek(r.at, mut r.events.slice_mut(0u64, r.n * EVENT_SIZE)) }
 }
 
 /// sleep until something is ready or `timeout_ms` have passed

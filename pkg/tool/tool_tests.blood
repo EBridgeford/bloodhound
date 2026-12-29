@@ -821,9 +821,9 @@ test "run passes the status on and prints the summary on stderr" {
         let path = made(dir8.path(), "")?
             provide { std.sys.Stdio.Capture } {
                 provide { Store.File(path.clone()), Recorder.Fixed } {
-                    assert run_program(RecordOptions { calls: false }, ["jobq"], false) == 9i32
-                    assert run_program(RecordOptions { calls: false }, ["unprofiled"], false) == 768i32
-                    assert run_program(RecordOptions { calls: false }, ["missing"], false) == 127i32 * 256i32
+                    assert run_program(RecordOptions { calls: false, allocs: false }, ["jobq"], false) == 9i32
+                    assert run_program(RecordOptions { calls: false, allocs: false }, ["unprofiled"], false) == 768i32
+                    assert run_program(RecordOptions { calls: false, allocs: false }, ["missing"], false) == 127i32 * 256i32
                 }
                 let out = std.sys.Stdio.Capture.stdout_bytes()
                 assert out.is_empty()

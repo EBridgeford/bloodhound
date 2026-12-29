@@ -86,7 +86,7 @@ pub fn Governor.dropped(mut g: Governor, from: u64, to: u64) {
 }
 
 /// `ns` as seconds with one decimal
-priv fn seconds(ns: u64) -> str {
+fn seconds(ns: u64) -> str {
     let tenths = ns / 100000000u64
     "${tenths / 10u64}.${tenths % 10u64} s"
 }

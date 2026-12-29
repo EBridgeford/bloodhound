@@ -1,0 +1,79 @@
+namespace bh_record
+
+// The windows of `--allocs`, without I/O: how long the next one is, and what is kept of those there were.
+
+pub const WINDOWS_MOST: u64 = 4096u64
+/// the slot of the first second, so that a short run has windows enough; then SLOT_NS
+pub const SLOT_EARLY_NS: u64 = 10000000u64
+pub const EARLY_NS: u64 = 1000000000u64
+pub const SLOT_NS: u64 = 50000000u64
+/// the part of a slot its window is open, in millionths
+pub const SHARE_FIRST: u64 = 20000u64
+pub const SHARE_LEAST: u64 = 6000u64
+pub const SHARE_MOST: u64 = 160000u64
+pub const WINDOW_LEAST_NS: u64 = 200000u64
+/// what one hit of a breakpoint costs the program with its record, ns (1.3 us measured on a Zen 4)
+pub const HIT_NS: u64 = 1400u64
+/// the hits may cost this share of the program's CPU time, in thousandths
+pub const HIT_SHARE: u64 = 22u64
+/// estimates are kept in sixteenths
+pub const PARTS: u64 = 16u64
+
+/// The next share of a slot to open: the one that would have made `hits` cost HIT_SHARE of `cpu_ns`, at most twice the
+/// last one.
+pub fn next_share(share: u64, hits: u64, cpu_ns: u64) -> u64 {
+    let most = std.num.min(share * 2u64, SHARE_MOST)
+    if hits == 0u64 { return most }
+    // no CPU time seen says nothing
+    if cpu_ns == 0u64 { return share }
+    let wanted = share.to_f64() * (cpu_ns.to_f64() * HIT_SHARE.to_f64() / 1000.0) / (hits * HIT_NS).to_f64()
+    let next = if wanted >= most.to_f64() { most } else { wanted.to_u64() }
+    std.num.max(next, SHARE_LEAST)
+}
+
+/// the estimate in sixteenths of `sum` seen in a window: `sum` times hits over samples (for lost ones) times the
+/// slot's instructions over the window's
+pub fn scaled(sum: u64, hits: u64, samples: u64, slot: u64, window: u64) -> u64 {
+    if samples == 0u64 || window == 0u64 { return 0u64 }
+    let v = sum.to_f64() * PARTS.to_f64() * (hits.to_f64() / samples.to_f64()) * (slot.to_f64() / window.to_f64())
+    (v + 0.5).to_u64()
+}
+
+/// add the entries of `from` to `into`, which are in order of their stacks, as are those of the result
+pub fn joined(into: Vec<bh_runlog.AllocEntry>, from: Vec<bh_runlog.AllocEntry>) -> Vec<bh_runlog.AllocEntry> {
+    let out: Vec<bh_runlog.AllocEntry> = Vec.with_capacity(into.len() + from.len())
+    let i = 0u64
+    let j = 0u64
+    while i < into.len() || j < from.len() {
+        if j >= from.len() || (i < into.len() && into[i].stack < from[j].stack) {
+            out.push(into[i])
+            i += 1u64
+        } else if i >= into.len() || from[j].stack < into[i].stack {
+            out.push(from[j])
+            j += 1u64
+        } else {
+            let a = into[i]
+            out.push(bh_runlog.AllocEntry { stack: a.stack, count: a.count + from[j].count, bytes: a.bytes + from[j].bytes })
+            i += 1u64
+            j += 1u64
+        }
+    }
+    out
+}
+
+/// neighbours added up, half as many windows
+pub fn halved(windows: Vec<bh_runlog.AllocWindow>) -> Vec<bh_runlog.AllocWindow> {
+    let out: Vec<bh_runlog.AllocWindow> = Vec.with_capacity(windows.len() / 2u64 + 1u64)
+    let i = 0u64
+    while i < windows.len() {
+        let a = windows[i].clone()
+        if i + 1u64 < windows.len() {
+            let b = windows[i + 1u64].clone()
+            out.push(bh_runlog.AllocWindow { instructions: a.instructions + b.instructions, entries: joined(a.entries, b.entries) })
+        } else {
+            out.push(a)
+        }
+        i += 2u64
+    }
+    out
+}

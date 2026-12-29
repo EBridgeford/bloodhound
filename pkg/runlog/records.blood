@@ -217,6 +217,68 @@ priv fn get_peaks(mut c: Cur, mut into: Map<u32, u64>) fails { Bad } {
     }
 }
 
+priv fn put_allocs(mut b: std.bytes.Bytes, a: Allocs) {
+    put_text(mut b, a.why)
+    put_text(mut b, a.own)
+    put_text(mut b, a.watched)
+    put_int(mut b, a.from_ns)
+    put_int(mut b, a.unseen)
+    put_int(mut b, a.stacks.len())
+    for i in 0u64..a.stacks.len() {
+        put_int(mut b, a.stacks[i].len())
+        let last = 0u64
+        for x in a.stacks[i] {
+            put_int(mut b, delta(last, x))
+            last = x
+        }
+    }
+    put_int(mut b, a.windows.len())
+    for i in 0u64..a.windows.len() {
+        put_int(mut b, a.windows[i].instructions)
+        put_int(mut b, a.windows[i].entries.len())
+        let next = 0u64
+        for e in a.windows[i].entries {
+            put_int(mut b, e.stack.to_u64() - next)
+            next = e.stack.to_u64() + 1u64
+            put_int(mut b, e.count)
+            put_int(mut b, e.bytes)
+        }
+    }
+}
+
+priv fn get_allocs(mut c: Cur) -> Allocs fails { Bad } {
+    let why = c.text()?
+    let own = c.text()?
+    let watched = c.text()?
+    let from_ns = c.int()?
+    let unseen = c.int()?
+    let stacks: Vec<Vec<u64>> = []
+    for _ in 0u64..c.count()? {
+        let addrs: Vec<u64> = []
+        let last = 0u64
+        for _ in 0u64..c.count()? {
+            last = undelta(last, c.int()?)
+            addrs.push(last)
+        }
+        stacks.push(addrs)
+    }
+    let windows: Vec<AllocWindow> = []
+    for _ in 0u64..c.count()? {
+        let instructions = c.int()?
+        let entries: Vec<AllocEntry> = []
+        let next = 0u64
+        for _ in 0u64..c.count()? {
+            let stack = next.saturating_add(c.int()?)
+            if stack >= stacks.len() { fail Bad {} }
+            next = stack + 1u64
+            let count = c.int()?
+            entries.push(AllocEntry { stack: stack.to_u32(), count, bytes: c.int()? })
+        }
+        windows.push(AllocWindow { instructions, entries })
+    }
+    Allocs { why, own, watched, from_ns, unseen, stacks, windows }
+}
+
 priv fn put_reductions(mut b: std.bytes.Bytes, list: [Reduction]) {
     put_int(mut b, list.len())
     for i in 0u64..list.len() {

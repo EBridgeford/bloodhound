@@ -1,0 +1,173 @@
+namespace bh_record
+
+// What `--allocs` needs to know of a program's files: where the C library's allocator is, and whether the
+// allocations of the program are those of the C library at all.
+
+const PT_INTERP: u32 = 3u32
+const STT_FUNC: u8 = 2u8
+const STT_GNU_IFUNC: u8 = 10u8
+
+/// A function breakpoints go on: its address as the file says it, and its length.
+pub struct Entry { name: str, value: u64, size: u64 }
+
+/// What an executable says of its allocations.
+pub struct Program {
+    path: str
+    dynamic: bool
+    /// why allocations cannot be counted at all, "" when they can
+    why: str
+    /// what allocates besides the C library, "" when nothing is known to
+    own: str
+    /// the functions of a static executable
+    entries: Vec<Entry>
+    /// the aligned allocation function the fourth breakpoint is for
+    aligned: str
+}
+
+priv fn defined(s: bh_elf.Symbol) -> bool { s.shndx != 0u16 && (s.kind == STT_FUNC || s.kind == STT_GNU_IFUNC) }
+
+/// the functions allocations go through, the fourth one last
+pub fn entry_names(aligned: str) -> Vec<str> { ["malloc", "calloc", "realloc", aligned.clone()] }
+
+priv fn pick(symbols: Vec<bh_elf.Symbol>, names: Vec<str>) -> Vec<Entry> {
+    let out: Vec<Entry> = [Entry { name: n.clone(), value: 0u64, size: 0u64 } for n in names]
+    for s in symbols {
+        if !defined(s) { continue }
+        for i in 0u64..names.len() {
+            if s.name == names[i] && out[i].value == 0u64 { out[i] = Entry { name: names[i].clone(), value: s.value, size: s.size } }
+        }
+    }
+    out
+}
+
+/// the allocator a symbol's name tells of, "" for none
+priv fn allocator_of(name: str) -> str {
+    if name.starts_with("_rjem_") || name.starts_with("je_malloc") || name.starts_with("rallocx") { "jemalloc" }
+    else if name.starts_with("mi_malloc") || name.starts_with("_mi_") { "mimalloc" }
+    else if name.starts_with("tc_malloc") || name.starts_with("tc_new") { "tcmalloc" }
+    else if name.starts_with("std.rt.") || name.starts_with("blood$") { "the Blood runtime" }
+    else { "" }
+}
+
+priv fn inspect_elf(mut p: Program, e: bh_elf.Elf) fails { bh_elf.ElfError } {
+    for s in e.segments() {
+        if s.kind == PT_INTERP { p.dynamic = true }
+    }
+    // a stripped Blood program still has these
+    if e.section_by_name(".blood_loc").is_some() || e.section_by_name(".blood_blame").is_some() { p.own = "the Blood runtime" }
+    let table = e.symbols()?
+    let exported = e.dynamic_symbols()?
+    let imports: Set<str> = Set.new()
+    for s in exported {
+        if s.shndx == 0u16 { let _ = imports.insert(s.name.clone()) }
+    }
+    p.aligned = if imports.contains("posix_memalign") {
+        "posix_memalign"
+    } else if imports.contains("aligned_alloc") {
+        "aligned_alloc"
+    } else if imports.contains("memalign") {
+        "memalign"
+    } else {
+        "posix_memalign"
+    }
+    if p.own.is_empty() {
+        for s in table {
+            if s.shndx == 0u16 { continue }
+            let found = allocator_of(s.name)
+            if !found.is_empty() {
+                p.own = found
+                break
+            }
+        }
+    }
+    if p.dynamic {
+        for list in [pick(table, ["malloc"]), pick(exported, ["malloc"])] {
+            if list[0u64].value != 0u64 { p.why = "the program defines malloc itself, so the C library's is not the one it calls" }
+        }
+        return
+    }
+    p.entries = pick(table, entry_names(p.aligned.clone()))
+    if p.entries[0u64].value == 0u64 {
+        p.why = "the program is linked statically and has no symbol named malloc (stripped, or another allocator), so there is no address to watch"
+    }
+}
+
+priv fn open_elf(path: str) -> Option<bh_elf.Elf> needs { std.sys.Fs } {
+    try { Option.Some(bh_elf.Elf.open(path.clone())?) } catch {
+        _ => Option.None
+    }
+}
+
+/// read the executable at `path`
+pub fn inspect(path: str) -> Program needs { std.sys.Fs } {
+    let p = Program { path: path.clone(), dynamic: false, why: "", own: "", entries: [], aligned: "posix_memalign" }
+    let done: Result<(), bh_elf.ElfError> = try {
+        if open_elf(path.clone()) is .Some(e) { inspect_elf(mut p, e)? } else { p.why = "the program's file is not an ELF file that can be read" }
+    }
+    if done is .Err(_) { p.why = "the program's file is not an ELF file that can be read" }
+    p
+}
+
+/// The functions of a library (or of a static executable) with where its file is mapped: `bias` added to the file's
+/// addresses gives those in memory.
+pub struct Armed { entries: Vec<Entry>, bias: u64 }
+
+priv fn is_libc(path: str) -> bool {
+    let name = base_of(path)
+    name.starts_with("libc.so") || name.starts_with("libc-") || name.starts_with("ld-musl")
+}
+
+pub fn base_of(path: str) -> str {
+    let parts = path.split("/")
+    if parts.len() == 0u64 { path.clone() } else { parts[parts.len() - 1u64].clone() }
+}
+
+/// the mapped code of the C library of a dynamic program, or of a static program itself: its path, start and offset
+pub fn code_of(maps: Vec<bh_remote.Region>, p: Program) -> Option<(str, u64, u64)> {
+    for m in maps {
+        if !m.exec { continue }
+        let wanted = if p.dynamic { is_libc(m.path) } else { m.path == p.path }
+        if wanted { return .Some((m.path.clone(), m.start, m.off)) }
+    }
+    .None
+}
+
+/// where the functions are in memory, for code of `path` mapped at `start` from offset `off`; .None when the file
+/// lacks one of the first three
+pub fn arm_at(p: Program, path: str, start: u64, off: u64) -> Option<Armed> needs { std.sys.Fs } {
+    let .Some(e) = open_elf(path.clone()) else { return .None }
+    let at = e.offset_to_vaddr(off)?
+    let entries: Vec<Entry> = []
+    if p.dynamic {
+        let listed = try e.dynamic_symbols()
+        let .Ok(symbols) = listed else { return .None }
+        entries = pick(symbols, entry_names(p.aligned.clone()))
+    } else {
+        entries = p.entries.clone()
+    }
+    for i in 0u64..3u64 {
+        if entries[i].value == 0u64 { return .None }
+    }
+    .Some(Armed { entries, bias: start - at })
+}
+
+/// A mapped library other than the C library that defines malloc: its name, "" for none. Then the program's calls
+/// need not reach the C library's.
+pub fn other_malloc(files: Vec<bh_runlog.File>, exe: str) -> str needs { std.sys.Fs } {
+    let libcs = 0u64
+    for f in files {
+        if is_libc(f.path) { libcs += 1u64 }
+    }
+    if libcs > 1u64 { return "a second C library" }
+    for f in files {
+        let name = base_of(f.path)
+        if f.path == exe || is_libc(f.path) || name.starts_with("ld-") || !name.contains(".so") { continue }
+        let .Some(e) = open_elf(f.path.clone()) else { continue }
+        let listed = try e.dynamic_symbols()
+        let .Ok(symbols) = listed else { continue }
+        for s in symbols {
+            if defined(s) && s.name == "malloc" { return name }
+        }
+    }
+    ""
+}

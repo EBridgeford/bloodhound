@@ -86,6 +86,8 @@ priv const METRICS: [(str, str, Kind); 18] = [
 priv struct RunData {
     run: str
     totals: Vec<Option<f64>>
+    /// estimated allocations and bytes of a run made with --allocs, each with its range; .None without the flag
+    allocs: Option<Vec<(Option<f64>, Option<f64>)>>
     samples: u64
     program_ns: f64
     own: Map<str, f64>
@@ -111,10 +113,15 @@ fn load(run: str) -> RunData needs { Store } fails { QueryError } {
     if r.len() == 0u64 { fail QueryError { msg: "no such run: ${run}" } }
     let totals = Vec.new<Option<f64>>()
     for i in 0u64..18u64 { totals.push(r.real(0u64, i)) }
+    let g = ask(run, "SELECT alloc_count,alloc_count_range,alloc_bytes,alloc_bytes_range FROM runs WHERE run=${at}")?
+    let asked = (ask(run, "SELECT count(*) FROM reductions WHERE run=${at} AND what IN ('allocs','allocs_not_counted')")?.num(0u64, 0u64) ?? 0u64) > 0u64
+    let allocs: Option<Vec<(Option<f64>, Option<f64>)>> = if asked {
+        .Some([(g.real(0u64, 0u64), g.real(0u64, 1u64)), (g.real(0u64, 2u64), g.real(0u64, 3u64))])
+    } else { .None }
     let none = bh_store.CallTree { parent: [0u32], func: [0u32], n: [0u64], ns: [0.0] }
     let tree = if (r.num(0u64, 18u64) ?? 0u64) > 0u64 { Store.tree(run)? } else { none }
     let d = RunData {
-        run: run.clone(), tree, samples: r.num(0u64, 18u64) ?? 0u64, program_ns: r.real(0u64, 4u64) ?? 0.0, totals
+        run: run.clone(), allocs, tree, samples: r.num(0u64, 18u64) ?? 0u64, program_ns: r.real(0u64, 4u64) ?? 0.0, totals
         own: Map.new(), with: Map.new(), own_share: Map.new(), with_share: Map.new()
         waits: Map.new(), inexact: Map.new(), counts: Map.new(), kernel: Map.new(), traced: r.real(0u64, 19u64), partial: Set.new()
     }
@@ -511,7 +518,7 @@ fn notes_of(runs: [str], label: str, data: [RunData]) -> Vec<str> needs { Store 
             let cut = cut_of(run)?
             out.push(if cut.is_empty() { "${run}: incomplete, the profiler did not finish" } else { "${run}: incomplete: ${name(cut, 120u64)}" })
         }
-        let w = ask(run, "SELECT what FROM reductions WHERE run=${at} AND what!='cut' GROUP BY what ORDER BY what LIMIT 6")?
+        let w = ask(run, "SELECT what FROM reductions WHERE run=${at} AND what!='cut' AND what NOT IN ('allocs','allocs_own','allocs_not_counted') GROUP BY what ORDER BY what LIMIT 6")?
         if w.len() > 0u64 {
             let kinds = Vec.new<str>()
             for i in 0u64..w.len() { kinds.push(name(w.str_at(i, 0u64), 24u64)) }
@@ -559,6 +566,19 @@ fn diff_facts(a: [str], b: [str], left: [RunData], right: [RunData], changes: Fn
             _ => whole.push(Metric { name: label, kind: kind_name(METRICS[i].2), a: x, b: y }),
         }
     }
+    let unranged = Vec.new<str>()
+    for i in 0u64..2u64 {
+        let label = if i == 0u64 { "allocations (C library, estimated)" } else { "allocated bytes (C library, estimated)" }
+        let kind = if i == 0u64 { "allocations" } else { "allocated bytes" }
+        let x = alloc_side(left, i, mut unranged)
+        let y = alloc_side(right, i, mut unranged)
+        match (x, y) {
+            // without a range nothing says that two estimates are alike
+            (.Some(p), .Some(q)) if same(p, q) && unranged.is_empty() => alike.push(label),
+            (.None, .None) => (),
+            _ => whole.push(Metric { name: label, kind, a: x, b: y }),
+        }
+    }
     let (functions, own_code) = function_rows(left, right, changes, caps)
     let more_functions = changes.differ.saturating_sub(functions.len() + own_code.len())
     let (waits, more_waits) = wait_diffs(left, right, caps)?
@@ -570,6 +590,7 @@ fn diff_facts(a: [str], b: [str], left: [RunData], right: [RunData], changes: Fn
         notes.truncate(caps.notes)
         notes.push("${over} more notes left out")
     }
+    if !unranged.is_empty() { notes.push("allocations: the range is not known in ${std.text.join(unranged, ", ")}, so a difference may be chance") }
     let a_runs = Vec.new<str>()
     for r in a { a_runs.push(r.clone()) }
     let b_runs = Vec.new<str>()
@@ -579,6 +600,23 @@ fn diff_facts(a: [str], b: [str], left: [RunData], right: [RunData], changes: Fn
         functions, own_code, more_functions, spanning: changes.spanning, waits, more_waits, calls, more_calls
         calls_not_compared: not_compared(left, right), notes
     }
+}
+
+/// allocations (`i` 0) or their bytes (1) of the runs of a side that were counted; the noise is the widest range
+fn alloc_side(runs: [RunData], i: u64, mut unranged: Vec<str>) -> Option<Side> {
+    let values = Vec.new<Option<f64>>()
+    let noise = 0.0
+    for r in runs {
+        let value: Option<f64> = if r.allocs is .Some(a) { a[i].0 } else { Option.None }
+        values.push(value)
+        if value.is_none() { continue }
+        let range: Option<f64> = if r.allocs is .Some(a) { a[i].1 } else { Option.None }
+        match range {
+            .Some(v) => noise = std.f64.max(noise, v),
+            .None => if !unranged.contains(r.run.clone()) { unranged.push(r.run.clone()) },
+        }
+    }
+    side(Values { v: values, noise })
 }
 
 fn each_total(runs: [RunData], i: u64) -> Vec<Option<f64>> {
@@ -610,14 +648,14 @@ fn four(x: f64) -> str {
 }
 
 // Counts from a hundred million on are shortened: their last digits differ between any two runs.
-fn large(v: f64) -> str {
+pub fn large(v: f64) -> str {
     if v >= 1.0e9 { "${four(v / 1.0e9)} G" }
     else if v >= 1.0e8 { "${four(v / 1.0e6)} M" }
     else { count((v + 0.5).to_u64()) }
 }
 
 fn plain(v: f64, kind: str) -> str {
-    if kind == "ns" { dur_f(v) } else if kind == "bytes" { size((v + 0.5).to_u64()) } else { large(v) }
+    if kind == "ns" { dur_f(v) } else if kind == "bytes" || kind == "allocated bytes" { size((v + 0.5).to_u64()) } else { large(v) }
 }
 
 // The range is worth its bytes when it is over 2 % of the median.
@@ -626,10 +664,13 @@ fn wide(s: Side) -> bool { s.high - s.low > s.median * 0.02 }
 fn side_text(s: Side, kind: str, runs: u64) -> str {
     // a median of 0 is written in the unit of its range
     let out = if kind == "ns" && s.median == 0.0 && s.high > 0.0 && runs > 1u64 { "0 ${unit_name(unit_of(s.high))}" } else { plain(s.median, kind) }
-    if runs == 1u64 {
+    // estimates of allocations always say their range
+    let estimate = kind == "allocations" || kind == "allocated bytes"
+    if estimate && s.noise > 0.0 { out = "${out} ±${plain(s.noise, kind)}" }
+    if runs == 1u64 && !estimate {
         // A single run has only its sampling range.
         if s.median > 0.0 && s.noise > s.median * 0.02 { out = "${out} ±${plain(s.noise, kind)}" }
-    } else if wide(s) {
+    } else if runs > 1u64 && wide(s) {
         if kind == "ns" {
             let u = unit_of(if s.median == 0.0 { s.high } else { s.median })
             out = "${out} [${in_unit(s.low, u)}-${in_unit(s.high, u)}]"

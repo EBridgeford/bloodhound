@@ -58,9 +58,10 @@ fn start(o: Options, exe: str, args: Vec<str>, signals: i32) -> Outcome
     let ids = bh_traceid.find(o.home.clone(), wanted.view_of())
     let search = std.sys.Env.var("LD_LIBRARY_PATH") ?? ""
     let deep = !keeps_frame_pointers(exe.clone(), search)
-    let session = Session.open(held.pid, ids.found.clone(), deep, o.stops)
+    let session = Session.open(held.pid, ids.found.clone(), deep, o.stops, o.allocs)
     for m in ids.missing { session.missing.push(untraced(m.name, m.reason)) }
     let odd = session.missing.clone()
+    let allocs = Allocations.open(o.allocs && session.usable(), held.pid, exe.clone(), deep, session)
     if !o.calls { session.missing.push("System calls other than futex and wait4 are not recorded.") }
     session.missing.push("Kernel code is not recorded.")
     let out = Outcome {}
@@ -72,12 +73,13 @@ fn start(o: Options, exe: str, args: Vec<str>, signals: i32) -> Outcome
         match move made {
             .Ok(claimed) => {
                 let (writer, dir) = claimed
-                out = watch(o, exe, args, move held, mut session, move writer, dir.clone(), signals, odd)
+                out = watch(o, exe, args, move held, mut session, mut allocs, move writer, dir.clone(), signals, odd)
                 out.dir = dir
             },
             .Err(e) => out = unrecorded(move held, signals, "The run cannot be saved: $e"),
         }
     }
+    allocs.close()
     session.close()
     // closing a trace event nobody else holds is slow, so this comes last
     bh_traceid.Ids.release(move ids)
@@ -393,8 +395,8 @@ priv fn check_disk(mut w: bh_runlog.Writer, mut told: Told, mut g: Governor, mut
 
 /// release the held program and record it until it ends
 priv fn watch(
-    o: Options, exe: str, args: Vec<str>, move held: bh_sys.HeldChild, mut s: Session, move writer: bh_runlog.Writer,
-    dir: str, signals: i32, odd: Vec<str>
+    o: Options, exe: str, args: Vec<str>, move held: bh_sys.HeldChild, mut s: Session, mut allocs: Allocations,
+    move writer: bh_runlog.Writer, dir: str, signals: i32, odd: Vec<str>
 ) -> Outcome needs { std.sys.Fs, bh_remote.Files, bh_sys.Sys, bh_sys.Raw } {
     let w = writer
     let pid = held.pid
@@ -417,6 +419,7 @@ priv fn watch(
     ready.add(signals)
     for r in s.rings { ready.add(r.fd) }
     for r in s.execs { ready.add(r.fd) }
+    for fd in allocs.fds() { ready.add(fd) }
 
     // the clock starts once everything is set up: the held program counts as running from here
     let start_ns = bh_sys.mono_ns()
@@ -434,6 +437,7 @@ priv fn watch(
     let before_peak = high_water(pid.to_u64().to_u32())
     let released = try held.release()
     if released is .Err(_) { told.failed = "The program could not be released." }
+    allocs.arm(mut core, mut names, mut s, pid, start_ns)
 
     let next_check = CHECK_EVERY
     let next_flush = BLOCK_NS
@@ -448,7 +452,12 @@ priv fn watch(
     // when the two ways are being compared, short waits are read too
     let age = if o.check { CHECK_AFTER_NS } else { OUTSIDE_AFTER_NS }
     loop {
-        ready.wait(timeout)
+        if allocs.due() is .Some(at) {
+            // a window's edges are met more closely than a millisecond
+            ready.wait_ns(std.num.min(timeout.to_i64().to_u64() * 1000000u64, at.saturating_sub(bh_sys.mono_ns())))
+        } else {
+            ready.wait(timeout)
+        }
         let gone = ready.has(exit_fd) || exit_fd < 0i32
         if ready.has(signals) { let _ = bh_sys.forward_pending(signals, pid) }
         ready.drop_gone(exit_fd, signals)
@@ -456,6 +465,7 @@ priv fn watch(
         let t = now - start_ns
         for i in 0u64..s.execs.len() { names.ring(mut core, mut s.execs[i], start_ns) }
         names.again(mut core)
+        allocs.tick(mut core, mut d, names, now, start_ns)
         if gone {
             ended_at = t
             // not reaped yet: the kernel still has its totals
@@ -510,12 +520,15 @@ priv fn watch(
     }
 
     s.stop()
+    for i in 0u64..s.execs.len() { names.ring(mut core, mut s.execs[i], start_ns) }
     let stopped_at = bh_sys.mono_ns()
     fill(mut s, mut core, start_ns, stopped_at)
     for i in 0u64..s.rings.len() {
         while s.rings[i].fill() > 0u64 {}
     }
     merge(mut s, mut heads, std.u64.MAX, mut d, mut core, mut w, mut told, mut g, start_ns)
+    // while the mappings of every process are still known
+    let allocated = allocs.finish(mut core, mut d, names, start_ns)
     let ended = reap(pid)
     g.unframed(ended_at, mut d.unframed)
     ready.close()
@@ -587,6 +600,7 @@ priv fn watch(
         w.totals(core.stacks.epoch, core.stacks.counts.view_of(), core.stacks.buckets.view_of())?
         w.wake_counts(core.stacks.epoch, core.ends.sums.view_of())?
         save_lists(mut w, mut core, mut memory, g, ended_at)?
+        if allocated is .Some(a) { w.allocs(a)? }
     }
     if finished is .Err(e) { note_failure(mut told, mut g, mut core, ended_at, e) }
     let closed: Result<(), std.sys.IoError> = try { bh_runlog.Writer.finish(move w, last)? }

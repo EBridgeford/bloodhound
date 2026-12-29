@@ -56,7 +56,7 @@ fn empty_run() -> bh_runlog.Run {
             outside_after_ns: 0u64, traced: [202u16], missing: []
         }
         files: [], nodes: [bh_runlog.Node { parent: 0u32, addr: 0u64 }], sites: [], counts: [], buckets: []
-        slowest: [], threads: [], processes: [], reductions: [], losses: [], wake_counts: [], locks: [], memory: [], peaks: [], blocks: [], site_map: []
+        slowest: [], threads: [], processes: [], reductions: [], losses: [], wake_counts: [], locks: [], memory: [], peaks: [], allocs: .None, blocks: [], site_map: []
         end: .None, cut: ""
     }
 }

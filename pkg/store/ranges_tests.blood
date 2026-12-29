@@ -1,0 +1,39 @@
+namespace bh_store
+
+priv fn many(n: u64, v: f64) -> Vec<f64> { [v for _ in 0u64..n] }
+
+test "a steady rate has its total and the method's own range" {
+    let w = Windows.new([100u64 for _ in 0u64..50u64], 0u64)
+    let got = w.total(many(50u64, 10.0))
+    assert got.value == 500.0
+    let range = got.range ?? 0.0
+    assert range > 4.99 && range < 5.01
+}
+
+test "too few windows, or a quantity in too few of them, has no range" {
+    let few = Windows.new([100u64 for _ in 0u64..19u64], 0u64)
+    assert few.total(many(19u64, 10.0)).range.is_none()
+    let w = Windows.new([100u64 for _ in 0u64..100u64], 0u64)
+    let burst = many(100u64, 0.0)
+    burst[3u64] = 1000.0
+    burst[4u64] = 1000.0
+    assert w.total(burst).value == 2000.0
+    assert w.total(burst).range.is_none()
+}
+
+test "slots without a window are made up for, and too many of them leave no range" {
+    let w = Windows.new([100u64 for _ in 0u64..40u64], 1000u64)
+    assert w.total(many(40u64, 8.0)).value == 400.0
+    let most = Windows.new([100u64 for _ in 0u64..40u64], 5000u64)
+    assert most.total(many(40u64, 8.0)).range.is_none()
+}
+
+test "a share has a range from how it varies" {
+    let w = Windows.new([100u64 for _ in 0u64..100u64], 0u64)
+    let all = many(100u64, 10.0)
+    let part: Vec<f64> = [if i % 2u64 == 0u64 { 2.0 } else { 4.0 } for i in 0u64..100u64]
+    let got = w.share(part, all)
+    assert got.value > 0.299 && got.value < 0.301
+    let range = got.range ?? 0.0
+    assert range > 0.01 && range < 0.05
+}

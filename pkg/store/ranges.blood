@@ -1,0 +1,104 @@
+namespace bh_store
+
+// Estimates from the windows of a run made with --allocs, and their 95 % ranges, told from how the rate differs
+// between neighbouring windows. A range is .None where the windows are too few, or too few hold the quantity, for
+// it to be trusted.
+
+/// fewer windows than this say nothing of the spread
+const WINDOWS_LEAST: u64 = 20u64
+/// a quantity must be spread over the windows as if at least this many held it equally
+const HELD_LEAST: f64 = 10.0
+/// the part of the run's instructions that the windows' slots must hold
+const SEEN_LEAST: f64 = 0.5
+/// what the method itself may be off by, as part of a total, and as points of a share
+const FLOOR_TOTAL: f64 = 0.01
+const FLOOR_SHARE: f64 = 0.003
+
+/// Of each window its slot's instructions; `scale` brings a sum over them to the whole run.
+pub struct Windows { instructions: Vec<f64>, scale: f64, enough: bool }
+
+pub fn Windows.new(instructions: Vec<u64>, unseen: u64) -> Windows {
+    let seen = 0.0
+    for i in instructions { seen = seen + i.to_f64() }
+    let all = seen + unseen.to_f64()
+    let scale = if seen > 0.0 { all / seen } else { 1.0 }
+    let enough = instructions.len() >= WINDOWS_LEAST && seen >= SEEN_LEAST * all && seen > 0.0
+    Windows { instructions: [i.to_f64() for i in instructions], scale, enough }
+}
+
+@derive(Copy)
+pub struct Estimate { value: f64, range: Option<f64> }
+
+priv fn sum_of(x: Vec<f64>) -> f64 {
+    let s = 0.0
+    for v in x { s = s + v }
+    s
+}
+
+/// how many equal windows would hold `x` as unevenly
+priv fn held_by(x: Vec<f64>) -> f64 {
+    let s = 0.0
+    let squares = 0.0
+    for v in x {
+        s = s + v
+        squares = squares + v * v
+    }
+    if squares > 0.0 { s * s / squares } else { 0.0 }
+}
+
+/// Student's factor for 95 %, near enough, with as many degrees of freedom as `held` - 1
+priv fn factor(held: f64) -> f64 { 1.96 + 2.5 / (held - 1.0) }
+
+/// the sum over the run of `x`, each window's estimate for its slot
+pub fn Windows.total(w: Windows, x: Vec<f64>) -> Estimate {
+    let value = sum_of(x) * w.scale
+    let held = held_by(x)
+    let n = w.instructions.len()
+    if !w.enough || held < HELD_LEAST { return Estimate { value, range: .None } }
+    let squares = 0.0
+    let before = 0.0
+    for k in 0u64..n {
+        let i = w.instructions[k]
+        let rate = if i > 0.0 { x[k] / i } else { 0.0 }
+        if k > 0u64 {
+            let j = w.instructions[k - 1u64]
+            let d = rate - before
+            squares = squares + (i * i + j * j) / 2.0 * d * d / 2.0
+        }
+        before = rate
+    }
+    let variance = squares * n.to_f64() / (n - 1u64).to_f64() * w.scale * w.scale
+    let half = factor(held) * std.f64.sqrt(variance)
+    let floor = value * FLOOR_TOTAL
+    Estimate { value, range: .Some(std.f64.sqrt(half * half + floor * floor)) }
+}
+
+/// the sum of `y` over the sum of `x`, such as a share or a mean size. `floor` is what the method may be off by.
+priv fn Windows.over(w: Windows, y: Vec<f64>, x: Vec<f64>, floor: f64) -> Estimate {
+    let below = sum_of(x)
+    let value = if below > 0.0 { sum_of(y) / below } else { 0.0 }
+    let held = std.f64.min(held_by(x), held_by(y))
+    let n = w.instructions.len()
+    if !w.enough || held < HELD_LEAST || below <= 0.0 { return Estimate { value, range: .None } }
+    let squares = 0.0
+    let before = 0.0
+    for k in 0u64..n {
+        let e = y[k] - value * x[k]
+        if k > 0u64 {
+            let d = e - before
+            squares = squares + d * d
+        }
+        before = e
+    }
+    let variance = squares / (2.0 * (n - 1u64).to_f64()) * n.to_f64() / (below * below)
+    let half = factor(held) * std.f64.sqrt(variance)
+    Estimate { value, range: .Some(std.f64.sqrt(half * half + floor * floor)) }
+}
+
+pub fn Windows.share(w: Windows, y: Vec<f64>, x: Vec<f64>) -> Estimate { w.over(y, x, FLOOR_SHARE) }
+
+pub fn Windows.mean(w: Windows, bytes: Vec<f64>, count: Vec<f64>) -> Estimate {
+    let below = sum_of(count)
+    let value = if below > 0.0 { sum_of(bytes) / below } else { 0.0 }
+    w.over(bytes, count, value * FLOOR_TOTAL)
+}
