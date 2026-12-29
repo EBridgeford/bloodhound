@@ -465,7 +465,9 @@ the same words.
 On `fixtures/known/pipes.c` (children in rounds, through a shell, ending early, closing early, with a grandchild, two
 at once) no observation named a wrong child except in the case made for it (data from one child while another ends);
 about 9 in 10 of the children's ends that could be seen got one. Some are given to the round before the one that read
-the end of file, which is the same child.
+the end of file, which is the same child. On edit builds of this repository run under `strace`, 22 of 22 observations named a
+child whose pipe the compiler then read to its end. The reads of `/proc` on a cold build (1,100 processes) were 545 of a
+set and 562 links, 44 ms under `strace`, 0.03 % of the build's CPU.
 
 ### A wait, its end, and the summary
 
