@@ -770,6 +770,7 @@ def clock_offset(waits, events):
 def match_waits(res, waits):
     """(offset to add to the program's clock, one event or None for each wait, waits whose events have no `how`)."""
     tids = {x["id"]: x["tid"] for x in res.tables["threads"]}
+    word_of = {str(r["id"]): int(r["address"], 16) for r in res.tables["locks"]}
     events = collections.defaultdict(list)
     for e in res.tables["events"]:
         if is_wait(e):
@@ -793,10 +794,13 @@ def match_waits(res, waits):
             _, i, lo, hi = max(over)
             if start < lo - WAKE_MARGIN or end > hi + WAKE_MARGIN:
                 continue
-            # the call's own sleep comes first; a later one in the same bracket is another (a lock taken back)
+            # the call's own sleep is the first on the word it names; a later one in the same bracket is another (a lock
+            # taken back), and so is a short one on another word before it (a lock taken on the way in)
+            def on_word(x):
+                return word_of.get(str(x["lock"])) == waits[i].get("addr")
             if e["how"] is None:
                 bare.add(i)
-            elif found[i] is None:
+            elif found[i] is None or (on_word(e) and not on_word(found[i])):
                 found[i] = e
     return off, found, bare - {i for i, e in enumerate(found) if e is not None}
 
