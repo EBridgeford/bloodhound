@@ -589,7 +589,8 @@ priv fn watch(
     }
 
     let own = bh_sys.Sys.clock_ns(PROCESS_CPU_CLOCK).to_u64() - cpu0
-    let seen = Seen { samples: core.samples, switches: core.switches, enters: core.enters, exits: core.leaves, faults: core.faults }
+    let seen = Seen { samples: core.samples, switches: core.switches, enters: core.enters, exits: core.leaves, faults: core.faults,
+        faults_sampled: core.faults_sampled }
     let traced = g.traced(ended_at).saturating_sub(d.throttle.lost_ns(ended_at))
     g.throttled(ended_at, d.throttle)
     let last = bh_runlog.Final {
