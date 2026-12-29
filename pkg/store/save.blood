@@ -56,6 +56,11 @@ priv fn replace_file(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys
     errdefer {
         let _ = try std.sys.Fs.remove(tmp)
     }
-    std.sys.Fs.write_durable(tmp, data, std.os.SyncMode.Stable)?
+    // Not synced: the file can be made again from the run's own files, so a power cut costs that and no fact. The
+    // rename keeps it whole or absent when the profiler is killed.
+    let file = std.sys.Fs.open(tmp, .CreateNew)?
+    let wrote = try std.sys.Fs.write_all(file, data)
+    std.sys.Fs.close_quiet(move file)
+    wrote?
     std.sys.Fs.rename(tmp, path)?
 }
