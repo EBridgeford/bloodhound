@@ -69,7 +69,7 @@ another is refused in one sentence.
 | Blocked time by place, last sample before | Exact time, place only the nearest known | The thread's last CPU sample |
 | `futex` calls by place | Exact while traced | Trace events. If tracing was off for part of the run, the count is called partial, with the share of time covered |
 | Read and write calls and bytes | Exact, whole process tree | `/proc/PID/io` at exit, before the target is reaped |
-| `wait4` and `waitid` by place | Exact while traced | Trace events, with `futex` |
+| `wait4` by place | Exact while traced | Trace events, with `futex` |
 | Other system calls | Not recorded, and listed as such | With `--calls`: exact count, time and place |
 | Instructions, cycles, cache and branch misses, page faults | Exact | Counters inherited by all threads |
 | Callers in a program without frame pointers | Sampled, or exact for a traced call read whole | A copy of the stack (8 KB a sample, 1 KB a call) and unwind tables. One cut short is joined to the thread's last whole stack (`joined_stacks`), or counted in `cut_stacks`. A joined one is never called exact |
@@ -95,9 +95,11 @@ so that a storm of calls can lose only calls and never a stop or a sample.
    samples, the sample rate halves too (twice at most), at any check. With `--calls` tracing stays on whatever it costs, and the summary
    says what that is.
 
-The events of `wait4` and `waitid` cost a program even when it makes neither call, for the kernel schedules every event of a thread
-at each switch: on two threads handing a turn back and forth 200,000 times they added about 30 points to a cost that was already
-far above 5% (170% to 210% of the CPU time). On programs that switch seldom no difference shows.
+Every traced event costs a program at each context switch, whether it makes the call or not, for the kernel schedules each event
+of a thread there. On `pingpong 200000` (two threads that switch constantly and hardly call any traced call; 1.1 s of CPU alone),
+medians of 11 interleaved runs, twice, in points of that time: recording with no traced event costs 148 (one series), `futex` adds
+26 (one series), `wait4` 13 to 19, the entry of `exit` 6 to 9. `waitid` would add 13 to 15 more and is traced with `--calls` only:
+most of its callers wait on a process descriptor, which says nothing of who ended the wait.
 
 Counts in the windows are exact and are never scaled up: they are of the share of the run in `runs.futex_traced`. Waits in the gaps get
 the last sample before them or an outside read. One `futex_partial` reduction covers all the windows and says how many there were.
@@ -129,7 +131,7 @@ Without a run the latest is used. Times are ns. Columns are exact unless marked.
 | `calls` | `run, call, function, count, total_ns, blocked_ns, counted` | `counted` is `exact` or `partial` |
 | `threads` | `run, id, tid, process, name, start_ns, end_ns, running_ns, pushed_off_ns, blocked_ns, samples` | Exact |
 | `processes` | `run, id, pid, parent, name, command, start_ns, end_ns, threads, running_ns` | Exact |
-| `wakes` | `run, wait, how, function, place, lock, count, total_ns, max_ns` | How waits in `futex`, `wait4` and `waitid` ended. `how` is `thread`, `thread exit`, `child exit`, `timeout`, `signal`, `one of several`, `not traced` or `not seen`. `function` and `place` are where the waker made its call; `function` by the rule of `calls.function`. Exact where it names a waker. From the sums, so whole when rows were dropped |
+| `wakes` | `run, wait, how, function, place, lock, count, total_ns, max_ns` | How waits in `futex`, `wait4` and (with `--calls`) `waitid` ended. `how` is `thread`, `thread exit`, `child exit`, `timeout`, `signal`, `one of several`, `not traced` or `not seen`. `function` and `place` are where the waker made its call; `function` by the rule of `calls.function`. Exact where it names a waker. From the sums, so whole when rows were dropped |
 | `locks` | `run, id, process, name, address, waits, total_ns` | Words that threads waited on with `futex`. `id` is `k1`, `k2` ... by total waiting time, within the run. `name` is a data symbol of a binary and the offset in it (`jobq::QUEUE+8`) for a word in the writable data of a file that is still the recorded one, else NULL. `address` is text, `0x...` |
 | `slowest` | `run, wait, t_ns, thread, dur_ns, stack_is` | Up to 100 longest waits, exact |
 | `stacks` | `run, id, function, wait, kind, call, count, total_ns, path` | `path` is outermost first, joined with ` > ` |
@@ -214,7 +216,7 @@ Without an ID they mean `t1`, the main thread. It is part of `show` because it a
 
 ### Who ended a wait
 
-The recorder keeps the arguments and the return value of every traced `futex`, `wait4` and `waitid` call, and the stack
+The recorder keeps the arguments and the return value of every traced `futex`, `wait4` and `waitid` call (`waitid` with `--calls` only), and the stack
 pointer of a thread calling `exit`. The rule (`pkg/record/wakes.blood`) reads them in time order. A call has one row, for the last
 time it was blocked: only that stop ended with the call's return.
 

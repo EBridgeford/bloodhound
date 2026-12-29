@@ -22,7 +22,7 @@ What the numbers mean:
 - Functions are sampled, program code only. "Own code" leaves out callees. "In parts": each sample counts for one function, library time for its caller. ± is the 95% range of sampling.
 - Call sites count samples, not calls.
 - A place: the call, the program's inner functions, caller after `<`. Idle threads block too. "Last sample before": only the nearest known place.
-- Without `--calls` only futex calls are counted by place; in windows, not scaled up.
+- Without `--calls` only futex and wait4 calls are counted by place; in windows, not scaled up.
 - `diff` of several runs a side gives medians [lowest-highest].
 - "Not recorded" is not zero.
 

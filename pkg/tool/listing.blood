@@ -111,7 +111,7 @@ fn rows_of(code: bh_store.Code, keep: Vec<bool>) -> (Vec<CodeRow>, u64, u64) {
 }
 
 fn skipped_text(n: u64, samples: u64) -> str {
-    let had = if samples == 0u64 { "" } else if samples == 1u64 { " with 1 sample" } else { " with ${count(samples)} samples" }
+    let had = if samples == 0u64 { "" } else { " with ${amount(samples, "sample", "samples")}" }
     let many = if n == 1u64 { "instruction" } else { "instructions" }
     "        .. ${count(n)} ${many}${had}"
 }
@@ -123,7 +123,7 @@ pub fn listing_text(c: CodeFacts) -> str {
         out.push("${head}  code not shown: ${c.missing}")
         return lines_text(out)
     }
-    out.push("${head}  ${count(c.samples)} samples on its instructions (sampler: ${c.sampler})")
+    out.push("${head}  ${amount(c.samples, "sample", "samples")} on its instructions (sampler: ${c.sampler})")
     if !c.inlined_into.is_empty() { out.push("inlined into ${c.inlined_into}: only its instructions there are shown") }
     out.push("samples  offset  instruction  ; source, where it changes")
     for r in c.instructions {

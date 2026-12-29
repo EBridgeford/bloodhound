@@ -47,14 +47,14 @@ pub fn thread_facts(run: str, id: str) -> ThreadFacts needs { Store } fails { Qu
 pub fn thread_text(t: ThreadFacts) -> str {
     let out = Vec.new<str>()
     out.push("${t.id} in ${t.run}: thread ${count_or(t.tid)} ${t.name}  process ${t.process}  from ${dur_or(t.start_ns)} to ${dur_or(t.end_ns)}")
-    out.push("exact: running ${dur_or(t.running_ns)}, pushed off CPU ${dur_or(t.pushed_off_ns)}, blocked ${dur_or(t.blocked_ns)}; ${count_or(t.samples)} samples")
+    out.push("exact: running ${dur_or(t.running_ns)}, pushed off CPU ${dur_or(t.pushed_off_ns)}, blocked ${dur_or(t.blocked_ns)}; ${amount_or(t.samples, "sample", "samples")}")
     if !t.functions.is_empty() {
         out.push("most samples by function:")
         for f in t.functions { out.push("  ${count(f.samples)}  ${f.function}  ${f.name}") }
     }
     if !t.waits.is_empty() {
         out.push("most blocked time by place:")
-        for w in t.waits { out.push("  ${w.id}  ${dur(w.total_ns)}  ${count(w.count)} times  ${w.call}  ${w.place}") }
+        for w in t.waits { out.push("  ${w.id}  ${dur(w.total_ns)}  ${amount(w.count, "time", "times")}  ${w.call}  ${w.place}") }
     }
     if !t.events_note.is_empty() { out.push("functions and places: ${t.events_note}") }
     lines_text(out)
@@ -112,11 +112,11 @@ pub fn process_text(p: ProcessFacts) -> str {
     out.push("${p.id} in ${p.run}: process ${count_or(p.pid)} ${p.name}${parent}  from ${dur_or(p.start_ns)} to ${dur_or(p.end_ns)}")
     let command = if p.command.is_empty() { "not recorded" } else { p.command.clone() }
     out.push("command: ${command}")
-    out.push("exact: ${count_or(p.threads)} threads, running ${dur_or(p.running_ns)}")
+    out.push("exact: ${amount_or(p.threads, "thread", "threads")}, running ${dur_or(p.running_ns)}")
     if !p.busiest.is_empty() {
         out.push("threads with the most running time: running, blocked")
         for t in p.busiest { out.push("  ${t.id}  ${dur_or(t.running_ns)}  ${dur_or(t.blocked_ns)}  ${t.name}") }
-        if p.more_threads > 0u64 { out.push("  ${count(p.more_threads)} more threads") }
+        if p.more_threads > 0u64 { out.push("  ${amount(p.more_threads, "more thread", "more threads")}") }
     }
     lines_text(out)
 }
