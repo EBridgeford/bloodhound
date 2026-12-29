@@ -68,10 +68,11 @@ These count as much as the others. A loss is a loss whether or not it was expect
 | Tight loop | `tiny` | Cycle sampling misjudges one dependent chain; no execution counts. perf in IBS operation mode may do better |
 | Very short threads and processes | `shorts threads`, `shorts procs` | Too few samples under 10 ms; shares off by 3 and 17 points so far |
 | Mostly switching threads | `pingpong`, `thermal` | about +200 % CPU on `pingpong` so far. perf and samply should be cheaper, strace with a filter maybe not |
-| Short programs, fixed cost | `true`, the compiler's edit build | 25 to 35 ms once, and per thread and process: edit build about +22 % |
+| Short programs, fixed cost | `true`, the compiler's edit build | About 14 ms once, and per thread and process: edit build about +10 %, with `--full` +19 % |
+| Short programs, locks | `wakers`, `pingpong` in the ordinary setting | Locks are not recorded in short runs without `--full`; polling in naps under 5 ms has no call |
 | Own allocator | `ownalloc`, `alloc arena`, the Blood programs | No numbers, or only arena blocks. heaptrack and jemalloc see more |
 | Exec and static | `alloc exec`, `alloc fork`, stripped static | `--allocs` gives nothing. heaptrack follows children; neither does static |
-| Waits in `epoll` and reads | `epollw`, the gap of `chain` | Waker not recorded; the chain stops. strace can show the write; perf as ordinary user cannot |
+| Waits in `epoll` and reads | `epollw`, the gap of `chain` | Waker not recorded. A child whose pipe closed is shown as not proved; for anything else the chain stops. Cold compiler build: without `--full` it stopped early in 3 of 6 runs. strace can show the write; perf as ordinary user cannot |
 | Heavy in calls | `io`, `contend` | Cost per traced call; `getpid` not recorded ("cannot"). Record loss in bursts |
 | Waits without a call | `spin` | No lock seen at all; drd and uftrace may see it |
 | Peaks between readings | `spike` | Memory is read every 50 ms or more; massif and heaptrack see every allocation |
@@ -95,6 +96,7 @@ The same limit for every tool. "Median error" and "worst" are over the known qua
 | Who ended a wait | Waker thread and way right for at least 95 % of known waits and wrong for none. `contend`: wrong under 0.1 % |
 | Waker's function, time of its call | Function equal; time within 0.1 ms |
 | Lock: waits and total time per lock | Count exact, total within 1 %. Holds (`wakers`, `spin`): each within 10 % or 1 ms, function equal |
+| Chain, steps marked "not proved" | Never counted as right; reported apart, with how many were right and wrong. The unmarked part is judged by the next row |
 | Chain | Threads in order, none added; each boundary inside the program's two clock reads (0.1 ms slack); states add to the length within 1 %; sleep, gap and step functions within 25 ms or 20 % |
 | Peak resident memory, each step, each spike | Within 1 MB (`check.py`'s limit); of the sum over processes where there are several. Time of a step within 100 ms |
 | Page faults by function | Exact counts within 3 pages; sampled shares within 2 points |
@@ -194,7 +196,7 @@ first runs each on an unscored program. Section 5 says which tools start here.
 | perf stat -r | `perf stat -r 10 A`, then B | the same with `-e task-clock,cycles:u,instructions:u` | its output |
 | poop 0.5.0 (2026-05-04) | `poop A B` | `poop -d 20000 A B` | its table |
 | perf diff | two `perf record` | as for shares, 9 runs a side taken in turn, one pair shown | `perf diff a b` |
-| bloodhound (one commit, `--release`) | `bloodhound run P` | `run`; `--calls` for other calls; `--allocs`; `diff --runs 10 'A' 'B'` | `show` pages, `show chain`, `show memory`, `query --json` |
+| bloodhound (one commit, `--release`) | `bloodhound run P` | `run --full` for locks, chain and page faults; `--calls` for other calls; `--allocs`; `diff --runs 10 'A' 'B'` | `show` pages, `show chain`, `show memory`, `query --json` |
 
 `C` above is the list of calls the question is about; `--seccomp-bpf` works only with `-f` and `-e trace=`. hyperfine, poop and
 perf stat -r are used as they work: one command's runs, then the other's (hyperfine did so here; we found no option to take them
@@ -261,7 +263,7 @@ helgrind finds races and lock-order errors, not waits or holds, so it is not com
 **What is lost by the refusals.** perf sched, offwaketime and bpftrace are the usual answers to "who woke this thread"; with
 them refused, only strace (by inference) and bloodhound can name who ended a wait in the locks and chain areas, so a win there is a win for an
 ordinary user only, and the report says so in those words. bcc's off-CPU tools also cover `epoll` and reads, where bloodhound has
-nothing. We expect samply would be a strong rival on cost and short threads. Numbers with more rights need the owner
+only the unproved mark for a child whose pipe closed. We expect samply would be a strong rival on cost and short threads. Numbers with more rights need the owner
 (section 9); no script changes a system setting or uses `sudo`.
 
 ## 6. Conditions, versions, what is published

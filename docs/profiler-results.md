@@ -9,7 +9,7 @@ Intel, on another kernel or in a virtual machine.
 | P1 | Running + pushed off + blocked = lifetime, 1% | 0.000% off on every thread checked. Until stage D, a thread left running after the program's end could be 50 to 120 µs over (5 of 160 recordings of a 3 ms one; none of 160 since). Running time of busy threads against their own clock: within 0.6%, but 1.2% low over a run of 2,000 short threads and 6% low over 1,000 short processes | Pass; **misses for threads and processes under about 10 ms** |
 | P2 | Shares within 2 points | Within 2 points on the programs that split work, recurse, or lack frame pointers, lines or symbols. `tiny` is 8 points off, short threads 3, short processes 17 | **Miss on three programs** |
 | P3 | Every stop once, in order | 160 of 160 stops of known length, start within 0.03 ms, length within 0.15 ms | Pass |
-| P4 | At most 1% for samples, 5% with waits | Samples 1.2%, with waits 1.4% on a 10 s program (3.1% in the first run after a boot, see Cost). Programs of about 1 to 6 s: 1.3 to 4.6% with waits, one at 5.7%. The Blood compiler, cold: 4.7% | Samples **miss narrowly**; waits pass but for the kinds of program below. Short programs with many threads **miss**: a compiler's edit build about +22% |
+| P4 | At most 1% for samples, 5% with waits | Samples 1.2%, with waits 1.4% on a 10 s program (3.1% in the first run after a boot, see Cost). Programs of about 1 to 6 s: 1.3 to 4.6% with waits, one at 5.7%. The Blood compiler, cold: 4.7% | Samples **miss narrowly**; waits pass but for the kinds of program below. Short programs with many threads **miss**: a compiler's edit build +9.9% (+18.6% with `--full`), see "After stage F" |
 | P5 | 16 MB for stored data; 250 MB an hour after the first 250 | One hour, 20,915 threads: memory 48 MB in all, 27 MB more than at the start, flat after half an hour. Disk 483 MB while recording, 505 MB with the totals; the allowance is 498 | **Memory misses as measured from outside; disk misses by 1%** |
 | P6 | Report 100 ms after a 10 s run | 75 ms, start-up included (62 in an earlier session). At most 96 ms over 31 programs. 0.3 s after a cold compiler build of 19 processes, 3.3 s after the hour | Pass |
 | P7 | Exact or sampled, losses shown | Every reduction and loss tested is shown. Two silent ones were found by the hour and by agents, and fixed | Pass, as far as tested |
@@ -42,7 +42,7 @@ The compiler building this repository cold, five pairs: 40.1 s of CPU against 38
 **The limiter cannot hold 5%** for programs that mostly switch threads (pingpong, and thermal with 17,000 stops a second), start many
 short threads or processes, or are short and make many small calls. Thread stops are never given up, and with tracing off most of the cost
 of such programs stays. **Short programs with many threads or processes miss P4**: a
-compiler's edit build (2.2 s of CPU, 55 threads, 23 processes) costs about 22% of CPU (12.7% at stage D), 500 short processes 53%, 5,000 short threads 15%.
+compiler's edit build (2.05 s of CPU, 55 threads, 23 processes) costs 9.9% of CPU (12.6% at stage D, 21.5% at stage F), 500 short processes 53%, 5,000 short threads 15%.
 
 ## Recording cost, estimated
 
@@ -179,6 +179,79 @@ Known share of the chain, median: cold 32% (the unproved prototype 76%), edit 68
 when last measured; the estimate of the recording cost shows about 60% of the real cost on an edit build; `--allocs` costs 2.5 to 6.5% CPU against an aim of 3%, stops at a later `exec`
 and does not see `memalign`, `valloc` or `mmap`; `diff` marks very small differences "ranges apart" when a number hardly varies; `diff --runs` keeps a program's
 whole stderr in memory. The nine tests of `pkg/demangle` were empty until this stage.
+
+## After stage F: a cheaper default
+
+Stage D is 8465733, stage F 6f2f966. "Default" and `--full` are the tool after this round. `BLOOD_JOBS=8`, Blood 0.0.26, quiet machine, ways
+taken in turn. Added CPU, median of the paired differences [range]; for `true` the whole CPU and wall time.
+
+| Program | Rounds | Stage D | Stage F | Default | `--full` |
+|---|---|---|---|---|---|
+| `true`, CPU | 15 | 24 ms | 34 ms | **16 ms** [15-17] | 26 ms |
+| `true`, wall | 15 | 78 ms | 93 ms | **16 ms** [14-17] | 73 ms |
+| Threads passing a lock (`fixtures/measure/gil.py`, 0.25 s) | 9 | +40% [34-56] | +114% [106-139] | **+18%** [13-31] | +50% [43-61] |
+| Compiler, edit, 2.05 s of CPU | 11 | +12.6% [11.9-15.2] | +21.5% [18.7-27.1] | **+9.9%** [8.5-11.9] | +18.6% [16.3-21.3] |
+| split-c, 10 s | 7 | +1.5% [1.0-2.0] | +1.4% [1.2-1.9] | +1.4% [1.1-2.1] | +1.7% [1.3-3.0] |
+| Compiler, cold, 179 s of CPU | 6 | +3.7% | +3.8% | +3.9% | +2.9% |
+
+**The aim of 5% on the edit build is missed**, by half. In the cold build one plain run took 24% longer than the others, so the ranges reach
+from -17 to +9% and the four ways cannot be told apart; 5 rounds of nearly the same tool in another session gave +4.2% [4.0-4.5].
+
+**Where it goes.** Parts switched off one after another on the edit build (11 rounds, medians, noise about 15 ms):
+
+| Left on | Added CPU |
+|---|---|
+| Everything in the default | 184 ms |
+| without CPU samples and page faults by place (alone they save 17 and 23 ms: they share the looking up of callers) | 101 ms |
+| and without the four hardware counters | 84 ms |
+| and without totals and summary | 71 ms |
+| and without memory readings and the reading of waits from outside | 54 ms |
+| and without the event for program names: what is left is threads, processes and exact waits | 31 ms |
+
+- By kind: about 14 ms once for each run (`true`). For each thread about 15 us for an ordinary event and 110 us for a tracepoint; at stage F
+  all events of a thread took 0.69 ms, which is why the default opens only two tracepoints, and late.
+- About 105 ms of the edit build's cost is the recorder's own CPU time. The rest is taken to be the kernel's work in the program (inferred).
+- Tried, and saved nothing that could be measured: recording one page fault in 149 or 251 in place of 37; leaving out cache and branch misses. Without
+  page faults by place at all it would still be 9%.
+
+**What the default leaves out.** Locks and wake-ups are recorded from about 1 s into a cold build and not at all in a short run, which then says so;
+page faults by function are sampled from the start; a child or thread that ended a wait is known from its end and not from the call.
+`--full` brings the rest back. In the agent trials this cost one answer (below).
+
+**The chain of waits**, share of its length, same recordings as the cost:
+
+| Build | Proved | Not proved | Not known |
+|---|---|---|---|
+| Edit, default (11 runs) | 67% [65-69] | 12% [11-16] | 20% [15-24] |
+| Edit, `--full` (11) | 68% [53-71] | 17% [12-20] | 17% [11-32] |
+| Cold, default (6) | 34% [30-45] | 0 to 1% in 3 runs, 47 to 51% in 3 | 55 to 66% in 3 runs, 13 to 21% in 3 |
+| Cold, `--full` (6) | 34% [27-37] | 56% [52-58] | 10% [8-18] |
+
+"Not proved" goes on into a child whose pipe closed during a wait in `epoll`. It adds nothing to the proved share. **In half of the cold builds
+the default does not get that far:** its tracing of locks has fewer and longer windows than `--full` (5 to 13 against 22 to 30), and where a gap
+covers the moment the idle job threads are woken, the chain stays on such a thread for the 14 to 18 s in which `clang` ran.
+
+**Agents**, the 34 cases of stage F recorded again with the default (`marten` with `--allocs`), blind, three votes:
+
+| 58 trials | Stage D | Stage F | Default |
+|---|---|---|---|
+| Right | 52 | 57 | 56 |
+| Commands, median | 3 | 3 | 3 |
+| Tokens read, median | 3,579 | 3,313 | 2,924 |
+| Within 2,000 tokens | 14 | 15 | 14 |
+
+- By set, stage F to default: waits 3,910 to 3,816, large 3,514 to 2,935, small 2,510 to 2,526. **The target of 2,000 is missed.** The commands of the
+  stage F trials replayed gave 2,835: agents used part of what was saved to ask more.
+- Wrong: `courier` (1.2 s; it polls in naps of 2 ms. Locks are not recorded in so short a run and waits under 5 ms are not read from outside, so the
+  call was not known; right at stage F) and one of three of `lupin` (lock and function right, not what is done while it is held).
+
+**Fixed:** the call of a long wait was dropped when its stack could not be walked whole, mostly on CPython's threads; the chain of such a program was 74%
+not known, now 3% with `--full`. Recorded with the default, `held` and `held.py` (0.85 s: one thread sleeps holding a lock, three wait) are still 76% and 74% not known:
+locks are opened after the main thread has begun to wait for the others, and the output points to `--full`. Waits just over 5 ms are often missed by the reading from outside (90 of 100 at 5.2 ms, none at 7).
+
+**Known defects:** 5 of 6 cold builds lost about 240,000 records of traced calls in a burst (3 of 6 at stage F, 2 of 6 with `--full`); the summary says so.
+With other work on the machine, locks were not opened in 5 of 10 runs of a program made to race with it; those runs said so.
+Joins rely on where glibc keeps the joined thread's stack (2.44; musl not tested).
 
 ## One hour
 

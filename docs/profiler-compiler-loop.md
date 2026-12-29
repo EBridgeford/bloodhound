@@ -186,7 +186,7 @@ Six more jobs shorten an edit by 75 ms, 7%, which agrees with the chain: most of
 **What an experiment could be chosen from now.** For the edit: the functions on the chain (in r4, another edit, `QuerySession.check` is the largest in two stretches)
 rather than those with most CPU time over all threads. For the cold build: what happens between 10.6 s and 26.0 s. These are places to look, not causes.
 
-**Limits seen.** Recording an edit build costs about a fifth more CPU, so its absolute times are too high. A cold build loses about 187,000 records of
+**Limits seen.** Recording an edit build cost about a fifth more CPU (about a tenth since, without `--full`), so its absolute times are too high. A cold build loses about 187,000 records of
 `futex` calls in a burst. A single edit recording can lose a third of its chain to a gap: record several and compare.
 
 ## Running it again
