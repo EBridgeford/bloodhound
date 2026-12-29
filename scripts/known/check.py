@@ -22,6 +22,7 @@ import select
 import shlex
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -1543,7 +1544,135 @@ def case_allocs():
         alloc_refused("allocs stripped static", [exe("alloc-static"), "heap", "1", "1", "200"], "statically")
 
 
+# ---- repeated comparisons: diff --runs ----
+
+# the columns of runs that diff compares
+REPEAT_METRICS = ("wall_ns", "threads", "processes", "running_ns", "program_ns", "kernel_ns", "pushed_off_ns",
+                  "blocked_ns", "instructions", "cycles", "cache_misses", "branch_misses", "page_faults",
+                  "read_calls", "read_bytes", "write_calls", "write_bytes", "peak_rss")
+
+
+def repeat_diff(w, n, a, b, json_out=True):
+    """`diff --runs n` of two commands of the repeat program, each a list of its arguments."""
+    commands = [shlex.join([exe("repeat"), *map(str, c)]) for c in (a, b)]
+    return subprocess.run([*bloodhound(), "diff", *(["--json"] if json_out else []), "--runs", str(n), *commands],
+                          env=w.env, capture_output=True, text=True, errors="replace", timeout=900)
+
+
+def repeat_compared(w, label, n, a, b):
+    """The facts of the comparison and each side's rows of runs."""
+    p = repeat_diff(w, n, a, b)
+    exact(f"{label}: exit status", 0, p.returncode)
+    if p.returncode:
+        raise RuntimeError(p.stderr.strip()[-300:])
+    facts = json.loads(p.stdout)
+    rows = []
+    for side in ("a_runs", "b_runs"):
+        sql = f"SELECT * FROM runs WHERE run IN ({','.join(repr(r) for r in facts[side])})"
+        q = subprocess.run([*bloodhound(), "query", "--json", *facts[side], sql], env=w.env, capture_output=True,
+                           text=True, check=True, timeout=300)
+        rows.append(parse_rows(q.stdout))
+    exact(f"{label}: runs compared a side", [n, n], [len(rows[0]), len(rows[1])])
+    return facts, rows[0], rows[1]
+
+
+def apart(a, b, column):
+    """Whether the lowest to highest of the two sides do not overlap; None when a side lacks the column."""
+    x, y = [r[column] for r in a], [r[column] for r in b]
+    if None in x or None in y:
+        return None
+    return max(x) < min(y) or max(y) < min(x)
+
+
+def median(rows, column):
+    return statistics.median(r[column] for r in rows)
+
+
+def ratio(label, a, b, truth, limit):
+    got = median(b, "instructions") / median(a, "instructions")
+    line(f"{label}: instructions, B / A", f"{truth:.3f}", f"{got:.3f}", f"{got - truth:+.3f}", limit,
+         abs(got - truth) <= limit)
+
+
+def case_repeat():
+    with Workdir() as w:
+        label = "repeat, B does 20 % more"
+        facts, a, b = repeat_compared(w, label, 5, ["work", 50], ["work", 60])
+        # the program's startup is in both sides' counts, a few parts in a thousand of them
+        ratio(label, a, b, 1.2, 0.01)
+        exact(f"{label}: ranges of instructions apart", True, apart(a, b, "instructions"))
+        busy = [f for f in facts["functions"] + facts["own_code"] if f["name"] == "busy"]
+        exact(f"{label}: busy is listed", 1, len(busy))
+        line(f"{label}: own time of busy, B / A", 1.2,
+             f"{busy[0]['own_b']['median'] / busy[0]['own_a']['median']:.3f}" if busy else "-", "-", "CPU time", None)
+    with Workdir() as w:
+        label = "repeat, B equals A"
+        _, a, b = repeat_compared(w, label, 3, ["work", 50], ["work", 50])
+        ratio(label, a, b, 1.0, 0.005)
+    with Workdir() as w:
+        label = "repeat, slow first run"
+        _, a, b = repeat_compared(w, label, 3, ["cached", w.path / "a", 30], ["cached", w.path / "b", 30])
+        cold = [t["call"] for t in read_truth(w.truth)]
+        exact(f"{label}: the slow calls are the two warm-ups", [1, 1, 0, 0, 0, 0, 0, 0], cold)
+        counts = [r["instructions"] for r in a + b]
+        line(f"{label}: most / fewest instructions of the compared runs", "1.00 (the slow one: 2)",
+             f"{max(counts) / min(counts):.3f}", "-", "1.01", max(counts) / min(counts) < 1.01)
+    with Workdir() as w:
+        label = "repeat, 2 % drift a run"
+        _, a, b = repeat_compared(w, label, 6, ["drift", w.path / "k", 50], ["drift", w.path / "k", 50])
+        iters = [t["iters"] for t in read_truth(w.truth)][2:]
+        side = [i % 4 in (0, 3) for i in range(len(iters))]
+        x, y = ([v for v, s in zip(iters, side) if s is want] for want in (True, False))
+        ratio(label, a, b, statistics.median(y) / statistics.median(x), 0.005)
+        exact(f"{label}: ranges of instructions overlap", False, apart(a, b, "instructions"))
+        line(f"{label}: all A then all B would have given", "-",
+             f"{statistics.median(iters[6:]) / statistics.median(iters[:6]):.3f}", "-", "-", None)
+    with Workdir() as w:
+        label = "repeat, third run fails"
+        # calls 1 and 2 are the warm-ups
+        fail = ["fail", w.path / "k", 5, 5]
+        p = repeat_diff(w, 5, fail, fail, json_out=False)
+        exact(f"{label}: exit status", 1, p.returncode)
+        exact(f"{label}: no comparison", "", p.stdout)
+        for what in ("run 3 of 10 (B, r5) failed: exit code 5", "repeat: broke at call 5",
+                     "A 1 of 5 (r3), B 1 of 5 (r4); no comparison"):
+            exact(f"{label}: says '{what}'", True, what in p.stderr)
+    with Workdir() as w:
+        label = "repeat, B blocks 200 ms longer"
+        facts, _, _ = repeat_compared(w, label, 3, ["block", 50], ["block", 250])
+        here = [x for x in facts["waits"] if "wait_here" in x["place"]]
+        exact(f"{label}: the place is listed", 1, len(here))
+        if here:
+            near(f"{label}: blocked there, B - A", 200e6, here[0]["b"]["median"] - here[0]["a"]["median"], 30e6)
+            exact(f"{label}: ranges apart", True, here[0]["a"]["high"] < here[0]["b"]["low"])
+    with Workdir() as w:
+        p = subprocess.run([*bloodhound(), "diff", "--runs", "3", "true | cat", "true"], env=w.env,
+                           capture_output=True, text=True, timeout=60)
+        exact("repeat, a pipe: refused", 2, p.returncode)
+        exact("repeat, a pipe: nothing recorded", False, (w.home / "runs").exists())
+
+
+def case_repeat_equal():
+    """Not in the gate: it measures chance. 20 comparisons of equal programs with N = 5."""
+    total = separate = 0
+    by = collections.Counter()
+    for _ in range(20):
+        with Workdir() as w:
+            _, a, b = repeat_compared(w, "repeat equal", 5, ["work", 50], ["work", 50])
+            for column in REPEAT_METRICS:
+                got = apart(a, b, column)
+                if got is None:
+                    continue
+                total += 1
+                if got:
+                    separate += 1
+                    by[column] += 1
+    line("repeat equal, N = 5, 20 comparisons: metrics whose ranges do not overlap", "0.8 % by chance",
+         f"{separate} of {total} = {100 * separate / total:.1f} % ({dict(by)})", "-", "-", None)
+
+
 CASES = {
+    "repeat": case_repeat, "repeat_equal": case_repeat_equal,
     "allocs": case_allocs, "split": case_split, "tiny": case_tiny, "waits": case_waits, "crowd": case_crowd, "pingpong": case_pingpong,
     "memory": case_memory, "recurse": case_recurse, "shorts": case_shorts, "deaths": case_deaths, "io": case_io,
     "nofp": case_nofp, "tree": case_tree, "calls_more": case_calls_more, "full_disk": case_full_disk,
@@ -2048,7 +2177,7 @@ def waiting(name):
 def gate():
     global judging
     for name in CASES:
-        if waiting(name):
+        if waiting(name) or name == "repeat_equal":
             continue
         judging = name not in LEFT_OUT
         guarded(name, CASES[name])

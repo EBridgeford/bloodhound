@@ -698,7 +698,7 @@ test "diff of two groups" {
         let path = made(dir6.path(), "")?
             let d = ran(path, ["diff", "r1..r2", "r3,r4"])
             assert_has(d, "A r1,r2 (2 runs), B r3,r4 (2 runs): A -> B (B-A), medians; [lowest-highest]")
-            assert_has(d, "wall: 1.21 s -> 1.93 s [1.90-1.95] (+715.0 ms)")
+            assert_has(d, "wall: 1.21 s -> 1.93 s [1.90-1.95] (+715.0 ms; ranges apart)")
             assert_has(d, "difference within the runs' own range: threads, processes")
             assert_has(d, "page faults")
             assert_has(d, "f1 jobq::parse_row")
@@ -758,6 +758,43 @@ test "query and schema" {
             assert_has(both, "[{\"columns\":[\"a\"]")
             assert_has(ran(path, ["query", "SELECT 1; DELETE FROM runs"]), "error: statement 2: ")
             assert_no_judging(USAGE)
+    }
+}
+
+test "a command of diff --runs is split into words and nothing is expanded" {
+    let split = shell_words("prog 'a b' \"c \\\"d\\\" $$x\" e\\ f '' -n=1")?
+    assert split.len() == 6u64
+    assert std.text.join(split, "|") == "prog|a b|c \"d\" $$x|e f||-n=1"
+    assert std.text.join(shell_words("sh -c 'a | b > c'")?, "|") == "sh|-c|a | b > c"
+    for bad in ["a $$x", "a | b", "a; b", "a < f", "a > f", "ls *.c", "a & b", "ls ~", "a `b`", "a 'b", "a \\", "   "] {
+        let refused = false
+        try { let _ = shell_words(bad)? } catch { UsageError { .. } => { refused = true } }
+        assert refused
+    }
+}
+
+test "diff --runs: the order, the line that says it, and what a failed run left on stderr" {
+    let order = ""
+    for i in 0u64..12u64 { order.push(if side_of(i) { "A" } else { "B" }) }
+    assert order == "ABBAABBAABBA"
+    assert order_line(3u64, "r3", "r8", "") == "recorded r3 to r8 in the order A B B A A B, after one warm-up run of each, not compared; program output not shown\n"
+    assert_has(order_line(10u64, "r3", "r22", "load before the runs 9.10 on 16 CPUs"), "A B B A A B B A .., after")
+    assert load_line("9.10 1.00 1.00 2/300 4", 16u64) == "load before the runs 9.10 on 16 CPUs"
+    assert load_line("1.20 9.00 9.00 2/300 4", 16u64) == ""
+    assert last_lines("1\n2\n3\n4\n5\n6\u{1b}[31m\n\n") == "  2\n  3\n  4\n  5\n  6\\x1b[31m\n"
+    assert last_lines("") == ""
+    match move parsed(["diff", "--runs", "3", "--calls", "a 1", "b"])?.command {
+        .Repeat { options, n, a, b } => {
+            assert n == 3u64 && options.calls && !options.allocs
+            assert std.text.join(a, "|") == "a|1" && std.text.join(b, "|") == "b"
+        },
+        _ => std.test.fail_msg("not a repeat"),
+    }
+    for argv in [["diff", "--runs", "0", "a", "b"], ["diff", "--runs", "51", "a", "b"], ["diff", "--runs", "3", "a", ""], ["diff", "--calls", "r1", "r2", ""]] {
+        let words = [w.clone() for w in argv if !w.is_empty()]
+        let refused = false
+        try { let _ = parsed(words.view_of())? } catch { UsageError { .. } => { refused = true } }
+        assert refused
     }
 }
 
@@ -838,7 +875,7 @@ layer Recorder.Fixed: Recorder {
     fn record(options: RecordOptions, args: [str]) -> Recorded fails { RecordError } {
         if args[0u64] == "missing" { fail RecordError.NotStarted { why: "cannot run missing" } }
         if args[0u64] == "unprofiled" { fail RecordError.NotSaved { why: "no events for this user", status: 3i32 * 256i32 } }
-        Recorded { run: "r1", status: 9i32 }
+        Recorded { run: "r1", status: 9i32, problem: "" }
     }
 }
 

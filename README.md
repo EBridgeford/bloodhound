@@ -60,6 +60,7 @@ bloodhound show t1            # the main thread over time; --from 1 --to 2 --sli
 bloodhound show r1 r2 f1 --code   # its instructions with the samples on each
 bloodhound around w1 r1       # what every thread did around the longest wait
 bloodhound diff r1,r3 r2,r4   # several runs a side: medians and spread
+bloodhound diff --runs 5 'prog old' 'prog new'   # record 5 of each, in turns, and compare
 bloodhound query "SELECT * FROM threads"       # read-only SQL
 bloodhound query --schema     # or --schema TABLE for one table
 ```

@@ -1,0 +1,323 @@
+namespace bloodhound
+
+// `diff --runs N 'A' 'B'`: record both commands several times, in turns, and compare what was recorded.
+
+priv const F_DUPFD_CLOEXEC: i64 = 1030i64
+priv const O_RDWR_CLOEXEC: i64 = 524290i64
+priv const SYS_OPEN: i64 = 2i64
+priv const SYS_LSEEK: i64 = 8i64
+priv const SYS_DUP2: i64 = 33i64
+priv const SYS_FCNTL: i64 = 72i64
+priv const SYS_MEMFD_CREATE: i64 = 319i64
+priv const SYS_PIDFD_OPEN_NR: i64 = 434i64
+priv const TCGETS: u64 = 21505u64
+priv const SEEK_END: i64 = 2i64
+priv const SIGINT_NR: i32 = 2i32
+priv const STDERR_TAIL: u64 = 4096u64
+priv const STDERR_LINES: u64 = 5u64
+
+/// `code` is the exit code. After a signal that stopped the runs, `signal` is it, and bloodhound ends by it.
+@derive(Copy)
+pub struct Repeated { pub code: u8, pub signal: i32 }
+
+/// Whether recorded run `i` (from 0) is of A. The order is A B B A A B B A.., so that a steady drift of the
+/// machine or the program falls on both alike.
+pub fn side_of(i: u64) -> bool { i % 4u64 == 0u64 || i % 4u64 == 3u64 }
+
+// The order of the first `runs` recorded runs as letters.
+fn order_letters(runs: u64) -> str {
+    let out = ""
+    for i in 0u64..runs { out.push(if side_of(i) { "A" } else { "B" }) }
+    out
+}
+
+/// The line that says how the compared runs were made. `load` is "" when the machine was not busy.
+pub fn order_line(n: u64, first: str, last: str, load: str) -> str {
+    let shown = std.num.min(2u64 * n, 8u64)
+    let letters = order_letters(shown)
+    let order = std.text.join([letters[i..i + 1u64].clone() for i in 0u64..shown], " ")
+    let more = if 2u64 * n > shown { " .." } else { "" }
+    let busy = if load.is_empty() { "" } else { "; ${load}" }
+    "recorded ${first} to ${last} in the order ${order}${more}, after one warm-up run of each, not compared; program output not shown${busy}\n"
+}
+
+/// What is said of a machine that was busy before the first run: "" below half a runnable thread a CPU.
+pub fn load_line(loadavg: str, cpus: u64) -> str {
+    let first = loadavg.split(" ")[0u64].clone()
+    let load = std.num.parse_f64(first) ?? 0.0
+    if cpus == 0u64 || load < cpus.to_f64() / 2.0 { return "" }
+    "load before the runs ${name(first, 12u64)} on ${cpus} CPUs"
+}
+
+fn syscall(nr: i64, a: i64, b: i64, c: i64) -> i64 needs { bh_sys.Raw } {
+    match try bh_sys.Raw.c_syscall6(nr, a, b, c, 0i64, 0i64) {
+        .Ok(r) => r,
+        .Err(e) => bh_sys.neg_errno(e),
+    }
+}
+
+// A copy of `fd` above the standard three that no program inherits, or -1.
+fn set_aside(fd: i64) -> i64 needs { bh_sys.Raw } {
+    let r = syscall(SYS_FCNTL, fd, F_DUPFD_CLOEXEC, 10i64)
+    if r < 0i64 { -1i64 } else { r }
+}
+
+// `fd` moved above the standard three.
+fn moved_up(fd: i64) -> i64 needs { bh_sys.Sys, bh_sys.Raw } {
+    if fd < 0i64 { return -1i64 }
+    let up = set_aside(fd)
+    let _ = bh_sys.Sys.close(fd.to_i32())
+    up
+}
+
+// The three standard streams of bloodhound while they stand for those of a recorded program: stdin and stdout are
+// /dev/null and stderr is a file in memory, read when the run fails.
+@derive(Copy)
+priv struct Streams { saved: [i64; 3], errors: i64 }
+
+// Replaces the standard streams; .None, with them unchanged, when that cannot be done. `page` is a zeroed page,
+// whose start serves as the empty name of the memory file and which holds the path of /dev/null at 16.
+fn streams_away(page: u64) -> Option<Streams> needs { bh_sys.Sys, bh_sys.Raw } {
+    let path = std.bytes.Bytes.new()
+    path.push_str("/dev/null")
+    path.push_byte(0u8)
+    let _ = bh_sys.Sys.poke(page + 16u64, path.view_of())
+    let null = moved_up(syscall(SYS_OPEN, (page + 16u64).to_i64(), O_RDWR_CLOEXEC, 0i64))
+    let errors = moved_up(syscall(SYS_MEMFD_CREATE, page.to_i64(), 1i64, 0i64))
+    if null < 0i64 || errors < 0i64 {
+        if null >= 0i64 { let _ = bh_sys.Sys.close(null.to_i32()) }
+        if errors >= 0i64 { let _ = bh_sys.Sys.close(errors.to_i32()) }
+        return .None
+    }
+    let saved = [set_aside(0i64), set_aside(1i64), set_aside(2i64)]
+    let _ = syscall(SYS_DUP2, null, 0i64, 0i64)
+    let _ = syscall(SYS_DUP2, null, 1i64, 0i64)
+    let _ = syscall(SYS_DUP2, errors, 2i64, 0i64)
+    let _ = bh_sys.Sys.close(null.to_i32())
+    .Some(Streams { saved, errors })
+}
+
+// Puts the streams back and returns the end of what was written on stderr.
+fn streams_back(s: Streams) -> str needs { bh_sys.Sys, bh_sys.Raw } {
+    for i in 0u64..3u64 {
+        if s.saved[i] >= 0i64 {
+            let _ = syscall(SYS_DUP2, s.saved[i], i.to_i64(), 0i64)
+            let _ = bh_sys.Sys.close(s.saved[i].to_i32())
+        } else {
+            let _ = bh_sys.Sys.close(i.to_i64().to_i32())
+        }
+    }
+    let size = syscall(SYS_LSEEK, s.errors, 0i64, SEEK_END)
+    let want = std.num.min(if size < 0i64 { 0u64 } else { size.to_u64() }, STDERR_TAIL)
+    let tail = std.bytes.Bytes.zeroed(want)
+    let got = 0i64
+    if want > 0u64 && syscall(SYS_LSEEK, s.errors, size - want.to_i64(), 0i64) >= 0i64 {
+        got = bh_sys.Sys.read(s.errors.to_i32(), mut tail.slice_mut(0u64, want))
+    }
+    let _ = bh_sys.Sys.close(s.errors.to_i32())
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..(if got < 0i64 { 0u64 } else { got.to_u64() }) { out.push_byte(tail.view_of()[i]) }
+    out.into_str_lossy()
+}
+
+/// The last lines of a program's stderr, as data: escaped, shortened and indented.
+pub fn last_lines(text: str) -> str {
+    let lines = text.split("\n")
+    let end = lines.len()
+    while end > 0u64 && lines[end - 1u64].is_empty() { end = end - 1u64 }
+    let out = ""
+    for i in end.saturating_sub(STDERR_LINES)..end { out = "${out}  ${name(lines[i], 160u64)}\n" }
+    out
+}
+
+// How a program that did not succeed ended, from the status wait4 gives.
+fn ending(status: i32) -> str {
+    let signal = status & 127i32
+    if signal != 0i32 { "ended by signal ${signal}" } else { "exit code ${(status >> 8i32) & 255i32}" }
+}
+
+// Whether a signal reached bloodhound or its process group. A child that only waits, and keeps the default action
+// for these signals, dies of one that the terminal sends to the group while the recorded program runs; one sent to
+// bloodhound alone between runs waits in `signals` and is handed on to that child.
+fn stopped(signals: i32, witness: i32, witness_fd: i32) -> bool needs { bh_sys.Sys, bh_sys.Raw } {
+    let sent = if signals >= 0i32 { bh_sys.forward_pending(signals, witness).is_some() } else { false }
+    if witness_fd < 0i32 { return sent }
+    let fds = std.bytes.Bytes.new()
+    fds.push_u32_le(witness_fd.to_i64().to_u64().to_u32())
+    fds.push_u16_le(1u16)
+    fds.push_u16_le(0u16)
+    // long enough for a child that the signal reached to have ended
+    match try bh_sys.Raw.c_poll(mut fds.slice_mut(0u64, 8u64), 1u64, if sent { 1000i32 } else { 2i32 }) {
+        .Ok(ready) => sent || ready > 0i32,
+        .Err(_) => sent,
+    }
+}
+
+// The runs kept so far, of each side.
+priv struct Kept { a: Vec<str>, b: Vec<str> }
+
+fn kept_text(k: Kept, n: u64) -> str {
+    let a = if k.a.is_empty() { "none" } else { std.text.join(k.a, ",") }
+    let b = if k.b.is_empty() { "none" } else { std.text.join(k.b, ",") }
+    "finished runs: A ${k.a.len()} of ${n} (${a}), B ${k.b.len()} of ${n} (${b}); no comparison"
+}
+
+@derive(Copy)
+priv enum Stop {
+    /// Every run is made.
+    None,
+    Signal,
+    Failed,
+    NotStarted,
+}
+
+priv struct Plan { home: str, options: RecordOptions, n: u64, a: Vec<str>, b: Vec<str> }
+
+priv struct Made { stop: Stop, warm_ups: Vec<str>, order: Vec<str>, kept: Kept }
+
+// Records the two warm-ups and the 2n runs, and says why it stopped where it did.
+fn record_all(plan: Plan, signals: i32, witness: i32, witness_fd: i32, page: u64) -> Made
+    needs { Recorder, std.sys.Stdio, std.sys.Fs, bh_sys.Sys, bh_sys.Raw }
+{
+    let made = Made { stop: Stop.None, warm_ups: [], order: [], kept: Kept { a: [], b: [] } }
+    // TCGETS answers for a terminal alone
+    let terminal = bh_sys.Sys.ioctl(2i32, TCGETS, page + 64u64) >= 0i64
+    let total = 2u64 * plan.n
+    for step in 0u64..total + 2u64 {
+        let warm = step < 2u64
+        let is_a = if warm { step == 0u64 } else { side_of(step - 2u64) }
+        let side = if is_a { "A" } else { "B" }
+        let which = if warm { "the warm-up run of ${side}" } else { "run ${step - 1u64} of ${total}" }
+        if stopped(signals, witness, witness_fd) {
+            made.stop = Stop.Signal
+            std.sys.Stdio.eprintln("bloodhound: stopped by a signal before ${which}")
+            break
+        }
+        let .Some(streams) = streams_away(page) else {
+            std.sys.Stdio.eprintln("bloodhound: the program's output cannot be kept from the terminal; nothing was run")
+            made.stop = Stop.NotStarted
+            break
+        }
+        let args = if is_a { plan.a.view_of() } else { plan.b.view_of() }
+        let done = try Recorder.record(plan.options, args)
+        let errors = streams_back(streams)
+        match move done {
+            .Err(e) => {
+                match e {
+                    .NotStarted { why } => std.sys.Stdio.eprintln("bloodhound: ${which}: ${name(why, 300u64)}"),
+                    .NotSaved { why, .. } => std.sys.Stdio.eprintln("bloodhound: ${which}: ${name(why, 300u64)}"),
+                }
+                made.stop = Stop.NotStarted
+            },
+            .Ok(r) => {
+                if warm {
+                    // the number stays taken, so no later run gets it
+                    try { std.sys.Fs.remove_tree("${plan.home}/runs/${r.run}")? } catch {
+                        std.sys.IoError { .. } => std.sys.Stdio.eprintln("bloodhound: the warm-up run ${r.run} could not be removed"),
+                    }
+                    made.warm_ups.push(r.run.clone())
+                }
+                if !r.problem.is_empty() && step == 0u64 { std.sys.Stdio.eprintln("bloodhound: ${name(r.problem, 300u64)}") }
+                let saved = if warm { which.clone() } else { "${which} (${side}, ${r.run})" }
+                if stopped(signals, witness, witness_fd) {
+                    made.stop = Stop.Signal
+                    let what = if warm { "" } else { "; ${r.run} is saved as it ended and is not one of the finished runs" }
+                    std.sys.Stdio.eprintln("bloodhound: stopped by a signal in ${which}${what}")
+                } else if r.status != 0i32 {
+                    made.stop = Stop.Failed
+                    let lines = last_lines(errors)
+                    let said = if lines.is_empty() { "; nothing on stderr" } else { "; its stderr ended:\n${lines.trim_end()}" }
+                    std.sys.Stdio.eprintln("bloodhound: ${saved} failed: ${ending(r.status)}${said}")
+                } else {
+                    if !warm {
+                        made.order.push(r.run.clone())
+                        if is_a { made.kept.a.push(r.run.clone()) } else { made.kept.b.push(r.run.clone()) }
+                    }
+                    if terminal { std.sys.Stdio.eprintln("bloodhound: ${saved} done") }
+                }
+            },
+        }
+        if !(made.stop is .None) { break }
+    }
+    made
+}
+
+@derive(std.Json)
+priv struct How { order: str, warm_ups: Vec<str>, warm_ups_compared: bool, load: str }
+
+// The comparison of the finished runs, with how they were made.
+fn compared_output(n: u64, made: Made, load: str, json: bool) -> str needs { Store } fails { QueryError } {
+    if json {
+        let how = std.json.encode(How { order: order_letters(2u64 * n), warm_ups: made.warm_ups.clone(), warm_ups_compared: false, load: load.clone() })
+        let facts = diff_output(made.kept.a.view_of(), made.kept.b.view_of(), true, DIFF_LIMIT.saturating_sub(how.len()))?
+        let body = facts.trim()
+        return "${body[0u64..body.len() - 1u64]},${how[1u64..how.len()]}\n"
+    }
+    let line = order_line(n, made.order[0u64], made.order[made.order.len() - 1u64], load)
+    let facts = diff_output(made.kept.a.view_of(), made.kept.b.view_of(), false, DIFF_LIMIT.saturating_sub(line.len()))?
+    "${line}${facts}"
+}
+
+/// Records and compares. Progress and what went wrong go to stderr, the comparison to stdout.
+pub fn repeat_runs(home: str, options: RecordOptions, n: u64, a: [str], b: [str], json: bool) -> Repeated
+    needs { Store, Recorder, std.sys.Stdio, std.sys.Fs, bh_sys.Sys, bh_sys.Raw }
+{
+    let cpus = bh_sys.Sys.ncpus()
+    let loadavg = std.sys.Fs.read_text("/proc/loadavg") ?? ""
+    let load = load_line(loadavg, if cpus < 0i64 { 0u64 } else { cpus.to_u64() })
+    let plan = Plan {
+        home: home.clone(), options, n,
+        a: [w.clone() for w in a], b: [w.clone() for w in b],
+    }
+    let page = bh_sys.Sys.map_anon(4096u64)
+    if page <= 0i64 {
+        std.sys.Stdio.eprintln("bloodhound: out of memory")
+        return Repeated { code: 1u8, signal: 0i32 }
+    }
+    // The path "/" cannot be executed: should bloodhound be killed, the waiting child ends.
+    let spawned = try bh_sys.spawn_held("/", ["bloodhound"], [])
+    let witness = match move spawned {
+        .Ok(w) => w,
+        .Err(e) => {
+            std.sys.Stdio.eprintln("bloodhound: cannot start a process (error ${e.errno})")
+            return Repeated { code: 1u8, signal: 0i32 }
+        },
+    }
+    let witness_fd = syscall(SYS_PIDFD_OPEN_NR, witness.pid.to_i64(), 0i64, 0i64)
+    let opened = try bh_sys.SignalForwarder.open()
+    let made = match move opened {
+        .Ok(signals) => {
+            let made = record_all(plan, signals.fd(), witness.pid, witness_fd.to_i32(), page.to_u64())
+            signals.close()
+            made
+        },
+        .Err(_) => record_all(plan, -1i32, witness.pid, witness_fd.to_i32(), page.to_u64()),
+    }
+    witness.abandon()
+    if witness_fd >= 0i64 { let _ = bh_sys.Sys.close(witness_fd.to_i32()) }
+    let _ = bh_sys.Sys.munmap(page.to_u64(), 4096u64)
+    match made.stop {
+        .None => {},
+        .Signal => {
+            std.sys.Stdio.eprintln("bloodhound: ${kept_text(made.kept, n)}")
+            return Repeated { code: 1u8, signal: SIGINT_NR }
+        },
+        .Failed => {
+            std.sys.Stdio.eprintln("bloodhound: ${kept_text(made.kept, n)}")
+            return Repeated { code: 1u8, signal: 0i32 }
+        },
+        .NotStarted => {
+            std.sys.Stdio.eprintln("bloodhound: ${kept_text(made.kept, n)}")
+            return Repeated { code: 1u8, signal: 0i32 }
+        },
+    }
+    try {
+        say(compared_output(n, made, load, json)?)
+        Repeated { code: 0u8, signal: 0i32 }
+    } catch {
+        QueryError { msg } => {
+            std.sys.Stdio.eprintln("bloodhound: ${name(msg, 400u64)}\nbloodhound: ${kept_text(made.kept, n)}")
+            Repeated { code: 2u8, signal: 0i32 }
+        },
+    }
+}

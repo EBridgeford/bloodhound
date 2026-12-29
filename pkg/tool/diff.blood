@@ -686,8 +686,14 @@ fn delta(a: Side, b: Side, kind: str) -> str {
     if b.median >= a.median { "+${plain(b.median - a.median, kind)}" } else { "-${plain(a.median - b.median, kind)}" }
 }
 
+// With several runs a side: whether some value lies within both sides' lowest to highest.
+fn overlap(a: Side, b: Side) -> str {
+    if a.recorded < 2u64 || b.recorded < 2u64 { return "" }
+    if a.low <= b.high && b.low <= a.high { "; ranges overlap" } else { "; ranges apart" }
+}
+
 fn change(a: Side, b: Side, kind: str, na: u64, nb: u64) -> str {
-    "${side_text(a, kind, na)} -> ${side_text(b, kind, nb)} (${delta(a, b, kind)})"
+    "${side_text(a, kind, na)} -> ${side_text(b, kind, nb)} (${delta(a, b, kind)}${overlap(a, b)})"
 }
 
 fn group_text(runs: [str]) -> str {
@@ -763,8 +769,8 @@ pub fn diff_text(d: DiffFacts) -> str {
     lines_text(out)
 }
 
-/// The comparison as text or JSON, within DIFF_LIMIT bytes.
-pub fn diff_output(a: [str], b: [str], json: bool) -> str needs { Store } fails { QueryError } {
+/// The comparison as text or JSON, within `limit` bytes.
+pub fn diff_output(a: [str], b: [str], json: bool, limit: u64) -> str needs { Store } fails { QueryError } {
     let left = load_all(a)?
     let right = load_all(b)?
     let changes = function_changes(left.view_of(), right.view_of())?
@@ -772,7 +778,7 @@ pub fn diff_output(a: [str], b: [str], json: bool) -> str needs { Store } fails 
     loop {
         let d = diff_facts(a, b, left.view_of(), right.view_of(), changes, caps)?
         let out = if json { "${std.json.encode(d)}\n" } else { diff_text(d) }
-        if out.len() <= DIFF_LIMIT { break out }
+        if out.len() <= limit { break out }
         if caps.width > 40u64 { caps = DiffCaps { width: caps.width - 10u64, ..caps } }
         else if caps.others > 3u64 { caps = DiffCaps { others: caps.others - 1u64, ..caps } }
         else if caps.notes > 2u64 { caps = DiffCaps { notes: caps.notes - 1u64, ..caps } }
@@ -780,7 +786,7 @@ pub fn diff_output(a: [str], b: [str], json: bool) -> str needs { Store } fails 
         else if caps.width > 30u64 { caps = DiffCaps { width: caps.width - 5u64, ..caps } }
         else if caps.notes > 1u64 { caps = DiffCaps { notes: caps.notes - 1u64, ..caps } }
         else if caps.rows > 0u64 { caps = DiffCaps { rows: caps.rows - 1u64, others: std.num.min(caps.others, caps.rows - 1u64), ..caps } }
-        else { break whole_lines(out, DIFF_LIMIT) }
+        else { break whole_lines(out, limit) }
         continue()
     }
 }

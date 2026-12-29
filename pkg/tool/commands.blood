@@ -160,7 +160,7 @@ pub fn answer(move line: Line) -> Reply needs { Store } fails { QueryError, Usag
         .Diff { a, b } => {
             let left = chosen(a.view_of())?
             let right = chosen(b.view_of())?
-            reply(diff_output(left.view_of(), right.view_of(), json)?)
+            reply(diff_output(left.view_of(), right.view_of(), json, DIFF_LIMIT)?)
         },
         .Query { runs, from_ns, to_ns, sql } => query(runs.view_of(), from_ns, to_ns, sql, json)?,
         .Schema { table } => {
@@ -168,7 +168,7 @@ pub fn answer(move line: Line) -> Reply needs { Store } fails { QueryError, Usag
             reply(if json { "${std.json.encode(text)}\n" } else { text })
         },
         .Help => reply("${USAGE}\n"),
-        .Run { .. } => fail UsageError { msg: "run is not a query" },
+        .Run { .. } | .Repeat { .. } => fail UsageError { msg: "a command that records is not a query" },
     }
 }
 
@@ -178,6 +178,7 @@ pub fn run_program(options: RecordOptions, args: [str], json: bool) -> i32 needs
     let done = try Recorder.record(options, args)
     match done {
         .Ok(r) => {
+            if !r.problem.is_empty() { std.sys.Stdio.eprintln("bloodhound: ${name(r.problem, 300u64)}") }
             let text = try { summary_output(r.run, json)? } catch {
                 QueryError { msg } => "bloodhound: ${r.run} was saved; no summary: ${name(msg, 200u64)}\n",
             }

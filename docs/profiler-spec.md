@@ -128,6 +128,7 @@ The recorded facts and the ways to look them up are the product. Collection and 
 | `bloodhound show [RUN] [ID]` | The summary again, or everything recorded about one function, wait or thread. A wait's page says how its waits ended and on which locks |
 | `bloodhound around ID` | What every thread was doing just before and after one event, how its wait ended, and what the thread that woke it had been doing |
 | `bloodhound diff A B` | The same numbers from two runs, side by side, with the difference |
+| `bloodhound diff --runs N 'A' 'B'` | N recorded runs of each command, in turns after a warm-up, then their `diff` |
 | `bloodhound query "SQL"` | Anything else |
 
 Rows have short IDs, such as `f1` (function) and `w1` (wait), that every command accepts.
