@@ -535,3 +535,9 @@ test "throttled tracing is time without tracing, once for events stopped togethe
     h.stop(mut g, 40u64 * MS)
     assert h.lost_ns(41u64 * MS) == 5u64 * MS
 }
+
+test "waitid is traced with every call only" {
+    let by_default = wanted_calls(false)
+    assert by_default.len() == 3u64 && by_default.contains("futex") && by_default.contains("wait4") && by_default.contains("exit")
+    assert wanted_calls(true).contains("waitid")
+}

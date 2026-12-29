@@ -52,8 +52,15 @@ pub fn count(n: u64) -> str {
     "${count(n / 1000u64)},${pad}${low}"
 }
 
+/// `n` and what it counts: "1 wait", "2,000 waits".
+pub fn amount(n: u64, one: str, more: str) -> str { if n == 1u64 { "1 $one" } else { "${count(n)} $more" } }
+
 pub fn count_or(n: Option<u64>) -> str {
     match n { .Some(v) => count(v), .None => "not recorded" }
+}
+
+pub fn amount_or(n: Option<u64>, one: str, more: str) -> str {
+    match n { .Some(v) => amount(v, one, more), .None => "not recorded $more" }
 }
 
 pub fn size(n: u64) -> str {

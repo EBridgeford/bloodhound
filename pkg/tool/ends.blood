@@ -7,7 +7,7 @@ pub const END_PLACES: u64 = 5u64
 pub const END_NAMES: u64 = 3u64
 pub const END_LOCKS: u64 = 3u64
 
-/// What stands where nothing says how a wait in `call` ended. Only futex, wait4 and waitid have rows.
+/// What stands where nothing says how a wait in `call` ended. Only futex, wait4 and, with --calls, waitid have rows.
 pub fn no_ends(call: str) -> str {
     if call == "futex" || call == "wait4" || call == "waitid" { "how it ended: not recorded" }
     else if call.is_empty() || call == "not known" || call == "(call not known)" { "who ended these waits is not recorded: the call is not known" }
@@ -201,7 +201,7 @@ pub fn ends_of(run: str, id: str, call: str, waits: u64) -> Ended needs { Store 
     out
 }
 
-fn waits_text(n: u64) -> str { if n == 1u64 { "1 wait" } else { "${count(n)} waits" } }
+fn waits_text(n: u64) -> str { amount(n, "wait", "waits") }
 
 fn named_text(n: Named) -> str {
     let more = if n.more > 0u64 { " and ${count(n.more)} more" } else { "" }
@@ -221,7 +221,7 @@ pub fn ends_lines(e: Ended, mut out: Vec<str>) {
         let threads = if c.threads.names.is_empty() { "" } else { "; threads ${named_text(c.threads)}" }
         out.push("  woken by a call from ${from}: ${waits_text(c.waits)}, ${dur(c.total_ns)}${threads}")
     }
-    if e.more_places > 0u64 { out.push("  woken from ${count(e.more_places)} more places: ${waits_text(e.more_waits)}, ${dur(e.more_ns)}") }
+    if e.more_places > 0u64 { out.push("  woken from ${amount(e.more_places, "more place", "more places")}: ${waits_text(e.more_waits)}, ${dur(e.more_ns)}") }
     for s in e.shared {
         let function = if s.function.is_empty() { "places not recorded" } else { "${s.function}, at any of its places" }
         out.push("  threads that called from ${function}: ${named_text(s.threads)}")

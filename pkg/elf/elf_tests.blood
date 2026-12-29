@@ -442,3 +442,31 @@ test "fingerprint_of is the same for the same sections and differs when a size c
     assert fingerprint_of(v1.view_of()) == fingerprint_of(v2.view_of())
     assert fingerprint_of(v1.view_of()) != fingerprint_of(v3.view_of())
 }
+
+test "the data object holding an address: the smallest, then an exported one" {
+    let strs = std.bytes.Bytes.new()
+    strs.push_byte(0u8)
+    let n_wide = add_str(mut strs, "wide")
+    let n_local = add_str(mut strs, "local_word")
+    let n_word = add_str(mut strs, "word")
+    let n_code = add_str(mut strs, "code")
+    let syms = std.bytes.Bytes.new()
+    put_sym(mut syms, 0u64, 0u8, 0u8, 0u16, 0u64, 0u64)
+    put_sym(mut syms, n_wide, STT_OBJECT, STB_GLOBAL, 1u16, 4096u64, 64u64)
+    put_sym(mut syms, n_local, STT_OBJECT, STB_LOCAL, 1u16, 4104u64, 8u64)
+    put_sym(mut syms, n_word, STT_OBJECT, STB_GLOBAL, 1u16, 4104u64, 8u64)
+    put_sym(mut syms, n_code, STT_FUNC, STB_GLOBAL, 1u16, 4200u64, 8u64)
+    put_sym(mut syms, n_word, STT_OBJECT, STB_GLOBAL, 0u16, 4300u64, 8u64)   // undefined
+    let secs: Vec<TSec> = Vec.new()
+    secs.push(sec(".data", 1u32, 3u64, 0u32, 0u32, 0u64, Vec.filled(64u64, 0u8)))
+    secs.push(sec(".symtab", 2u32, 0u64, 3u32, 1u32, 24u64, syms.into_vec()))
+    secs.push(sec(".strtab", 3u32, 0u64, 0u32, 0u32, 0u64, strs.into_vec()))
+    let bytes = image(2u16, 62u16, secs)
+    let layout = Layout.parse(bytes.view_of())?
+    let wanted: Vec<u64> = [4095u64, 4096u64, 4104u64, 4111u64, 4112u64, 4200u64, 4300u64]
+    let got: Vec<str> = [
+        if o is .Some(x) { cstr_at(bytes.view_of(), x.name) ?? "?" } else { "-" }
+        for o in objects_at(bytes.view_of(), layout, wanted.view_of())
+    ]
+    assert std.text.join(got, " ") == "- wide word word wide - -"
+}

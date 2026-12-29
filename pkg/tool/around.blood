@@ -73,7 +73,7 @@ pub fn around_facts(run: str, id: str) -> AroundFacts needs { Store } fails { Qu
         let wait = s.str_at(i, 3u64)
         let text = if kind == "sample" {
             let full = names.get(function.clone()) ?? ""
-            "${count(events)} samples in ${name(function, 12u64)} ${name(full, 40u64)}"
+            "${amount(events, "sample", "samples")} in ${name(function, 12u64)} ${name(full, 40u64)}"
         } else if !wait.is_empty() {
             "blocked ${dur(time)} at ${name(wait, 12u64)}"
         } else if kind == "pushed off CPU" {
@@ -151,7 +151,7 @@ pub fn around_text(a: AroundFacts) -> str {
         let did = if t.did.is_empty() { "no events" } else { std.text.join(t.did, "; ") }
         out.push("  ${t.thread}  ${did}")
     }
-    if a.more_threads > 0u64 { out.push("  ${count(a.more_threads)} more threads left out") }
+    if a.more_threads > 0u64 { out.push("  ${amount(a.more_threads, "more thread", "more threads")} left out") }
     if !a.events_note.is_empty() { out.push(a.events_note.clone()) }
     lines_text(out)
 }

@@ -238,6 +238,23 @@ test "with every system call recorded" {
     }
 }
 
+test "without --calls the heading names the traced calls, and one of anything is singular" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = made(dir.path(), "INSERT INTO calls VALUES('r1','wait4','f1',1,2000000,1000000,'exact'); UPDATE wait_times SET count=1 WHERE run='r1' AND wait='w1'; UPDATE wait_lengths SET count=1 WHERE run='r1' AND wait='w1'")?
+        let s = ran(path, ["show", "r1"])
+        assert_has(s, "futex and wait4 calls by place, exact:")
+        assert_has(s, "wait4 1 time, ")
+        assert_has(s, "w1  800.0 ms  1 time  longest")
+        assert_has(s, "not recorded: counts and places of other system calls that did not block")
+        let shown = ran(path, ["show", "r1", "w1"])
+        assert_has(shown, "in 1 wait, exact")
+        assert_has(shown, ": 1 wait, ")
+        assert_lacks(shown, " 1 waits")
+    }
+}
+
 test "futex calls traced in windows say in how many" {
     provide { std.sys.Host } {
         let dir1 = std.r#test.TempDir.with_prefix("bh-tool")?
@@ -262,7 +279,7 @@ test "what was not recorded is never a zero" {
             assert_has(s, "counted, exact: 3,000,000,000 cycles")
             assert_lacks(s, "read calls 1")
             assert_lacks(s, "read calls 0")
-            assert_has(s, "not recorded: wall time, instructions, read calls, read bytes, write calls, write bytes, CPU time by function, futex calls by place")
+            assert_has(s, "not recorded: wall time, instructions, read calls, read bytes, write calls, write bytes, CPU time by function, futex and wait4 calls by place")
             assert_has(s, "program code by function: no samples")
             assert_has(s, "reduced: sample_rate from 5.0 ms to 900.0 ms")
             assert_has(s, "lost: 12 kernel records")
@@ -363,7 +380,7 @@ test "show a function, a wait, a thread and a process" {
             let t = ran(path, ["show", "r1", "t2"])
             assert_has(t, "t2 in r1: thread 101 worker  process p1")
             assert_has(t, "2  f1  jobq::parse_row")
-            assert_has(t, "w1  30.0 ms  1 times")
+            assert_has(t, "w1  30.0 ms  1 time")
             let q = ran(path, ["show", "r1", "p1"])
             assert_has(q, "p1 in r1: process 100 jobq")
             assert_has(q, "command: jobq 8")
@@ -440,7 +457,7 @@ test "around a wait" {
             let a = ran(path, ["around", "w1", "r1"])
             assert_has(a, "w1 in r1: longest wait, on t2 from 50.0 ms for 30.0 ms. What every thread did from 35.0 ms to 95.0 ms:")
             assert_has(a, "  t2  blocked 30.0 ms at w1")
-            assert_has(a, "1 samples in f1 jobq::parse_row")
+            assert_has(a, "1 sample in f1 jobq::parse_row")
             assert_has(a, "pushed off CPU 2.0 ms")
             assert_has(a, "blocked 30.0 ms at w2")
             assert_no_judging(a)
@@ -525,7 +542,7 @@ test "around a wait: its end, and what the waking thread did" {
         defer std.r#test.TempDir.close(move two)?
         let both = made(two.path(), "UPDATE wakes SET lock='k1' WHERE place='jobq::push < jobq::worker'")?
         assert_has(ran(both, ["around", "w1", "r1"]), "at 79.0 ms from f7 jobq::push, one of 2 places, on k1")
-        assert_has(a, "what t3 did from 50.0 ms to 79.0 ms: running 79%, blocked 14%, pushed off CPU 7%\n  running, 1 samples: 1 in f1 jobq::parse_row\n  blocked 14% at w2  not known  jobq::main\nall threads:\n")
+        assert_has(a, "what t3 did from 50.0 ms to 79.0 ms: running 79%, blocked 14%, pushed off CPU 7%\n  running, 1 sample: 1 in f1 jobq::parse_row\n  blocked 14% at w2  not known  jobq::main\nall threads:\n")
         assert_has(a, "all threads:\n  t1  ")
         assert (a.find("\n  t2  ") ?? 0u64) < (a.find("\n  t3  ") ?? 0u64)
         assert_no_judging(a)

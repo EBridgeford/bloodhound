@@ -158,7 +158,7 @@ pub fn function_text(f: FunctionFacts) -> str {
     if f.samples == 0u64 {
         out.push("running: no samples in this run")
     } else {
-        out.push("running, sampled (${count(f.samples)} samples): own code ${pct(f.own_share)} ±${fixed(f.own_range * 100.0, 1u64)} = ${dur_or(f.own_ns)}; with callees ${pct(f.with_callees_share)} ±${fixed(f.with_callees_range * 100.0, 1u64)} = ${dur_or(f.with_callees_ns)}")
+        out.push("running, sampled (${amount(f.samples, "sample", "samples")}): own code ${pct(f.own_share)} ±${fixed(f.own_range * 100.0, 1u64)} = ${dur_or(f.own_ns)}; with callees ${pct(f.with_callees_share)} ±${fixed(f.with_callees_range * 100.0, 1u64)} = ${dur_or(f.with_callees_ns)}")
     }
     if !f.lines.is_empty() {
         out.push("own samples by line: samples, share of own code")
@@ -169,7 +169,7 @@ pub fn function_text(f: FunctionFacts) -> str {
             }
             out.push("  ${count(l.samples)}  ${pct(l.share_of_own)}  ${where_}")
         }
-        if f.more_lines > 0u64 { out.push("  ${count(f.more_lines)} more lines") }
+        if f.more_lines > 0u64 { out.push("  ${amount(f.more_lines, "more line", "more lines")}") }
     }
     if !f.callers.is_empty() {
         out.push("called from, samples:")
@@ -183,8 +183,8 @@ pub fn function_text(f: FunctionFacts) -> str {
     }
     if !f.waits_inside.is_empty() {
         out.push("blocked inside it (with callees), exact times:")
-        for w in f.waits_inside { out.push("  ${w.id}  ${dur(w.total_ns)}  ${count(w.count)} times  ${w.call}  ${w.place}") }
-        if f.more_waits_inside > 0u64 { out.push("  ${count(f.more_waits_inside)} more places") }
+        for w in f.waits_inside { out.push("  ${w.id}  ${dur(w.total_ns)}  ${amount(w.count, "time", "times")}  ${w.call}  ${w.place}") }
+        if f.more_waits_inside > 0u64 { out.push("  ${amount(f.more_waits_inside, "more place", "more places")}") }
     }
     if !f.calls.is_empty() {
         out.push("system calls made in it, ${f.calls_counted}: count, time in the kernel, time blocked")
@@ -261,18 +261,18 @@ pub fn wait_text(w: WaitFacts) -> str {
         out.push("did not happen in this run")
         return lines_text(out)
     }
-    out.push("blocked ${dur(w.row.total_ns)} in ${count(w.row.count)} waits, exact; longest ${dur_or(w.row.max_ns)}; stack: ${w.row.stack_is}")
+    out.push("blocked ${dur(w.row.total_ns)} in ${amount(w.row.count, "wait", "waits")}, exact; longest ${dur_or(w.row.max_ns)}; stack: ${w.row.stack_is}")
     if w.ended is .Some(e) { ends_lines(e, mut out) }
     if !w.stack.is_empty() {
         out.push("stack with the most blocked time, innermost first:")
         for s in w.stack { out.push("  ${s}") }
-        if w.more_frames > 0u64 { out.push("  ${count(w.more_frames)} more frames") }
+        if w.more_frames > 0u64 { out.push("  ${amount(w.more_frames, "more frame", "more frames")}") }
     } else {
         out.push("stack: not recorded")
     }
     if !w.lengths.is_empty() {
         out.push("by length, exact:")
-        for l in w.lengths { out.push("  ${dur(l.from_ns)} to ${dur(l.to_ns)}: ${count(l.count)} waits, ${dur(l.total_ns)}") }
+        for l in w.lengths { out.push("  ${dur(l.from_ns)} to ${dur(l.to_ns)}: ${amount(l.count, "wait", "waits")}, ${dur(l.total_ns)}") }
     }
     if !w.longest.is_empty() {
         out.push("among the run's 100 longest waits: time in the run, thread, length")

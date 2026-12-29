@@ -189,7 +189,7 @@ pub fn ending_lines(e: WaitEnding, mut out: Vec<str>) {
     if d.samples > 0u64 {
         let each = Vec.new<str>()
         for f in d.functions { each.push("${count(f.samples)} in ${f.function} ${f.name}") }
-        out.push("  running, ${count(d.samples)} samples: ${std.text.join(each, ", ")}")
+        out.push("  running, ${amount(d.samples, "sample", "samples")}: ${std.text.join(each, ", ")}")
     } else if d.running_ns > 0u64 {
         out.push("  running: no samples")
     }

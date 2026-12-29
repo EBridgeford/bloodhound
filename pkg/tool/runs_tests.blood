@@ -118,7 +118,7 @@ test "the commands on runs written by bh_runlog" {
         let s = said(home, ["show", "r1"])
         assert_has(s, "r1  1.00 s wall  2 threads  exit 0  app")
         assert_has(s, "parse  src/app.rs:4")
-        assert_has(s, "w1  400.0 ms  1 times  longest 400.0 ms  futex  lock < serve < main")
+        assert_has(s, "w1  400.0 ms  1 time  longest 400.0 ms  futex  lock < serve < main")
         assert_lacks(s, "incomplete")
         assert std.sys.Fs.exists("${home}/runs/r1/totals.db")?
         let cut = said(home, ["show", "r2"])
@@ -132,7 +132,7 @@ test "the commands on runs written by bh_runlog" {
         assert_has(f, "called from, samples:\n  2  serve")
         let serve = said(home, ["query", "r1", "SELECT id FROM functions WHERE name='serve'"])
         let inside = said(home, ["show", "r1", serve.split("\n")[1u64].clone()])
-        assert_has(inside, "w1  400.0 ms  1 times  futex  lock < serve < main")
+        assert_has(inside, "w1  400.0 ms  1 time  futex  lock < serve < main")
         let a = said(home, ["around", "w1", "r1"])
         assert_has(a, "w1 in r1: longest wait, on t2 from 200.0 ms for 400.0 ms.")
         assert_has(a, "t2  blocked 400.0 ms at w1")
@@ -149,7 +149,7 @@ test "the commands on runs written by bh_runlog" {
         assert_has(w, "locks waited on here: k1 0x7000 in p1, 1 wait, 400.0 ms\n")
         assert_has(a, "end: t1 woke it, by a call at 599.0 ms from ")
         assert_has(a, "what t1 did from 200.0 ms to 599.0 ms: running 100%")
-        assert_has(a, "  running, 1 samples: 1 in f")
+        assert_has(a, "  running, 1 sample: 1 in f")
         // the totals saved before there was a format number
         assert_lacks(said(home, ["diff", "r1", "r2"]), "older bloodhound")
         // the statement that names the programs of a child's exit runs on the store's own tables

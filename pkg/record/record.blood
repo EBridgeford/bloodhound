@@ -50,16 +50,14 @@ fn start(o: Options, exe: str, args: Vec<str>, signals: i32) -> Outcome
         .Err(e) => { fail NotStarted { program: exe.clone(), reason: "cannot be started (error ${e.errno})" } },
     }
     ignore_file_limit()
-    // `exit` has no return to trace: its entry says where the stack of a thread was, for pthread_join
-    let wanted: Vec<str> = if !o.stops { [] } else if o.calls { bh_traceid.call_names() } else { ["futex", "wait4", "waitid"] }
-    if o.stops { wanted.push("exit") }
+    let wanted: Vec<str> = if o.stops { wanted_calls(o.calls) } else { [] }
     let ids = bh_traceid.find(o.home.clone(), wanted.view_of())
     let search = std.sys.Env.var("LD_LIBRARY_PATH") ?? ""
     let deep = !keeps_frame_pointers(exe.clone(), search)
     let session = Session.open(held.pid, ids.found.clone(), deep, o.stops)
     for m in ids.missing { session.missing.push(untraced(m.name, m.reason)) }
     let odd = session.missing.clone()
-    if !o.calls { session.missing.push("System calls other than futex, wait4 and waitid are not recorded.") }
+    if !o.calls { session.missing.push("System calls other than futex and wait4 are not recorded.") }
     session.missing.push("Kernel code is not recorded.")
     let out = Outcome {}
     if !session.usable() {
@@ -80,6 +78,16 @@ fn start(o: Options, exe: str, args: Vec<str>, signals: i32) -> Outcome
     // closing a trace event nobody else holds is slow, so this comes last
     bh_traceid.Ids.release(move ids)
     out
+}
+
+/// The calls to trace: with `all` every call of the table. Without it those that say where a program waited and who
+/// ended the wait. waitid is left out: its callers mostly wait on a process descriptor, which proves nothing about
+/// who ended the wait, and every traced event costs at each context switch. `exit` has no return to trace: its entry
+/// says where the stack of a thread was, for pthread_join.
+fn wanted_calls(all: bool) -> Vec<str> {
+    let wanted: Vec<str> = if all { bh_traceid.call_names() } else { ["futex", "wait4"] }
+    wanted.push("exit")
+    wanted
 }
 
 /// what is not known when the call `name` cannot be traced, in one sentence

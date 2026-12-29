@@ -57,8 +57,8 @@ used as their manuals advise, at no higher cost, and it must take fewer steps to
 | Thread stops and starts, pushed off or blocked | Yes | Yes | Exact |
 | Time waiting for a CPU | Thread total | Per wait | Exact |
 | Code at a wait | Exact stack for traced calls, else last sample before it | Exact stack | Exact / sampled |
-| Which thread woke which | Waits in `futex`, `wait4` and `waitid`, and only when proved | Yes | Exact |
-| Syscalls | `futex` by place, with timing; read/write totals for the whole program. With `--calls`, a wider set by place. Any other call is listed as not recorded | Every call, with timing, at lower cost | Exact |
+| Which thread woke which | Waits in `futex` and `wait4` (and `waitid` with `--calls`), and only when proved | Yes | Exact |
+| Syscalls | `futex` and `wait4` by place, with timing; read/write totals for the whole program. With `--calls`, a wider set by place. Any other call is listed as not recorded | Every call, with timing, at lower cost | Exact |
 | Page faults, with address and code | Yes | Yes | Exact |
 | Disk and network delay per request | No | Yes | Exact |
 | Allocation calls | No | Opt-in, by hooking `malloc` | Exact |
