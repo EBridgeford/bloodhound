@@ -322,12 +322,10 @@ priv fn stretch_text(r: ChainStretch, unit: Unit, caps: ChainCaps) -> str {
         let f = r.functions[0u64]
         what.push("${whole_pct(f.share)} ${f.id} ${function_name(f.name, caps.width)}")
     }
-    let waited = 0u64
     if r.wait is .Some(w) {
         let call = if w.call.is_empty() { "" } else { " ${w.call}" }
         let state = if r.unknown_ns >= r.timer_ns && r.unknown_ns >= r.waking_ns { "not known " } else if r.timer_ns >= r.waking_ns { "timer " } else { "waking " }
         what.push("${state}${part_pct(w.ns, length)} ${w.id}${call}")
-        waited = w.ns
     }
     if r.wait.is_none() || r.waking_ns * 5u64 >= length {
         if r.waking_ns * 10u64 >= length { what.push("waking up ${part_pct(r.waking_ns, length)}") }

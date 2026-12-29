@@ -76,7 +76,7 @@ fn made_chain() -> bh_store.Chain {
     let second = 1000000000u64
     let kinds: Vec<u64> = [second / 2u64, 0u64, 0u64, 0u64, second / 10u64, second * 4u64 / 10u64]
     bh_store.Chain {
-        end_thread: 1u32, from_ns: 0u64, to_ns: second, kinds: kinds.clone()
+        end_thread: 1u32, from_ns: 0u64, to_ns: second, kinds
         pieces: [
             bh_store.ChainPiece { thread: 2u32, kind: bh_store.CHAIN_RUNNING, why: bh_store.WHY_NONE, from_ns: 0u64, to_ns: second / 2u64, wait: 0u32 }
             bh_store.ChainPiece { thread: 1u32, kind: bh_store.CHAIN_TIMER, why: bh_store.WHY_NONE, from_ns: second / 2u64, to_ns: second * 6u64 / 10u64, wait: 1u32 }

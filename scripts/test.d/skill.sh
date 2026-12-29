@@ -41,6 +41,7 @@ while IFS= read -r span; do
         "show r1 r2 f1 w1") args=(show r1 r2 f1 w1) ;;
         "show f1 --code") args=(show f1 --code) ;;
         "show t1") args=(show t1) ;;
+        "show chain") args=(show r1 chain --from 0.1) ;;
         "show r1 t1 --from 2 --to 3 --slices 40") args=(show r1 t1 --from 0.2 --to 0.3 --slices 40) ;;
         "bloodhound diff A B" | "diff") args=(diff r1 r2) ;;
         "diff r1,r3 r2,r4") args=(diff r1,r3 r2,r4) ;;
