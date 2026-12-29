@@ -30,9 +30,15 @@ const STACKS_MOST: u64 = 65536u64
 const DEPTH_MOST: u64 = 48u64
 
 /// one hit as the ring gave it
-struct Hit { ip: u64, pid: u32, tid: u32, size: u64, chain: Vec<u64>, sp: u64, bp: u64, stack: std.bytes.Bytes }
+struct Hit { ip: u64, pid: u32, tid: u32, size: u64, chain: Vec<u64>, sp: u64, bp: u64, stack: std.bytes.Bytes, which: u64, nested: bool }
 
-priv struct Cpu { leader: i32, points: Vec<i32>, ring: Ring }
+/// `last` is the CPU's hit before, to tell a call of malloc that another watched function made
+priv struct Cpu { leader: i32, points: Vec<i32>, ring: Ring, last: Call }
+
+/// Which function was entered, by which thread, asking for what, with what return address and stack pointer.
+priv struct Call { which: u64, tid: u32, size: u64, ret: u64, sp: u64 }
+
+priv fn no_call() -> Call { Call { which: 4u64, tid: 0u32, size: 0u64, ret: 0u64, sp: 0u64 } }
 
 pub struct Allocations {
     /// --allocs was given
@@ -160,7 +166,7 @@ pub fn Allocations.open(asked: bool, pid: i32, exe: str, deep: bool, s: Session)
             points.push(fd.to_i32())
         }
         match move ring {
-            .Some(r) => a.cpus.push(Cpu { leader: leader.to_i32(), points, ring: r }),
+            .Some(r) => a.cpus.push(Cpu { leader: leader.to_i32(), points, ring: r, last: no_call() }),
             .None => {
                 let _ = bh_sys.Sys.close(leader.to_i32())
                 for p in points { let _ = bh_sys.Sys.close(p) }
@@ -238,7 +244,9 @@ fn Allocations.random_below(mut a: Allocations, n: u64) -> u64 {
     if n == 0u64 { 0u64 } else { x % n }
 }
 
-fn Allocations.begin_slot(mut a: Allocations, now: u64, cpu_ns: u64) needs { bh_sys.Sys } {
+/// `from` is the instruction count the slot before ended with: the slots together have to hold every instruction, so
+/// the count is read once for both.
+fn Allocations.begin_slot(mut a: Allocations, now: u64, cpu_ns: u64, from: u64) needs { bh_sys.Sys } {
     let slot = if now - a.armed_at < EARLY_NS { SLOT_EARLY_NS } else { SLOT_NS }
     let window = std.num.max(slot * a.share / 1000000u64, WINDOW_LEAST_NS)
     a.slot_end = now + slot
@@ -247,7 +255,7 @@ fn Allocations.begin_slot(mut a: Allocations, now: u64, cpu_ns: u64) needs { bh_
     a.open = false
     a.measured = false
     a.window = (0u64, 0u64)
-    a.slot_from = read_event(a.total).0
+    a.slot_from = from
     a.slot_cpu = cpu_ns
 }
 
@@ -262,7 +270,9 @@ pub fn Allocations.arm(mut a: Allocations, mut core: Core, mut names: Names, mut
     loop {
         for i in 0u64..s.execs.len() { names.ring(mut core, mut s.execs[i], start_ns) }
         if names.execs > 0u64 { break }
-        if bh_sys.mono_ns() > limit {
+        // one that could not be run is gone already, and no record of an exec will come
+        let state = std.sys.Fs.read_regular_bounded("/proc/$pid/stat", 1024u64) ?? std.bytes.Bytes.new()
+        if (state.to_str() ?? "").contains(") Z ") || bh_sys.mono_ns() > limit {
             a.refuse("the program's exec was not seen")
             return
         }
@@ -315,7 +325,7 @@ pub fn Allocations.arm(mut a: Allocations, mut core: Core, mut names: Names, mut
     a.from_ns = now - start_ns
     a.random = now | 1u64
     a.early = read_event(a.total).0
-    a.begin_slot(now, 0u64)
+    a.begin_slot(now, 0u64, a.early)
 }
 
 /// copy the records of every ring into `hits`
@@ -328,7 +338,16 @@ fn Allocations.drain(mut a: Allocations) needs { bh_sys.Raw } {
             let size = size_at(a.cpus[i].ring.stage.view_of(), at)
             if size < 8u64 || at + size > a.cpus[i].ring.hi { break }
             if u32_at(a.cpus[i].ring.stage.view_of(), at) == RECORD_SAMPLE {
-                if a.hit_at(a.cpus[i].ring.stage.view_of()[at..at + size]) is .Some(h) { a.hits.push(h) }
+                if a.hit_at(a.cpus[i].ring.stage.view_of()[at..at + size]) is .Some(h) {
+                    // realloc(NULL) and an aligned allocation of small alignment jump on into malloc: one call, its
+                    // hit seen twice with one stack
+                    let before = a.cpus[i].last.clone()
+                    let ret = if h.stack.len() >= 8u64 { std.bytes.load_u64_le(h.stack.view_of(), 0u64) } else { 0u64 }
+                    let now = Call { which: h.which, tid: h.tid, size: h.size, ret, sp: h.sp }
+                    h.nested = now.which == 0u64 && (before.which == 2u64 || before.which == 3u64) && now.tid == before.tid && now.size == before.size && now.sp == before.sp && now.ret == before.ret
+                    a.cpus[i].last = now
+                    a.hits.push(h)
+                }
             }
             a.cpus[i].ring.lo += size
         }
@@ -378,6 +397,7 @@ fn Allocations.hit_at(a: Allocations, b: [u8]) -> Option<Hit> {
     }
     .Some(Hit {
         ip, pid: u32_at(b, 16u64), tid: u32_at(b, 20u64), size: std.num.min(size, 1u64 << 48u64), chain, sp, bp, stack
+        which, nested: false
     })
 }
 
@@ -385,12 +405,14 @@ fn Allocations.hit_at(a: Allocations, b: [u8]) -> Option<Hit> {
 fn Allocations.stack_of(a: Allocations, mut d: Decoder, h: Hit) -> Option<Vec<u64>>
     needs { std.sys.Fs, bh_remote.Files }
 {
-    if h.stack.len() < 8u64 { return .None }
+    if h.stack.len() < 8u64 || h.nested { return .None }
     let ret = std.bytes.load_u64_le(h.stack.view_of(), 0u64)
-    // the C library's realloc calls its malloc for a NULL pointer, which is one allocation
-    if a.armed is .Some(at) {
-        let e = at.entries[2u64].clone()
-        if ret >= e.value + at.bias && ret < e.value + at.bias + e.size { return .None }
+    // a call of malloc that returns into realloc or into the aligned function is a part of that call
+    if h.which == 0u64 && a.armed is .Some(at) {
+        for i in 2u64..4u64 {
+            let e = at.entries[i].clone()
+            if e.value != 0u64 && ret >= e.value + at.bias && ret < e.value + at.bias + e.size { return .None }
+        }
     }
     // a process made by fork has the first one's code, which is all that is run here
     if a.image.slots.is_empty() { return .Some([h.ip]) }
@@ -442,9 +464,9 @@ fn Allocations.look(mut a: Allocations, core: Core) {
     a.image.files = core.procs.files.clone()
 }
 
-/// keep what the slot that ends gave
-fn Allocations.commit(mut a: Allocations, mut d: Decoder) needs { std.sys.Fs, bh_remote.Files, bh_sys.Sys } {
-    let slot = read_event(a.total).0.saturating_sub(a.slot_from)
+/// keep what the slot gave, which ended at the instruction count `end`
+fn Allocations.commit(mut a: Allocations, mut d: Decoder, end: u64) needs { std.sys.Fs, bh_remote.Files } {
+    let slot = end.saturating_sub(a.slot_from)
     let (window, hits) = a.window
     let list = std.mem.replace(mut a.hits, [])
     if slot == 0u64 { return }
@@ -519,8 +541,9 @@ pub fn Allocations.tick(mut a: Allocations, mut core: Core, mut d: Decoder, name
     if !a.open && now >= a.slot_end {
         let cpu = core.threads.cpu_ns(t)
         if a.measured { a.share = next_share(a.share, a.window.1, cpu.saturating_sub(a.slot_cpu)) }
-        a.commit(mut d)
-        a.begin_slot(now, cpu)
+        let end = read_event(a.total).0
+        a.commit(mut d, end)
+        a.begin_slot(bh_sys.mono_ns(), cpu, end)
     }
     if !a.open && !a.measured && now >= a.window_at && now < a.slot_end {
         a.window_from = a.counted()
@@ -550,10 +573,11 @@ pub fn Allocations.finish(mut a: Allocations, mut core: Core, mut d: Decoder, na
     a.tick(mut core, mut d, names, bh_sys.mono_ns(), start_ns)
     if a.on {
         if a.open { a.close_window() }
-        a.commit(mut d)
+        a.commit(mut d, read_event(a.total).0)
         if !a.counted_always() { a.why = "the hardware counter was shared with another tool" }
         let total = read_event(a.total)
         if total.2 < total.1 { a.why = "the instruction counter was shared with another tool" }
+        // what ran before the breakpoints were armed is taken to be like the rest, if it is little
         if a.why.is_empty() && a.early.saturating_mul(1000u64) > total.0.saturating_mul(EARLY_MOST) {
             a.why = "the program ran too much of itself before the breakpoints were armed, at ${seconds(a.from_ns)}"
         }
@@ -571,7 +595,7 @@ pub fn Allocations.finish(mut a: Allocations, mut core: Core, mut d: Decoder, na
     }
     let out = bh_runlog.Allocs {
         why: a.why.clone(), own: a.program.own.clone(), watched: std.text.join(watched, ", "), from_ns: a.from_ns,
-        unseen: a.unseen, stacks: std.mem.replace(mut a.stacks, []), windows: std.mem.replace(mut a.windows, [])
+        unseen: a.unseen.saturating_add(a.early), stacks: std.mem.replace(mut a.stacks, []), windows: std.mem.replace(mut a.windows, [])
     }
     a.close()
     .Some(out)

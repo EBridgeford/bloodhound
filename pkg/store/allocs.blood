@@ -9,7 +9,8 @@ struct PerWindow { count: Vec<f64>, bytes: Vec<f64> }
 
 priv fn empty_series(n: u64) -> PerWindow { PerWindow { count: Vec.filled(n, 0.0), bytes: Vec.filled(n, 0.0) } }
 
-/// for each stack: the function it counts for (the innermost of the program's, else the innermost) and all on it
+/// for each stack: the function it counts for (the innermost of the program's, else the allocator's caller) and all
+/// on it
 struct Owners { own: Vec<u32>, all: Vec<Vec<u32>> }
 
 priv fn owners(mut b: Builder, a: bh_runlog.Allocs) -> Owners {
@@ -18,8 +19,11 @@ priv fn owners(mut b: Builder, a: bh_runlog.Allocs) -> Owners {
         let own = NOBODY
         let first = NOBODY
         let all: Vec<u32> = []
-        for addr in a.stacks[i] {
-            let at = b.frame_of[b.addrs.number(0u64, addr)]
+        // the first address is the allocator itself, the second its caller
+        let caller = NOBODY
+        for j in 0u64..a.stacks[i].len() {
+            let at = b.frame_of[b.addrs.number(0u64, a.stacks[i][j])]
+            if j == 1u64 { caller = b.frames.func[b.frames.start(at)] }
             for k in b.frames.start(at)..b.frames.ends[at.to_u64()].to_u64() {
                 let g = b.frames.func[k]
                 if first == NOBODY { first = g }
@@ -27,7 +31,7 @@ priv fn owners(mut b: Builder, a: bh_runlog.Allocs) -> Owners {
                 if !all.contains(g) { all.push(g) }
             }
         }
-        out.own.push(if own != NOBODY { own } else { first })
+        out.own.push(if own != NOBODY { own } else if caller != NOBODY { caller } else { first })
         out.all.push(all)
     }
     out

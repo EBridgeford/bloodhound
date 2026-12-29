@@ -84,11 +84,23 @@ priv fn mean_text(f: AllocRow) -> str {
     match f.mean_size_range { .Some(r) => "${v} ±${size((r + 0.5).to_u64())}", .None => "${v} ±?" }
 }
 
+/// for a run in whose windows no call was made, which is no count of zero
+priv fn none_seen(a: AllocFacts) -> str {
+    let of = "no call of the C library's allocator seen in ${amount(a.windows ?? 0u64, "window", "windows")}"
+    if a.own_allocator.is_empty() { of } else { "${of}; ${a.own_allocator} allocates by itself, and the program's allocations are NOT counted" }
+}
+
 /// the one line of the summary
 pub fn alloc_line(a: AllocFacts) -> str {
     if a.count.is_none() { return "allocations: not counted: ${a.why}" }
+    if (a.count ?? 0u64) == 0u64 { return "allocations: ${none_seen(a)}" }
     let seen = if a.own_allocator.is_empty() { "" } else { "; NOT all of the program's, ${a.own_allocator} allocates by itself" }
     "allocations through the C library, estimated: ${estimated_count(a.count ?? 0u64, a.count_range)} calls, ${estimated_bytes(a.bytes ?? 0u64, a.bytes_range)}${seen} (show memory)"
+}
+
+/// the registers hold four functions: what else allocates is not seen
+priv fn watched_text(a: AllocFacts) -> str {
+    "watched: ${a.watched} and nothing else (so not memalign, valloc, mmap, or the one of aligned_alloc and posix_memalign not named)"
 }
 
 /// the section of `show memory`, with at most `rows` functions
@@ -100,6 +112,11 @@ pub fn alloc_lines(found: Option<AllocFacts>, rows: u64, width: u64) -> Vec<str>
     }
     let .Some(total) = a.count else {
         out.push("allocations through the C library: not counted: ${a.why}")
+        return out
+    }
+    if total == 0u64 {
+        out.push("allocations: ${none_seen(a)}")
+        out.push("${watched_text(a)}")
         return out
     }
     let unknown = a.count_range.is_none() || a.bytes_range.is_none()
@@ -117,9 +134,9 @@ pub fn alloc_lines(found: Option<AllocFacts>, rows: u64, width: u64) -> Vec<str>
     }
     let more = a.more_functions + (a.functions.len() - std.num.min(rows, a.functions.len()))
     if more > 0u64 { out.push("  ${amount(more, "more function", "more functions")}") }
-    let from = match a.from_ns { .Some(t) => ", counted from ${dur(t)} on", .None => "" }
+    let from = match a.from_ns { .Some(t) => ", from ${dur(t)} on (what ran before is taken to be like the rest)", .None => "" }
     let range = if unknown { "; ±?: too few windows hold it for a range" } else { "" }
-    out.push("watched: ${a.watched}${from}${range}")
+    out.push("${watched_text(a)}${from}${range}")
     out
 }
 

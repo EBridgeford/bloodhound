@@ -81,6 +81,12 @@ priv fn inspect_elf(mut p: Program, e: bh_elf.Elf) fails { bh_elf.ElfError } {
         }
     }
     if p.dynamic {
+        // four registers: an aligned allocation through another function than the one watched would be left out
+        for name in ["posix_memalign", "aligned_alloc", "memalign", "valloc", "pvalloc"] {
+            if name != p.aligned && imports.contains(name) {
+                p.why = "the program uses both ${p.aligned} and $name, and there is a register for one of them only"
+            }
+        }
         for list in [pick(table, ["malloc"]), pick(exported, ["malloc"])] {
             if list[0u64].value != 0u64 { p.why = "the program defines malloc itself, so the C library's is not the one it calls" }
         }
