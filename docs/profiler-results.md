@@ -138,6 +138,48 @@ Known defects: some long C++ names stay undecoded (parameter packs that are empt
 the run, and the note that says so can be cut for space; much of a program with very flat time is still "in parts under 2%" (about half, for the compiler).
 Not repeated: the hour-long run. Its disk result is now a little worse if anything, since `totals.db` grew.
 
+## Stage F: locks and wake-ups, chain of waits, memory, repeated runs
+
+"Old" is the tool after stage D (8465733). Compiler builds: Blood 0.0.26 with `BLOOD_JOBS=8`. Quiet machine, ways taken in turn, CPU of everything started.
+
+**Cost**, added CPU, median of the paired differences [range]:
+
+| Work | Old | New |
+|---|---|---|
+| split-c, 10 s; 7 rounds | +1.49% [1.35-1.60] | +1.76% [1.73-1.90] |
+| Compiler, cold, 167 s of CPU; 6 rounds | +5.6% [4.6-6.1] | +5.6% [5.2-6.6] |
+| the same, 9 rounds, an hour or more earlier, before the last change to page faults | +5.2% [4.2-7.5] | +4.8% [4.3-6.0] |
+| Compiler, edit, 2.0 s of CPU; 10 rounds | +14.0% [11.7-14.8] | **+22.1%** [18.2-26.0] |
+
+The cold build is at the limit of 5% (P4), old and new alike. **The edit build misses it by far, and stage F added about 8 points.** Most of the cost there
+is the kernel's work for traced calls and for events inherited by each new thread, and the recorder's reading. No simple saving was found.
+
+**Agents**, blind, graded by three votes; both versions recorded and asked in the same session:
+
+| | New cases, old | New cases, new | Large, old | Large, new | Small, old | Small, new |
+|---|---|---|---|---|---|---|
+| Right | 17 of 21 | 20 of 21 | 15 of 15 | 15 of 15 | 20 of 22 | 22 of 22 |
+| Commands, median | 4 | 3 | 3 | 3 | 2.5 | 3 |
+| Tokens read, median | 4,301 | 3,910 | 3,587 | 3,514 | 2,204 | 2,510 |
+
+- No false alarm in 7 trials of cases without a change, old or new. **Tokens still miss the target of 2,000.**
+- New cases (`fixtures/agents-waits`): 7 cases, 3 trials each. The gain is in `marten` (allocations: 1 of 3, now 3 of 3) and `sorrel` (memory growth: 1 of 3, now
+  2 of 3). The cases about locks and chains were answered by the old version as well, 12 of 12; `tansy` now takes half the tokens, `lupin` nearly twice.
+- `marten` was recorded with `--allocs`, which the old version does not have. The wrong answer named the right function and one more.
+- The trials used the version before the last change to page faults.
+
+**Tried and left out: following `epoll` waits into a child process.** The recorder can see how many descriptors were ready, not which. The kernel stamps a
+process's exit before it closes its files. In a program made for it, the prototype named the wrong child, so none is named.
+Known share of the chain, median: cold 32% (the unproved prototype 76%), edit 68% (68%).
+
+**Gaps in the tracing of `futex`** took 13% of one cold chain and 0 to 36% of an edit's. Ending a gap when most threads sleep would win back at most about
+30% of that in the cold build, and on an edit would trace nearly always (+1.4 to 3.7% CPU). Not built.
+
+**Known defects:** up to about 220,000 records of traced calls lost in a burst of a cold build (none in other runs; the summary says so); the recorder's memory there was 166 to 176 MB
+when last measured; the estimate of the recording cost shows about 60% of the real cost on an edit build; `--allocs` costs 2.5 to 6.5% CPU against an aim of 3%, stops at a later `exec`
+and does not see `memalign`, `valloc` or `mmap`; `diff` marks very small differences "ranges apart" when a number hardly varies; `diff --runs` keeps a program's
+whole stderr in memory. The nine tests of `pkg/demangle` were empty until this stage.
+
 ## One hour
 
 The compiler building this repository cold, again and again, for 3,603 s: 20,915 threads, 7,981 processes, 14,891 s of CPU.
