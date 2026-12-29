@@ -642,15 +642,32 @@ pub fn summary_text(s: Summary) -> str {
     } else {
         let by = match s.sampler { .Some(v) => ", ${v}", .None => "" }
         out.push("program code by function, sampled (${amount(s.samples ?? 0u64, "sample", "samples")}${by}): own code, with callees")
+        let n = s.samples ?? 0u64
+        let more = s.more_functions
+        let share = s.more_functions_share
         for f in s.functions {
+            if unresolved(f.with_callees_share, f.with_callees_range, n) {
+                more = more + 1u64
+                share = share + f.own_share
+                continue
+            }
             out.push("  ${f.id}  ${range_text(f.own_share, f.own_range)}  ${pct(f.with_callees_share)}  ${f.name}  ${f.at}")
         }
-        if s.more_functions > 0u64 { out.push("  ${amount(s.more_functions, "more function", "more functions")}, ${pct(s.more_functions_share)}") }
+        if more > 0u64 { out.push("  ${amount(more, "more function", "more functions")}, ${pct(share)}") }
         if s.compiler_made.functions > 0u64 { out.push("  ${count(s.compiler_made.functions)} compiler-made (thunks, drop code), ${pct(s.compiler_made.own_share)}") }
         if !s.parts.is_empty() {
             out.push("  time with callees in parts (over 10% is split into what it calls):")
-            for f in s.parts { out.push("  ${f.id}  ${range_text(f.with_callees_share, f.with_callees_range)}  ${f.name}${if f.at.is_empty() { "" } else { "  ${f.at}" }}") }
-            if s.more_parts > 0u64 { out.push("  ${amount(s.more_parts, "more part", "more parts")}, ${pct(s.more_parts_share)}") }
+            let more = s.more_parts
+            let share = s.more_parts_share
+            for f in s.parts {
+                if unresolved(f.with_callees_share, f.with_callees_range, n) {
+                    more = more + 1u64
+                    share = share + f.with_callees_share
+                    continue
+                }
+                out.push("  ${f.id}  ${range_text(f.with_callees_share, f.with_callees_range)}  ${f.name}${if f.at.is_empty() { "" } else { "  ${f.at}" }}")
+            }
+            if more > 0u64 { out.push("  ${amount(more, "more part", "more parts")}, ${pct(share)}") }
             if s.smaller_parts_share >= 0.0005 { out.push("  ${pct(s.smaller_parts_share)} in parts under 2%") }
         }
     }

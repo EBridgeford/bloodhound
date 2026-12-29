@@ -56,6 +56,9 @@ pub struct DiffFacts {
     pub run_range: str
     /// Totals whose difference is not beyond `basis`.
     pub within: Vec<str>, pub basis: str
+    /// Changes beyond `basis` that the text leaves out as too small, see `slight`: the totals by name with B's
+    /// median, and how many rows of each list. JSON keeps them all.
+    pub slight_totals: Vec<str>, pub slight_functions: u64, pub slight_waits: u64, pub slight_calls: u64
     pub not_recorded: Vec<str>
     /// Where the time with callees changed, see `changed_parts`; then functions whose own code changed.
     pub functions: Vec<FnDiff>, pub own_code: Vec<FnDiff>, pub more_functions: u64
@@ -69,7 +72,19 @@ pub struct DiffFacts {
 }
 
 @derive(Copy)
-pub struct DiffCaps { pub width: u64, pub rows: u64, pub others: u64, pub notes: u64 }
+pub struct DiffCaps { pub width: u64, pub rows: u64, pub others: u64, pub notes: u64, pub slight: bool }
+
+/// A change the text of a comparison does not list: under 1 % of the larger median and under 1 ms for a time,
+/// under 0.1 % for a count, under 0.1 % or 1 KB for bytes, whatever the runs' range says. A count or bytes that
+/// came from nothing or went to nothing is always listed.
+pub fn slight(a: Side, b: Side, kind: str) -> bool {
+    let by = gap(a, b)
+    let large = std.num.max(a.median, b.median)
+    if by == 0.0 { return true }
+    if kind == "ns" { return by < large * 0.01 || by < 1.0e6 }
+    if a.median == 0.0 || b.median == 0.0 { return false }
+    if kind == "bytes" || kind == "allocated bytes" { by < large * 0.001 || by < 1000.0 } else { by < large * 0.001 }
+}
 
 priv const METRICS: [(str, str, Kind); 18] = [
     ("wall", "wall_ns", Kind.Time), ("threads", "threads", Kind.Count), ("processes", "processes", Kind.Count),
@@ -325,7 +340,7 @@ fn changed_parts(runs: Vec<RunData>, na: u64, names: Functions, open: Vec<bool>,
 }
 
 // What does not depend on how many rows are shown.
-priv struct FnChanges { names: Functions, parts: Vec<Ranked>, own: Vec<Ranked>, differ: u64, spanning: u64 }
+priv struct FnChanges { names: Functions, parts: Vec<Ranked>, own: Vec<Ranked>, differ: u64, differing: Vec<str>, spanning: u64 }
 
 fn function_changes(a: [RunData], b: [RunData]) -> FnChanges needs { Store } fails { QueryError } {
     let runs = Vec.new<RunData>()
@@ -340,6 +355,7 @@ fn function_changes(a: [RunData], b: [RunData]) -> FnChanges needs { Store } fai
     let open: Vec<bool> = [f.class == .Made for f in names.list]
     let own = Vec.new<Ranked>()
     let differ = 0u64
+    let differing = Vec.new<str>()
     let spanning = 0u64
     let sampled_ids = keys_of(a, b) { r => r.own.keys_view().to_vec() }
     for id in sampled_ids {
@@ -355,12 +371,13 @@ fn function_changes(a: [RunData], b: [RunData]) -> FnChanges needs { Store } fai
             continue
         }
         differ = differ + 1u64
+        differing.push(id.clone())
         if !same(oa, ob) && names.class(k) != .Made { own.push(Ranked { weight: gap(oa, ob), key: id.clone() }) }
     }
     rank(mut own)
     let some = a.any({ r => r.samples > 0u64 }) && b.any({ r => r.samples > 0u64 })
     let parts = if some && differ > 0u64 { changed_parts(runs, a.len(), names, open, 10u64) } else { Vec.new<Ranked>() }
-    FnChanges { names, parts, own, differ, spanning }
+    FnChanges { names, parts, own, differ, differing, spanning }
 }
 
 fn fn_diff(a: [RunData], b: [RunData], names: Functions, id: str, width: u64) -> Option<FnDiff> {
@@ -373,31 +390,41 @@ fn fn_diff(a: [RunData], b: [RunData], names: Functions, id: str, width: u64) ->
 }
 
 // The rows of the parts, then of own code: one for each function.
+// Neither the own time nor the time with callees changed by enough to be listed.
+fn slight_function(f: FnDiff) -> bool { slight(f.own_a, f.own_b, "ns") && slight(f.with_a, f.with_b, "ns") }
+
 fn function_rows(a: [RunData], b: [RunData], c: FnChanges, caps: DiffCaps) -> (Vec<FnDiff>, Vec<FnDiff>) {
     let parts = Vec.new<FnDiff>()
     for r in c.parts {
         if parts.len() == caps.rows { break }
-        if fn_diff(a, b, c.names, r.key, caps.width) is .Some(d) { parts.push(d) }
+        if fn_diff(a, b, c.names, r.key, caps.width) is .Some(d) && !(caps.slight && slight_function(d)) { parts.push(d) }
     }
     let own = Vec.new<FnDiff>()
     for r in c.own {
         if own.len() + 2u64 >= caps.rows { break }
         if parts.any({ x => x.id == r.key }) { continue }
-        if fn_diff(a, b, c.names, r.key, caps.width) is .Some(d) { own.push(d) }
+        if fn_diff(a, b, c.names, r.key, caps.width) is .Some(d) && !(caps.slight && slight_function(d)) { own.push(d) }
     }
     (parts, own)
 }
 
-fn wait_diffs(a: [RunData], b: [RunData], caps: DiffCaps) -> (Vec<WaitDiff>, u64) needs { Store } fails { QueryError } {
+// The rows, how many more differ, and how many differ too little to be listed.
+fn wait_diffs(a: [RunData], b: [RunData], caps: DiffCaps) -> (Vec<WaitDiff>, u64, u64) needs { Store } fails { QueryError } {
     let ids = keys_of(a, b) { r => r.waits.keys_view().to_vec() }
     let w = compared(a, b, "SELECT id,call,place FROM waits")?
     let row = Map.new<str, u64>()
     for i in 0u64..w.len() { row.insert(w.str_at(i, 0u64), i) }
     let ranked = Vec.new<Ranked>()
+    let left = 0u64
     for id in ids {
         let .Some(x) = side(Values { v: each(a) { r => r.waits.get(id.clone()) ?? 0.0 }, noise: 0.0 }) else { continue }
         let .Some(y) = side(Values { v: each(b) { r => r.waits.get(id.clone()) ?? 0.0 }, noise: 0.0 }) else { continue }
-        if !same(x, y) { ranked.push(Ranked { weight: gap(x, y), key: id.clone() }) }
+        if same(x, y) { continue }
+        if caps.slight && slight(x, y, "ns") {
+            left = left + 1u64
+            continue
+        }
+        ranked.push(Ranked { weight: gap(x, y), key: id.clone() })
     }
     rank(mut ranked)
     let out = Vec.new<WaitDiff>()
@@ -416,7 +443,7 @@ fn wait_diffs(a: [RunData], b: [RunData], caps: DiffCaps) -> (Vec<WaitDiff>, u64
         })
     }
     let more = ranked.len() - out.len()
-    (out, more)
+    (out, more, left)
 }
 
 // How the stack of a wait is known where it is not exact in some compared run; else "exact".
@@ -468,11 +495,12 @@ fn not_compared(a: [RunData], b: [RunData]) -> Vec<str> {
     out
 }
 
-fn call_diffs(a: [RunData], b: [RunData], caps: DiffCaps) -> (Vec<CallDiff>, u64) needs { Store } fails { QueryError } {
+fn call_diffs(a: [RunData], b: [RunData], caps: DiffCaps) -> (Vec<CallDiff>, u64, u64) needs { Store } fails { QueryError } {
     // A run that did not record the calls has no count of 0 to compare with.
-    if a.any({ r => r.traced.is_none() }) || b.any({ r => r.traced.is_none() }) { return (Vec.new<CallDiff>(), 0u64) }
+    if a.any({ r => r.traced.is_none() }) || b.any({ r => r.traced.is_none() }) { return (Vec.new<CallDiff>(), 0u64, 0u64) }
     let keys = keys_of(a, b) { r => r.counts.keys_view().to_vec() }
     let ranked = Vec.new<Ranked>()
+    let left = 0u64
     for key in keys {
         let made = key.split("\n")[0u64].clone()
         if a.any({ r => r.partial.contains(made.clone()) }) || b.any({ r => r.partial.contains(made.clone()) }) { continue }
@@ -480,9 +508,12 @@ fn call_diffs(a: [RunData], b: [RunData], caps: DiffCaps) -> (Vec<CallDiff>, u64
         let .Some(y) = count_of(b, key) else { continue }
         let .Some(kx) = kernel_of(a, key) else { continue }
         let .Some(ky) = kernel_of(b, key) else { continue }
-        if !same(x, y) || !same(kx, ky) {
-            ranked.push(Ranked { weight: if same(kx, ky) { 0.0 } else { gap(kx, ky) }, key: key.clone() })
+        if same(x, y) && same(kx, ky) { continue }
+        if caps.slight && (same(x, y) || slight(x, y, "count")) && (same(kx, ky) || slight(kx, ky, "ns")) {
+            left = left + 1u64
+            continue
         }
+        ranked.push(Ranked { weight: if same(kx, ky) { 0.0 } else { gap(kx, ky) }, key: key.clone() })
     }
     rank(mut ranked)
     let f = compared(a, b, "SELECT id,name FROM functions")?
@@ -502,7 +533,7 @@ fn call_diffs(a: [RunData], b: [RunData], caps: DiffCaps) -> (Vec<CallDiff>, u64
         out.push(CallDiff { call: name(call, 20u64), function: name(function, 12u64), name: name(full, caps.width), count_a, count_b, kernel_a, kernel_b })
     }
     let more = ranked.len() - out.len()
-    (out, more)
+    (out, more, left)
 }
 
 // What limits the comparison: partial counts, reductions, losses and unfinished runs.
@@ -510,21 +541,35 @@ fn notes_of(runs: [str], label: str, data: [RunData]) -> Vec<str> needs { Store 
     let out = Vec.new<str>()
     if data.any({ d => d.traced.is_none() }) { out.push("${label}: futex calls by place not recorded") }
     if data.any({ d => d.samples == 0u64 }) { out.push("${label}: a run with no CPU samples: functions not compared there") }
+    // what each thing to say is said of
+    let said = Vec.new<str>()
+    let of = Vec.new<Vec<str>>()
     for run in runs {
+        let limits = Vec.new<str>()
         let at = quote(run)
         let r = ask(run, "SELECT lost_records,complete,lost_call_records FROM runs WHERE run=${at}")?
-        if (r.num(0u64, 0u64) ?? 0u64) > 0u64 { out.push("${run}: lost ${lost_text(r.num(0u64, 0u64), r.num(0u64, 2u64))}") }
+        if (r.num(0u64, 0u64) ?? 0u64) > 0u64 { limits.push("lost ${lost_text(r.num(0u64, 0u64), r.num(0u64, 2u64))}") }
         if (r.num(0u64, 1u64) ?? 1u64) == 0u64 {
             let cut = cut_of(run)?
-            out.push(if cut.is_empty() { "${run}: incomplete, the profiler did not finish" } else { "${run}: incomplete: ${name(cut, 120u64)}" })
+            limits.push(if cut.is_empty() { "incomplete, the profiler did not finish" } else { "incomplete: ${name(cut, 120u64)}" })
         }
         let w = ask(run, "SELECT what FROM reductions WHERE run=${at} AND what!='cut' AND what NOT IN ('allocs','allocs_own','allocs_not_counted') GROUP BY what ORDER BY what LIMIT 6")?
         if w.len() > 0u64 {
             let kinds = Vec.new<str>()
             for i in 0u64..w.len() { kinds.push(name(w.str_at(i, 0u64), 24u64)) }
-            out.push("${run}: reduced: ${std.text.join(kinds, ", ")}")
+            limits.push("reduced: ${std.text.join(kinds, ", ")}")
+        }
+        for l in limits {
+            let k = 0u64
+            while k < said.len() && said[k] != l { k = k + 1u64 }
+            if k == said.len() {
+                said.push(l.clone())
+                of.push(Vec.new<str>())
+            }
+            of[k].push(run.clone())
         }
     }
+    for k in 0u64..said.len() { out.push("${middle(std.text.join(of[k], ","), 40u64)}: ${said[k]}") }
     out
 }
 
@@ -555,6 +600,7 @@ fn versions_of(a: [str], b: [str]) -> str needs { Store } fails { QueryError } {
 fn diff_facts(a: [str], b: [str], left: [RunData], right: [RunData], changes: FnChanges, caps: DiffCaps) -> DiffFacts needs { Store } fails { QueryError } {
     let whole = Vec.new<Metric>()
     let alike = Vec.new<str>()
+    let slight_totals = Vec.new<str>()
     let missing = Vec.new<str>()
     for i in 0u64..18u64 {
         let label = METRICS[i].0.clone()
@@ -563,6 +609,7 @@ fn diff_facts(a: [str], b: [str], left: [RunData], right: [RunData], changes: Fn
         match (x, y) {
             (.Some(p), .Some(q)) if same(p, q) => alike.push(label),
             (.None, .None) => missing.push(label),
+            (.Some(p), .Some(q)) if caps.slight && slight(p, q, kind_name(METRICS[i].2)) => slight_totals.push("${label} ${plain(q.median, kind_name(METRICS[i].2))}"),
             _ => whole.push(Metric { name: label, kind: kind_name(METRICS[i].2), a: x, b: y }),
         }
     }
@@ -580,9 +627,16 @@ fn diff_facts(a: [str], b: [str], left: [RunData], right: [RunData], changes: Fn
         }
     }
     let (functions, own_code) = function_rows(left, right, changes, caps)
-    let more_functions = changes.differ.saturating_sub(functions.len() + own_code.len())
-    let (waits, more_waits) = wait_diffs(left, right, caps)?
-    let (calls, more_calls) = call_diffs(left, right, caps)?
+    let slight_functions = if !caps.slight { 0u64 } else {
+        let n = 0u64
+        for key in changes.differing {
+            if fn_diff(left, right, changes.names, key, caps.width) is .Some(d) && slight_function(d) { n = n + 1u64 }
+        }
+        n
+    }
+    let more_functions = changes.differ.saturating_sub(functions.len() + own_code.len() + slight_functions)
+    let (waits, more_waits, slight_waits) = wait_diffs(left, right, caps)?
+    let (calls, more_calls, slight_calls) = call_diffs(left, right, caps)?
     let notes = notes_of(a, "A", left)?
     for n in notes_of(b, "B", right)? { notes.push(n.clone()) }
     if notes.len() > caps.notes {
@@ -597,6 +651,7 @@ fn diff_facts(a: [str], b: [str], left: [RunData], right: [RunData], changes: Fn
     for r in b { b_runs.push(r.clone()) }
     DiffFacts {
         a_runs, b_runs, versions: versions_of(a, b)?, whole, run_range: run_range(a.len(), b.len()), within: alike, basis: basis(a.len(), b.len()), not_recorded: missing
+        slight_totals, slight_functions, slight_waits, slight_calls
         functions, own_code, more_functions, spanning: changes.spanning, waits, more_waits, calls, more_calls
         calls_not_compared: not_compared(left, right), notes
     }
@@ -733,6 +788,13 @@ pub fn diff_text(d: DiffFacts) -> str {
     }
     if !d.within.is_empty() { out.push("${if na > 1u64 && nb > 1u64 { "difference within ${d.basis}" } else { d.basis.clone() }}: ${std.text.join(d.within, ", ")}") }
     if !d.not_recorded.is_empty() { out.push("not recorded: ${std.text.join(d.not_recorded, ", ")}") }
+    let slight = Vec.new<str>()
+    if d.slight_functions > 0u64 { slight.push(amount(d.slight_functions, "function", "functions")) }
+    if d.slight_waits > 0u64 { slight.push(amount(d.slight_waits, "blocked place", "blocked places")) }
+    if d.slight_calls > 0u64 { slight.push(amount(d.slight_calls, "call place", "call places")) }
+    let too_small = "changed by under 0.1 % (counts, bytes) or under 1 % or 1 ms (times)"
+    if !d.slight_totals.is_empty() { out.push("${too_small}, B's value: ${std.text.join(d.slight_totals, ", ")}") }
+    if !slight.is_empty() { out.push("left out, ${too_small}: ${std.text.join(slight, ", ")}") }
     if !d.functions.is_empty() || d.more_functions > 0u64 {
         out.push("functions, sampled, differing by more than ${sampled}: own code; with callees")
         for f in d.functions {
@@ -774,7 +836,7 @@ pub fn diff_output(a: [str], b: [str], json: bool, limit: u64) -> str needs { St
     let left = load_all(a)?
     let right = load_all(b)?
     let changes = function_changes(left.view_of(), right.view_of())?
-    let caps = DiffCaps { width: 60u64, rows: 5u64, others: 5u64, notes: 6u64 }
+    let caps = DiffCaps { width: 60u64, rows: 5u64, others: 5u64, notes: 6u64, slight: !json }
     loop {
         let d = diff_facts(a, b, left.view_of(), right.view_of(), changes, caps)?
         let out = if json { "${std.json.encode(d)}\n" } else { diff_text(d) }

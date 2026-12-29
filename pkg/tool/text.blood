@@ -88,6 +88,10 @@ fn hex2(c: u32) -> str {
     "\\x${digits[hi..hi + 1u64]}${digits[lo..lo + 1u64]}"
 }
 
+/// Whether sampling says nothing about a share of `n` samples: it is one sample or less, or its 95 % range is as
+/// large as the share. Text lists leave such a function out and count it among the others; JSON keeps it.
+pub fn unresolved(share: f64, range: f64, n: u64) -> bool { share * n.to_f64() < 1.5 || range >= share }
+
 /// Text from the target with control and direction characters escaped, so that it stays on one line.
 pub fn clean(s: str) -> str {
     let out = std.bytes.Bytes.new()

@@ -28,7 +28,7 @@ pub const USAGE: str = r#"usage: bloodhound run [--calls] [--allocs] PROGRAM ARG
               [--calls] [--allocs] as of run; a command is split into words, nothing expanded, no shell
        bloodhound query [RUN...] [--from S] [--to S] "SQL"
        bloodhound query --schema [TABLE]
---json gives the same facts as JSON."#
+--json gives the facts as JSON, with the rows the text only counts."#
 
 pub const MOST_RUNS: u64 = 1000u64
 /// The most runs a side that `diff --runs` records.

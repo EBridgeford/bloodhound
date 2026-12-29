@@ -11,6 +11,7 @@ pub const FEW_SAMPLES: u64 = 20u64
 priv const SLICE_LARGE: f64 = 0.5
 priv const SLICE_SMALLEST: f64 = 0.10
 priv const SLICE_PARTS: u64 = 3u64
+priv const MATES_MOSTLY: f64 = 0.6
 
 @derive(std.Json)
 pub struct SlicePart { pub id: str, pub name: str, pub share: f64 }
@@ -108,9 +109,37 @@ fn wide_functions(slices: Vec<bh_store.Slice>, plain: Plain, functions: u64) -> 
     [t > whole * EVERYWHERE && whole > 0.0 for t in total]
 }
 
-priv struct Labelled { s: bh_store.Slice, slices: u64, first: u32 }
+priv struct Labelled { s: bh_store.Slice, slices: u64, first: u32, waiting: str }
 
-pub fn timeline_facts(run: str, id: str, span: Span) -> TimelineFacts needs { Store } fails { QueryError } {
+// The place with the most blocked time of a slice and that time, 0 and 0 when it waited nowhere.
+fn longest_wait_of(s: bh_store.Slice) -> (u32, u64) {
+    let sums = Map.new<u32, u64>()
+    for m in s.at {
+        if m.wait != 0u32 { sums.insert(m.wait, (sums.lookup(m.wait) ?? 0u64) + m.ns) }
+    }
+    let best = 0u32
+    let most = 0u64
+    for e in sums.entries() {
+        if e.1 > most || (e.1 == most && e.0 < best) {
+            best = e.0
+            most = e.1
+        }
+    }
+    (best, most)
+}
+
+// What a mostly blocked slice waited for and what ran beside it: its place, the function the process's other
+// threads were in for most of their time, if one, and whether another process ran.
+fn waiting_at(s: bh_store.Slice, none: Vec<bool>, plain: Plain) -> str {
+    let best = longest_wait_of(s).0
+    if best == 0u32 { return "" }
+    let mates = slice_parts(s.mates, s.mates_ns, none, plain)
+    let mate = if !mates.is_empty() && mates[0u64].time > s.mates_ns.to_f64() * MATES_MOSTLY { mates[0u64].func } else { NO_ROW }
+    "${best} ${mate} ${!s.others.is_empty()}"
+}
+
+/// `tight` also joins the slices that only a reader of the text is better off without.
+pub fn timeline_facts(run: str, id: str, span: Span, tight: bool) -> TimelineFacts needs { Store } fails { QueryError } {
     let wanted = if span.slices == 0u64 { SLICES } else { span.slices }
     let t = Store.timeline(run, id_number(id), span.from_ns, span.to_ns, wanted)?
     let owner = ask(run, "SELECT process FROM threads WHERE run=${quote(run)} AND id=${quote(id)}")?
@@ -118,30 +147,36 @@ pub fn timeline_facts(run: str, id: str, span: Span) -> TimelineFacts needs { St
     let plain = plain_tree(t.parent, t.func, functions)
     let wide = wide_functions(t.slices, plain, functions.list.len())
 
-    // neighbours are joined when the same function has most of both, and both are mostly blocked or neither is
+    let w = ask(run, "SELECT id,call,place FROM waits")?
+    let waits = Map.new<u32, u64>()
+    for i in 0u64..w.len() { waits.insert(id_number(w.str_at(i, 0u64)), i) }
+    let none: Vec<bool> = Vec.filled(wide.len(), false)
+
+    // neighbours are joined when the same function has most of both, and both are mostly blocked or neither is; or
+    // when no function has, both are mostly blocked at the same place and the other threads did the same
     let list = Vec.new<Labelled>()
     for s in t.slices {
         let parts = slice_parts(s.at, s.running_ns, wide, plain)
         let most = !parts.is_empty() && parts[0u64].time * 2.0 >= (s.to_ns - s.from_ns).to_f64()
         let first = if !s.kept { 0u32 } else if most { parts[0u64].func } else { NO_ROW }
+        // a slice that ran and has one sample at most names no function: such neighbours are one stretch
+        let unsampled = tight && s.kept && s.samples < 2u64 && !mostly_blocked(s) && longest_wait_of(s).1 * 10u64 < s.to_ns - s.from_ns
+        if unsampled { first = NO_ROW }
+        let waiting = if unsampled { "running" } else if tight && first == NO_ROW && mostly_blocked(s) { waiting_at(s, none, plain) } else { "" }
         let k = list.len()
-        if k > 0u64 && first != NO_ROW && list[k - 1u64].first == first && list[k - 1u64].s.kept == s.kept && mostly_blocked(list[k - 1u64].s) == mostly_blocked(s) {
+        if k > 0u64 && (first != NO_ROW || !waiting.is_empty()) && list[k - 1u64].first == first && list[k - 1u64].waiting == waiting && list[k - 1u64].s.kept == s.kept && mostly_blocked(list[k - 1u64].s) == mostly_blocked(s) {
             let both = joined(list[k - 1u64].s, s)
             let n = list[k - 1u64].slices + 1u64
-            list[k - 1u64] = Labelled { s: both, slices: n, first }
+            list[k - 1u64] = Labelled { s: both, slices: n, first, waiting }
         } else {
-            list.push(Labelled { s: s.clone(), slices: 1u64, first })
+            list.push(Labelled { s: s.clone(), slices: 1u64, first, waiting })
         }
     }
 
     let names = Map.new<u32, str>()
     let p = ask(run, "SELECT id,name FROM processes WHERE run=${quote(run)}")?
     for i in 0u64..p.len() { names.insert(id_number(p.str_at(i, 0u64)), p.str_at(i, 1u64)) }
-    let w = ask(run, "SELECT id,call,place FROM waits")?
-    let waits = Map.new<u32, u64>()
-    for i in 0u64..w.len() { waits.insert(id_number(w.str_at(i, 0u64)), i) }
 
-    let none: Vec<bool> = Vec.filled(wide.len(), false)
     let rows = Vec.new<SliceRow>()
     for l in list { rows.push(slice_row(l, wide, none, names, w, waits, plain, functions)) }
     let count = t.slices.len()
@@ -176,18 +211,7 @@ fn slice_row(l: Labelled, wide: Vec<bool>, none: Vec<bool>, names: Map<u32, str>
     }
     if !s.kept { return row }
 
-    let sums = Map.new<u32, u64>()
-    for m in s.at {
-        if m.wait != 0u32 { sums.insert(m.wait, (sums.lookup(m.wait) ?? 0u64) + m.ns) }
-    }
-    let best = 0u32
-    let most = 0u64
-    for e in sums.entries() {
-        if e.1 > most || (e.1 == most && e.0 < best) {
-            best = e.0
-            most = e.1
-        }
-    }
+    let (best, most) = longest_wait_of(s)
     if most * 10u64 >= s.to_ns - s.from_ns && waits.lookup(best) is .Some(i) {
         row.longest_wait = Option.Some(SliceWait { id: "w${best}", call: name(w.str_at(i, 1u64), 20u64), place: name(w.str_at(i, 2u64), 100u64), ns: most })
     }
@@ -245,6 +269,7 @@ fn whole_pct(share: f64) -> str { "${(share * 100.0 + 0.5).to_u64()}%" }
 fn samples_text(r: SliceRow) -> str {
     if r.running_ns * 10u64 < r.to_ns - r.from_ns { return "" }
     if r.samples == 0u64 { return "no samples" }
+    if r.samples == 1u64 { return "1 sample" }
     if r.few_samples { return "only ${r.samples} samples, ±${(r.range * 100.0 + 0.5).to_u64()}" }
     "±${(r.range * 100.0 + 0.5).to_u64()}"
 }
@@ -263,7 +288,9 @@ fn row_text(r: SliceRow, process: str, caps: TimelineCaps) -> str {
     out.push(state_text(r))
     let precision = samples_text(r)
     if !precision.is_empty() { out.push(precision) }
-    if !r.parts.is_empty() { out.push(parts_text(r.parts, caps)) }
+    // one sample says nothing about where running time went; a wait's stack does
+    let blind = r.samples < 2u64 && r.blocked_ns * 2u64 < r.to_ns - r.from_ns
+    if !r.parts.is_empty() && !blind { out.push(parts_text(r.parts, caps)) }
     if r.longest_wait is .Some(w) {
         let call = if w.call.is_empty() { "" } else { " ${w.call}" }
         out.push("${w.id} ${dur(w.ns)}${call}")
@@ -286,7 +313,7 @@ fn row_text(r: SliceRow, process: str, caps: TimelineCaps) -> str {
 fn timeline_lines(t: TimelineFacts, caps: TimelineCaps) -> str {
     let out = Vec.new<str>()
     if t.rows.is_empty() { return "${t.id} in ${t.run}: not alive in this time\n" }
-    out.push("${t.id} over time: ${t.slices} slices of ${dur(t.slice_ns)}, joined where one function has most of both. Functions: share of the slice, with callees and waits, sampled while running, ± in points:")
+    out.push("${t.id} over time: ${t.slices} slices of ${dur(t.slice_ns)}, joined where one function has most of both, or both waited at one place beside the same. Functions: share of the slice, with callees and waits, sampled while running, ± in points:")
     for r in t.rows { out.push(row_text(r, t.process, caps)) }
     if !t.cut.is_empty() { out.push("not read: ${t.cut}") }
     lines_text(out)

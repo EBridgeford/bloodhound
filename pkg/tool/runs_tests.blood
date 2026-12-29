@@ -126,7 +126,7 @@ test "the commands on runs written by bh_runlog" {
         assert_has(said(home, ["query", "r2", "SELECT complete FROM runs"]), "\n0\n")
         let w = said(home, ["show", "r1", "w1"])
         assert_has(w, "innermost first:\n  __futex_wait\n  lock\n  serve\n  main")
-        assert_has(w, "at 200.0 ms  t2  400.0 ms")
+        assert_has(w, "t2 400.0 ms at 200.0 ms")
         let f = said(home, ["show", "r1", "f1"])
         assert_has(said(home, ["query", "r1", "SELECT name FROM functions WHERE id='f1'"]), "parse")
         assert_has(f, "called from, samples:\n  2  serve")

@@ -417,8 +417,8 @@ test "show a function, a wait, a thread and a process" {
             let w = ran(path, ["show", "r1", "w1"])
             assert_has(w, "blocked 800.0 ms in 300 waits, exact; longest 30.0 ms; stack: exact")
             assert_has(w, "innermost first:\n  jobq::pop\n  jobq::worker\n  jobq::main")
-            assert_has(w, "1.0 ms to 2.1 ms: 280 waits, 400.0 ms")
-            assert_has(w, "at 50.0 ms  t2  30.0 ms")
+            assert_has(w, "1.0 ms: 280 waits, 400.0 ms")
+            assert_has(w, "t2 30.0 ms at 50.0 ms")
             let t = ran(path, ["show", "r1", "t2"])
             assert_has(t, "t2 in r1: thread 101 worker  process p1")
             assert_has(t, "2  f1  jobq::parse_row")
@@ -662,7 +662,7 @@ test "allocations: in show memory, the summary and a function, with what is not 
         assert_has(summary, "allocations through the C library, estimated: 1,000,000 ±20,000 calls, 64.0 MB ±? (show memory)")
         assert_lacks(summary, "reduced: allocs")
         let f = ran(path, ["show", "r2", "f2"])
-        assert_has(f, "allocations through the C library, estimated: own 1,000,000 ±20,000 calls, 64.0 MB ±?")
+        assert_has(f, "allocations through the C library, estimated: own = with callees 1,000,000 ±20,000 calls, 64.0 MB ±?")
         let d = ran(path, ["diff", "r1", "r2"])
         assert_has(d, "allocations (C library, estimated): 3,000,000 ±20,000 -> 1,000,000 ±20,000")
         assert_has(d, "the range is not known in")
@@ -720,6 +720,20 @@ test "diff of two groups" {
             assert_lacks(none, "functions, sampled")
             assert_json(ran(path, ["diff", "r1,r2", "r3,r4", "--json"]))
     }
+}
+
+fn of(x: f64) -> Side { Side { median: x, low: x, high: x, noise: 0.0, recorded: 1u64 } }
+
+test "a change too small to list, and a share that sampling says nothing about" {
+    // times: under 1 % or under 1 ms
+    assert slight(of(1.0e9), of(1.009e9), "ns") && !slight(of(1.0e9), of(1.02e9), "ns")
+    assert slight(of(0.0), of(900000.0), "ns") && !slight(of(0.0), of(2.0e6), "ns")
+    // counts: under 0.1 %, but never one that came from nothing
+    assert slight(of(7898273.0), of(7898279.0), "count") && slight(of(1.0), of(1.0), "count")
+    assert !slight(of(15.0), of(16.0), "count") && !slight(of(0.0), of(1.0), "count")
+    assert slight(of(105.0), of(106.0), "bytes") && !slight(of(0.0), of(1.0), "bytes")
+    // one sample of 1,000, or a range as wide as the share
+    assert unresolved(0.001, 0.0001, 1000u64) && unresolved(0.003, 0.004, 1000u64) && !unresolved(0.1, 0.02, 1000u64)
 }
 
 test "query and schema" {
