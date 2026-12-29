@@ -8,14 +8,14 @@ pub const SLOT_EARLY_NS: u64 = 10000000u64
 pub const EARLY_NS: u64 = 1000000000u64
 pub const SLOT_NS: u64 = 50000000u64
 /// the part of a slot its window is open, in millionths
-pub const SHARE_FIRST: u64 = 20000u64
+pub const SHARE_FIRST: u64 = 10000u64
 pub const SHARE_LEAST: u64 = 6000u64
 pub const SHARE_MOST: u64 = 160000u64
 pub const WINDOW_LEAST_NS: u64 = 200000u64
 /// what one hit of a breakpoint costs the program with its record, ns (1.3 us measured on a Zen 4)
 pub const HIT_NS: u64 = 1400u64
 /// the hits may cost this share of the program's CPU time, in thousandths
-pub const HIT_SHARE: u64 = 22u64
+pub const HIT_SHARE: u64 = 11u64
 /// estimates are kept in sixteenths
 pub const PARTS: u64 = 16u64
 

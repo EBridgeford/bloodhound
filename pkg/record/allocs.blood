@@ -32,8 +32,9 @@ const DEPTH_MOST: u64 = 48u64
 /// one hit as the ring gave it
 struct Hit { ip: u64, pid: u32, tid: u32, size: u64, chain: Vec<u64>, sp: u64, bp: u64, stack: std.bytes.Bytes, which: u64, nested: bool }
 
-/// `last` is the CPU's hit before, to tell a call of malloc that another watched function made
-priv struct Cpu { leader: i32, points: Vec<i32>, ring: Ring, last: Call }
+/// `last` is the CPU's hit before, to tell a call of malloc that another watched function made; `instructions` and
+/// `hits` are what its counters said when last read
+priv struct Cpu { leader: i32, points: Vec<i32>, ring: Ring, last: Call, instructions: u64, hits: u64 }
 
 /// Which function was entered, by which thread, asking for what, with what return address and stack pointer.
 priv struct Call { which: u64, tid: u32, size: u64, ret: u64, sp: u64 }
@@ -166,7 +167,7 @@ pub fn Allocations.open(asked: bool, pid: i32, exe: str, deep: bool, s: Session)
             points.push(fd.to_i32())
         }
         match move ring {
-            .Some(r) => a.cpus.push(Cpu { leader: leader.to_i32(), points, ring: r, last: no_call() }),
+            .Some(r) => a.cpus.push(Cpu { leader: leader.to_i32(), points, ring: r, last: no_call(), instructions: 0u64, hits: 0u64 }),
             .None => {
                 let _ = bh_sys.Sys.close(leader.to_i32())
                 for p in points { let _ = bh_sys.Sys.close(p) }
@@ -224,13 +225,21 @@ fn Allocations.counted_always(a: Allocations) -> bool needs { bh_sys.Sys } {
     running.saturating_mul(100u64) >= enabled.saturating_mul(97u64)
 }
 
-/// the instructions of the windows so far, and the hits of the breakpoints
-fn Allocations.counted(a: Allocations) -> (u64, u64) needs { bh_sys.Sys } {
+/// The instructions of the windows so far, and the hits of the breakpoints. A CPU whose instructions have not moved
+/// had no hit either, so its breakpoints are not read: that is most CPUs of most programs.
+fn Allocations.counted(mut a: Allocations) -> (u64, u64) needs { bh_sys.Sys } {
     let instructions = 0u64
     let hits = 0u64
-    for c in a.cpus {
-        instructions += read_event(c.leader).0
-        for p in c.points { hits += read_event(p).0 }
+    for i in 0u64..a.cpus.len() {
+        let now = read_event(a.cpus[i].leader).0
+        if now != a.cpus[i].instructions {
+            a.cpus[i].instructions = now
+            let sum = 0u64
+            for p in a.cpus[i].points { sum += read_event(p).0 }
+            a.cpus[i].hits = sum
+        }
+        instructions += now
+        hits += a.cpus[i].hits
     }
     (instructions, hits)
 }
@@ -508,7 +517,9 @@ fn Allocations.switch(mut a: Allocations, on: bool) needs { bh_sys.Sys } {
 fn Allocations.close_window(mut a: Allocations) needs { bh_sys.Sys, bh_sys.Raw } {
     a.switch(false)
     let now = a.counted()
+    // the counters stand still while off: what this window ends with is where the next begins
     a.window = (now.0.saturating_sub(a.window_from.0), now.1.saturating_sub(a.window_from.1))
+    a.window_from = now
     a.open = false
     a.measured = true
     a.drain()
@@ -546,7 +557,6 @@ pub fn Allocations.tick(mut a: Allocations, mut core: Core, mut d: Decoder, name
         a.begin_slot(bh_sys.mono_ns(), cpu, end)
     }
     if !a.open && !a.measured && now >= a.window_at && now < a.slot_end {
-        a.window_from = a.counted()
         a.switch(true)
         let done = bh_sys.mono_ns()
         a.open = true

@@ -1,8 +1,8 @@
 namespace bh_record
 
 test "the share of a window follows what its hits cost" {
-    // 1000 hits in 50 ms of CPU cost 1.4 ms: over the 1.1 ms allowed
-    assert next_share(20000u64, 1000u64, 50000000u64) == 15714u64
+    // 1000 hits in 50 ms of CPU cost 1.4 ms: over the 0.55 ms allowed
+    assert next_share(20000u64, 1000u64, 50000000u64) == 7857u64
     assert next_share(20000u64, 10u64, 50000000u64) == 40000u64
     assert next_share(20000u64, 0u64, 0u64) == 40000u64
     // no CPU time seen

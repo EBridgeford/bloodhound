@@ -88,7 +88,7 @@ opened or changed without the flag.
 (four debug registers), opened on the held program, inherited by its threads and processes, and given their addresses once
 the C library is mapped (a static program's own, when it has symbols). No code is changed and there is no ptrace. A hit is
 about 1.4 us of the program's time, so they are on only in a window of each slot (10 ms in the first second, then 50 ms),
-at a random place in it, and the window's length follows the hit rate (0.6 % to 16 % of the slot, hits at most 2.2 % of CPU).
+at a random place in it, and the window's length follows the hit rate (0.6 % to 16 % of the slot, aiming at hits of 1.1 % of CPU).
 The breakpoints and a count of user instructions form one group on each CPU. The estimate of a slot is hits in the window /
 instructions in the window × instructions in the slot: per instruction, so that the slowing inside the window does not
 enter. Each hit keeps the function, the size asked for, the thread, the return address and the callers.
