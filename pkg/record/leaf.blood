@@ -140,7 +140,7 @@ fn Deep.returns_to(mut d: Deep, procs: Procs, proc: u32, ra: u64) -> bool needs 
     // the call itself must be in the mapping, so look one byte back
     let .Some((slot, vaddr)) = d.code_at(procs, procs.norm(proc, ra - 1u64)) else { return false }
     let n = std.num.min(CALL_BYTES, vaddr + 1u64)
-    let b = bh_remote.File.at_vaddr(d.tables.files[slot], vaddr + 1u64 - n, n)
+    let b = bh_remote.File.near_vaddr(mut d.tables.files[slot], vaddr + 1u64 - n, n)
     b.len() == n && after_call(b.view_of())
 }
 
@@ -153,13 +153,13 @@ fn Deep.led_to(mut d: Deep, procs: Procs, proc: u32, ra: u64, file: u64, entry: 
     let .Some((slot, last)) = d.code_at(procs, from) else { return true }
     if last < 4u64 { return true }
     let at = last - 4u64
-    let b = bh_remote.File.at_vaddr(d.tables.files[slot], at, 5u64)
+    let b = bh_remote.File.near_vaddr(mut d.tables.files[slot], at, 5u64)
     if b.len() != 5u64 || b[0u64] != 0xe8u8 { return true }
     let target = direct_target(b.view_of(), 0u64, at)
     let same = bh_runlog.addr_file(from) == file
     if same && target == entry { return true }
     // a call through the linkage table leaves the file
-    let stub = bh_remote.File.at_vaddr(d.tables.files[slot], target, 16u64)
+    let stub = bh_remote.File.near_vaddr(mut d.tables.files[slot], target, 16u64)
     if is_linkage(stub.view_of()) { return !same }
     let .Some(rule) = d.rule(procs, procs.norm(proc, ra + (target - at - 5u64))) else { return true }
     d.jumps_out(slot, bh_runlog.addr_file(from), rule.step.lo, rule.step.hi)
@@ -353,7 +353,7 @@ fn Deep.find_call(mut d: Deep, procs: Procs, addr: u64, gone: Gone, interrupted:
     // through the table there can as well have gone elsewhere, and no caller is better than a wrong one.
     if !interrupted { return 0u32 }
     let .Some((end, target)) = last_call(b.view_of(), lo, pc) else { return 0u32 }
-    let stub = bh_remote.File.at_vaddr(d.tables.files[slot], target, 16u64)
+    let stub = bh_remote.File.near_vaddr(mut d.tables.files[slot], target, 16u64)
     if is_linkage(stub.view_of()) { found_call(end, pc, BY_LINKAGE) } else { 0u32 }
 }
 

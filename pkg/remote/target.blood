@@ -159,12 +159,12 @@ fn open_region(mut t: Target, mut tables: Tables, i: u64) -> u64 needs { Files }
 // Whether the target's memory before addr holds what the file has there. A mapping replaced since the maps
 // were read (dlclose then dlopen, exec) does not.
 @overflow(wrap)
-fn same_code(mut t: Target, tables: Tables, at: Place, addr: u64) -> bool needs { Files } {
+fn same_code(mut t: Target, mut tables: Tables, at: Place, addr: u64) -> bool needs { Files } {
     let want = 0u64
     if t.code.lookup(addr) is .Some(w) {
         want = w
     } else {
-        let d = File.at_vaddr(tables.files[at.slot], addr - at.bias - 8u64, 8u64)
+        let d = File.near_vaddr(mut tables.files[at.slot], addr - at.bias - 8u64, 8u64)
         if d.len() < 8u64 { return true }
         want = le(d, 0u64, 8u64)
         if t.code.len() >= MAX_VERDICTS { t.code = Map.new() }
@@ -204,7 +204,7 @@ pub fn Target.locate(mut t: Target, mut tables: Tables, addr: u64) -> Option<Pla
     if place is .Some(at) {
         // every address in code that can be unloaded is compared: two libraries can agree at one of them
         if !t.maps[i].fixed && addr - start >= 8u64 {
-            if !same_code(mut t, tables, at, addr) {
+            if !same_code(mut t, mut tables, at, addr) {
                 t.stale = true
                 return .None
             }

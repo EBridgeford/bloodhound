@@ -40,7 +40,9 @@ several values of rbp fit; code without unwind rules reached only by indirect ca
 One read is a handful of positioned reads. Measured CPU, means over 2,000 to 100,000 reads of sleeping
 threads on a shared machine: 4.5 to 8 us for C, Rust and Blood programs of 7 to 29 frames; 9.5 us for a 166 MB
 binary. Tables of all files together are kept within 4 MB (estimated sizes of the caches), least recently used
-first. A file's search table is read 128 KB per read; until then its frames are `table not ready`. Code
+first. Short reads that come again (frame descriptions, the code
+before a return address) are served from 64 blocks of 1 KB kept for each open file, on top of that limit (at most
+4 MB with 64 files). A file's search table is read 128 KB per read; until then its frames are `table not ready`. Code
 analysis is limited to 256 KB per read (`analysis unfinished`). At most 64 processes and 512 threads are
 remembered.
 

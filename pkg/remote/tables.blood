@@ -9,6 +9,11 @@ pub const LIMIT: u64 = 4194304u64
 const MAX_FILES: u64 = 64u64
 const HDR_STEP: u64 = 131072u64
 const HDR_MAX: u64 = 3145728u64
+// A short read of a place that is asked about again and again (a frame description, the call before a return
+// address) is served from the file's last blocks: these many of this size, the block's number picking the place.
+// They are not counted against LIMIT, so at most MAX_FILES times both of these more is held.
+const BLOCK: u64 = 1024u64
+const BLOCKS: u64 = 64u64
 // Estimated bytes held for each cached entry, the map entry included.
 const ROW_COST: u64 = 144u64
 const CIE_COST: u64 = 160u64
@@ -56,7 +61,14 @@ pub struct CieRec {
     bytes: Vec<u8>
 }
 
+// Block `number` of a file, shorter at its end; empty data before the first read.
+pub struct Block {
+    number: u64
+    data: Vec<u8>
+}
+
 pub struct File {
+    blocks: Vec<Block>   // BLOCKS of them from the first short read on
     serial: u64          // 0: an empty slot
     key: str
     mtime: u64
@@ -91,7 +103,7 @@ pub struct Tables {
 
 fn empty_file() -> File {
     File {
-        serial: 0u64, key: "", mtime: 0u64, fd: -1i32, image: Vec.new(), segs: Vec.new(), hdr: Vec.new(), hdr_have: 0u64, hdr_off: 0u64,
+        blocks: Vec.new(), serial: 0u64, key: "", mtime: 0u64, fd: -1i32, image: Vec.new(), segs: Vec.new(), hdr: Vec.new(), hdr_have: 0u64, hdr_off: 0u64,
         hdr_len: 0u64, hdr_addr: 0u64, info: bh_unwind.HdrInfo { ok: false, count: 0u64, tab: 0u64, enc: 0u64 }, stepped: 0u64,
         cie_at: Map.new(), cies: Vec.new(), row_at: Map.new(), rows: Vec.new(), exprs: Vec.new(), depths: Map.new(),
         starts: Map.new(), used: 0u64, size: 0u64
@@ -205,6 +217,31 @@ pub fn File.bytes(f: File, off: u64, n: u64) -> Vec<u8> needs { Files } {
     out
 }
 
+// As `bytes`, through the file's blocks.
+fn File.near(mut f: File, off: u64, n: u64) -> Vec<u8> needs { Files } {
+    if f.fd < 0i32 || n > BLOCK { return File.bytes(f, off, n) }
+    if f.blocks.is_empty() {
+        for _ in 0u64..BLOCKS { f.blocks.push(Block { number: 0u64, data: Vec.new() }) }
+    }
+    let out = std.bytes.Bytes.new()
+    let at = off
+    while out.len() < n {
+        let number = at / BLOCK
+        let i = number % BLOCKS
+        if f.blocks[i].number != number || f.blocks[i].data.is_empty() {
+            f.blocks[i].data = bytes_at(f.fd, number * BLOCK, BLOCK)
+            f.blocks[i].number = number
+        }
+        let from = at - number * BLOCK
+        let have = f.blocks[i].data.len()
+        if from >= have { break }
+        let take = std.num.min(n - out.len(), have - from)
+        out.push_bytes(f.blocks[i].data.view_of()[from..from + take])
+        at += take
+    }
+    out.into_vec()
+}
+
 fn offset_of(segs: [Seg], vaddr: u64) -> Option<u64> {
     for s in segs {
         if vaddr >= s.vaddr && vaddr - s.vaddr < s.filesz { return .Some(vaddr - s.vaddr + s.off) }
@@ -216,6 +253,14 @@ fn offset_of(segs: [Seg], vaddr: u64) -> Option<u64> {
 pub fn File.at_vaddr(f: File, vaddr: u64, n: u64) -> Vec<u8> needs { Files } {
     match offset_of(f.segs, vaddr) {
         .Some(o) => File.bytes(f, o, n),
+        .None => Vec.new(),
+    }
+}
+
+/// As `at_vaddr`, for short reads that come again: served from blocks of the file that are kept.
+pub fn File.near_vaddr(mut f: File, vaddr: u64, n: u64) -> Vec<u8> needs { Files } {
+    match offset_of(f.segs, vaddr) {
+        .Some(o) => File.near(mut f, o, n),
         .None => Vec.new(),
     }
 }
@@ -290,11 +335,11 @@ pub fn File.function_below(f: File, pc: u64) -> Option<(u64, u64)> {
 const RECORD_GUESS: u64 = 128u64
 
 // The length-prefixed record at link address addr.
-fn record(f: File, addr: u64) -> Vec<u8> needs { Files } {
-    let got = File.at_vaddr(f, addr, RECORD_GUESS)
+fn record(mut f: File, addr: u64) -> Vec<u8> needs { Files } {
+    let got = File.near_vaddr(mut f, addr, RECORD_GUESS)
     let len = le(got, 0u64, 4u64)
     if len < 8u64 || len > 1048576u64 { return Vec.new() }
-    if len + 4u64 > got.len() { return File.at_vaddr(f, addr, len + 4u64) }
+    if len + 4u64 > got.len() { return File.near_vaddr(mut f, addr, len + 4u64) }
     got.truncate(len + 4u64)
     got
 }
@@ -320,14 +365,14 @@ fn saved_of(mut f: File, rule: bh_unwind.RegRule, fde: [u8]) -> Saved {
 // Reads and decodes the frame description at fde_addr, and its CIE, for link address pc.
 @overflow(wrap)
 fn decode(mut f: File, fde_addr: u64, pc: u64) -> Step needs { Files } fails { bh_unwind.UnwindError } {
-    let fde = record(f, fde_addr)
+    let fde = record(mut f, fde_addr)
     if fde.len() < 12u64 { fail .Truncated { at: fde_addr } }
     let cie_addr = fde_addr + 4u64 - le(fde, 4u64, 4u64)
     let ci = 0u64
     if f.cie_at.lookup(cie_addr) is .Some(i) {
         ci = i
     } else {
-        let bytes = record(f, cie_addr)
+        let bytes = record(mut f, cie_addr)
         if bytes.len() < 12u64 { fail .Truncated { at: cie_addr } }
         let cie = bh_unwind.parse_cie(bytes, 0u64, 4u64, bytes.len(), false, cie_addr, 0u64, f.hdr_addr)?
         ci = f.cies.len()
