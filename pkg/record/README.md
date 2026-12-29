@@ -118,8 +118,10 @@ call is not exact. Every measured first frame needed 8 or 16 bytes.
 - Without frame pointers a call's record is about 1.2 KB. A program making 500,000 traced calls a second loses
   some records (stated as lost), and a call deeper than 1 KB of stack is partial.
 - A frame larger than the copy cuts every stack below it.
-- Each thread inherits about seven events for each CPU (three of them page faults: every one, one in 37 and one in 599), and five counters. On 16 CPUs a program that makes
-  threads pays for that on each one (measured: about 0.4 ms of CPU a thread).
+- By default each thread inherits 11 events for each CPU (switches, exec names, samples, 5 trace events and three page
+  fault events: every one, one in 37 and one in 599), and five counters. On 16 CPUs starting and ending a thread then
+  costs about 0.8 ms of CPU more, most of it the trace events: about 6 us each, against about 1 us for the others
+  (measured with a program that opens such events on itself).
 - Exact counters are reprogrammed at switches: a program that mostly switches threads pays for them.
 - The thread and process lists grow with the run; past a few tens of thousands of threads stored data passes 16 MB.
 - A program that ends within about a millisecond of `exec` may have no arguments recorded.
