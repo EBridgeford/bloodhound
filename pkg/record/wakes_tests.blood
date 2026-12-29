@@ -1,0 +1,379 @@
+namespace bh_record
+
+// The rule that says who ended a wait, on made-up calls. Times are milliseconds from 100 ms on: the first is never
+// trusted by the record of gaps.
+
+const WORD: u64 = 140000000000000u64
+const OTHER: u64 = 140000001000000u64
+const PRIVATE_WAIT: u32 = 128u32           // WAIT with the private flag
+const PRIVATE_WAKE: u32 = 129u32
+
+fn at(ms: u64) -> u64 { (100u64 + ms) * MS }
+
+/// a thread of the first process
+fn mine(thread: u32) -> Caller { Caller { thread, uid: 0u32, pid: 100u32, proc: 1u64 } }
+
+/// a thread of another process
+fn theirs(thread: u32) -> Caller { Caller { thread, uid: 1u32, pid: 200u32, proc: 2u64 } }
+
+fn futex_call(op: u32, addr: u64, place: Place) -> Futex {
+    Futex { op, addr, place, addr2: 0u64, place2: .Private, val: 1u32, val3: 0u32, stack: NO_STACK, file: 0u32, offset: 0u64 }
+}
+
+fn Wakes.wait_on(mut w: Wakes, ms: u64, who: Caller, f: Futex) {
+    w.wait_enter(at(ms), who, f, Gaps.new())
+    w.stopped(who.thread, Stop { t: at(ms), dur: 1000u64 * MS, stack: NO_STACK, what: 0u8, call: 202u16 })
+}
+
+/// the thread is back on a CPU at `ms`
+fn Wakes.ran(mut w: Wakes, ms: u64, thread: u32) {
+    let v = w.of_thread.lookup(thread) ?? 0u32
+    let n = (v >> 1u32).to_u64()
+    w.waits[n].upper = at(ms)
+}
+
+/// the wait of `thread` ran again at `ms` and returned `ret`
+fn Wakes.woke(mut w: Wakes, ms: u64, thread: u32, ret: i64) {
+    w.ran(ms, thread)
+    w.returned(at(ms), thread, .Some(ret), Gaps.new())
+}
+
+fn Wakes.wake(mut w: Wakes, ms: u64, who: Caller, f: Futex) { w.wake_enter(at(ms), who, f, Gaps.new()) }
+
+fn Wakes.done(mut w: Wakes, ms: u64, thread: u32, ret: i64) { w.returned(at(ms), thread, .Some(ret), Gaps.new()) }
+
+/// how the wait of `thread` was said to have ended, 255 while nothing was said
+fn how(w: Wakes, thread: u32) -> u8 {
+    for a in w.out {
+        if a.who.thread == thread { return a.how }
+    }
+    255u8
+}
+
+fn waker(w: Wakes, thread: u32) -> u32 {
+    for a in w.out {
+        if a.who.thread == thread { return a.waker }
+    }
+    bh_runlog.NO_THREAD
+}
+
+/// thread 1 waits on the private word from 0 ms on
+fn waiting() -> Wakes {
+    let w = Wakes.new()
+    w.wait_on(0u64, mine(1u32), futex_call(PRIVATE_WAIT, WORD, .Private))
+    w
+}
+
+test "one wake call while it waited: its thread" {
+    let w = waiting()
+    w.wake(10u64, mine(2u32), futex_call(PRIVATE_WAKE, WORD, .Private))
+    w.done(11u64, 2u32, 1i64)
+    w.woke(12u64, 1u32, 0i64)
+    assert how(w, 1u32) == bh_runlog.BY_THREAD
+    assert waker(w, 1u32) == 2u32
+    assert w.out[0u64].wake_ns == at(10u64)
+}
+
+test "a wake that returns after the waiter ran is waited for" {
+    let w = waiting()
+    w.wake(10u64, mine(2u32), futex_call(PRIVATE_WAKE, WORD, .Private))
+    w.woke(12u64, 1u32, 0i64)
+    assert how(w, 1u32) == 255u8
+    w.done(15u64, 2u32, 1i64)
+    assert how(w, 1u32) == bh_runlog.BY_THREAD
+    assert waker(w, 1u32) == 2u32
+}
+
+test "the last wake before it ran is not proof: two could have" {
+    let w = waiting()
+    w.wake(10u64, mine(2u32), futex_call(PRIVATE_WAKE, WORD, .Private))
+    w.wake(11u64, mine(3u32), futex_call(PRIVATE_WAKE, WORD, .Private))
+    w.done(12u64, 3u32, 1i64)
+    w.woke(13u64, 1u32, 0i64)
+    w.done(14u64, 2u32, 1i64)
+    w.finish_pending()
+    assert how(w, 1u32) == bh_runlog.BY_SEVERAL
+    assert waker(w, 1u32) == bh_runlog.NO_THREAD
+}
+
+test "a wake that woke nobody is left out" {
+    let w = waiting()
+    w.wake(10u64, mine(2u32), futex_call(PRIVATE_WAKE, WORD, .Private))
+    w.wake(11u64, mine(3u32), futex_call(PRIVATE_WAKE, WORD, .Private))
+    w.done(12u64, 3u32, 0i64)
+    w.done(13u64, 2u32, 1i64)
+    w.woke(14u64, 1u32, 0i64)
+    assert how(w, 1u32) == bh_runlog.BY_THREAD
+    assert waker(w, 1u32) == 2u32
+}
+
+test "a wake that began after the waiter ran again is left out" {
+    let w = waiting()
+    w.wake(10u64, mine(2u32), futex_call(PRIVATE_WAKE, WORD, .Private))
+    w.done(11u64, 2u32, 1i64)
+    w.wake(13u64, mine(4u32), futex_call(PRIVATE_WAKE, WORD, .Private))
+    w.done(14u64, 4u32, 1i64)
+    w.ran(12u64, 1u32)
+    w.done(15u64, 1u32, 0i64)
+    assert how(w, 1u32) == bh_runlog.BY_THREAD
+    assert waker(w, 1u32) == 2u32
+}
+
+test "a wake that was over before the wait, or on another word, says nothing" {
+    let w = Wakes.new()
+    w.wake(1u64, mine(2u32), futex_call(PRIVATE_WAKE, WORD, .Private))
+    w.done(2u64, 2u32, 1i64)
+    w.wait_on(3u64, mine(1u32), futex_call(PRIVATE_WAIT, WORD, .Private))
+    w.wake(4u64, mine(2u32), futex_call(PRIVATE_WAKE, OTHER, .Private))
+    w.done(5u64, 2u32, 1i64)
+    // the same address in another process is another private word
+    w.wake(6u64, theirs(3u32), futex_call(PRIVATE_WAKE, WORD, .Private))
+    w.done(7u64, 3u32, 1i64)
+    w.woke(8u64, 1u32, 0i64)
+    assert how(w, 1u32) == bh_runlog.NOT_SEEN
+}
+
+test "a shared word is the same one across processes only through what is mapped there" {
+    let shm: Place = .Object { id: 7u64, offset: 64u64 }
+    let w = Wakes.new()
+    w.wait_on(0u64, mine(1u32), futex_call(0u32, WORD, shm))
+    w.wake(1u64, theirs(2u32), futex_call(1u32, OTHER, shm))
+    w.done(2u64, 2u32, 1i64)
+    w.woke(3u64, 1u32, 0i64)
+    assert how(w, 1u32) == bh_runlog.BY_THREAD
+    assert waker(w, 1u32) == 2u32
+}
+
+test "a shared wake whose word is not known forbids an answer" {
+    let shm: Place = .Object { id: 7u64, offset: 64u64 }
+    let w = Wakes.new()
+    w.wait_on(0u64, mine(1u32), futex_call(0u32, WORD, shm))
+    w.wake(1u64, mine(3u32), futex_call(1u32, WORD, shm))
+    w.done(2u64, 3u32, 1i64)
+    w.wake(3u64, theirs(2u32), futex_call(1u32, OTHER, .Unknown))
+    w.done(4u64, 2u32, 1i64)
+    w.woke(5u64, 1u32, 0i64)
+    w.finish_pending()
+    assert how(w, 1u32) == bh_runlog.BY_SEVERAL
+}
+
+test "bit sets that do not overlap cannot have woken" {
+    let w = Wakes.new()
+    let f = futex_call(137u32, WORD, .Private)       // WAIT_BITSET, private
+    f.val3 = 1u32
+    w.wait_on(0u64, mine(1u32), f)
+    let other = futex_call(138u32, WORD, .Private)   // WAKE_BITSET, private
+    other.val3 = 2u32
+    w.wake(1u64, mine(3u32), other)
+    w.done(2u64, 3u32, 1i64)
+    let same = futex_call(138u32, WORD, .Private)
+    same.val3 = 1u32
+    w.wake(3u64, mine(2u32), same)
+    w.done(4u64, 2u32, 1i64)
+    w.woke(5u64, 1u32, 0i64)
+    assert waker(w, 1u32) == 2u32
+}
+
+test "what the return says needs no wake: timeout and signal; other errors say nothing" {
+    let w = waiting()
+    w.woke(5u64, 1u32, -110i64)
+    w.wait_on(6u64, mine(2u32), futex_call(PRIVATE_WAIT, WORD, .Private))
+    w.woke(7u64, 2u32, -512i64)
+    w.wait_on(8u64, mine(3u32), futex_call(PRIVATE_WAIT, WORD, .Private))
+    w.woke(9u64, 3u32, -11i64)
+    assert how(w, 1u32) == bh_runlog.BY_TIMEOUT
+    assert how(w, 2u32) == bh_runlog.BY_SIGNAL
+    assert how(w, 3u32) == bh_runlog.NOT_SEEN
+}
+
+test "a wait across a time without records is not traced, unless its return says enough" {
+    let w = waiting()
+    w.wait_on(0u64, mine(3u32), futex_call(PRIVATE_WAIT, WORD, .Private))
+    w.wake(1u64, mine(2u32), futex_call(PRIVATE_WAKE, WORD, .Private))
+    w.done(2u64, 2u32, 1i64)
+    w.lost(at(3u64), at(4u64))
+    w.woke(5u64, 1u32, 0i64)
+    w.woke(6u64, 3u32, -110i64)
+    assert how(w, 1u32) == bh_runlog.NOT_TRACED
+    assert how(w, 3u32) == bh_runlog.BY_TIMEOUT
+}
+
+test "a wake going on when records were lost is forgotten, and the wait is not whole" {
+    let w = waiting()
+    w.wake(1u64, mine(2u32), futex_call(PRIVATE_WAKE, WORD, .Private))
+    w.lost(at(3u64), at(4u64))
+    w.woke(5u64, 1u32, 0i64)
+    assert how(w, 1u32) == bh_runlog.NOT_TRACED
+}
+
+test "a requeued wait is woken on the word it was moved to" {
+    let w = waiting()
+    let f = futex_call(132u32, WORD, .Private)       // CMP_REQUEUE, private, waking none
+    f.addr2 = OTHER
+    f.val = 0u32
+    w.wake(1u64, mine(2u32), f)
+    w.done(2u64, 2u32, 1i64)
+    w.wake(3u64, mine(3u32), futex_call(PRIVATE_WAKE, OTHER, .Private))
+    w.done(4u64, 3u32, 1i64)
+    w.woke(5u64, 1u32, 0i64)
+    assert how(w, 1u32) == bh_runlog.BY_THREAD
+    assert waker(w, 1u32) == 3u32
+}
+
+test "WAKE_OP wakes on its second word too" {
+    let w = waiting()
+    let f = futex_call(133u32, OTHER, .Private)      // WAKE_OP, private
+    f.addr2 = WORD
+    w.wake(1u64, mine(2u32), f)
+    w.done(2u64, 2u32, 1i64)
+    w.woke(3u64, 1u32, 0i64)
+    assert waker(w, 1u32) == 2u32
+}
+
+test "a priority lock is taken only from an unlock" {
+    let w = Wakes.new()
+    w.wait_on(0u64, mine(1u32), futex_call(134u32, WORD, .Private))   // LOCK_PI, private
+    w.wake(1u64, mine(3u32), futex_call(PRIVATE_WAKE, WORD, .Private))
+    w.done(2u64, 3u32, 1i64)
+    w.wake(3u64, mine(2u32), futex_call(135u32, WORD, .Private))      // UNLOCK_PI, private
+    w.done(4u64, 2u32, 0i64)
+    w.woke(5u64, 1u32, 0i64)
+    assert waker(w, 1u32) == 2u32
+}
+
+test "a call that has ended its one wait is taken off the others" {
+    let w = waiting()
+    w.wait_on(0u64, mine(4u32), futex_call(PRIVATE_WAIT, WORD, .Private))
+    w.wake(1u64, mine(2u32), futex_call(PRIVATE_WAKE, WORD, .Private))
+    w.done(2u64, 2u32, 1i64)
+    w.woke(3u64, 1u32, 0i64)
+    w.wake(4u64, mine(3u32), futex_call(PRIVATE_WAKE, WORD, .Private))
+    w.done(5u64, 3u32, 1i64)
+    w.woke(6u64, 4u32, 0i64)
+    w.finish_pending()
+    assert waker(w, 1u32) == 2u32
+    assert waker(w, 4u32) == 3u32
+}
+
+test "waits of a shared word are not counted off: a waiter outside the run may have been the one" {
+    let w = Wakes.new()
+    w.wait_on(0u64, mine(1u32), futex_call(0u32, WORD, .Local))
+    w.wait_on(0u64, mine(4u32), futex_call(0u32, WORD, .Local))
+    w.wake(1u64, mine(2u32), futex_call(1u32, WORD, .Local))
+    w.done(2u64, 2u32, 1i64)
+    w.woke(3u64, 1u32, 0i64)
+    w.wake(4u64, mine(3u32), futex_call(1u32, WORD, .Local))
+    w.done(5u64, 3u32, 1i64)
+    w.woke(6u64, 4u32, 0i64)
+    w.finish_pending()
+    assert how(w, 4u32) == bh_runlog.BY_SEVERAL
+}
+
+/// thread 1 joins: it waits on WORD, shared, in memory of its process alone
+fn joining() -> Wakes {
+    let w = Wakes.new()
+    w.wait_on(0u64, mine(1u32), futex_call(0u32, WORD, .Local))
+    w
+}
+
+test "a thread that exits with its stack just below the word ended the wait" {
+    let w = joining()
+    w.thread_exit(at(1u64), 1u64, 5u32, WORD - 3000u64)
+    w.woke(2u64, 1u32, 0i64)
+    assert how(w, 1u32) == bh_runlog.BY_THREAD_EXIT
+    assert waker(w, 1u32) == 5u32
+}
+
+test "of two small stacks next to each other the nearer one is the word's" {
+    let w = joining()
+    // 16 KiB stacks: the neighbour below ends 16 KiB under this one, and exits later
+    w.thread_exit(at(1u64), 1u64, 5u32, WORD - 3000u64)
+    w.thread_exit(at(2u64), 1u64, 6u32, WORD - 3000u64 - 16384u64)
+    w.woke(3u64, 1u32, 0i64)
+    assert waker(w, 1u32) == 5u32
+}
+
+test "an exit elsewhere is not the one waited for" {
+    let w = joining()
+    w.thread_exit(at(1u64), 1u64, 5u32, WORD + 64u64)                  // above the word
+    w.thread_exit(at(1u64), 1u64, 6u32, WORD - STACK_BELOW - 64u64)    // too far below
+    w.thread_exit(at(1u64), 2u64, 7u32, WORD - 3000u64)                // another process
+    w.thread_exit(at(5u64), 1u64, 8u32, WORD - 3000u64)                // after the waiter ran
+    w.woke(3u64, 1u32, 0i64)
+    assert how(w, 1u32) == bh_runlog.NOT_SEEN
+}
+
+fn waiting_for_child(wanted: u64) -> Wakes {
+    let w = Wakes.new()
+    w.child_enter(at(0u64), mine(1u32), wanted)
+    w.stopped(1u32, Stop { t: at(0u64), dur: 1000u64 * MS, stack: NO_STACK, what: 0u8, call: 61u16 })
+    w
+}
+
+test "wait4 that returns a child which had exited: the child" {
+    let w = waiting_for_child(0u64)
+    w.process_ended(at(1u64), 200u32, 100u32, 9u32)
+    w.woke(2u64, 1u32, 200i64)
+    assert how(w, 1u32) == bh_runlog.BY_CHILD_EXIT
+    assert waker(w, 1u32) == 9u32
+    assert w.out[0u64].wake_ns == at(1u64)
+}
+
+test "a child that only stopped, or ended after the waiter ran, is not said to have ended the wait" {
+    let w = waiting_for_child(0u64)
+    w.woke(2u64, 1u32, 200i64)
+    assert how(w, 1u32) == bh_runlog.NOT_SEEN
+    let v = waiting_for_child(0u64)
+    v.process_ended(at(5u64), 200u32, 100u32, 9u32)
+    v.woke(2u64, 1u32, 200i64)
+    assert how(v, 1u32) == bh_runlog.NOT_SEEN
+}
+
+test "waitid returns 0: the child it named" {
+    let w = waiting_for_child(200u64)
+    w.process_ended(at(1u64), 200u32, 100u32, 9u32)
+    w.woke(2u64, 1u32, 0i64)
+    assert how(w, 1u32) == bh_runlog.BY_CHILD_EXIT
+}
+
+test "past the calls kept for a wait only their thread is known" {
+    let w = waiting()
+    for i in 0u64..CALLS_PER_WAIT + 1u64 {
+        w.wake(1u64 + i, mine(2u32), futex_call(PRIVATE_WAKE, WORD, .Private))
+        w.done(1u64 + i, 2u32, 1i64)
+    }
+    w.woke(60u64, 1u32, 0i64)
+    assert how(w, 1u32) == bh_runlog.BY_THREAD
+    assert !w.out[0u64].has_call
+}
+
+test "past the undecided waits kept for a word the oldest gets several" {
+    let w = Wakes.new()
+    let n = PENDING_PER_WORD.to_u32() + 2u32
+    for t in 1u32..=n { w.wait_on(0u64, mine(t), futex_call(PRIVATE_WAIT, WORD, .Private)) }
+    w.wake(1u64, mine(1000u32), futex_call(PRIVATE_WAKE, WORD, .Private))
+    for t in 1u32..=n { w.woke(2u64, t, 0i64) }
+    assert how(w, 1u32) == bh_runlog.BY_SEVERAL
+}
+
+test "a wait still going on when the run ends has no row" {
+    let w = waiting()
+    w.abandon_open()
+    assert w.out.is_empty()
+}
+
+test "a word nobody waits on or wakes is not kept" {
+    let w = Wakes.new()
+    for i in 0u64..100u64 {
+        w.wake(i, mine(2u32), futex_call(PRIVATE_WAKE, WORD + i * 4u64, .Private))
+        w.done(i, 2u32, 0i64)
+    }
+    let f = futex_call(133u32, OTHER, .Private)      // WAKE_OP, private
+    f.addr2 = WORD
+    w.wake(200u64, mine(2u32), f)
+    w.wait_on(201u64, mine(1u32), futex_call(132u32 - 4u32, OTHER, .Private))
+    w.done(202u64, 2u32, 1i64)
+    w.woke(203u64, 1u32, 0i64)
+    w.finish_pending()
+    assert w.word_ids.len() == 0u64
+}

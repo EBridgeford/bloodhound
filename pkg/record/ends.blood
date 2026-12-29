@@ -1,0 +1,84 @@
+namespace bh_record
+
+// How waits ended, from the answers of the rule (`wakes.blood`) to the rows, sums and locks the writer takes.
+
+/// sums of one epoch; more start the next one
+pub const SUMS_CAP: u64 = 8192u64
+/// words kept as locks; waits of further ones name none
+const LOCKS_CAP: u64 = 65536u64
+
+pub struct Ends {
+    /// rows not yet handed on
+    rows: Vec<bh_runlog.Wake>
+    /// the sums of this epoch
+    sums: Vec<bh_runlog.WakeCount>
+    sum_ids: Map<u64, u32>
+    /// words that were waited on, by program and address, to their lock's number
+    lock_ids: Map<u64, u32>
+    locks: u32
+    /// locks not yet handed on
+    new_locks: Vec<bh_runlog.Lock>
+}
+
+pub fn Ends.new() -> Ends {
+    Ends { rows: [], sums: [], sum_ids: Map.new(), lock_ids: Map.new(), locks: 0u32, new_locks: [] }
+}
+
+/// the lock of a word, numbered in the order first seen
+fn Ends.lock(mut e: Ends, a: Answer) -> u32 {
+    let k = key_of(mix(mix(a.who.proc, a.addr), 0x10Cu64))
+    if e.lock_ids.lookup(k) is .Some(n) { return n }
+    if e.locks.to_u64() >= LOCKS_CAP { return bh_runlog.NO_LOCK }
+    let n = e.locks
+    e.locks += 1u32
+    e.lock_ids.insert(k, n)
+    e.new_locks.push(bh_runlog.Lock { process: a.who.uid, addr: a.addr, file: a.file, offset: a.offset })
+    n
+}
+
+/// add a row to the sums
+fn Ends.sum(mut e: Ends, r: bh_runlog.Wake) {
+    let k = key_of(mix(mix(mix(r.wait_site.to_u64(), r.waker_site.to_u64()), r.how.to_u64()), r.lock.to_u64()))
+    loop {
+        let .Some(i) = e.sum_ids.lookup(k) else { break }
+        let n = i.to_u64()
+        let s = e.sums[n]
+        if s.wait_site == r.wait_site && s.waker_site == r.waker_site && s.how == r.how && s.lock == r.lock {
+            e.sums[n].n += 1u64
+            e.sums[n].ns += r.dur_ns
+            e.sums[n].max_ns = std.num.max(s.max_ns, r.dur_ns)
+            return
+        }
+        k = key_of(mix(k, 1u64))
+    }
+    e.sum_ids.insert(k, e.sums.len().to_u32())
+    e.sums.push(bh_runlog.WakeCount {
+        wait_site: r.wait_site, waker_site: r.waker_site, how: r.how, lock: r.lock, n: 1u64, ns: r.dur_ns, max_ns: r.dur_ns
+    })
+}
+
+/// turn what the rule decided into rows, with the sites of this epoch
+pub fn Ends.take(mut e: Ends, mut answers: Vec<Answer>, mut stacks: Stacks) {
+    for a in answers {
+        let wait_site = stacks.site(a.stop.stack, a.stop.what, a.stop.call)
+        let waker_site = if a.has_call { stacks.site(a.waker_stack, bh_runlog.CALL, SYS_FUTEX) } else { bh_runlog.NO_SITE }
+        let lock = if a.word { e.lock(a) } else { bh_runlog.NO_LOCK }
+        let row = bh_runlog.Wake {
+            thread: a.who.thread, t_ns: a.stop.t, dur_ns: a.stop.dur, how: a.how, waker: a.waker, wake_ns: a.wake_ns,
+            lock, wait_site, waker_site
+        }
+        e.sum(row)
+        e.rows.push(row)
+    }
+    answers.clear()
+}
+
+/// the sums start again with the next stack table
+pub fn Ends.next_epoch(mut e: Ends) {
+    e.sums.clear()
+    e.sum_ids = Map.new()
+}
+
+pub fn Ends.bytes(e: Ends) -> u64 {
+    e.rows.len() * 56u64 + e.sums.len() * 48u64 + (e.sum_ids.len() + e.lock_ids.len()) * 24u64 + e.new_locks.len() * 32u64
+}

@@ -32,6 +32,8 @@ const ST_SAMPLE: u64 = 65831u64
 // ST_EXIT with CALLCHAIN and STACK_USER
 const ST_ENTER: u64 = 73767u64
 const ST_SIDE: u64 = 6u64    // TID | TIME
+/// the tracepoint's own data: the call's number and arguments, or the value it returned
+const ST_RAW: u64 = 1024u64
 
 /// the bytes of user stack copied at the entry of a traced call, for the frames of a library without frame pointers
 pub const STACK_COPY: u64 = 64u64
@@ -46,6 +48,8 @@ const ST_REGS_USER: u64 = 4096u64
 const ST_STACK_USER: u64 = 8192u64
 /// rbp, rsp and rip: DWARF rules on x86-64 start from these
 const USER_REGS: u64 = 448u64
+/// rsp alone
+const USER_SP: u64 = 128u64
 
 const BASE: u64 = F_DISABLED | F_INHERIT | F_EXCLUDE_KERNEL_HV | F_ENABLE_ON_EXEC | F_NO_KERNEL_CHAIN | F_CLOCKID | F_SAMPLE_ID_ALL
 
@@ -95,14 +99,24 @@ fn with_stack(mut a: std.bytes.Bytes, bytes: u64) {
 }
 
 /// `wake` is for the one that owns a ring of calls
-fn enter_attr(id: u64, wake: u64, deep: bool) -> std.bytes.Bytes {
-    let a = attr(TYPE_TRACEPOINT, id, 1u64, ST_ENTER, F_WATERMARK)
+fn enter_attr(id: u64, wake: u64, deep: bool, nr: u16) -> std.bytes.Bytes {
+    let a = attr(TYPE_TRACEPOINT, id, 1u64, ST_ENTER | (if carries_args(nr) { ST_RAW } else { 0u64 }), F_WATERMARK)
     a.put_u32_le(48u64, wake.to_u32())
     a.put_u32_le(88u64, STACK_COPY.to_u32())
     if deep { with_stack(mut a, CALL_COPY) }
     a
 }
-fn exit_attr(id: u64) -> std.bytes.Bytes { attr(TYPE_TRACEPOINT, id, 1u64, ST_EXIT, 0u64) }
+fn exit_attr(id: u64, nr: u16) -> std.bytes.Bytes {
+    attr(TYPE_TRACEPOINT, id, 1u64, ST_EXIT | (if carries_args(nr) { ST_RAW } else { 0u64 }), 0u64)
+}
+
+/// the entry of `exit`, which has no return: the thread's stack pointer, and no call chain
+fn thread_exit_attr(id: u64, wake: u64) -> std.bytes.Bytes {
+    let a = attr(TYPE_TRACEPOINT, id, 1u64, ST_EXIT | ST_RAW | ST_REGS_USER, F_WATERMARK)
+    a.put_u32_le(48u64, wake.to_u32())
+    a.put_u64_le(80u64, USER_SP)
+    a
+}
 
 /// an exact count for the whole tree, with no ring
 fn counter_attr(kind: u64, config: u64) -> std.bytes.Bytes {

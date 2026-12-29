@@ -8,7 +8,8 @@ pub fn Ring.fill(mut r: Ring) -> u64 needs { bh_sys.Raw } {
     std.sync.fence(std.sync.Ordering.Acquire)
     let n = head.saturating_sub(r.tail)
     if n == 0u64 || n > r.size { return 0u64 }
-    if r.lo > 0u64 {
+    // what was taken is dropped once it is the larger part, or the room is needed: each byte moves once or twice
+    if r.lo > 0u64 && (r.lo >= r.hi - r.lo || r.hi + n > r.stage.len()) {
         let keep = r.hi - r.lo
         if keep > 0u64 {
             let from = r.lo
@@ -18,7 +19,8 @@ pub fn Ring.fill(mut r: Ring) -> u64 needs { bh_sys.Raw } {
         r.hi = keep
     }
     if r.hi + n > r.stage.len() {
-        let want = r.hi + n + r.size
+        // at least doubled, so that a burst does not copy what is held over and over
+        let want = std.num.max(r.hi + n + r.size, r.stage.len() * 2u64)
         r.stage.resize(want, 0u8)
     }
     let start = r.tail % r.size
@@ -32,6 +34,23 @@ pub fn Ring.fill(mut r: Ring) -> u64 needs { bh_sys.Raw } {
     std.sync.fence(std.sync.Ordering.Release)
     bh_sys.store_u64(r.base + bh_sys.PERF_DATA_TAIL, head)
     n
+}
+
+/// how close to full a ring can be and still have had room for every record: a call's record is under 4 KB, a
+/// sample with a copy of the stack under 12 KB
+pub fn Ring.margin(r: Ring) -> u64 { if r.calls { 4096u64 } else { 12288u64 } }
+
+/// when the newest record copied out and not yet merged happened; the last one merged when there is none
+pub fn Ring.newest(r: Ring) -> u64 {
+    let at = r.lo
+    let t = r.last
+    while at + 8u64 <= r.hi {
+        let size = size_at(r.stage.view_of(), at)
+        if size < 8u64 || at + size > r.hi { break }
+        t = record_time(r.stage.view_of(), at)
+        at += size
+    }
+    t
 }
 
 pub const RECORD_LOST: u32 = 2u32

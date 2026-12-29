@@ -7,13 +7,13 @@ namespace bh_record
 
 pub const PRICE_SAMPLE: u64 = 10000u64   // sampling alone added 1.3 % at 1,000 samples a second for each CPU
 pub const PRICE_SAMPLE_HIGH: u64 = 14000u64
-pub const PRICE_ENTER: u64 = 1600u64     // futex entry with call chain, and what it disturbs
+pub const PRICE_ENTER: u64 = 1700u64     // futex entry with call chain and arguments, and what it disturbs
 pub const PRICE_EXIT: u64 = 300u64
 pub const PRICE_SWITCH: u64 = 300u64     // one switch record; 0.6 us for the pair
 /// when the records carry the registers and a copy of the stack (8 KB a sample, 1 KB a traced call: a call cost
 /// 0.05 to 0.3 us more than with frame pointers)
 pub const PRICE_SAMPLE_COPY: u64 = 11000u64
-pub const PRICE_ENTER_COPY: u64 = 1700u64
+pub const PRICE_ENTER_COPY: u64 = 1800u64
 
 /// samples may cost this share of the target's CPU time, in thousandths, and everything together this
 pub const SAMPLE_SHARE: u64 = 9u64

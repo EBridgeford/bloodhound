@@ -17,6 +17,7 @@ pub struct Proc {
     ranges: Vec<Range>
     threads: u32
     exec_t: u64        // when it last exec'd, 0 for never
+    leader: u32        // the index of its first thread
     charged: u64       // what its arguments count against ARGS_ALL
 }
 
@@ -62,7 +63,7 @@ pub fn Procs.add(mut p: Procs, pid: u32, ppid: u32, t: u64) -> u32 {
     let uid = p.count
     p.count += 1u32
     let rec = bh_runlog.Process { pid, ppid, name, exe, args, start_ns: t, end_ns: 0u64 }
-    let proc = Proc { pid, uid, gen: 0u32, ranges, threads: 0u32, exec_t: 0u64, charged: 0u64 }
+    let proc = Proc { pid, uid, gen: 0u32, ranges, threads: 0u32, exec_t: 0u64, leader: 0u32, charged: 0u64 }
     let slot: u32 = 0u32
     if p.free.len() > 0u64 {
         slot = p.free[p.free.len() - 1u64]
@@ -207,6 +208,21 @@ pub fn Procs.range_of(p: Procs, slot: u32, ip: u64) -> Option<Range> {
         if p.slots[s].ranges[m].end <= ip { lo = m + 1u64 } else { hi = m }
     }
     if lo < p.slots[s].ranges.len() && p.slots[s].ranges[lo].start <= ip { .Some(p.slots[s].ranges[lo]) } else { .None }
+}
+
+/// The mapped file whose code lies next below `addr`, and `addr` less the start of that file's image (where its
+/// offset 0 is or would be mapped): 0 and 0 when there is none.
+pub fn Procs.below(p: Procs, slot: u32, addr: u64) -> (u32, u64) {
+    let s = slot.to_u64()
+    let at = p.slots[s].ranges.len()
+    while at > 0u64 {
+        at -= 1u64
+        let m = p.slots[s].ranges[at]
+        let file = bh_runlog.addr_file(m.base)
+        if m.start > addr || file == 0u64 { continue }
+        return (file.to_u32(), addr - (m.start - bh_runlog.addr_offset(m.base)))
+    }
+    (0u32, 0u64)
 }
 
 /// file number and offset in the file, so that processes and runs share code addresses; file 0 when unknown

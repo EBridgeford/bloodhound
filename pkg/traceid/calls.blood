@@ -93,6 +93,7 @@ pub fn known_calls() -> Vec<Call> {
     v.push(unsafe_call("vfork", 58u64))
     v.push(unsafe_call("fork", 57u64))
     v.push(unsafe_call("exit_group", 231u64))
+    v.push(unsafe_call("exit", 60u64))
     v.push(call("io_uring_enter", 426u64, m, z, z, z))
     // Not traced for their own sake: neighbours that fix the place of a call that cannot be repeated.
     v.push(call("rt_sigtimedwait", 128u64, z, z, z, z))
@@ -108,11 +109,14 @@ pub fn find_call(calls: Vec<Call>, name: str) -> Option<Call> {
     .None
 }
 
-// The names `--calls` asks for.
+// The names `--calls` asks for. `exit` is not among them: it never returns, so it has no time of its own, and the
+// recorder asks for its entry itself.
 pub fn call_names() -> Vec<str> {
     let v = Vec.new<str>()
     for c in known_calls() {
-        if c.name != "rt_sigtimedwait" && c.name != "capget" && c.name != "personality" { v.push(c.name.clone()) }
+        if c.name != "rt_sigtimedwait" && c.name != "capget" && c.name != "personality" && c.name != "exit" {
+            v.push(c.name.clone())
+        }
     }
     v
 }

@@ -21,6 +21,7 @@ says why; `dir` is then "". The caller provides `bh_sys.Sys.Live`, `bh_sys.Raw`,
 | `attrs.blood`, `session.blood`, `rings.blood` | Events, rings, time order across rings |
 | `frames.blood`, `deep.blood` | Whether a program keeps frame pointers; callers from copies of the stack |
 | `leaf.blood` | Callers that the frame pointer chain skips |
+| `wakes.blood`, `ends.blood`, `places.blood` | Who ended each wait (no I/O); its rows, sums and locks; where a shared word is |
 | `decode.blood`, `wrappers.blood` | Records to calls on the state machine; frames libc's walk skips |
 | `names.blood`, `outside.blood` | `/proc` of a program just exec'd; stacks read from outside |
 | `limit.blood`, `disk.blood`, `govern.blood` | Cost and disk budgets, and the reductions |
@@ -32,6 +33,18 @@ says why; `dir` is then "". The caller provides `bh_sys.Sys.Live`, `bh_sys.Raw`,
 4,096 times without tracing apart from each other, so that a call entered in one window is not believed past the next gap; with
 more, everything before the oldest dropped one is distrusted. A wait is taken for traced only when its entry was seen and no gap
 lies between the entry and the block.
+
+## Bursts of calls
+
+In a burst merging takes longer than a ring of calls has room for, so the rings are emptied again every 128 records
+merged, while under 96 MiB is held for merging. A stage at least doubles when it grows and is compacted only when what
+was taken is the larger part, so a burst moves each byte a bounded number of times.
+
+## Who ended a wait
+
+The rule is in docs/profiler-design.md and in `wakes.blood`, which holds only calls that are going on and waits that are undecided,
+each with a bound. Undecided waits are settled before a stack table's epoch ends and at the end of the run. A ring found within one
+record of full counts as a possible loss: the kernel states a loss only with the next record it can write.
 
 ## Programs without frame pointers
 

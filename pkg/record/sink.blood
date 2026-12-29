@@ -57,6 +57,9 @@ pub fn pass(mut w: bh_runlog.Writer, mut told: Told, mut core: Core)
         w.add_thread(index, tid, pid)
     }
     core.threads.born.clear()
+    // a lock before the rows that name it; its number is its place among those added
+    for l in core.ends.new_locks { let _ = w.add_lock(l) }
+    core.ends.new_locks.clear()
     if told.events {
         for i in 0u64..core.out.len() {
             let o = core.out[i]
@@ -69,6 +72,11 @@ pub fn pass(mut w: bh_runlog.Writer, mut told: Told, mut core: Core)
         }
     }
     core.out.clear()
+    // rows of waits are events: they stop with them, and the sums go on
+    if told.events {
+        for row in core.ends.rows { w.add_wake(row)? }
+    }
+    core.ends.rows.clear()
     for index in core.threads.gone { w.end_thread(index) }
     core.threads.gone.clear()
     if core.threads.ended.len() >= ENDED_PIECE || core.procs.ended.len() >= ENDED_PIECE || core.losses.len() >= ENDED_PIECE {
@@ -96,8 +104,11 @@ pub fn save_ended(mut w: bh_runlog.Writer, mut core: Core) needs { std.sys.Fs } 
 pub fn next_epoch(mut w: bh_runlog.Writer, mut told: Told, mut core: Core)
     needs { std.sys.Fs, bh_sys.Sys, bh_sys.Raw } fails { std.sys.IoError }
 {
+    // a row's sites are numbers of this epoch, so what is over is decided now
+    core.settle_waits()
     pass(mut w, mut told, mut core)?
     w.totals(core.stacks.epoch, core.stacks.counts.view_of(), core.stacks.buckets.view_of())?
+    w.wake_counts(core.stacks.epoch, core.ends.sums.view_of())?
     core.renew()
     w.begin_epoch(core.stacks.epoch)?
     told.nodes = 1u64
