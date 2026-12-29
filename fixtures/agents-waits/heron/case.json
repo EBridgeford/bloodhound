@@ -1,0 +1,4 @@
+{
+ "question": "where",
+ "ask": "This program applies a batch of orders on several worker threads and prints how long the batch took. It takes far longer than the work in it should, and the workers seem to spend much of their time stuck behind one another. Which lock is it, who keeps it for so long, and what is that holder doing while it has it?"
+}

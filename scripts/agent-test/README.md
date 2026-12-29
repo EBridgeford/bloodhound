@@ -40,7 +40,8 @@ Both scripts skip what is already saved, so they can be run again after a stop. 
 
 `sandbox.py CASE ARM 'COMMAND'` runs one line. A pipeline starts with `bloodhound show|around|diff|query` or with
 `perf report|diff|script|annotate|evlist` (or `cat` of the two `perf stat` files), and continues only into `head`,
-`tail`, `grep`, `sort`, `uniq`, `cut` and `wc`, which may not name files. No shell runs it. Output is cut at 30,000
+`tail`, `grep`, `sort`, `uniq`, `cut` and `wc`, which may not name files. No shell runs it. What would run a program is
+refused: `bloodhound run`, `diff --runs`, and `perf script` with anything but options. Output is cut at 30,000
 characters. The build deletes the sources it compiled, so `perf annotate` cannot print them; `--keep-src` keeps them
 for debugging and must not be used for trials.
 

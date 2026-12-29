@@ -1,0 +1,16 @@
+{
+ "case": "sorrel",
+ "language": "Rust",
+ "cause": "close_sessions removes only sessions marked clean, so one in four stays in the table with its 8 KiB buffer (allocated in open_sessions) for ever. decode_batch's 40 MiB scratch buffer and format_replies' strings are freed each tick.",
+ "key_functions": [
+  "open_sessions",
+  "close_sessions"
+ ],
+ "kind": "memory growth beside churn",
+ "must_name": "The memory that stays is the session buffers: allocated in open_sessions and/or never removed by close_sessions (the session table).",
+ "wrong_if": [
+  "names decode_batch or format_replies as what keeps the memory",
+  "says only that memory grows, without the session buffers or table"
+ ],
+ "notes": "7 runs in turn: peak resident 286 MiB; with every session removed 55 MiB (the scratch buffer). The program's counters: the table keeps 234 MiB at the end; resident after each 20 ticks 70, 130, 189, 249 MiB."
+}

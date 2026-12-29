@@ -12,6 +12,10 @@ CASES = REPO / "fixtures" / "agents"
 LARGE = REPO / "fixtures" / "agents-large"
 
 
+# Cases about waiting, locks and memory, laid out like CASES, each with a case.json like a large one's. Named only.
+WAITS = REPO / "fixtures" / "agents-waits"
+
+
 def workdir() -> Path:
     """Where builds, recordings and results go. Never inside the repository."""
     return Path(os.environ.get("AGENT_TEST_DIR", "/tmp/agent-test")).resolve()
@@ -19,7 +23,7 @@ def workdir() -> Path:
 
 def names(wanted=None):
     every = sorted(p.parent.name for p in CASES.glob("*/truth.json"))
-    unknown = [n for n in wanted or [] if n not in every + large_names()]
+    unknown = [n for n in wanted or [] if n not in every + large_names() + wait_names()]
     if unknown:
         raise SystemExit("unknown case: " + " ".join(unknown))
     return list(wanted) if wanted else every
@@ -29,8 +33,24 @@ def large_names():
     return sorted(p.parent.name for p in LARGE.glob("*/truth.json"))
 
 
+def wait_names():
+    return sorted(p.parent.name for p in WAITS.glob("*/truth.json"))
+
+
+def source(name) -> Path:
+    """The case's directory in the repository."""
+    return next((top for top in (LARGE, WAITS) if (top / name / "truth.json").exists()), CASES) / name
+
+
+def builds(name) -> str:
+    """The builds that are recorded: A and B, or the one build of a "where" case."""
+    path = source(name) / "case.json"
+    where = path.exists() and json.loads(path.read_text())["question"] == "where"
+    return "a" if where else "ab"
+
+
 def truth(name):
-    return json.loads(((LARGE if name in large_names() else CASES) / name / "truth.json").read_text())
+    return json.loads((source(name) / "truth.json").read_text())
 
 
 def case_dir(name) -> Path:

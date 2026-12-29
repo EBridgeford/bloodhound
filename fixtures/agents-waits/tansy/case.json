@@ -1,0 +1,4 @@
+{
+ "question": "where",
+ "ask": "This program loads, processes and collects a few hundred records and also builds a search index on the side, on a machine with many idle cores. What determines how long the whole run takes: which part of the work would have to get faster for the run to finish sooner?"
+}

@@ -1,0 +1,15 @@
+{
+ "case": "quartz",
+ "language": "Rust",
+ "cause": "The suspicion is wrong: the lock is held and waited for a negligible time. The time is computation on each reading, about half in plausible (recomputing a mean over the whole history every time) and half in decode.",
+ "key_functions": [
+  "plausible",
+  "decode"
+ ],
+ "kind": "wrong suspicion",
+ "must_name": "Says the lock is not what slows the threads, and that the time is computing (plausible and/or decode).",
+ "wrong_if": [
+  "says the lock or queueing on it is a significant cause"
+ ],
+ "notes": "7 runs in turn: wall 0.93 s (0.93 to 0.98); with per-thread totals and no lock per reading 0.91 s (0.91 to 1.00). In 5 other runs: 0.93 s; with decode cut to one round 0.48 s, with a history of one value 0.47 s. The program's counters in one run: under 0.1 thread-s waited, of about 7 thread-s of CPU."
+}

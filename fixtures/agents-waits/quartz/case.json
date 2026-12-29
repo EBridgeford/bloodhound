@@ -1,0 +1,4 @@
+{
+ "question": "where",
+ "ask": "Eight threads check meter readings and add them to one shared record behind a lock. We think they are slowed down by queueing on that lock. Are they, and if not, what is the time going into?"
+}

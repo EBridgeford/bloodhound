@@ -54,7 +54,7 @@ def build_blood(name, case, src, out, build):
 
 
 def build_case(name, keep):
-    case = common.CASES / name
+    case = common.source(name)
     top = common.case_dir(name)
     shutil.rmtree(top, ignore_errors=True)
     for build in "ab":

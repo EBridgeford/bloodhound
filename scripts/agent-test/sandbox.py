@@ -34,6 +34,9 @@ PERF_COMMANDS = ("report", "diff", "script", "annotate", "evlist", "--version")
 # Options of perf that run programs, run scripts, write files or read other places.
 PERF_REFUSED = ("--objdump", "--script", "--gen-script", "--dlfilter", "--addr2line", "--vmlinux", "--symfs",
                 "--kallsyms", "--output", "--prefix", "--guest", "--debug", "--exec-path")
+# Options of `perf script` whose value may be the next word.
+PERF_SCRIPT_VALUED = ("-F", "--fields", "-i", "--input", "-C", "--cpu", "-c", "--comms", "-S", "--symbols", "--pid",
+                      "--tid", "--time")
 PERF_REFUSED_SHORT = {"script": "sgSdo", "report": "o", "annotate": "od", "diff": "o", "evlist": ""}
 
 
@@ -118,6 +121,9 @@ def check_first(words, arm):
             raise Refused("programs cannot be run again; the recordings are made already")
         if verb not in ("show", "around", "diff", "query", "--help", "help"):
             raise Refused("available: bloodhound show, around, diff, query")
+        # `diff --runs` records: it runs the two commands it is given.
+        if any(w.split("=")[0] == "--runs" for w in words):
+            raise Refused("programs cannot be run again; the recordings are made already")
         return words
     if words[0] == "cat":
         if len(words) > 1 and all(re.fullmatch(r"stat\.[ab]\.txt", w) for w in words[1:]):
@@ -136,8 +142,17 @@ def check_first(words, arm):
         value = re.sub(r"^-[A-Za-z]", "", word.split("=", 1)[-1])
         if value.startswith(("/", "~")) or ".." in value.split("/"):
             raise Refused("files are in the current directory")
+    if verb == "script":
+        check_script_words(words[2:])
     stdio = ["--stdio"] if verb in ("report", "annotate") and "--stdio" not in words else []
     return [common.recorded_tools().get("perf") or common.find_perf(), *words[1:], *stdio]
+
+
+def check_script_words(words):
+    """A plain word names a script, or `record`, and both run programs."""
+    for before, word in zip(["", *words], words):
+        if not word.startswith("-") and before not in PERF_SCRIPT_VALUED:
+            raise Refused(f"{word}: perf script takes options only")
 
 
 def run_pipeline(stages, case, arm):

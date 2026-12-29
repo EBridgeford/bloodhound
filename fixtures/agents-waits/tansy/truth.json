@@ -1,0 +1,17 @@
+{
+ "case": "tansy",
+ "language": "Blood",
+ "cause": "The run lasts as long as the sealing stage: main collects from sealer, which the unpacker and loader feed through bounded channels, and seal_record is by far the slowest step per record. The three index_shard tasks use more CPU in total but run beside it and end earlier.",
+ "key_functions": [
+  "seal_record",
+  "seal_stage"
+ ],
+ "kind": "delay through a chain of threads, with busier work off it",
+ "must_name": "The run's length is set by the sealing step (seal_record, seal_stage); it must not put the indexing first.",
+ "wrong_if": [
+  "says index_shard (the index tasks) determines the run time",
+  "says the loader or unpacker is the limit",
+  "says only that threads wait on channels, without the sealing step"
+ ],
+ "notes": "7 runs in turn: wall 1.72 s (1.71 to 1.74). Seal rounds cut to a fifth: 0.86 s. Index removed: 1.71 s (1.71 to 1.71), so it does not count."
+}

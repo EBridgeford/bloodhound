@@ -40,10 +40,14 @@ const QUESTION =
   "cannot see the source code or run the program again. Commands are the only way to look at the recordings. " +
   "Aim for at most 3 commands and little output, but use more if you need them."
 
-// Cases in fixtures/agents-large say what kind of question they ask; "where" has one build and its own question.
+// Cases in fixtures/agents-large and agents-waits say what kind of question they ask; "where" has one build and its
+// own question.
 const caseOf = async (name) => {
-  const file = Bun.file(`${cfg.repo}/fixtures/agents-large/${name}/case.json`)
-  return (await file.exists()) ? JSON.parse(await file.text()) : { question: "compare" }
+  for (const set of ["agents-large", "agents-waits"]) {
+    const file = Bun.file(`${cfg.repo}/fixtures/${set}/${name}/case.json`)
+    if (await file.exists()) return JSON.parse(await file.text())
+  }
+  return { question: "compare" }
 }
 const RULES = QUESTION.slice(QUESTION.indexOf("You cannot see"))
 

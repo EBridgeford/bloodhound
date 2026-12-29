@@ -1,0 +1,18 @@
+{
+ "case": "heron",
+ "language": "C",
+ "cause": "The auditor thread holds stock_lock while write_report walks all items and formats a line for each with snprintf; the eight workers queue on that lock in apply_order's caller (worker). Copying the table under the lock and formatting outside removes the delay.",
+ "key_functions": [
+  "auditor",
+  "write_report",
+  "worker"
+ ],
+ "kind": "lock: one holder keeps it through long work",
+ "must_name": "The lock the workers queue for is held for a long time by the auditor thread while it formats the report (write_report, snprintf over the whole table).",
+ "wrong_if": [
+  "names the workers' own critical section (apply_order) or quote_order as the cause",
+  "says threads wait on the lock without saying who holds it and what it does meanwhile",
+  "blames the auditor's sleep or CPU contention"
+ ],
+ "notes": "7 runs in turn: wall 3.49 s (3.33 to 3.55), with the report formatted outside the lock 0.41 s (0.40 to 0.41). The program's counters: workers waited 18 thread-s, the auditor held the lock 2.57 s of 3.5 s, the workers 0.013 s."
+}

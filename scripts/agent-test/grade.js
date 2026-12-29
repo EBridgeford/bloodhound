@@ -50,10 +50,14 @@ const grade = async (path) => {
   const file = `${cfg.dir}/grades/${id}`
   if (await Bun.file(file).exists()) return "kept"
   const trial = JSON.parse(await Bun.file(path).text())
-  const large = `${cfg.repo}/fixtures/agents-large/${trial.case}`
-  const isLarge = await Bun.file(`${large}/case.json`).exists()
-  const asked = isLarge ? JSON.parse(await Bun.file(`${large}/case.json`).text()) : { question: "compare" }
-  const dir = isLarge ? large : `${cfg.repo}/fixtures/agents/${trial.case}`
+  let dir = `${cfg.repo}/fixtures/agents/${trial.case}`
+  let asked = { question: "compare" }
+  for (const set of ["agents-large", "agents-waits"]) {
+    const file = Bun.file(`${cfg.repo}/fixtures/${set}/${trial.case}/case.json`)
+    if (!(await file.exists())) continue
+    dir = `${cfg.repo}/fixtures/${set}/${trial.case}`
+    asked = JSON.parse(await file.text())
+  }
   const truth = JSON.parse(await Bun.file(`${dir}/truth.json`).text())
   const { case: _, notes: __, ...known } = truth
   const answer = {
