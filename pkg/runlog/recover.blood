@@ -109,6 +109,19 @@ priv fn Reading.recover_processes(mut r: Reading) {
     let place: Map<u32, u32> = Map.new()
     for i in 0u64..numbers.len() { place.insert(numbers[i], i.to_u32()) }
     for i in 0u64..r.run.locks.len() { r.run.locks[i].process = place.lookup(r.run.locks[i].process) ?? NO_THREAD }
+    // memory of a process no entry names is left out, and so is its peak
+    let points: Vec<MemPoint> = Vec.with_capacity(r.run.memory.len())
+    for p in r.run.memory {
+        if p.process == NO_PROCESS {
+            points.push(p)
+        } else if place.lookup(p.process) is .Some(at) {
+            points.push(MemPoint { process: at, ..p })
+        }
+    }
+    r.run.memory = points
+    for i in 0u64..numbers.len() {
+        if r.peaks.lookup(numbers[i]) is .Some(bytes) { r.run.peaks.push(MemPeak { process: i.to_u32(), bytes }) }
+    }
     for k in numbers {
         if r.processes.remove(k) is .Some(p) { r.run.processes.push(p) }
     }

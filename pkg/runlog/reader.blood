@@ -41,6 +41,7 @@ struct Reading {
     done: Set<u32>
     threads: Map<u32, Thread>
     processes: Map<u32, Process>
+    peaks: Map<u32, u64>         // by process index
     listed: Vec<SlowWait> = []   // the last list of slowest waits
     late: Vec<SlowWait> = []     // waits counted from blocks
     notes: Vec<str> = []
@@ -102,7 +103,7 @@ fn Reading.complete(mut r: Reading, take: |move Epoch| -> ()) needs { std.sys.Fs
             for i in 0u64..events.len() {
                 let e = events[i]
                 r.tally(e)
-                if e.kind > CALL || e.site == NO_SITE { continue }
+                if (e.kind > CALL && e.kind != FAULT) || e.site == NO_SITE { continue }
                 let s = e.site.to_u64()
                 if s >= sites.len() {
                     r.unknown += 1u64
@@ -234,6 +235,10 @@ priv fn Reading.section(mut r: Reading, kind: u8, move raw: Vec<u8>, take: |move
         get_losses(mut c, mut r.run.losses)?
     } else if kind == LOCKS {
         get_locks(mut c, mut r.run.locks)?
+    } else if kind == MEMORY {
+        get_memory(mut c, mut r.run.memory)?
+    } else if kind == PEAKS {
+        get_peaks(mut c, mut r.peaks)?
     } else if kind == SLOWEST {
         // taken before the tables were read
         return
@@ -361,10 +366,10 @@ priv fn walk(dir: str, take: |move Epoch| -> ()) -> (Run, Vec<SlowWait>) needs {
     let r = Reading {
         run: Run {
             dir: dir.clone(), meta: empty_meta(), files: [], nodes: [Node { parent: 0u32, addr: 0u64 }], sites: [], counts: []
-            buckets: [], slowest: [], threads: [], processes: [], reductions: [], losses: [], wake_counts: [], locks: [], blocks: [], site_map: []
+            buckets: [], slowest: [], threads: [], processes: [], reductions: [], losses: [], wake_counts: [], locks: [], memory: [], peaks: [], blocks: [], site_map: []
             end: .None, cut: ""
         }
-        done: Set.new(), threads: Map.new(), processes: Map.new(), seen: Map.new()
+        done: Set.new(), threads: Map.new(), processes: Map.new(), seen: Map.new(), peaks: Map.new()
     }
     // a run still being written moves things from `pending` to the events files and `stacks`, so they are
     // read in that order: what moved in between is then found twice, and told apart, rather than missed

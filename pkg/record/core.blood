@@ -51,6 +51,8 @@ pub struct Core {
     outside_on: bool
     samples: u64
     sample_weight: u64
+    faults: u64          // page fault records
+    fault_spread: u64    // the sum over records of weight * (weight - 1), for the range of a share
     switches: u64
     enters: u64
     leaves: u64
@@ -65,7 +67,7 @@ pub fn Core.new(main_pid: u32, name: str, exe: str, args: Vec<str>, outside_on: 
     let c = Core {
         stacks: Stacks.new(), wakes: Wakes.new(), ends: Ends.new(), threads: Threads.new(), procs: Procs.new(), out: Vec.with_capacity(HELD_EVENTS), slow: Slowest.new()
         gaps: Gaps.new(), cache: Tab.new(CACHE_SLOTS), wants: [], wants_at: 0u64, described: Map.new(), losses: [], ended: []
-        addrs: Vec.with_capacity(HEADROOM), main_pid, latest: 0u64, main_exec_seen: false, check, outside_on, samples: 0u64, sample_weight: 0u64, switches: 0u64
+        addrs: Vec.with_capacity(HEADROOM), main_pid, latest: 0u64, main_exec_seen: false, check, outside_on, samples: 0u64, sample_weight: 0u64, faults: 0u64, fault_spread: 0u64, switches: 0u64
         enters: 0u64, leaves: 0u64, lost: 0u64, lost_calls: 0u64, unmatched: 0u64, same: 0u64, differ: 0u64
     }
     let p = c.procs.add(main_pid, 0u32, 0u64)
@@ -243,6 +245,17 @@ pub fn Core.sample(mut c: Core, t: u64, tid: u32, pid: u32, ips: [u64], weight: 
     let site = c.stacks.site(st, bh_runlog.SAMPLE, bh_runlog.NO_CALL)
     c.stacks.count(site, weight, 0u64)
     c.emit(slot, bh_runlog.SAMPLE, t, weight, site)
+}
+
+/// a page fault at `ips` that stands for `weight` of them
+pub fn Core.fault(mut c: Core, t: u64, tid: u32, pid: u32, ips: [u64], weight: u64) {
+    c.faults += 1u64
+    c.fault_spread += weight * (weight - 1u64)
+    let slot = c.thread(tid, pid, t)
+    let st = c.intern(c.threads.live[slot.to_u64()].proc, ips)
+    let site = c.stacks.site(st, bh_runlog.FAULT, bh_runlog.NO_CALL)
+    c.stacks.count(site, weight, 0u64)
+    c.emit(slot, bh_runlog.FAULT, t, weight, site)
 }
 
 /// the end of a stop: the thread is on a CPU again, or the run ends

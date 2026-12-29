@@ -13,6 +13,8 @@ pub const CALL: u8 = 5u8          // a traced system call. `ns` is its whole tim
 pub const START: u8 = 6u8
 pub const END: u8 = 7u8
 pub const EXEC: u8 = 8u8
+/// page faults, sampled or each one. `ns` holds the number of faults stood for, the record's weight
+pub const FAULT: u8 = 9u8
 
 pub const NO_CALL: u16 = 65535u16 // no system call is known at the site
 pub const NO_SITE: u32 = 4294967295u32
@@ -95,6 +97,18 @@ pub struct Lock {
     pub offset: u64        // the address less the start of that file's image (its address where offset 0 is or would be mapped)
 }
 
+/// Resident memory of a process, or with `process` NO_PROCESS the sum over the processes, at `t_ns`. Pages that
+/// processes share are counted in each.
+@derive(Copy)
+pub struct MemPoint { pub process: u32, pub t_ns: u64, pub bytes: u64 }
+
+/// The most resident memory of a process: the highest that was read, or the kernel's own peak where that was read.
+/// A process never read has none.
+@derive(Copy)
+pub struct MemPeak { pub process: u32, pub bytes: u64 }
+
+pub const NO_PROCESS: u32 = 4294967295u32
+
 /// something recorded in less detail from t_ns to end_ns.
 /// `what` is one of: sample_rate, futex_partial, events_dropped, events_stopped
 pub struct Reduction { pub t_ns: u64, pub end_ns: u64, pub what: str, pub detail: str }
@@ -139,6 +153,7 @@ pub struct Run {
     pub threads: Vec<Thread>, pub processes: Vec<Process>
     pub reductions: Vec<Reduction>, pub losses: Vec<Loss>
     pub wake_counts: Vec<WakeCount>, pub locks: Vec<Lock>   // empty in a run of an older version
+    pub memory: Vec<MemPoint>, pub peaks: Vec<MemPeak>      // likewise; `process` is a place in `processes`
     pub blocks: Vec<BlockInfo> // event blocks still on disk, in time order; the last may be in `pending` (file PENDING_FILE)
     pub site_map: Vec<Vec<u32>> // epoch -> its own site number -> index in `sites`
     pub end: Option<Final>     // none when the profiler did not finish
@@ -169,7 +184,7 @@ pub fn bucket_of(ns: u64) -> u8 {
 /// kinds 2 to 4: the ones that have a histogram and can be among the slowest
 pub fn is_wait(kind: u8) -> bool { kind >= WAIT_TRACED && kind <= WAIT_LAST }
 
-/// when an event was over. A sample's `dur_ns` is its weight, not a time.
+/// when an event was over. The `dur_ns` of a sample or a fault is its weight, not a time.
 pub fn end_of(e: Event) -> u64 {
-    if e.kind == SAMPLE { e.t_ns } else { e.t_ns.saturating_add(e.dur_ns) }
+    if e.kind == SAMPLE || e.kind == FAULT { e.t_ns } else { e.t_ns.saturating_add(e.dur_ns) }
 }

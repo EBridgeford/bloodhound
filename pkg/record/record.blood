@@ -7,6 +7,10 @@ namespace bh_record
 const LAG_NS: u64 = 1000000u64
 /// records merged between two emptyings of the rings, and how much may be held for merging
 const REFILL_EVERY: u64 = 128u64
+/// Or sooner, when merging has taken this long: the first records of a program wait for its files to be read, and a
+/// burst of page faults fills its ring in a few milliseconds. Looked at every REFILL_LOOK records.
+const REFILL_AFTER_NS: u64 = 500000u64
+const REFILL_LOOK: u64 = 8u64
 const HELD_BYTES: u64 = 100663296u64
 const BLOCK_NS: u64 = 500000000u64
 const CHECK_AFTER_NS: u64 = 100000u64
@@ -200,7 +204,19 @@ priv fn pidfd(pid: i32) -> i32 needs { bh_sys.Raw } {
 }
 
 @derive(Copy)
-struct Ended { status: i32, user_ns: u64, kernel_ns: u64 }
+struct Ended { status: i32, user_ns: u64, kernel_ns: u64, peak_bytes: u64, minor_faults: u64, major_faults: u64 }
+
+/// the faults the kernel has counted for a process so far
+priv fn faults_of(pid: i32) -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/$pid/stat") catch { _ => "" }
+    // the name, in parentheses, may hold spaces: count the fields behind it
+    let parts = text.split(") ")
+    if parts.len() == 0u64 { return 0u64 }
+    let words = parts[parts.len() - 1u64].split(" ")
+    if words.len() < 10u64 { return 0u64 }
+    (std.num.parse_u64(words[7u64]) ?? 0u64) + (std.num.parse_u64(words[9u64]) ?? 0u64)
+}
+
 
 /// reap the program: its status and the CPU time of it and the children it waited for
 priv fn reap(pid: i32) -> Ended needs { bh_sys.Raw } {
@@ -217,7 +233,11 @@ priv fn reap(pid: i32) -> Ended needs { bh_sys.Raw } {
     Ended {
         status: std.bytes.load_u32_le(st.view_of(), 0u64).to_i64().to_i32(),
         user_ns: std.bytes.load_u64_le(r, 0u64) * 1000000000u64 + std.bytes.load_u64_le(r, 8u64) * 1000u64,
-        kernel_ns: std.bytes.load_u64_le(r, 16u64) * 1000000000u64 + std.bytes.load_u64_le(r, 24u64) * 1000u64
+        kernel_ns: std.bytes.load_u64_le(r, 16u64) * 1000000000u64 + std.bytes.load_u64_le(r, 24u64) * 1000u64,
+        // ru_maxrss in KiB, ru_minflt, ru_majflt
+        peak_bytes: std.bytes.load_u64_le(r, 32u64) * 1024u64,
+        minor_faults: std.bytes.load_u64_le(r, 64u64),
+        major_faults: std.bytes.load_u64_le(r, 72u64)
     }
 }
 
@@ -286,7 +306,7 @@ priv fn held_bytes(s: Session) -> u64 {
 priv fn fill(mut s: Session, mut core: Core, start_ns: u64, now: u64) needs { bh_sys.Raw } {
     for i in 0u64..s.rings.len() {
         let got = s.rings[i].fill()
-        if got + s.rings[i].margin() < s.rings[i].size { continue }
+        if got + s.rings[i].margin() < s.rings[i].size || s.rings[i].faults { continue }
         let since = s.rings[i].newest()
         core.doubt(since.saturating_sub(start_ns), now.saturating_sub(start_ns))
     }
@@ -300,12 +320,15 @@ priv fn merge(
 ) needs { std.sys.Fs, bh_remote.Files, bh_sys.Sys, bh_sys.Raw } {
     begin_merge(s.rings, mut heads)
     let merged = 0u64
+    let filled_at = bh_sys.mono_ns()
     while earliest(heads, limit) is .Some(i) {
-        d.record(mut core, s.rings[i].stage.view_of(), s.rings[i].lo, s.rings[i].calls, s.rings[i].last)
+        d.record(mut core, s.rings[i].stage.view_of(), s.rings[i].lo, s.rings[i].calls, s.rings[i].faults, s.rings[i].last)
         advance(mut s.rings, i, mut heads)
         merged += 1u64
-        if merged % REFILL_EVERY == 0u64 && held_bytes(s) < HELD_BYTES {
-            fill(mut s, mut core, start_ns, bh_sys.mono_ns())
+        let now = if merged % REFILL_LOOK == 0u64 { bh_sys.mono_ns() } else { filled_at }
+        if (merged % REFILL_EVERY == 0u64 || now - filled_at > REFILL_AFTER_NS) && held_bytes(s) < HELD_BYTES {
+            fill(mut s, mut core, start_ns, now)
+            filled_at = bh_sys.mono_ns()
             begin_merge(s.rings, mut heads)
         }
         if core.out.len() >= HELD_EVENTS || core.ends.rows.len() >= HELD_EVENTS || core.full() {
@@ -323,8 +346,11 @@ priv fn forget_gone(mut o: Outside, mut d: Decoder, mut core: Core) needs { bh_r
 }
 
 /// what ended since the last time, then the threads and processes there are, so that a run cut short has them
-priv fn save_lists(mut w: bh_runlog.Writer, mut core: Core, g: Governor, t: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn save_lists(mut w: bh_runlog.Writer, mut core: Core, mut memory: Memory, g: Governor, t: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
     save_ended(mut w, mut core)?
+    memory.save(mut w)?
     let (tids, threads) = core.threads.snapshot(t)
     w.threads_at(tids.view_of(), threads.view_of())?
     let (pids, procs) = core.procs.snapshot(t)
@@ -403,6 +429,10 @@ priv fn watch(
     // what could not be opened holds for the whole run
     for why in odd { g.begin(0u64, "not_opened", why.clone()) }
     let cpu0 = bh_sys.Sys.clock_ns(PROCESS_CPU_CLOCK).to_u64()
+    let memory = Memory.new()
+    // what the child has of the recorder's: its faults so far and its peak are not the program's
+    let before = faults_of(pid)
+    let before_peak = high_water(pid.to_u64().to_u32())
     let released = try held.release()
     if released is .Err(_) { told.failed = "The program could not be released." }
 
@@ -435,6 +465,8 @@ priv fn watch(
         }
         fill(mut s, mut core, start_ns, now)
         merge(mut s, mut heads, now - LAG_NS, mut d, mut core, mut w, mut told, mut g, start_ns)
+        g.burst(mut s, core, mut d, t)
+        if t >= memory.due() { memory.read(core, t) }
         hand_on(mut w, mut told, mut g, mut core, t)
         forget_gone(mut outside, mut d, mut core)
         g.unframed(t, mut d.unframed)
@@ -460,7 +492,7 @@ priv fn watch(
             most_stored = std.num.max(most_stored, core.bytes() + MEMORY_OF_WRITER)
         }
         if t >= next_lists {
-            let done: Result<(), std.sys.IoError> = try { save_lists(mut w, mut core, g, t)? }
+            let done: Result<(), std.sys.IoError> = try { save_lists(mut w, mut core, mut memory, g, t)? }
             if done is .Err(e) { note_failure(mut told, mut g, mut core, t, e) }
             lists_after = std.num.min(lists_after * 2u64, LISTS_EVERY)
             next_lists = t + lists_after
@@ -469,6 +501,7 @@ priv fn watch(
         // sleep until the next thing to do; a ring a quarter full wakes us before that
         let wait = std.num.min(std.num.min(next_check, next_flush), next_lists).saturating_sub(t)
         wait = std.num.min(wait, TICK_NS)
+        wait = std.num.min(wait, memory.due().saturating_sub(t))
         if core.next_due(age) is .Some(due) { wait = std.num.min(wait, due.saturating_sub(t)) }
         for i in 0u64..s.rings.len() {
             if s.rings[i].hi > s.rings[i].lo { wait = std.num.min(wait, LAG_NS) }
@@ -512,6 +545,19 @@ priv fn watch(
         })
     }
     counters.push(bh_runlog.Counter { name: "stored_bytes", value: most_stored })
+    if s.has_faults() {
+        counters.push(bh_runlog.Counter { name: "fault_records", value: core.faults })
+        counters.push(bh_runlog.Counter { name: "fault_spread", value: core.fault_spread })
+        counters.push(bh_runlog.Counter { name: "faults_sampled_from_ns", value: g.faults_sampled_from() })
+        counters.push(bh_runlog.Counter { name: "fault_level", value: g.fault_level_most })
+        counters.push(bh_runlog.Counter { name: "fault_lost", value: d.fault_lost })
+    }
+    // the kernel's own count and peak, of the program and the children it waited for
+    let all = ended.minor_faults + ended.major_faults
+    if all > before { counters.push(bh_runlog.Counter { name: "kernel_faults", value: all - before }) }
+    if ended.peak_bytes > before_peak { counters.push(bh_runlog.Counter { name: "peak_resident_process", value: ended.peak_bytes }) }
+    counters.push(bh_runlog.Counter { name: "memory_interval_ns", value: memory.interval_ns() })
+    memory.close()
     if core.lost > 0u64 { counters.push(bh_runlog.Counter { name: "lost_call_records", value: core.lost_calls }) }
     if left > 0u64 { counters.push(bh_runlog.Counter { name: "left_running", value: left }) }
     if !s.deep { counters.push(bh_runlog.Counter { name: "callers_unproved", value: d.unproved }) }
@@ -521,7 +567,7 @@ priv fn watch(
     }
 
     let own = bh_sys.Sys.clock_ns(PROCESS_CPU_CLOCK).to_u64() - cpu0
-    let seen = Seen { samples: core.samples, switches: core.switches, enters: core.enters, exits: core.leaves }
+    let seen = Seen { samples: core.samples, switches: core.switches, enters: core.enters, exits: core.leaves, faults: core.faults }
     let traced = g.traced(ended_at).saturating_sub(d.throttle.lost_ns(ended_at))
     g.throttled(ended_at, d.throttle)
     let last = bh_runlog.Final {
@@ -532,7 +578,7 @@ priv fn watch(
     let finished: Result<(), std.sys.IoError> = try {
         w.totals(core.stacks.epoch, core.stacks.counts.view_of(), core.stacks.buckets.view_of())?
         w.wake_counts(core.stacks.epoch, core.ends.sums.view_of())?
-        save_lists(mut w, mut core, g, ended_at)?
+        save_lists(mut w, mut core, mut memory, g, ended_at)?
     }
     if finished is .Err(e) { note_failure(mut told, mut g, mut core, ended_at, e) }
     let closed: Result<(), std.sys.IoError> = try { bh_runlog.Writer.finish(move w, last)? }
