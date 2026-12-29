@@ -6,9 +6,13 @@
    large:  four threads map, touch and unmap over and over, big_a three pages for each one of big_b.
    beat:   one page at a time, in a fixed cycle of functions: a period that shares a factor with the cycle would
            credit one of them.
-   tree:   a child process touches pages of its own. */
+   tree:   a child process touches pages of its own.
+   procs:  hundreds of short processes, each with a few thousand faults among much computing and many futex calls:
+           the faults after the last record of each process's count have none, so the period must stay small. */
+#include <linux/futex.h>
 #include <malloc.h>
 #include <pthread.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include "mem.h"
 
@@ -26,6 +30,8 @@ TOUCH(big_a)
 TOUCH(big_b)
 TOUCH(child_fill)
 TOUCH(parent_fill)
+TOUCH(proc_a)
+TOUCH(proc_b)
 
 static uint64_t t0;
 static long part = 1;   // 10 for the small cases
@@ -134,6 +140,43 @@ static void tree(void) {
             np, nc, resident());
 }
 
+static uint64_t cpu_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return (uint64_t)t.tv_sec * 1000000000u + t.tv_nsec;
+}
+
+/* `ms` of CPU time, with a futex call that wakes nobody every 20 us: calls that alone are over what recording may
+   cost. */
+static void busy(long ms) {
+    static int word;
+    uint64_t end = cpu_ns() + ms * 1000000u, at = cpu_ns();
+    while (at < end) {
+        uint64_t next = at + 20000;
+        while ((at = cpu_ns()) < next) {}
+        syscall(SYS_futex, &word, FUTEX_WAKE_PRIVATE, 1, 0, 0, 0);
+    }
+}
+
+/* 400 processes, 16 at a time, 100 ms of CPU and 3,500 faults each: not a multiple of 599 or near one */
+static void procs(void) {
+    long children = 400, na = 2625, nb = 875;
+    for (long i = 0; i < children; i++) {
+        if (i >= 16) wait(0);
+        pid_t pid = fork();
+        if (pid < 0) exit(3);
+        if (pid == 0) {
+            proc_a(region(na), na);
+            busy(100);
+            proc_b(region(nb), nb);
+            _exit(0);
+        }
+    }
+    while (wait(0) > 0) {}
+    fprintf(out, "{\"program\":\"mem-procs\",\"faults\":{\"proc_a\":%ld,\"proc_b\":%ld}}\n",
+            children * na, children * nb);
+}
+
 int main(int argc, char **argv) {
     const char *which = argc > 1 ? argv[1] : "phases";
     if (argc > 2 && !strcmp(argv[2], "small")) part = 10;
@@ -143,6 +186,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(which, "large")) large();
     else if (!strcmp(which, "beat")) beat(argc > 2 ? atoi(argv[2]) : 2);
     else if (!strcmp(which, "tree")) tree();
+    else if (!strcmp(which, "procs")) procs();
     else return 2;
     return 0;
 }

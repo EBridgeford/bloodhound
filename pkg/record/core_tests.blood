@@ -336,17 +336,17 @@ test "the slowest waits are the longest" {
 test "samples over their share halve the rate, down to one in eight" {
     let l = Limit.new()
     // a second of CPU sampled 1,000 times stays within the allowance
-    l.check(1000u64 * MS, 0u64, Seen { samples: 1000u64, switches: 0u64, enters: 0u64, exits: 0u64, faults: 0u64 }, .None)
+    l.check(1000u64 * MS, 0u64, Seen { samples: 1000u64, switches: 0u64, enters: 0u64, exits: 0u64, faults: 0u64, faults_sampled: 0u64 }, .None)
     assert l.level == 0u64
-    l.check(10000u64 * MS, 0u64, Seen { samples: 20000u64, switches: 0u64, enters: 0u64, exits: 0u64, faults: 0u64 }, .None)
+    l.check(10000u64 * MS, 0u64, Seen { samples: 20000u64, switches: 0u64, enters: 0u64, exits: 0u64, faults: 0u64, faults_sampled: 0u64 }, .None)
     assert l.level == 1u64
     // at half the rate it fits, so it stays
-    l.check(20000u64 * MS, 0u64, Seen { samples: 24000u64, switches: 0u64, enters: 0u64, exits: 0u64, faults: 0u64 }, .None)
+    l.check(20000u64 * MS, 0u64, Seen { samples: 24000u64, switches: 0u64, enters: 0u64, exits: 0u64, faults: 0u64, faults_sampled: 0u64 }, .None)
     assert l.level == 1u64
     let n = 24000u64
     for i in 3u64..10u64 {
         n += 20000u64
-        l.check(i * 10000u64 * MS, 0u64, Seen { samples: n, switches: 0u64, enters: 0u64, exits: 0u64, faults: 0u64 }, .None)
+        l.check(i * 10000u64 * MS, 0u64, Seen { samples: n, switches: 0u64, enters: 0u64, exits: 0u64, faults: 0u64, faults_sampled: 0u64 }, .None)
     }
     assert l.level == MAX_LEVEL
 }
@@ -356,7 +356,7 @@ test "samples over their share halve the rate, down to one in eight" {
 struct Made { limit: Limit, seen: Seen, cpu: u64, random: u64 }
 
 priv fn made() -> Made {
-    Made { limit: Limit.new(), seen: Seen { samples: 0u64, switches: 0u64, enters: 0u64, exits: 0u64, faults: 0u64 }, cpu: 0u64, random: 12345u64 }
+    Made { limit: Limit.new(), seen: Seen { samples: 0u64, switches: 0u64, enters: 0u64, exits: 0u64, faults: 0u64, faults_sampled: 0u64 }, cpu: 0u64, random: 12345u64 }
 }
 
 /// `checks` of them; returns how many of the windows after them were traced
@@ -419,7 +419,7 @@ test "when samples use up the total they give way, and calls keep a share of the
 
 test "with samples in plenty their rate gives way at any check that is over the total" {
     let l = Limit.new()
-    let seen = Seen { samples: 10000u64, switches: 0u64, enters: 700000u64, exits: 700000u64, faults: 0u64 }
+    let seen = Seen { samples: 10000u64, switches: 0u64, enters: 700000u64, exits: 700000u64, faults: 0u64, faults_sampled: 0u64 }
     l.check(30000u64 * MS, 0u64, seen, .Some(0u64))
     assert l.windowed && l.level == 0u64
     // tracing is off by now; the samples that came meanwhile are plenty
@@ -438,7 +438,7 @@ test "calls that were asked for stay traced" {
 
 test "a check without a draw leaves the window as it is" {
     let l = Limit.new()
-    let seen = Seen { samples: 0u64, switches: 0u64, enters: 700000u64, exits: 700000u64, faults: 0u64 }
+    let seen = Seen { samples: 0u64, switches: 0u64, enters: 700000u64, exits: 700000u64, faults: 0u64, faults_sampled: 0u64 }
     l.check(1000u64 * MS, 0u64, seen, .None)
     assert l.windowed && l.tracing
 }
@@ -507,7 +507,7 @@ test "the reported estimate also holds what starting threads and processes costs
 
 test "the estimate holds all of the recorder's time, the limits leave its start out" {
     let l = Limit.new()
-    let seen = Seen { samples: 1u64, switches: 2u64, enters: 3u64, exits: 4u64, faults: 0u64 }
+    let seen = Seen { samples: 1u64, switches: 2u64, enters: 3u64, exits: 4u64, faults: 0u64, faults_sampled: 0u64 }
     let records = PRICE_SAMPLE_HIGH + 2u64 * PRICE_SWITCH + 3u64 * PRICE_ENTER + 4u64 * PRICE_EXIT
     assert l.estimate(seen, START_NS + 100u64) == START_NS + 100u64 + records
     assert l.judged(seen, START_NS + 100u64) == 100u64 + records
@@ -516,18 +516,35 @@ test "the estimate holds all of the recorder's time, the limits leave its start 
 
 test "page faults: every one while few, then one in 37, then one in 599" {
     let l = Limit.new()
-    let seen = Seen { samples: 0u64, switches: 0u64, enters: 0u64, exits: 0u64, faults: 4000u64 }
+    let seen = Seen { samples: 0u64, switches: 0u64, enters: 0u64, exits: 0u64, faults: 4000u64, faults_sampled: 0u64 }
     assert !l.faults_spread(0u64, seen.faults, 0u64)
     assert l.faults_spread(0u64, seen.faults + 1u64, 0u64)
     assert l.fault_period() == FAULT_PERIOD
-    // few records at this period, however long it goes on
-    seen.faults = 4500u64
-    l.check(1000u64 * MS, 0u64, seen, .None)
+    // the records of every fault that are read after the change are not of this period
+    seen.faults = 50000u64
+    seen.faults_sampled = 1000u64
+    l.check(100u64 * MS, 0u64, seen, .None)
     assert l.fault_period() == FAULT_PERIOD
-    // many of them, and more than their share of the time since
-    seen.faults = 20000u64
-    l.check(1100u64 * MS, 0u64, seen, .None)
+    // 20 ms of records at this period in 2 s: within the share and the allowance
+    seen.faults_sampled = 8000u64
+    l.check(2000u64 * MS, 0u64, seen, .None)
+    assert l.fault_period() == FAULT_PERIOD
+    // 30 ms of them
+    seen.faults_sampled = 12000u64
+    l.check(2000u64 * MS, 0u64, seen, .None)
     assert l.fault_period() == FAULT_COARSE_PERIOD
+}
+
+test "page faults: a total that is over does not by itself move them to one in 599" {
+    let l = Limit.new()
+    let seen = Seen { samples: 0u64, switches: 0u64, enters: 700000u64, exits: 700000u64, faults: 4001u64, faults_sampled: 0u64 }
+    assert l.faults_spread(0u64, seen.faults, 0u64)
+    // their records are 0.2 % of the time since, and the calls put the total far over
+    seen.faults = 24000u64
+    seen.faults_sampled = 20000u64
+    l.check(25000u64 * MS, 0u64, seen, .None)
+    assert l.judged(seen, 0u64) > allowed(25000u64 * MS, TOTAL_SHARE)
+    assert l.fault_period() == FAULT_PERIOD
 }
 
 test "page faults: a ring found too small ends the recording of every one" {

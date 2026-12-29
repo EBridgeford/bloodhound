@@ -158,7 +158,8 @@ pub fn Governor.check(
 ) needs { bh_sys.Sys } {
     g.account(t)
     g.cpu_ns = cpu_ns
-    let seen = Seen { samples: core.samples, switches: core.switches, enters: core.enters, exits: core.leaves, faults: core.faults }
+    let seen = Seen { samples: core.samples, switches: core.switches, enters: core.enters, exits: core.leaves, faults: core.faults,
+        faults_sampled: core.faults_sampled }
     let draw = Option<u64>.None
     if g.held > 0u64 { g.held -= 1u64 } else { draw = .Some(g.draw() % CERTAIN) }
     g.limit.check(cpu_ns, own_ns, seen, draw)

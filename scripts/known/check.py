@@ -1393,6 +1393,22 @@ def check_mem_large(res):
     exact("mem large: reached 1 in 599", True, any("1 in 599 " in r["detail"] for r in res.tables["reductions"]))
 
 
+def check_mem_procs(res):
+    """Many short processes: nearly every fault of the counter is stood for, and each share is within its range of
+    its part of them (half again, as in check_mem_shares)."""
+    want = res.truth[0]["faults"]
+    got, counted = faults_by_name(res), res.tables.run()["page_faults"]
+    sampled = json.loads(show(res.home, "memory", "--json"))
+    near("mem procs: faults counted", sum(want.values()), counted, 0.05 * counted, "faults")
+    near("mem procs: faults stood for", counted, sampled["faults"], 0.03 * counted, "faults")
+    for name, pages in want.items():
+        mine = [f for n, f in got.items() if is_function(n, name)]
+        limit = 150 * max((f["total_range"] for f in mine), default=0)
+        near(f"mem procs: share of {name}", 100 * pages / counted, 100 * sum(f["total_share"] for f in mine),
+             limit, "points")
+        line(f"mem procs: range of {name}", "<= 3 points", f"{limit / 1.5:.2f} points", "-", 3, limit / 1.5 <= 3)
+
+
 def check_mem_tree(res, label="mem tree", faults=None):
     truth = res.truth[0]
     check_exact_faults(label, res, truth["faults"]) if faults == "exact" else check_mem_shares(label, res)
@@ -1411,6 +1427,7 @@ def case_mem():
         (["beat", "8"], lambda res: check_mem_shares("mem beat 8", res)),
         (["tree", "small"], lambda res: check_mem_tree(res, "mem tree small", "exact")),
         (["tree"], check_mem_tree),
+        (["procs"], check_mem_procs),
     ):
         simple(" ".join(["mem", *args]), [exe("mem"), *args], check)
     simple("mem rust", [exe("mem-rs")], lambda res: check_mem_phases(res, "mem rust"))

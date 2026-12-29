@@ -56,9 +56,10 @@ pub fn beyond_limits(started: Started, each: Inherits, switches: u64) -> u64 {
 /// one in FAULT_COARSE_PERIOD.
 pub const FAULT_SHARE: u64 = 3u64
 pub const FAULT_ALLOWANCE_NS: u64 = 10000000u64
-/// The coarse period waits until the records have cost this much in all: it misses up to 598 faults at the end of
-/// each thread's count on each CPU, so a short run is better without it.
-pub const FAULT_COARSE_FROM_NS: u64 = 25000000u64
+/// The records of one in FAULT_PERIOD may cost this much over their share before the coarse period: it misses up to
+/// 598 faults at the end of each thread's count on each CPU, so a short run is better without it, and a burst when
+/// processes start is not a rate.
+pub const FAULT_COARSE_ALLOWANCE_NS: u64 = 15000000u64
 /// primes, so that only a loop whose pattern of faults repeats with the period could be seen at one point of it
 pub const FAULT_PERIOD: u64 = 37u64
 pub const FAULT_COARSE_PERIOD: u64 = 599u64
@@ -93,7 +94,7 @@ pub const CERTAIN: u64 = 1000000u64
 
 /// records seen so far, by kind
 @derive(Copy)
-pub struct Seen { samples: u64, switches: u64, enters: u64, exits: u64, faults: u64 }
+pub struct Seen { samples: u64, switches: u64, enters: u64, exits: u64, faults: u64, faults_sampled: u64 }
 
 pub struct Limit {
     level: u64             // sampling runs 1 in 2^level of the time
@@ -112,15 +113,14 @@ pub struct Limit {
     traced_cost: u64
     traced_cpu: u64
     fault_period: u64     // one fault in this many is recorded from now on: 1, then the two periods
-    fault_mark_cpu: u64
-    fault_mark: u64
+    fault_mark_cpu: u64   // the program's CPU time when that became FAULT_PERIOD
 }
 
 pub fn Limit.new() -> Limit {
     Limit {
         level: 0u64, tracing: true, windowed: false, off: false, asked: false, copies: false, mark_cpu: 0u64, mark_samples: 0u64,
         last_cpu: 0u64, last_enters: 0u64, last_exits: 0u64, traced_cost: 0u64, traced_cpu: 0u64,
-        fault_period: 1u64, fault_mark_cpu: 0u64, fault_mark: 0u64
+        fault_period: 1u64, fault_mark_cpu: 0u64
     }
 }
 
@@ -152,25 +152,22 @@ pub fn Limit.faults_spread(mut l: Limit, cpu_ns: u64, faults: u64, lost: u64) ->
     }
     l.fault_period = FAULT_PERIOD
     l.fault_mark_cpu = cpu_ns
-    l.fault_mark = faults
     true
 }
 
 /// one fault in this many is recorded
 pub fn Limit.fault_period(l: Limit) -> u64 { l.fault_period }
 
-/// Faults give way first: their period grows when their records since the last change are over their share, or when
-/// the total is over and they are a noticeable part of it.
-priv fn Limit.faults_check(mut l: Limit, cpu_ns: u64, own_ns: u64, seen: Seen) {
+/// Faults give way first: the period grows to the coarse one when the records of one in FAULT_PERIOD cost more than
+/// their share of the CPU time since that period began. Records of every fault that are read later do not count:
+/// they say nothing of what this period costs. Nor does a total that is over, as the coarse period would save less
+/// than FAULT_SHARE and lose the unfinished period of every thread's count.
+priv fn Limit.faults_check(mut l: Limit, cpu_ns: u64, seen: Seen) {
     let _ = l.faults_spread(cpu_ns, seen.faults, 0u64)
     if l.fault_period != FAULT_PERIOD { return }
     let since = cpu_ns.saturating_sub(l.fault_mark_cpu)
-    if since < JUDGE_NS || seen.faults * (PRICE_FAULT + RECORDER_FAULT) < FAULT_COARSE_FROM_NS { return }
-    let cost = (seen.faults - l.fault_mark) * (PRICE_FAULT + RECORDER_FAULT)
-    let over = l.judged(seen, own_ns) > allowed(cpu_ns, TOTAL_SHARE)
-    if cost > since / 1000u64 * FAULT_SHARE || (over && cost > since / 1000u64) {
-        l.fault_period = FAULT_COARSE_PERIOD
-    }
+    let cost = seen.faults_sampled * (PRICE_FAULT + RECORDER_FAULT)
+    if cost > since / 1000u64 * FAULT_SHARE + FAULT_COARSE_ALLOWANCE_NS { l.fault_period = FAULT_COARSE_PERIOD }
 }
 
 pub fn allowed(cpu_ns: u64, share: u64) -> u64 { cpu_ns / 1000u64 * share + ALLOWANCE_NS }
@@ -217,7 +214,7 @@ fn Limit.measure(mut l: Limit, cpu_ns: u64, seen: Seen) {
 /// that as it is.
 pub fn Limit.check(mut l: Limit, cpu_ns: u64, own_ns: u64, seen: Seen, draw: Option<u64>) {
     if l.off { return }
-    l.faults_check(cpu_ns, own_ns, seen)
+    l.faults_check(cpu_ns, seen)
     // samples are over their share: halve their rate, if the current rate is what keeps them over it
     let cost = seen.samples * l.sample_price()
     let since_cpu = cpu_ns.saturating_sub(l.mark_cpu)

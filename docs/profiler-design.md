@@ -165,8 +165,10 @@ traced calls back), `cut` (an unfinished run: what could not be read back). Stop
 
 **Page faults give way first.** A record costs about 1.5 us of the program's CPU time and 1 us of the recorder's (measured
 on short stacks: 1.2 to 1.4 us in all). While all of them fit 0.3 % of the program's CPU time and 10 ms more (4,000 records),
-every fault is recorded. From then on one in 37 of each thread's on each CPU is, and stands for 37. Once the records have cost
-25 ms in all and those since then are still over their share, one in 599 is, and stands for 599. Their ring is 64 pages a CPU
+every fault is recorded. From then on one in 37 of each thread's on each CPU is, and stands for 37. When the records of those
+cost more than 0.3 % of the CPU time since and 15 ms, one in 599 is, and stands for 599. A total over 3.5 % does not do this:
+each count of a thread on a CPU ends with up to a period of faults that no record stands for, which at 599 was 11 % of a cold
+compiler build (3.2 million faults, 1,149 threads, 1,700 such counts) and at 37 is 1 %. Their ring is 64 pages a CPU
 and their own, so a burst can lose faults and nothing else.
 
 On a compiler's edit build (2.1 s of CPU, 167,000 faults, 55 threads, 16 CPUs) page faults add about 70 ms of CPU, medians of
