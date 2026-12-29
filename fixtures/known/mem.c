@@ -1,0 +1,135 @@
+/* Page faults with known places and counts, and resident memory with known steps. The argument picks the case.
+
+   phases: three functions touch known numbers of pages in turn, then memory is given back by munmap and by free
+           with malloc_trim; a pause after each step, so that resident memory is read there.
+   large:  four threads map, touch and unmap over and over, big_a three pages for each one of big_b.
+   beat:   one page at a time, in a fixed cycle of functions: a period that shares a factor with the cycle would
+           credit one of them.
+   tree:   a child process touches pages of its own. */
+#include <malloc.h>
+#include <pthread.h>
+#include <sys/wait.h>
+#include "mem.h"
+
+#define NOINLINE __attribute__((noinline))
+#define TOUCH(name)                                                                  \
+    NOINLINE static void name(char *p, long pages) {                                 \
+        for (long i = 0; i < pages; i++) p[i * PAGE] = 1;                            \
+        __asm__ volatile("" ::: "memory");                                           \
+    }
+TOUCH(fill_a)
+TOUCH(fill_b)
+TOUCH(fill_c)
+TOUCH(heap_fill)
+TOUCH(big_a)
+TOUCH(big_b)
+TOUCH(child_fill)
+TOUCH(parent_fill)
+
+static uint64_t t0;
+static int steps;
+static FILE *out;
+static void step(const char *name, long pause) {
+    pause_ms(pause);
+    fprintf(out, "%s{\"step\":\"%s\",\"t_ns\":%llu,\"resident\":%ld}", steps++ ? "," : "", name,
+            (unsigned long long)(now_ns() - t0), resident());
+}
+
+static void phases(void) {
+    mallopt(M_MMAP_THRESHOLD, 1 << 30);
+    mallopt(M_TOP_PAD, 0);
+    fprintf(out, "{\"program\":\"mem-phases\",\"faults\":{\"fill_a\":6000,\"fill_b\":10000,\"fill_c\":4000,"
+                 "\"heap_fill\":5000},\"steps\":[");
+    step("start", 200);
+    char *a = region(6000);
+    fill_a(a, 6000);
+    step("a", 300);
+    char *b = region(10000);
+    fill_b(b, 10000);
+    step("b", 300);
+    char *c = region(4000);
+    fill_c(c, 4000);
+    step("c", 300);
+    munmap(b, 10000 * PAGE);
+    step("unmap b", 300);
+    char *h = malloc(5000 * PAGE + 64);
+    madvise((void *)(((uintptr_t)h + PAGE - 1) & ~(uintptr_t)(PAGE - 1)), 4999 * PAGE, MADV_NOHUGEPAGE);
+    heap_fill(h, 5000);
+    step("heap", 300);
+    free(h);
+    malloc_trim(0);
+    step("trim", 300);
+    fprintf(out, "]}\n");
+}
+
+static long rounds = 150;
+static void *large_thread(void *arg) {
+    (void)arg;
+    for (long r = 0; r < rounds; r++) {
+        char *p = region(1000);
+        if (r % 4 == 3) big_b(p, 1000);
+        else big_a(p, 1000);
+        munmap(p, 1000 * PAGE);
+    }
+    return 0;
+}
+
+static void large(void) {
+    pthread_t t[4];
+    rounds = 152;
+    for (int i = 0; i < 4; i++) pthread_create(&t[i], 0, large_thread, 0);
+    for (int i = 0; i < 4; i++) pthread_join(t[i], 0);
+    fprintf(out, "{\"program\":\"mem-large\",\"faults\":{\"big_a\":456000,\"big_b\":152000}}\n");
+}
+
+#define BEAT(name) TOUCH(name)
+BEAT(beat_0)
+BEAT(beat_1)
+BEAT(beat_2)
+BEAT(beat_3)
+BEAT(beat_4)
+BEAT(beat_5)
+BEAT(beat_6)
+BEAT(beat_7)
+
+static void beat(int cycle) {
+    void (*f[8])(char *, long) = {beat_0, beat_1, beat_2, beat_3, beat_4, beat_5, beat_6, beat_7};
+    long total = 240000;
+    char *p = region(8000);
+    for (long i = 0; i < total; i++) {
+        if (i % 8000 == 0 && i) madvise(p, 8000 * PAGE, MADV_DONTNEED);
+        f[i % cycle](p + (i % 8000) * PAGE, 1);
+    }
+    fprintf(out, "{\"program\":\"mem-beat\",\"faults\":{");
+    for (int k = 0; k < cycle; k++) fprintf(out, "%s\"beat_%d\":%ld", k ? "," : "", k, total / cycle);
+    fprintf(out, "}}\n");
+}
+
+static void tree(void) {
+    pause_ms(100);
+    char *a = region(3000);
+    parent_fill(a, 3000);
+    pid_t pid = fork();
+    if (pid == 0) {
+        char *p = region(9000);
+        child_fill(p, 9000);
+        pause_ms(500);
+        _exit(0);
+    }
+    waitpid(pid, 0, 0);
+    pause_ms(200);
+    fprintf(out, "{\"program\":\"mem-tree\",\"faults\":{\"parent_fill\":3000,\"child_fill\":9000},\"resident\":%ld}\n",
+            resident());
+}
+
+int main(int argc, char **argv) {
+    const char *which = argc > 1 ? argv[1] : "phases";
+    t0 = now_ns();
+    out = truth_file();
+    if (!strcmp(which, "phases")) phases();
+    else if (!strcmp(which, "large")) large();
+    else if (!strcmp(which, "beat")) beat(argc > 2 ? atoi(argv[2]) : 2);
+    else if (!strcmp(which, "tree")) tree();
+    else return 2;
+    return 0;
+}

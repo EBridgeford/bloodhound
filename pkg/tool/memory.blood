@@ -1,0 +1,297 @@
+namespace bloodhound
+
+// `show memory`: resident memory over time, and the page faults by the function that took them.
+
+pub const MEMORY_LIMIT: u64 = 3000u64
+pub const MEMORY_ROWS: u64 = 20u64
+priv const MEMORY_FUNCTIONS: u64 = 8u64
+
+/// A function's faults. `own` are those taken in it and in library code it called, `with_callees` those with it on
+/// the stack. The ranges are 95 %, 0 when every fault was recorded.
+@derive(std.Json)
+pub struct FaultRow {
+    pub id: str, pub name: str, pub at: str
+    pub own: u64, pub own_share: f64, pub own_range: f64, pub with_callees_share: f64, pub with_callees_range: f64
+}
+
+/// `resident_bytes` is the sum over the processes at the row's end and `change_bytes` what it gained since the row
+/// before; .None where nothing was read.
+@derive(std.Json)
+pub struct MemoryRow {
+    pub from_ns: u64, pub to_ns: u64
+    pub resident_bytes: Option<u64>, pub change_bytes: Option<i64>
+    pub faults: u64, pub top: Vec<SlicePart>
+    pub events_dropped: bool
+}
+
+@derive(std.Json)
+pub struct PeakProcess { pub id: str, pub name: str, pub bytes: u64 }
+
+@derive(std.Json)
+pub struct MemoryFacts {
+    pub id: str, pub run: str, pub from_ns: u64, pub to_ns: u64
+    pub read_every_ns: Option<u64>
+    pub rows: Vec<MemoryRow>
+    /// Faults the records in the range stand for; whether that is every fault.
+    pub faults: u64, pub faults_recorded: bool, pub exact: bool, pub sampled_from_ns: Option<u64>, pub lost_records: u64
+    /// For the whole run: faults in program code by the counter, and all the kernel counted.
+    pub in_program: Option<u64>, pub in_all: Option<u64>
+    pub functions: Vec<FaultRow>, pub more_functions: u64, pub more_functions_share: f64
+    pub peak_bytes: Option<u64>, pub peak_ns: Option<u64>, pub at_peak: Vec<PeakProcess>, pub more_at_peak: u64
+    /// The kernel's peak of the largest single process the program waited for.
+    pub largest_process_bytes: Option<u64>
+    pub cut: str
+}
+
+/// half the width of the 95 % range of a share of faults, 0 when every one was recorded
+pub fn fault_range(share: f64, faults: u64, spread: u64) -> f64 {
+    if spread == 0u64 || faults == 0u64 { return 0.0 }
+    let n = faults.to_f64() * faults.to_f64() / spread.to_f64()
+    // as spread_of, from as many equal records as would leave the share as uncertain
+    let m = n + 4.0
+    let p = (share * n + 2.0) / m
+    1.96 * std.f64.sqrt(p * (1.0 - p) / m)
+}
+
+/// Faults by the function they count for: library and compiler-made functions count for the program's function
+/// that called them. `own` and `total` are by function number.
+pub struct ByFunction { pub own: Map<u32, u64>, pub total: Map<u32, u64> }
+
+pub fn by_function(plain: Plain, weights: Vec<f64>) -> ByFunction {
+    let out = ByFunction { own: Map.new(), total: Map.new() }
+    let seen: Map<u32, u64> = Map.new()       // function -> the last entry it was counted for
+    for i in 1u64..weights.len() {
+        let n = (weights[i] + 0.5).to_u64()
+        if n == 0u64 { continue }
+        let leaf = plain.func[i]
+        out.own.insert(leaf, (out.own.lookup(leaf) ?? 0u64) + n)
+        let k = i
+        while k != 0u64 {
+            let f = plain.func[k]
+            if seen.lookup(f) != .Some(i) { out.total.insert(f, (out.total.lookup(f) ?? 0u64) + n) }
+            seen.insert(f, i)
+            k = plain.parent[k].to_u64()
+        }
+    }
+    out
+}
+
+/// the functions of `sums`, the most first
+pub fn largest_first(sums: Map<u32, u64>) -> Vec<(u32, u64)> {
+    let list: Vec<(u32, u64)> = [(e.0, e.1) for e in sums.entries()]
+    list.sort_by { (a: (u32, u64), b: (u32, u64)) -> std.Ordering => b.1.cmp(a.1).then(a.0.cmp(b.0)) }
+    list
+}
+
+priv fn weights_of(moments: Vec<bh_store.Moment>, plain: Plain) -> Vec<f64> {
+    let out: Vec<f64> = Vec.filled(plain.parent.len(), 0.0)
+    for m in moments {
+        let k = plain.to[m.path.to_u64()].to_u64()
+        out[k] = out[k] + m.ns.to_f64()
+    }
+    out
+}
+
+priv struct Joining { from_ns: u64, to_ns: u64, resident: Option<u64>, before: Option<u64>, kept: bool, at: Vec<bh_store.Moment> }
+
+priv fn top_of(at: Vec<bh_store.Moment>, plain: Plain) -> u32 {
+    let list = largest_first(by_function(plain, weights_of(at, plain)).own)
+    if list.is_empty() { NO_ROW } else { list[0u64].0 }
+}
+
+priv fn changed(from: Option<u64>, to: Option<u64>) -> Option<i64> {
+    match (from, to) {
+        (.Some(a), .Some(b)) => Option.Some(b.to_i64() - a.to_i64())
+        _ => Option.None
+    }
+}
+
+/// `span.slices` slices (0 for the default), neighbours joined where resident memory stayed within a hundredth of the
+/// peak and the same function took most faults.
+pub fn memory_facts(run: str, span: Span) -> MemoryFacts needs { Store } fails { QueryError } {
+    let wanted = if span.slices == 0u64 { MEMORY_ROWS } else { span.slices }
+    let v = Store.memory(run, span.from_ns, span.to_ns, wanted)?
+    let functions = functions_of([run.clone()])?
+    let plain = plain_tree(v.parent, v.func, functions)
+    let flat = std.num.max((v.peak ?? 0u64) / 100u64, 262144u64)
+
+    let joined = Vec.new<Joining>()
+    let before = v.before
+    for s in v.slices {
+        let k = joined.len()
+        if k > 0u64 && s.kept && joined[k - 1u64].kept {
+            let prior = joined[k - 1u64].clone()
+            let level = match changed(prior.before, s.resident) { .Some(d) => d.abs().to_u64() <= flat, .None => prior.resident.is_none() && s.resident.is_none() }
+            let a = top_of(prior.at, plain)
+            let b = top_of(s.at, plain)
+            if level && (a == b || b == NO_ROW) {
+                let at = prior.at.clone()
+                for m in s.at { at.push(m) }
+                joined[k - 1u64] = Joining { to_ns: s.to_ns, resident: s.resident, at, ..prior }
+                before = s.resident
+                continue
+            }
+        }
+        joined.push(Joining { from_ns: s.from_ns, to_ns: s.to_ns, resident: s.resident, before, kept: s.kept, at: s.at.clone() })
+        before = s.resident
+    }
+    let rows = Vec.new<MemoryRow>()
+    let all: Vec<f64> = Vec.filled(plain.parent.len(), 0.0)
+    for j in joined {
+        let weights = weights_of(j.at, plain)
+        let faults = 0.0
+        for i in 0u64..weights.len() {
+            faults = faults + weights[i]
+            all[i] = all[i] + weights[i]
+        }
+        let top = Vec.new<SlicePart>()
+        let best = largest_first(by_function(plain, weights).own)
+        if !best.is_empty() && faults > 0.0 {
+            let (f, n) = best[0u64]
+            top.push(SlicePart { id: "f${f}", name: functions.name(f, 160u64), share: n.to_f64() / faults })
+        }
+        rows.push(MemoryRow {
+            from_ns: j.from_ns, to_ns: j.to_ns, resident_bytes: j.resident, change_bytes: changed(j.before, j.resident)
+            faults: (faults + 0.5).to_u64(), top, events_dropped: !j.kept
+        })
+    }
+
+    let sums = by_function(plain, all)
+    let list = largest_first(sums.own)
+    let whole = v.placed
+    let listed = Vec.new<FaultRow>()
+    let rest = whole
+    for e in list {
+        if listed.len() == MEMORY_FUNCTIONS { break }
+        let (f, n) = e
+        let total = sums.total.lookup(f) ?? n
+        let own_share = n.to_f64() / whole.to_f64()
+        let share = total.to_f64() / whole.to_f64()
+        listed.push(FaultRow {
+            id: "f${f}", name: functions.name(f, 160u64), at: functions.at(f, 40u64), own: n
+            own_share, own_range: fault_range(own_share, whole, v.spread), with_callees_share: share
+            with_callees_range: fault_range(share, whole, v.spread)
+        })
+        rest -= std.num.min(n, rest)
+    }
+
+    let at_peak = Vec.new<PeakProcess>()
+    let names = Map.new<u32, str>()
+    let p = ask(run, "SELECT id,name FROM processes WHERE run=${quote(run)}")?
+    for i in 0u64..p.len() { names.insert(id_number(p.str_at(i, 0u64)), p.str_at(i, 1u64)) }
+    for a in v.at_peak {
+        if at_peak.len() == 3u64 { break }
+        at_peak.push(PeakProcess { id: "p${a.process}", name: name(names.lookup(a.process) ?? "", 24u64), bytes: a.bytes })
+    }
+    MemoryFacts {
+        id: "memory", run: run.clone(), from_ns: v.from_ns, to_ns: v.to_ns, read_every_ns: v.interval_ns, rows
+        faults: whole, faults_recorded: v.faults_recorded, exact: v.spread == 0u64 && v.lost == 0u64
+        sampled_from_ns: if v.sampled_from_ns > 0u64 { Option.Some(v.sampled_from_ns) } else { Option.None }
+        lost_records: v.lost, in_program: v.in_program, in_all: v.in_all
+        more_functions: list.len() - listed.len()
+        more_functions_share: if whole > 0u64 { rest.to_f64() / whole.to_f64() } else { 0.0 }
+        functions: listed
+        peak_bytes: v.peak, peak_ns: if v.peak.is_some() { Option.Some(v.peak_ns) } else { Option.None }
+        more_at_peak: v.at_peak_left + (v.at_peak.len() - at_peak.len()), at_peak
+        largest_process_bytes: v.largest_process, cut: name(v.cut, 200u64)
+    }
+}
+
+/// How many faults were taken inside system calls, when that is a noticeable part: the kernel's count of all less
+/// that of program code.
+priv fn inside_calls(in_program: Option<u64>, in_all: Option<u64>) -> Option<(u64, u64)> {
+    let .Some(mine) = in_program else { return .None }
+    let .Some(all) = in_all else { return .None }
+    if all <= mine || all - mine < 100u64 || (all - mine) * 20u64 < all { return .None }
+    .Some((all - mine, all))
+}
+
+priv fn signed_size(d: i64) -> str {
+    if d < 0i64 { "-${size(d.abs().to_u64())}" } else { "+${size(d.to_u64())}" }
+}
+
+priv fn ranged_share(share: f64, range: f64) -> str {
+    if range == 0.0 { pct(share) } else { "${pct(share)} ±${fixed(range * 100.0, 1u64)}" }
+}
+
+priv fn memory_lines(m: MemoryFacts, width: u64, functions: u64) -> str {
+    let out = Vec.new<str>()
+    let every = match m.read_every_ns { .Some(v) => ", read every ${dur(v)}", .None => "" }
+    out.push("memory of ${m.run} from ${dur(m.from_ns)} to ${dur(m.to_ns)}: resident memory summed over processes (shared pages in each)${every}")
+    if m.rows.is_empty() { out.push("no time in this range") }
+    let shortest = m.to_ns - m.from_ns
+    for r in m.rows { shortest = std.num.min(shortest, r.to_ns - r.from_ns) }
+    if !m.rows.is_empty() { out.push("  time  resident  change  faults, and the function with most") }
+    for r in m.rows {
+        let head = "  ${range_of(r.from_ns, r.to_ns, shortest)}"
+        let held = match r.resident_bytes { .Some(v) => size(v), .None => "not read" }
+        let change = match r.change_bytes { .Some(d) => "  ${signed_size(d)}", .None => "" }
+        let tail = if r.events_dropped {
+            "  faults not known: the order of events was dropped"
+        } else if r.faults == 0u64 { "" } else {
+            let top = if r.top.is_empty() { "" } else { ", ${(r.top[0u64].share * 100.0 + 0.5).to_u64()}% ${r.top[0u64].id} ${function_name(r.top[0u64].name, width)}" }
+            "  ${count(r.faults)}${top}"
+        }
+        out.push("${head}  ${held}${change}${tail}")
+    }
+    if !m.faults_recorded {
+        out.push("page faults by function: not recorded")
+    } else {
+        let how = if !m.exact && m.sampled_from_ns.is_none() {
+            "every fault but ${count(m.lost_records)} whose records were lost"
+        } else if !m.exact {
+            let since = match m.sampled_from_ns { .Some(t) => " from ${dur(t)} on 1 in 37 or fewer", .None => "" }
+            let lost = if m.lost_records > 0u64 { ", ${count(m.lost_records)} records lost" } else { "" }
+            "sampled${since}${lost}, ± 95 %"
+        } else { "exact" }
+        out.push("page faults in program code by function, ${how} (${count(m.faults)} faults; a fault is a first touch of a 4 KB or 2 MB page): own, with callees")
+        for i in 0u64..std.num.min(functions, m.functions.len()) {
+            let f = m.functions[i].clone()
+            out.push("  ${f.id}  ${ranged_share(f.own_share, f.own_range)}  ${ranged_share(f.with_callees_share, f.with_callees_range)}  ${function_name(f.name, width)}  ${f.at}")
+        }
+        let shown = std.num.min(functions, m.functions.len())
+        let more = m.more_functions + (m.functions.len() - shown)
+        let share = m.more_functions_share
+        for i in shown..m.functions.len() { share = share + m.functions[i].own_share }
+        if more > 0u64 { out.push("  ${amount(more, "more function", "more functions")}, ${pct(share)}") }
+        if inside_calls(m.in_program, m.in_all) is .Some(t) {
+            out.push("in the whole run ${count(t.0)} of ${count(t.1)} faults were taken inside system calls; they are not above")
+        }
+    }
+    match (m.peak_bytes, m.peak_ns) {
+        (.Some(bytes), .Some(at)) => {
+            let who = Vec.new<str>()
+            for p in m.at_peak { who.push("${p.id} ${p.name} ${size(p.bytes)}") }
+            if m.more_at_peak > 0u64 { who.push("${count(m.more_at_peak)} more") }
+            out.push("highest sum read: ${size(bytes)} at ${dur(at)}: ${std.text.join(who, ", ")}")
+        }
+        _ => out.push("resident memory: not read in this time")
+    }
+    if m.largest_process_bytes is .Some(v) {
+        out.push("largest single process the program waited for, by the kernel: ${size(v)}")
+    }
+    if !m.cut.is_empty() { out.push("not read: ${m.cut}") }
+    lines_text(out)
+}
+
+/// The text in at most MEMORY_LIMIT bytes, and more only when more slices were asked for.
+pub fn memory_text(m: MemoryFacts, slices: u64) -> str {
+    let most = if slices > MEMORY_ROWS { MEMORY_LIMIT * slices / MEMORY_ROWS } else { MEMORY_LIMIT }
+    let width = 48u64
+    let functions = MEMORY_FUNCTIONS
+    loop {
+        let out = memory_lines(m, width, functions)
+        if out.len() <= most { break out }
+        if width > 32u64 { width = width - 8u64 }
+        else if functions > 4u64 { functions = functions - 1u64 }
+        else if width > 20u64 { width = width - 4u64 }
+        else if functions > 1u64 { functions = functions - 1u64 }
+        else { break whole_lines(out, most) }
+        continue()
+    }
+}
+
+pub fn memory_output(run: str, span: Span, json: bool) -> str needs { Store } fails { QueryError } {
+    let m = memory_facts(run, span)?
+    if json { std.json.encode(m) } else { memory_text(m, span.slices) }
+}

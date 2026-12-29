@@ -71,7 +71,7 @@ pub struct DiffFacts {
 @derive(Copy)
 pub struct DiffCaps { pub width: u64, pub rows: u64, pub others: u64, pub notes: u64 }
 
-priv const METRICS: [(str, str, Kind); 17] = [
+priv const METRICS: [(str, str, Kind); 18] = [
     ("wall", "wall_ns", Kind.Time), ("threads", "threads", Kind.Count), ("processes", "processes", Kind.Count),
     ("running", "running_ns", Kind.Time), ("in program code (clock tick)", "program_ns", Kind.Time),
     ("in the kernel (clock tick)", "kernel_ns", Kind.Time), ("pushed off CPU", "pushed_off_ns", Kind.Time),
@@ -79,7 +79,7 @@ priv const METRICS: [(str, str, Kind); 17] = [
     ("cache misses", "cache_misses", Kind.Count), ("branch misses", "branch_misses", Kind.Count),
     ("page faults", "page_faults", Kind.Count), ("read calls", "read_calls", Kind.Count),
     ("read bytes", "read_bytes", Kind.Bytes), ("write calls", "write_calls", Kind.Count),
-    ("write bytes", "write_bytes", Kind.Bytes),
+    ("write bytes", "write_bytes", Kind.Bytes), ("highest resident memory read", "peak_rss", Kind.Bytes),
 ]
 
 // What one run holds, keyed by the IDs that stay the same across runs.
@@ -106,19 +106,19 @@ priv struct RunData {
 fn load(run: str) -> RunData needs { Store } fails { QueryError } {
     let at = quote(run)
     let columns = ""
-    for i in 0u64..17u64 { columns = "${columns}${METRICS[i].1}," }
+    for i in 0u64..18u64 { columns = "${columns}${METRICS[i].1}," }
     let r = ask(run, "SELECT ${columns}samples,futex_traced,lost_call_records FROM runs WHERE run=${at}")?
     if r.len() == 0u64 { fail QueryError { msg: "no such run: ${run}" } }
     let totals = Vec.new<Option<f64>>()
-    for i in 0u64..17u64 { totals.push(r.real(0u64, i)) }
+    for i in 0u64..18u64 { totals.push(r.real(0u64, i)) }
     let none = bh_store.CallTree { parent: [0u32], func: [0u32], n: [0u64], ns: [0.0] }
-    let tree = if (r.num(0u64, 17u64) ?? 0u64) > 0u64 { Store.tree(run)? } else { none }
+    let tree = if (r.num(0u64, 18u64) ?? 0u64) > 0u64 { Store.tree(run)? } else { none }
     let d = RunData {
-        run: run.clone(), tree, samples: r.num(0u64, 17u64) ?? 0u64, program_ns: r.real(0u64, 4u64) ?? 0.0, totals
+        run: run.clone(), tree, samples: r.num(0u64, 18u64) ?? 0u64, program_ns: r.real(0u64, 4u64) ?? 0.0, totals
         own: Map.new(), with: Map.new(), own_share: Map.new(), with_share: Map.new()
-        waits: Map.new(), inexact: Map.new(), counts: Map.new(), kernel: Map.new(), traced: r.real(0u64, 18u64), partial: Set.new()
+        waits: Map.new(), inexact: Map.new(), counts: Map.new(), kernel: Map.new(), traced: r.real(0u64, 19u64), partial: Set.new()
     }
-    if (d.traced ?? 1.0) < 1.0 || (r.num(0u64, 19u64) ?? 0u64) > 0u64 { d.partial.insert("futex"); () }
+    if (d.traced ?? 1.0) < 1.0 || (r.num(0u64, 20u64) ?? 0u64) > 0u64 { d.partial.insert("futex"); () }
     let c = ask(run, "SELECT function,self_ns,total_ns,self_share,total_share FROM cpu WHERE run=${at}")?
     for i in 0u64..c.len() {
         let id = c.str_at(i, 0u64)
@@ -549,7 +549,7 @@ fn diff_facts(a: [str], b: [str], left: [RunData], right: [RunData], changes: Fn
     let whole = Vec.new<Metric>()
     let alike = Vec.new<str>()
     let missing = Vec.new<str>()
-    for i in 0u64..17u64 {
+    for i in 0u64..18u64 {
         let label = METRICS[i].0.clone()
         let x = side(Values { v: each_total(left, i), noise: 0.0 })
         let y = side(Values { v: each_total(right, i), noise: 0.0 })

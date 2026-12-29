@@ -30,6 +30,14 @@ pub struct ProcRow {
     pub running_ns: Option<u64>, pub share: f64, pub most_ns: Option<u64>
 }
 
+/// The highest resident memory that was read, and the function that most page faults count for (library and
+/// compiler-made functions for the program's function that called them).
+@derive(std.Json)
+pub struct MemoryLine {
+    pub peak_bytes: u64, pub peak_ns: u64
+    pub faults_in: str, pub faults_in_name: str, pub share: f64, pub range: f64
+}
+
 /// Functions a compiler made up, whose names tell a reader nothing: they get no row.
 @derive(Copy, std.Json)
 pub struct MadeCode { pub functions: u64, pub own_share: f64 }
@@ -56,6 +64,7 @@ pub struct Summary {
     /// stretches of the run that futex calls were traced in, when that was not one
     pub futex_windows: Option<u64>
     pub busiest: Vec<ProcRow>, pub more_processes: u64
+    pub memory: Option<MemoryLine>
     pub short_threads: Option<u64>, pub short_threads_ns: Option<u64>, pub short_threads_samples: Option<u64>
     pub reduced: Vec<str>, pub lost_records: Option<u64>, pub lost_call_records: Option<u64>, pub profiler_ns: Option<u64>, pub est_cost_ns: Option<u64>, pub unfinished: bool
     pub cut: str
@@ -64,9 +73,9 @@ pub struct Summary {
 
 /// How much of each list and name a summary keeps.
 @derive(Copy)
-pub struct Caps { pub width: u64, pub places: bool, pub ends: bool, pub rows: u64, pub waits: u64, pub calls: u64, pub processes: u64 }
+pub struct Caps { pub width: u64, pub places: bool, pub ends: bool, pub memory: bool, pub rows: u64, pub waits: u64, pub calls: u64, pub processes: u64 }
 
-pub const SUMMARY_CAPS: Caps = Caps { width: 80u64, places: true, ends: true, rows: 14u64, waits: 6u64, calls: 3u64, processes: 4u64 }
+pub const SUMMARY_CAPS: Caps = Caps { width: 80u64, places: true, ends: true, memory: true, rows: 14u64, waits: 6u64, calls: 3u64, processes: 4u64 }
 /// At most this many rows of own code, and of parts, whatever `rows` allows for both.
 priv const LIST_ROWS: u64 = 8u64
 
@@ -75,6 +84,8 @@ pub fn Caps.smaller(c: Caps) -> Option<Caps> {
     if c.width > 50u64 { return .Some(Caps { width: c.width - 10u64, ..c }) }
     // what is added to a row goes before any row does
     if c.ends { return .Some(Caps { ends: false, ..c }) }
+    if c.rows > 12u64 { return .Some(Caps { rows: c.rows - 1u64, ..c }) }
+    if c.memory { return .Some(Caps { memory: false, ..c }) }
     if c.rows > 11u64 { return .Some(Caps { rows: c.rows - 1u64, ..c }) }
     if c.waits > 3u64 { return .Some(Caps { waits: c.waits - 1u64, ..c }) }
     if c.places { return .Some(Caps { places: false, ..c }) }
@@ -112,6 +123,7 @@ priv struct Facts {
     wait_ends: Vec<WaitEnd>, wakes: bool                 // and whether the run says how any wait ended
     calls: Table
     busiest: Vec<ProcRow>
+    memory: Option<MemoryLine>
     reduced: Vec<str>, cut: str
     windows: Option<u64>
 }
@@ -183,6 +195,31 @@ priv fn with_columns(t: Table, key: u64, found: Table) -> Table {
     Table { columns, rows, left_out: t.left_out, missing: t.missing.clone() }
 }
 
+/// a resident peak below this is not worth a line of a summary
+priv const MEMORY_WORTH: u64 = 33554432u64
+
+priv fn memory_line(run: str, names: Functions) -> Option<MemoryLine> needs { Store } fails { QueryError } {
+    let p = ask(run, "SELECT resident_bytes,t_ns FROM memory WHERE run=${quote(run)} AND process IS NULL ORDER BY resident_bytes DESC,t_ns LIMIT 1")?
+    if p.len() == 0u64 { return .None }
+    let peak = p.num(0u64, 0u64) ?? 0u64
+    if peak < MEMORY_WORTH { return .None }
+    let faults = Store.fault_tree(run)?
+    let plain = plain_tree(faults.tree.parent, faults.tree.func, names)
+    let sums = by_function(plain, plain.weigh(faults.tree.ns))
+    let whole = 0.0
+    for w in faults.tree.ns { whole = whole + w }
+    let list = largest_first(sums.own)
+    let line = MemoryLine { peak_bytes: peak, peak_ns: p.num(0u64, 1u64) ?? 0u64, faults_in: "", faults_in_name: "", share: 0.0, range: 0.0 }
+    if !list.is_empty() && whole > 0.0 {
+        let (f, n) = list[0u64]
+        line.faults_in = "f${f}"
+        line.faults_in_name = names.name(f, 60u64)
+        line.share = n.to_f64() / whole
+        line.range = fault_range(line.share, (whole + 0.5).to_u64(), faults.spread)
+    }
+    .Some(line)
+}
+
 /// The rows of `table` whose id is in column `column` of the first `limit` rows of one of `from`. A join of the
 /// whole tables would be many times slower on a long run.
 priv fn looked_up(run: str, select: str, table: str, from: [(Table, u64)], limit: u64) -> Table
@@ -203,7 +240,7 @@ priv fn gather(run: str) -> Facts needs { Store } fails { QueryError } {
     if r.len() == 0u64 { fail QueryError { msg: "no such run: ${run}" } }
     let most = SUMMARY_CAPS
     let sampled = (r.num(0u64, 20u64) ?? 0u64) > 0u64
-    let names = if sampled { functions_of([run.clone()])? } else { Functions { list: [] } }
+    let names = functions_of([run.clone()])?
     let cpu = ask(run, "SELECT function,self_share,total_share FROM cpu WHERE run=${at} ORDER BY self_share DESC,total_share DESC,function")?
     let own = Vec.new<Shares>()
     let listed = 0u64
@@ -251,8 +288,9 @@ priv fn gather(run: str) -> Facts needs { Store } fails { QueryError } {
     let callers = looked_up(run, "id,name", "functions", [(calls.clone(), 1u64)][..], most.calls)?
 
     let busiest = if (r.num(0u64, 3u64) ?? 0u64) > 1u64 { programs(run, r.num(0u64, 6u64))? } else { Vec.new<ProcRow>() }
+    let memory = memory_line(run, names)?
     Facts {
-        r, names, own, listed, listed_share, made, parts, smaller
+        memory, r, names, own, listed, listed_share, made, parts, smaller
         waits: with_columns(waits, 0u64, places), waits_all, wait_ends, wakes
         calls: with_columns(calls, 1u64, callers), busiest
         reduced: reductions_of(run)?, cut: cut_of(run)?, windows: windows_of(run)?
@@ -403,6 +441,7 @@ priv fn shape(run: str, facts: Facts, caps: Caps) -> Summary {
         calls_partial: partial
         calls, more_calls, futex_traced: traced, futex_windows: facts.windows
         busiest, more_processes
+        memory: if caps.memory { facts.memory.clone() } else { Option.None }
         short_threads: r.num(0u64, 23u64), short_threads_ns: r.num(0u64, 24u64), short_threads_samples: r.num(0u64, 25u64)
         reduced: facts.reduced.clone()
         lost_records: r.num(0u64, 26u64), lost_call_records: r.num(0u64, 28u64)
@@ -475,7 +514,7 @@ pub fn call_row(c: Table, i: u64, width: u64) -> CallRow {
 
 /// One line for each kind of reduction: how often and over what time.
 pub fn reductions_of(run: str) -> Vec<str> needs { Store } fails { QueryError } {
-    let t = ask(run, "SELECT what,count(*),min(from_ns),max(to_ns) FROM reductions WHERE run=${quote(run)} AND what NOT IN ('cut','not_opened') GROUP BY what ORDER BY what LIMIT 6")?
+    let t = ask(run, "SELECT what,count(*),min(from_ns),max(to_ns) FROM reductions WHERE run=${quote(run)} AND what NOT IN ('cut','not_opened','faults_sampled') GROUP BY what ORDER BY what LIMIT 6")?
     let out = Vec.new<str>()
     let whole = ask(run, "SELECT detail FROM reductions WHERE run=${quote(run)} AND what='not_opened' LIMIT 3")?
     for i in 0u64..whole.len() { out.push("whole run: ${name(whole.str_at(i, 0u64), 170u64)}") }
@@ -585,6 +624,13 @@ pub fn summary_text(s: Summary) -> str {
             out.push("  ${p.id}  ${dur_or(p.running_ns)}  ${pct(p.share)}  ${p.name}${of}")
         }
         if s.more_processes > 0u64 { out.push("  ${amount(s.more_processes, "more process", "more processes")}") }
+    }
+    if s.memory is .Some(m) {
+        let faults = if m.faults_in.is_empty() { "" } else {
+            let range = if m.range > 0.0 { " ±${fixed(m.range * 100.0, 1u64)}" } else { "" }
+            "; most page faults: ${m.faults_in} ${m.faults_in_name} ${pct(m.share)}${range}"
+        }
+        out.push("resident memory at most ${size(m.peak_bytes)}, at ${dur(m.peak_ns)}${faults} (show memory)")
     }
     if (s.samples ?? 0u64) == 0u64 {
         out.push("program code by function: no samples")
