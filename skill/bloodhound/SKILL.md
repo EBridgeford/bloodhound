@@ -8,7 +8,7 @@ description: Where a program's time went. Use to measure or compare runs of a pr
 |---|---|
 | `bloodhound show [RUN...] [ID...]` | the summary, or a function (lines, call sites, "in a loop"), wait, thread, process: `show r1 r2 f1 w1` |
 | `show t1` | a thread over time: `show r1 t1 --from 2 --to 3 --slices 40` |
-| `show chain` | waits leading to t1's end, who woke whom (`--from`, `--to`) |
+| `show chain` | waits leading to t1's end, who woke whom (--from, --to) |
 | `show f1 --code` | its instructions, with samples |
 | `bloodhound diff A B` | A, B, B-A; a side is runs: `diff r1,r3 r2,r4`, `r1..r5` |
 | `bloodhound around w1 [RUN]` | every thread around w1's longest wait |
