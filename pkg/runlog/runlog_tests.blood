@@ -817,7 +817,7 @@ test "a run of another format is refused in words" {
         std.sys.Fs.write("$dir/stacks", pack.out.clone())?
         let got = try read(dir)
         if got is .Err(e) {
-            assert "$e".contains("format 2, this one reads 3 to 4")
+            assert "$e".contains("format 2, this one reads 3 to 5")
         } else {
             assert false
         }

@@ -875,6 +875,9 @@ test "a thread over time" {
         assert_json(j)
         assert_has(j, "\"timeline\":{")
         assert_json(ran(path, ["show", "r1", "--from", "0.1", "--to", "0.2", "--json"]))
+        // the chain stands where an ID does, and takes a part of the run
+        assert (try parse(["show", "r1", "chain", "--from", "0.1", "--to", "0.2"])) is .Ok(_)
+        assert (try parse(["show", "chain", "f1", "--from", "1"])) is .Err(_)
         for argv in [["--from", "2", "--to", "1"], ["--slices", "0", "t1", "r1"], ["--slices", "201", "t1", "r1"], ["f1", "--slices", "3", "r1"]] {
             let whole: Vec<str> = ["show"]
             for a in argv { whole.push(a.clone()) }
