@@ -11,13 +11,12 @@ priv fn file_names(cache: bh_names.Names, file: bh_runlog.File, offsets: [u64]) 
     let exact: Vec<bool> = Vec.filled(offsets.len(), false)
     let found = bh_names.Names.resolve(cache, file.path, file.build_id, file.size, file.mtime_ns, offsets, exact.view_of())
     let out: Vec<Named> = []
-    for a in found.answers {
-        let frames: Vec<Frame> = []
-        for f in a.frames {
+    for a in move found.answers {
+        let frames: Vec<Frame> = Vec.with_capacity(a.frames.len())
+        for f in move a.frames {
             frames.push(Frame {
-                function: f.function.clone(), file: f.file.clone(), line: std.num.min(f.line, 4294967295u64).to_u32()
-                module: file.path.clone(), decl_file: f.decl_file.clone()
-                decl_line: std.num.min(f.decl_line, 4294967295u64).to_u32()
+                line: std.num.min(f.line, 4294967295u64).to_u32(), decl_line: std.num.min(f.decl_line, 4294967295u64).to_u32()
+                function: move f.function, file: move f.file, module: file.path.clone(), decl_file: move f.decl_file
             })
         }
         out.push(Named { frames, missing: bh_names.Missing.sentence(a.missing) })
@@ -39,10 +38,10 @@ pub layer Resolver.Names(move dir: str): Resolver needs { std.sys.Fs, std.tasks.
             if at.is_empty() { continue }
             let offsets: Vec<u64> = [bh_runlog.addr_offset(addrs[i]) for i in at]
             let named = file_names(cache, files[n - 1], offsets.view_of())
-            for k in 0..at.len() {
-                if k < named.len() {
-                    out[at[k]] = Named { frames: named[k].frames.clone(), missing: named[k].missing.clone() }
-                }
+            let k = 0u64
+            for one in move named {
+                if k < at.len() { out[at[k]] = move one }
+                k += 1u64
             }
         }
         out
