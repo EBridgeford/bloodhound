@@ -1047,7 +1047,6 @@ def check_chain(label, res):
     most = min(after - at for (_, after), at in ends if after)
     line(f"{label}: boundaries outside their calls' clock reads", "0", f"{max(0, least - most) / 1e3:.1f} us", "-",
          f"{CHAIN_SLACK / 1e3:.0f} us", least - most <= CHAIN_SLACK)
-    offset = (least + most) // 2
     width = max(after - before for (before, after), _ in ends if after)
     line(f"{label}: widest pair of clock reads", "-", f"{width / 1e6:.3f} ms", "-", "-", None)
 
@@ -1062,7 +1061,8 @@ def check_chain(label, res):
         p, call = longest(kind), truth_["to"] - truth_["from"]
         if p is None:
             return line(f"{label}: {what}", f"{call} ns", "no piece", "-", "-", False)
-        over = max(truth_["from"] - (p["from_ns"] + offset), p["to_ns"] + offset - truth_["to"], 0)
+        # by how much no offset that the boundaries allow puts the piece inside
+        over = max(max(least, truth_["from"] - p["from_ns"]) - min(most, truth_["to"] - p["to_ns"]), 0)
         near(f"{label}: {what}, outside its call", 0, over, CHAIN_SLACK)
         near(f"{label}: {what}, length", call, p["to_ns"] - p["from_ns"], CHAIN_MARGIN)
 
