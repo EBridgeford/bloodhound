@@ -18,6 +18,39 @@ pub const PRICE_ENTER_COPY: u64 = 1800u64
 /// a page fault record with its call chain: the kernel's part (1.2 us measured with 20 frames) and the recorder's
 pub const PRICE_FAULT: u64 = 1500u64
 pub const RECORDER_FAULT: u64 = 1000u64
+// What only the reported estimate holds: costs that closing windows of tracing does not give back, so the limits are
+// not held against them.
+
+/// Each new thread inherits every event of every CPU, made at its start and freed at its end; a disabled event costs
+/// as much as an enabled one. Measured with threads started
+/// one and 16 at a time, per event: 6 to 9 us for a traced call's, 0.8 to 1 us for another, 2 to 3 us for a counter.
+pub const PRICE_INHERIT_TRACE: u64 = 7000u64
+pub const PRICE_INHERIT_EVENT: u64 = 1000u64
+pub const PRICE_INHERIT_COUNTER: u64 = 2500u64
+/// a new process costs this besides its thread, and each exec this: fitted on programs that start 100 to 500 of them
+pub const PRICE_PROCESS: u64 = 150000u64
+pub const PRICE_EXEC: u64 = 300000u64
+/// What a switch record stands for besides the record itself: the kernel taking the thread's events off the CPU or
+/// putting them on it. A round trip of two threads through pipes, four records, cost 7.7 us more with them.
+pub const PRICE_SWITCH_EVENTS: u64 = 2000u64
+/// the recorder's CPU time after it has taken its own: writing the run and the summary, on a small program
+pub const PRICE_FINISH: u64 = 15000000u64
+
+/// the events each new thread inherits: those of traced calls and the others, both summed over the CPUs, and counters
+@derive(Copy)
+pub struct Inherits { pub traces: u64, pub others: u64, pub counters: u64 }
+
+/// what a run started after its first program: threads (those of new processes among them), processes, execs
+@derive(Copy)
+pub struct Started { pub threads: u64, pub processes: u64, pub execs: u64 }
+
+/// what the reported estimate holds beyond `Limit.estimate`
+pub fn beyond_limits(started: Started, each: Inherits, switches: u64) -> u64 {
+    let thread = each.traces * PRICE_INHERIT_TRACE + each.others * PRICE_INHERIT_EVENT + each.counters * PRICE_INHERIT_COUNTER
+    started.threads * thread + started.processes * PRICE_PROCESS + started.execs * PRICE_EXEC
+        + switches * PRICE_SWITCH_EVENTS + PRICE_FINISH
+}
+
 /// Page fault records may cost this share of the CPU time, in thousandths, after this much (4,000 records). While they
 /// fit, every fault is recorded; after, one in FAULT_PERIOD of each thread and CPU, and when that does not fit either,
 /// one in FAULT_COARSE_PERIOD.

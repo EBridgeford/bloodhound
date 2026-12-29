@@ -329,6 +329,13 @@ fn Session.fault_rings(mut s: Session, pid: i32, cpus: Vec<i32>, pages: u64, at:
     false
 }
 
+/// The events each new thread inherits: its traced calls' events and its other events, both summed over the CPUs,
+/// and its counters, which are one for all CPUs.
+pub fn Session.inherits(s: Session) -> Inherits {
+    let counters = s.counters.len()
+    Inherits { traces: s.traces.len(), others: s.fds.len() - s.traces.len() - counters, counters }
+}
+
 pub fn Session.has_faults(s: Session) -> bool { s.fault_each.len() > 0u64 }
 
 /// which fault events count: those of this period, none for 0. The one of every fault cannot come back.

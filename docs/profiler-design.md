@@ -124,6 +124,19 @@ own allocations are those where it is the innermost of the program's functions, 
 The recorder keeps an estimate of what it costs the target: its own CPU time, plus a measured price for each kernel record by kind. It
 compares the total with the target's CPU time as it goes, after 10 ms of allowance. Its limits leave out the first 30 ms of the recorder's own CPU
 time, which every run has once; the estimate that is reported (`est_cost_ns`) holds all of it.
+
+The reported estimate also holds what the limits are not held against, because closing windows of tracing would not give it back:
+
+- **Each new thread** inherits every event of every CPU. Per event it costs 7 us for a traced call's, 1 us for another and 2.5 us for a counter:
+  about 0.67 ms a thread on 16 CPUs with the default events. A disabled event costs the same as an enabled one, measured with threads and with
+  forks, one and 16 at a time. About as much again is spent on other CPUs, outside the program's own CPU time, and is not counted.
+- **Each new process** costs 0.15 ms besides its thread, and **each exec** after the first program's 0.3 ms.
+- **Each switch record** stands for 2 us besides its price: the kernel takes the thread's events off the CPU or puts them on it. Disabled
+  events cost about a third of that, so tracing in windows would save little of it.
+- 15 ms once, for writing the run and the summary after the recorder has taken its own CPU time.
+
+It stays an estimate. Where recording added more than 3% of CPU it was 0.9 to 1.15 of the measured cost, but for a compiler's edit build,
+where it is about 0.6 ([profiler-results.md](profiler-results.md)).
 It wakes at least every 5 ms, on `epoll`. Each CPU has a ring of 64 pages for samples and switches and one of 128 for traced calls alone,
 so that a storm of calls can lose only calls and never a stop or a sample.
 

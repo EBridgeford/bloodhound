@@ -55,7 +55,7 @@ priv fn short(t: u64) -> str {
 
 priv fn long(t: u64) -> str {
     match t {
-        0 => "One row for each run. Exact, except program_ns and kernel_ns: running_ns (the sum over threads) split in the ratio of the kernel clock tick's user and kernel time. futex_traced: the share of the run futex tracing was on. short_threads: ran under 10 ms. lost_records: of those, lost_call_records were only traced calls; the rest can hide stops. own_cpu_ns: the profiler's CPU time. est_cost_ns: own_cpu_ns and what the records cost the program, ESTIMATED. complete: 0 when the run was cut."
+        0 => "One row for each run. Exact, except program_ns and kernel_ns: running_ns (the sum over threads) split in the ratio of the kernel clock tick's user and kernel time. futex_traced: the share of the run futex tracing was on. short_threads: ran under 10 ms. lost_records: of those, lost_call_records were only traced calls; the rest can hide stops. own_cpu_ns: the profiler's CPU time. est_cost_ns: own_cpu_ns and what recording cost the program (records, events inherited by new threads and processes), ESTIMATED. complete: 0 when the run was cut."
         1 => "name has no compiler hash. file and line are where the function is declared; module is the binary's file name."
         2 => "SAMPLED. Shares (0..1) and ns are of program code. self: the function innermost; total: anywhere on the stack. Inlined frames count as functions."
         3 => "SAMPLED. The line of the innermost frame of each sample."

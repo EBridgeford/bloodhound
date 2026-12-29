@@ -595,7 +595,7 @@ priv fn watch(
     let last = bh_runlog.Final {
         status: ended.status, wall_ns: ended_at, user_ns: ended.user_ns, kernel_ns: ended.kernel_ns, counters,
         traced_ns: if s.calls.len() > 0u64 { traced } else { 0u64 }, own_cpu_ns: own,
-        est_cost_ns: g.limit.estimate(seen, own), records: d.records, samples: core.samples
+        est_cost_ns: g.limit.estimate(seen, own) + beyond_limits(core.started(), s.inherits(), seen.switches), records: d.records, samples: core.samples
     }
     let finished: Result<(), std.sys.IoError> = try {
         w.totals(core.stacks.epoch, core.stacks.counts.view_of(), core.stacks.buckets.view_of())?

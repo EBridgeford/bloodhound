@@ -496,6 +496,15 @@ test "tracing switched off ends what the kernel had held back" {
     assert !g.spans(20u64 * MS, 30u64 * MS)
 }
 
+test "the reported estimate also holds what starting threads and processes costs" {
+    let none = Started { threads: 0u64, processes: 0u64, execs: 0u64 }
+    let each = Inherits { traces: 80u64, others: 96u64, counters: 5u64 }
+    assert beyond_limits(none, each, 0u64) == PRICE_FINISH
+    let one = 80u64 * PRICE_INHERIT_TRACE + 96u64 * PRICE_INHERIT_EVENT + 5u64 * PRICE_INHERIT_COUNTER
+    let two = Started { threads: 2u64, processes: 1u64, execs: 3u64 }
+    assert beyond_limits(two, each, 10u64) == PRICE_FINISH + 2u64 * one + PRICE_PROCESS + 3u64 * PRICE_EXEC + 10u64 * PRICE_SWITCH_EVENTS
+}
+
 test "the estimate holds all of the recorder's time, the limits leave its start out" {
     let l = Limit.new()
     let seen = Seen { samples: 1u64, switches: 2u64, enters: 3u64, exits: 4u64, faults: 0u64 }

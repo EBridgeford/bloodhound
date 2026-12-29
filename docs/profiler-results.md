@@ -9,7 +9,7 @@ Intel, on another kernel or in a virtual machine.
 | P1 | Running + pushed off + blocked = lifetime, 1% | 0.000% off on every thread checked. Until stage D, a thread left running after the program's end could be 50 to 120 µs over (5 of 160 recordings of a 3 ms one; none of 160 since). Running time of busy threads against their own clock: within 0.6%, but 1.2% low over a run of 2,000 short threads and 6% low over 1,000 short processes | Pass; **misses for threads and processes under about 10 ms** |
 | P2 | Shares within 2 points | Within 2 points on the programs that split work, recurse, or lack frame pointers, lines or symbols. `tiny` is 8 points off, short threads 3, short processes 17 | **Miss on three programs** |
 | P3 | Every stop once, in order | 160 of 160 stops of known length, start within 0.03 ms, length within 0.15 ms | Pass |
-| P4 | At most 1% for samples, 5% with waits | Samples 1.2%, with waits 1.4% on a 10 s program (3.1% in the first run after a boot, see Cost). Programs of about 1 to 6 s: 1.3 to 4.6% with waits, one at 5.7%. The Blood compiler, cold: 4.7% | Samples **miss narrowly**; waits pass but for the kinds of program below |
+| P4 | At most 1% for samples, 5% with waits | Samples 1.2%, with waits 1.4% on a 10 s program (3.1% in the first run after a boot, see Cost). Programs of about 1 to 6 s: 1.3 to 4.6% with waits, one at 5.7%. The Blood compiler, cold: 4.7% | Samples **miss narrowly**; waits pass but for the kinds of program below. Short programs with many threads **miss**: a compiler's edit build about +22% |
 | P5 | 16 MB for stored data; 250 MB an hour after the first 250 | One hour, 20,915 threads: memory 48 MB in all, 27 MB more than at the start, flat after half an hour. Disk 483 MB while recording, 505 MB with the totals; the allowance is 498 | **Memory misses as measured from outside; disk misses by 1%** |
 | P6 | Report 100 ms after a 10 s run | 75 ms, start-up included (62 in an earlier session). At most 96 ms over 31 programs. 0.3 s after a cold compiler build of 19 processes, 3.3 s after the hour | Pass |
 | P7 | Exact or sampled, losses shown | Every reduction and loss tested is shown. Two silent ones were found by the hour and by agents, and fixed | Pass, as far as tested |
@@ -41,7 +41,32 @@ The compiler building this repository cold, five pairs: 40.1 s of CPU against 38
 
 **The limiter cannot hold 5%** for programs that mostly switch threads (pingpong, and thermal with 17,000 stops a second), start many
 short threads or processes, or are short and make many small calls. Thread stops are never given up, and with tracing off most of the cost
-of such programs stays. Its estimate is too low for them as well: it said 23% for pingpong.
+of such programs stays. **Short programs with many threads or processes miss P4**: a
+compiler's edit build (2.2 s of CPU, 55 threads, 23 processes) costs about 22% of CPU (12.7% at stage D), 500 short processes 53%, 5,000 short threads 15%.
+
+## Recording cost, estimated
+
+CPU added by `bloodhound run`, all processes, against the estimate the summary gives. Medians of interleaved runs on a quiet machine (10 for
+the edit build, 5 for the others). "Before" is the estimate without the price of inherited events, switches' events, processes, execs and the
+finish; the recorder's work on the target is the same in both.
+
+| Program | Alone | Added, measured | Estimate before | Estimate | Estimate / measured |
+|---|---|---|---|---|---|
+| Compiler, edit build | 2.19 s | 0.48 to 0.53 s (22 to 24%) | 212 ms | 319 ms | **0.60** |
+| 5,000 short threads | 31.5 s | 4.76 s (15%) | 1,013 ms | 4,406 ms | 0.93 |
+| 500 short processes | 0.97 s | 517 ms (53%) | 87 ms | 510 ms | 0.99 |
+| 300 times `env true` | 0.97 s | 622 ms (64%) | 209 ms | 654 ms | 1.05 |
+| pingpong 200000 | 1.06 s | 2.2 s (207%) | 406 ms | 2,018 ms | 0.92 |
+| tree | 0.70 s | 42 ms (6%) | 18 ms | 39 ms | 0.93 |
+| one thread, 1 s | 0.98 s | 39 ms (4%) | 30 ms | 44 ms | 1.13 |
+| split-c 8 | 3.48 s | 57 ms (1.6%) | 54 ms | 75 ms | 1.3 |
+| phases steady | 11.9 s | 165 ms (1.4%) | 489 ms | 497 ms | 3.0 |
+
+- **The edit build is not within a quarter.** Known and not priced: the recorder spends 50 to 60 ms after its own time is taken on this
+  program, against 15 ms priced (2,400 stacks to name, where the others have under 220). The rest, about 100 ms in the compiler itself, is not
+  explained.
+- **`phases steady` is estimated three times too high**, as before; its cost is under 3%.
+- The program sizes the prices were fitted on are the ones in the table: the fit is not tested on other programs or machines.
 
 ## Known answers
 
