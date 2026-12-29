@@ -107,7 +107,7 @@ priv fn unread(t: Vec<Token>, columns: Vec<str>) -> bool {
 
 priv fn make_plan(t: Vec<Token>) -> Plan {
     let plan = Plan {
-        no_path: unread(t, ["path"]), no_wakes: unread(t, ["how", "woken_by", "woken_at", "waker_function", "lock"])
+        no_path: unread(t, ["path"]), no_wakes: unread(t, ["how", "woken_by", "woken_at", "waker_function", "lock", "pipe_closed_by"])
     }
     if !is_word(t, 0, "select") { return plan }
     let d = depths(t)

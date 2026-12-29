@@ -439,6 +439,36 @@ time it was blocked: only that stop ended with the call's return.
 - A wait still going on when the run ends has no row. A lock taken without waiting makes no system call, so who holds a lock is not
   known, only who released it to a waiter. Waits in other system calls have no row.
 
+### A pipe that closed: observed, not proved
+
+A parent that waits for its children in `epoll_wait`, `epoll_pwait` or `epoll_pwait2` for their output to close, as a
+compiler's driver does for `clang` and `ld.lld`, has no proved waker. The recorder (`pkg/record/pipes.blood`) keeps one
+observation instead, "its pipe closed during the wait (not proved)", with no new kernel event and no tracepoint:
+
+- The outside read of a wait over 5 ms gives the call and the epoll descriptor; `/proc/PID/fdinfo/EPFD` gives the
+  inodes of the set's members (read again after 8 ms). Children of such a process that have exec'd are read once: the
+  pipes that are their standard output and error. No other descriptor and no grandchild is looked at. `poll` and
+  `select` are not covered.
+- A child that ends while no other process that was read writes to its pipe, and with no child of its own alive, may
+  have closed it. A wait on a set holding that pipe that was over from 0.5 ms before to 2 ms after the child's end gets
+  the observation. Two such children: none.
+- Rounds with a time-out: a wait whose call was not read, up to 15 ms long, is taken as one more round on the set when a
+  wait read as one ended less than 100 ms before and no wait in another call came between. A guess, like the rest.
+
+Why it proves nothing: data on another member, a time-out or a signal can end the wait just as a child ends (another
+child that writes while this one ends gets the wrong child named); the end of the process is read, not the close of
+the pipe; a writer that was not read may hold the pipe on. A child that ends before it is read is missed, and so is a
+wait that the end of the child did not interrupt for long enough to be read. The row has `how` = `pipe closed (not
+proved)`, no `woken_by`, and `events.pipe_closed_by`, the child's first thread. `show wN` and `around wN` say it in
+the same words.
+
+On `fixtures/known/pipes.c` (children in rounds, through a shell, ending early, closing early, with a grandchild, two
+at once) no observation named a wrong child except in the case made for it (data from one child while another ends);
+about 9 in 10 of the children's ends that could be seen got one. Some are given to the round before the one that read
+the end of file, which is the same child. On edit builds of this repository run under `strace`, 22 of 22 observations named a
+child whose pipe the compiler then read to its end. The reads of `/proc` on a cold build (1,100 processes) were 545 of a
+set and 562 links, 44 ms under `strace`, 0.03 % of the build's CPU.
+
 ### A wait, its end, and the summary
 
 `show wN` says after the totals how the waits of the place ended, from `wakes`: up to 5 waker places (function ID and place) with
@@ -484,6 +514,12 @@ The rule (`pkg/store/chain.blood`), at thread X and time T:
   known: a timer, on X. Anything else (a signal, one of several, not traced, not seen, or a call for which who ends it
   is not recorded, such as `read` or `epoll_wait`): **not known**, on X, and the chain goes on with X before the stop.
   A waker is never guessed.
+- **A step that is not proved.** Where the walk would stay on X at a wait with the observation "its pipe closed during
+  the wait", a second walk goes on into that child, from its end. It only fills time that the first walk says is not
+  known; what the first knows stays as it is, so the proved share is what it is without this. Every piece the second
+  walk adds, and everything before it in time reached only through it, is marked `not proved` (in JSON `not_proved`,
+  and `observed` on the step). The text then gives three shares of the whole, proved, not proved and not known, names the
+  children gone into, and marks the functions, stretches and unknown waits that are not proved.
 - At X's beginning it goes on with the thread that made X; the wait for X's first CPU is "starting", counted with pushed
   off. A thread whose creator is not recorded ends the walk: the rest is not known.
 - Where events were dropped or cannot be read, the walk starts later and says so.

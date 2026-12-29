@@ -1,0 +1,282 @@
+namespace bh_record
+
+// What a wait in epoll is said to have seen: "its pipe closed during the wait" (docs/profiler-design.md, "A pipe that
+// closed"). It proves nothing about who woke the thread, so the rows it gives have no proved waker. It reads only
+// /proc, needs no tracepoint, and keeps little: the sets of the threads seen waiting in epoll, and what the standard
+// output and error of their children are.
+
+const NR_EPOLL_WAIT: u16 = 232u16
+const NR_EPOLL_PWAIT: u16 = 281u16
+const NR_EPOLL_PWAIT2: u16 = 441u16
+
+pub fn is_epoll_wait(nr: u16) -> bool { nr == NR_EPOLL_WAIT || nr == NR_EPOLL_PWAIT || nr == NR_EPOLL_PWAIT2 }
+
+/// threads whose sets are kept, and members of a set
+const POLLERS: u64 = 16u64
+const MEMBERS: u64 = 64u64
+/// children read in one round of the recorder
+const KIDS_A_ROUND: u64 = 8u64
+/// a set read this lately is not read again
+const SET_FRESH_NS: u64 = 8000000u64
+/// A wait whose call is not known is taken as one more round on the set when it begins this soon after a wait that was
+/// read as one, with no wait in another call between them, and is no longer than a round of 10 ms
+const REMEMBER_NS: u64 = 100000000u64
+const UNREAD_MOST_NS: u64 = 15000000u64
+/// an end this long before the wait was over can be what ended it, and the record of an end can follow the close of
+/// its pipes, and so the wait's end, by this much
+const BEFORE_NS: u64 = 2000000u64
+const AFTER_NS: u64 = 500000u64
+/// a wait is decided this long after it, when the records of the ends near it are in
+const DECIDE_NS: u64 = 1000000u64
+/// ends of children and waits not yet decided that are kept
+const GONE: u64 = 64u64
+
+/// a process that began during the run; the inodes are of the pipes that are its standard output and error
+@derive(Copy)
+struct Offspring { ppid: u32, thread: u32, execed: bool, read: bool, out: u64, err: u64 }
+
+/// a child that ended as the last one known to write to these pipes
+@derive(Copy)
+struct Closer { ppid: u32, thread: u32, t: u64, out: u64, err: u64 }
+
+/// a thread seen waiting in epoll
+struct Watcher {
+    thread: u32
+    pid: u32
+    epfd: u32
+    pipes: Vec<u64>          // the inodes of the set's members
+    read_at: u64             // 0 before the set was read
+    wanted: bool             // the set is to be read now
+    seen_end: u64            // when its last wait read as a round was over, 0 after a wait in another call
+}
+
+struct EpollRound { who: Caller, stop: Stop, pipes: Vec<u64> }
+
+pub struct Polls {
+    priv pollers: Vec<Watcher>
+    priv kids: Map<u32, Offspring>
+    priv gone: Vec<Closer>
+    priv next_gone: u64
+    priv rounds: Vec<EpollRound>
+    priv stir: bool
+}
+
+pub fn Polls.new() -> Polls {
+    Polls { pollers: [], kids: Map.new(), gone: [], next_gone: 0u64, rounds: [], stir: false }
+}
+
+/// a new process; `thread` is the index of its first
+pub fn Polls.born(mut p: Polls, pid: u32, ppid: u32, thread: u32) {
+    p.kids.insert(pid, Offspring { ppid, thread, execed: false, read: false, out: 0u64, err: 0u64 })
+}
+
+pub fn Polls.execed(mut p: Polls, pid: u32) {
+    let .Some(k) = p.kids.lookup(pid) else { return }
+    let kid = k
+    kid.execed = true
+    kid.read = false
+    p.kids.insert(pid, kid)
+}
+
+/// the process ended at `t`
+pub fn Polls.died(mut p: Polls, pid: u32, t: u64) {
+    // its threads' places are free for others
+    let i = 0u64
+    while i < p.pollers.len() {
+        if p.pollers[i].pid != pid {
+            i += 1u64
+            continue
+        }
+        let last = p.pollers.len() - 1u64
+        if i < last {
+            let pipes = p.pollers[last].pipes.clone()
+            p.pollers[i] = Watcher {
+                thread: p.pollers[last].thread, pid: p.pollers[last].pid, epfd: p.pollers[last].epfd, pipes,
+                read_at: p.pollers[last].read_at, wanted: p.pollers[last].wanted, seen_end: p.pollers[last].seen_end
+            }
+        }
+        p.pollers.truncate(last)
+    }
+    let .Some(kid) = p.kids.lookup(pid) else { return }
+    let _ = p.kids.remove(pid)
+    if kid.out == 0u64 && kid.err == 0u64 { return }
+    let out = kid.out
+    let err = kid.err
+    // another process that was read writes there too, or one it made lives and may
+    for e in p.kids.entries() {
+        let other = e.1
+        if other.ppid == pid { return }
+        if out == other.out || out == other.err { out = 0u64 }
+        if err == other.out || err == other.err { err = 0u64 }
+    }
+    if out == 0u64 && err == 0u64 { return }
+    let gone = Closer { ppid: kid.ppid, thread: kid.thread, t, out, err }
+    if p.gone.len() < GONE {
+        p.gone.push(gone)
+        return
+    }
+    p.gone[p.next_gone % GONE] = gone
+    p.next_gone += 1u64
+}
+
+/// the thread is blocked in an epoll wait on `epfd`, as read at `now`
+pub fn Polls.waiting(mut p: Polls, thread: u32, pid: u32, epfd: u32, now: u64) {
+    p.stir = true
+    for i in 0u64..p.pollers.len() {
+        if p.pollers[i].thread != thread { continue }
+        if p.pollers[i].epfd != epfd {
+            p.pollers[i].epfd = epfd
+            p.pollers[i].pipes.clear()
+            p.pollers[i].read_at = 0u64
+            p.pollers[i].seen_end = 0u64
+        }
+        p.pollers[i].wanted = p.pollers[i].read_at == 0u64 || now >= p.pollers[i].read_at + SET_FRESH_NS
+        return
+    }
+    if p.pollers.len() >= POLLERS { return }
+    p.pollers.push(Watcher { thread, pid, epfd, pipes: [], read_at: 0u64, wanted: true, seen_end: 0u64 })
+}
+
+/// A blocked stop of a thread is over. `epfd` is the set when it was read as an epoll wait, and `bare` says that
+/// nothing is known of its call.
+pub fn Polls.stopped(mut p: Polls, who: Caller, stop: Stop, epfd: Option<u32>, bare: bool) {
+    for i in 0u64..p.pollers.len() {
+        if p.pollers[i].thread != who.thread { continue }
+        let end = stop.t + stop.dur
+        let last = p.pollers[i].seen_end
+        let round = match epfd {
+            .Some(fd) => fd == p.pollers[i].epfd,
+            .None => bare && last != 0u64 && stop.t < last + REMEMBER_NS && stop.dur < UNREAD_MOST_NS,
+        }
+        if epfd.is_some() && round { p.pollers[i].seen_end = end }
+        else if !bare || stop.dur >= UNREAD_MOST_NS { p.pollers[i].seen_end = 0u64 }
+        // no child that is known writes to anything: nothing can be said
+        if !round || p.pollers[i].pipes.is_empty() { return }
+        if p.rounds.len() < GONE { p.rounds.push(EpollRound { who, stop, pipes: p.pollers[i].pipes.clone() }) }
+        return
+    }
+}
+
+/// whether a wait is old enough at `t` to be decided
+pub fn Polls.due(p: Polls, t: u64) -> bool {
+    !p.rounds.is_empty() && t >= p.rounds[0u64].stop.t + p.rounds[0u64].stop.dur + DECIDE_NS
+}
+
+priv fn has(list: [u64], x: u64) -> bool {
+    for i in 0u64..list.len() {
+        if list[i] == x { return true }
+    }
+    false
+}
+
+/// Decide the waits that are due at `t`: for each that one child's end can have ended, and no other's, an answer
+/// that says so.
+pub fn Polls.decide(mut p: Polls, t: u64, mut out: Vec<Answer>) {
+    while p.due(t) {
+        let r = EpollRound { who: p.rounds[0u64].who, stop: p.rounds[0u64].stop, pipes: p.rounds[0u64].pipes.clone() }
+        p.rounds = [EpollRound { who: x.who, stop: x.stop, pipes: x.pipes.clone() } for x in p.rounds[1u64..p.rounds.len()]]
+        let end = r.stop.t + r.stop.dur
+        let found = 0u64
+        let thread = 0u32
+        let at = 0u64
+        for i in 0u64..p.gone.len() {
+            let g = p.gone[i]
+            if g.ppid != r.who.pid || g.t < r.stop.t || g.t + BEFORE_NS < end || g.t > end + AFTER_NS { continue }
+            if !(g.out != 0u64 && has(r.pipes.view_of(), g.out)) && !(g.err != 0u64 && has(r.pipes.view_of(), g.err)) { continue }
+            found += 1u64
+            thread = g.thread
+            at = g.t
+        }
+        // two ends near the end of the wait: which one it was is a choice
+        if found != 1u64 { continue }
+        out.push(Answer {
+            who: r.who, stop: r.stop, how: bh_runlog.PIPE_CLOSED, waker: thread, wake_ns: at, has_call: false,
+            waker_stack: NO_STACK, word: false, addr: 0u64, file: 0u32, offset: 0u64
+        })
+    }
+}
+
+// ---- reading /proc ----
+
+/// whether anything is to be read
+pub fn Polls.stirred(p: Polls) -> bool { p.stir }
+
+/// the sets to read now: thread, pid and descriptor
+pub fn Polls.sets_wanted(p: Polls) -> Vec<(u32, u32, u32)> {
+    [(x.thread, x.pid, x.epfd) for x in p.pollers if x.wanted]
+}
+
+pub fn Polls.set_read(mut p: Polls, thread: u32, now: u64, pipes: Vec<u64>) {
+    for i in 0u64..p.pollers.len() {
+        if p.pollers[i].thread != thread { continue }
+        p.pollers[i].wanted = false
+        p.pollers[i].read_at = std.num.max(now, 1u64)
+        p.pollers[i].pipes = pipes.clone()
+    }
+}
+
+/// children of processes that wait in epoll which have exec'd and are to be read now, at most KIDS_A_ROUND of them
+pub fn Polls.kids_wanted(mut p: Polls) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for e in p.kids.entries() {
+        if !e.1.execed || e.1.read || out.len() >= KIDS_A_ROUND { continue }
+        for i in 0u64..p.pollers.len() {
+            if p.pollers[i].pid != e.1.ppid { continue }
+            out.push(e.0)
+            break
+        }
+    }
+    p.stir = false
+    out
+}
+
+pub fn Polls.kid_read(mut p: Polls, pid: u32, out: u64, err: u64) {
+    let .Some(k) = p.kids.lookup(pid) else { return }
+    let kid = k
+    kid.read = true
+    kid.out = out
+    kid.err = err
+    p.kids.insert(pid, kid)
+}
+
+/// The inodes the fdinfo of an epoll descriptor gives for its members (`ino:`, in hex).
+pub fn members_of(text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for line in text.lines() {
+        if !line.starts_with("tfd:") || out.len() >= MEMBERS { continue }
+        let parts = line.split(" ino:")
+        if parts.len() < 2u64 { continue }
+        let word = parts[1u64].split(" ")[0u64].clone()
+        let n = 0u64
+        for i in 0u64..word.len() {
+            let c = word.byte(i).to_u64()
+            if c >= 48u64 && c <= 57u64 { n = n * 16u64 + (c - 48u64) }
+            else if c >= 97u64 && c <= 102u64 { n = n * 16u64 + (c - 87u64) }
+        }
+        if n != 0u64 { out.push(n) }
+    }
+    out
+}
+
+/// the inode of a link like `pipe:[123]`, 0 for anything else
+pub fn pipe_of(link: str) -> u64 {
+    if !link.starts_with("pipe:[") || !link.ends_with("]") { return 0u64 }
+    std.num.parse_u64(link[6u64..link.len() - 1u64]) ?? 0u64
+}
+
+priv fn link_of(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_link(path) ?? ""
+}
+
+/// Read what is wanted: the sets of threads blocked in an epoll wait, then the outputs of their processes' children.
+pub fn read_pipes(mut core: Core, now: u64) needs { std.sys.Fs } {
+    if !core.polls.stirred() { return }
+    for w in core.polls.sets_wanted() {
+        let (thread, pid, epfd) = w
+        let text = std.sys.Fs.read_text("/proc/$pid/fdinfo/$epfd") ?? ""
+        core.polls.set_read(thread, now, members_of(text))
+    }
+    for pid in core.polls.kids_wanted() {
+        core.polls.kid_read(pid, pipe_of(link_of("/proc/$pid/fd/1")), pipe_of(link_of("/proc/$pid/fd/2")))
+    }
+}

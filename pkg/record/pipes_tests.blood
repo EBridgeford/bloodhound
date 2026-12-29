@@ -1,0 +1,97 @@
+namespace bh_record
+
+// What a wait in epoll is said to have seen, on made-up processes. Times are milliseconds.
+
+fn parent() -> Caller { Caller { thread: 0u32, uid: 0u32, pid: 100u32, proc: 1u64 } }
+
+fn round(from: u64, to: u64) -> Stop { Stop { t: from * MS, dur: (to - from) * MS, stack: NO_STACK, what: 0u8, call: bh_runlog.NO_CALL } }
+
+/// a parent with a set of the pipes 11 and 12, and children 201 and 202 that write to one each
+fn made_polls() -> Polls {
+    let p = Polls.new()
+    p.born(201u32, 100u32, 1u32)
+    p.born(202u32, 100u32, 2u32)
+    p.execed(201u32)
+    p.execed(202u32)
+    p.waiting(0u32, 100u32, 7u32, 5u64 * MS)
+    p.set_read(0u32, 5u64 * MS, [11u64, 12u64])
+    assert p.kids_wanted().len() == 2u64
+    p.kid_read(201u32, 11u64, 0u64)
+    p.kid_read(202u32, 12u64, 0u64)
+    p
+}
+
+fn answers(mut p: Polls) -> Vec<Answer> {
+    let out: Vec<Answer> = []
+    p.decide(1000u64 * MS, mut out)
+    out
+}
+
+test "pipes: the one child that ended near the end of the wait is named, as observed" {
+    let p = made_polls()
+    p.died(201u32, 20u64 * MS)
+    p.stopped(parent(), round(10u64, 20u64), .Some(7u32), false)
+    let out = answers(mut p)
+    assert out.len() == 1u64
+    assert out[0u64].how == bh_runlog.PIPE_CLOSED && out[0u64].waker == 1u32
+}
+
+test "pipes: two ends near the end of the wait name none, and an end long before it none" {
+    let p = made_polls()
+    p.died(201u32, 19u64 * MS)
+    p.died(202u32, 20u64 * MS)
+    p.stopped(parent(), round(10u64, 20u64), .Some(7u32), false)
+    assert answers(mut p).is_empty()
+
+    let p = made_polls()
+    p.died(201u32, 12u64 * MS)
+    p.stopped(parent(), round(10u64, 20u64), .Some(7u32), false)
+    assert answers(mut p).is_empty()
+}
+
+test "pipes: a child whose child lives, or that shares its pipe, is not named" {
+    let p = made_polls()
+    p.born(203u32, 201u32, 3u32)
+    p.died(201u32, 20u64 * MS)
+    p.stopped(parent(), round(10u64, 20u64), .Some(7u32), false)
+    assert answers(mut p).is_empty()
+
+    let p = made_polls()
+    p.kid_read(202u32, 11u64, 0u64)
+    p.died(201u32, 20u64 * MS)
+    p.stopped(parent(), round(10u64, 20u64), .Some(7u32), false)
+    assert answers(mut p).is_empty()
+}
+
+test "pipes: a short wait that was not read is one more round, unless a wait in another call came between" {
+    let p = made_polls()
+    p.stopped(parent(), round(10u64, 20u64), .Some(7u32), false)
+    p.died(201u32, 23u64 * MS)
+    p.stopped(parent(), round(21u64, 23u64), .None, true)
+    assert answers(mut p).len() == 1u64
+
+    let p = made_polls()
+    p.stopped(parent(), round(10u64, 20u64), .Some(7u32), false)
+    p.stopped(parent(), round(20u64, 21u64), .None, false)
+    p.died(201u32, 23u64 * MS)
+    p.stopped(parent(), round(21u64, 23u64), .None, true)
+    assert answers(mut p).is_empty()
+}
+
+test "pipes: the members of a set and the pipe behind a link" {
+    let text = "pos:\t0\ntfd:        3 events:       19 data:                3  pos:0 ino:61d4 sdev:e\ntfd:        5 events:       19 data:                5  pos:0 ino:a sdev:e\n"
+    let got = members_of(text)
+    assert got.len() == 2u64 && got[0u64] == 25044u64 && got[1u64] == 10u64
+    assert pipe_of("pipe:[25044]") == 25044u64 && pipe_of("socket:[1]") == 0u64
+}
+
+test "pipes: the places of a process that ended are free again" {
+    let p = Polls.new()
+    for i in 0u32..40u32 {
+        p.born(300u32 + i, 100u32, i + 10u32)
+        p.waiting(i + 10u32, 300u32 + i, 7u32, 5u64 * MS)
+        assert p.sets_wanted().len() == 1u64
+        p.set_read(i + 10u32, 5u64 * MS, [11u64])
+        p.died(300u32 + i, 6u64 * MS)
+    }
+}

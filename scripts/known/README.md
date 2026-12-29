@@ -45,6 +45,12 @@ order; each boundary between the program's two clock reads around the call or ex
 clock offset for all, so it holds on a busy machine); the states adding up to the length; the sleep and the gap inside
 their calls and, like each step's function against its thread CPU time, within 25 ms or a fifth.
 
+`pipes` checks the one step that is not proved (`fixtures/known/pipes.c`): children in rounds of an epoll wait, some
+through a shell, ending early, closing their output and living on, leaving a grandchild on the pipe, two at once, too
+short to be read, and a case made so that the wrong child is named (data from one child as another ends). Each round
+records which children's pipes it found closed. Checked: no observation in a waker column; no wrong child outside the
+made case; most ends observed; the three shares adding up; no piece of another thread than the parent's counted proved.
+
 ## Who ended a wait
 
 `wakers` (cases also `wakers-rs`, `wakers-blood`) and `contend` check the tables `wakes` and `locks` and the columns `how`,

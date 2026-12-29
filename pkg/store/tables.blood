@@ -27,7 +27,7 @@ priv const TABLES: u64 = 20
 
 /// What totals.db is made by: raised when what it holds, or how its names are read, changes. It is the file's
 /// `user_version`; files made before there was one say 0.
-pub const TOTALS_FORMAT: u32 = 1u32
+pub const TOTALS_FORMAT: u32 = 2u32
 
 priv fn table_name(t: u64) -> str {
     match t {
@@ -59,7 +59,7 @@ priv fn table_columns(t: u64) -> str {
         16 => "run TEXT, process TEXT, t_ns INTEGER, resident_bytes INTEGER"
         17 => "run TEXT, function TEXT, count INTEGER, count_range INTEGER, bytes INTEGER, bytes_range INTEGER, size_range REAL, count_share REAL, count_share_range REAL, bytes_share REAL, bytes_share_range REAL, total_count INTEGER, total_count_range INTEGER, total_bytes INTEGER, total_bytes_range INTEGER, seen TEXT"
         18 => "run TEXT, id TEXT, function TEXT, wait TEXT, kind TEXT, call TEXT, count INTEGER, total_ns INTEGER, path TEXT"
-        _ => "run TEXT, t_ns INTEGER, thread TEXT, kind TEXT, dur_ns INTEGER, function TEXT, wait TEXT, stack TEXT, how TEXT, woken_by TEXT, woken_at INTEGER, waker_function TEXT, lock TEXT"
+        _ => "run TEXT, t_ns INTEGER, thread TEXT, kind TEXT, dur_ns INTEGER, function TEXT, wait TEXT, stack TEXT, how TEXT, woken_by TEXT, woken_at INTEGER, waker_function TEXT, lock TEXT, pipe_closed_by TEXT"
     }
 }
 

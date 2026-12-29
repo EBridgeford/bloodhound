@@ -50,7 +50,8 @@ An `add_*` call that fails has still added its item.
 ## Wakes
 
 - A row (`Wake`) is one wait and how it ended; its sum (`WakeCount`) is of all waits alike in waiter's site, waker's
-  site, `how` and lock. The writer does not add rows up: the caller hands it both. Every row added must be in the
+  site, `how` and lock. A row with `how` = `PIPE_CLOSED` is an observation, not an answer: its `waker` is a child that
+  may have ended the wait, and no reader may show it as a waker (docs/profiler-design.md, "A pipe that closed"). The writer does not add rows up: the caller hands it both. Every row added must be in the
   sums given to `wake_counts`, as with events and `totals`. A wait is resolved before its epoch ends.
 - Rows are written by the flush after they were added, to the file `wakes`; 16,384 held force a flush. They are not
   in `pending`: a kill loses those of the last interval, never more.

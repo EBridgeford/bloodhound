@@ -240,11 +240,17 @@ priv fn event_rows(
         let by = NONE
         let woken_at: bsqlite.OwnedVal = .Null
         let waker_site = bh_runlog.NO_SITE
+        // a thread whose pipe closed during the wait is not its waker, and has a column of its own
+        let closed_by = NONE
         if ends.of(e) is .Some(r) {
             how = .Some(how_name(r.how))
             lock = ends.locks.number(r.lock)
-            by = ids.of_thread(r.waker)
-            if by != NONE { woken_at = int(r.wake_ns) }
+            if r.how == bh_runlog.PIPE_CLOSED {
+                closed_by = ids.of_thread(r.waker)
+            } else {
+                by = ids.of_thread(r.waker)
+                if by != NONE { woken_at = int(r.wake_ns) }
+            }
             waker_site = r.waker_site
         }
         if constrains(plan, "how") && !allows(plan, "how", how) { continue }
@@ -275,7 +281,7 @@ priv fn event_rows(
             text(name), int(e.t_ns), number_or_null("t", thread), text(kind), if timed || e.kind == bh_runlog.FAULT { int(e.dur_ns) } else { .Null }
             number_or_null("f", function), number_or_null("w", place)
             if known { id_text("s", of_site[i].to_u64() + 1) } else { .Null }
-            if how is .Some(h) { text(h) } else { .Null }, number_or_null("t", by), woken_at, number_or_null("f", waker), lock_number(lock)
+            if how is .Some(h) { text(h) } else { .Null }, number_or_null("t", by), woken_at, number_or_null("f", waker), lock_number(lock), number_or_null("t", closed_by)
         ])
     }
 }

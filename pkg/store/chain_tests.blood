@@ -181,7 +181,7 @@ test "chain: where events were dropped the walk ends and says so" {
 }
 
 priv fn made_row(from: u64, to: u64, thread: u32) -> ChainRow {
-    ChainRow { from_ns: from, to_ns: to, threads: [(thread, to - from)], kinds: [to - from, 0u64, 0u64, 0u64, 0u64, 0u64], at: [] }
+    ChainRow { from_ns: from, to_ns: to, threads: [(thread, to - from)], kinds: [to - from, 0u64, 0u64, 0u64, 0u64, 0u64], at: [], unproved_ns: 0u64 }
 }
 
 test "rows of a chain are joined, the shortest neighbours first" {
@@ -190,4 +190,39 @@ test "rows of a chain are joined, the shortest neighbours first" {
     assert joined[0u64].from_ns == 0u64 && joined[0u64].to_ns == 100u64 && joined[1u64].from_ns == 100u64
     assert joined[1u64].kinds[0u64] == 100u64
     assert joined[1u64].threads.len() == 3u64
+}
+// main (t1) makes a child (t2, of its own process) and waits for it in rounds that no row explains; the pipe of the
+// child closed during the second one.
+priv fn piped() -> (bh_runlog.Run, Vec<Vec<bh_runlog.Event>>, bh_runlog.Wake, bh_runlog.Wake) {
+    let none = bh_runlog.NO_THREAD
+    let threads: Vec<bh_runlog.Thread> = [made_thread(100u32, 0u64, 1000u64, none), made_thread(200u32, 100u64, 800u64, 0u32)]
+    threads[1u64].pid = 200u32
+    let first = stop(0u32, 150u64, 400u64, READ_SITE)
+    let second = stop(0u32, 420u64, 810u64, READ_SITE)
+    let sleeps = stop(1u32, 300u64, 500u64, SLEEP_SITE)
+    let blocks: Vec<Vec<bh_runlog.Event>> = [[sample(1u32, 200u64), first, sample(0u32, 410u64), sleeps, sample(1u32, 700u64), second, sample(0u32, 900u64)]]
+    let closed = ended(second, bh_runlog.PIPE_CLOSED, 1u32, 800u64)
+    (chained_run(threads, blocks), blocks, closed, ended(first, bh_runlog.NOT_SEEN, none, 0u64))
+}
+
+priv fn proof_of(c: Chain) -> str {
+    let out = ""
+    for p in c.pieces { out.push("${p.kind}:t${p.thread} ${p.from_ns}-${p.to_ns}${if p.proved { "" } else { "?" }}${if p.observed { "!" } else { "" }};") }
+    out
+}
+
+test "chain: a pipe that closed leads into the child, marked, and only where the strict chain says nothing" {
+    provide { std.sys.MemFs } {
+        let (run, blocks, closed, _) = piped()
+        let strict = chain_of(run, blocks, [], 0u64, 0u64)?
+        expect(proof_of(strict), "0:t1 0-150;5:t1 150-400;0:t1 400-420;5:t1 420-810;0:t1 810-1000;")
+        let c = chain_of(run, blocks, [closed], 0u64, 0u64)?
+        // the run between the two waits is the main thread's own and stays proved
+        expect(proof_of(c), "0:t1 0-150;0:t2 150-300?;4:t2 300-400?;0:t1 400-420;4:t2 420-500?;0:t2 500-800?;3:t1 800-810?!;0:t1 810-1000;")
+        assert covered(c)
+        let marked = 0u64
+        for k in c.unproved { marked += k }
+        assert marked == 640u64 && c.kinds[CHAIN_UNKNOWN.to_u64()] == 0u64
+        assert c.steps.len() == 1u64 && c.steps[0u64].into == 2u32 && c.steps[0u64].count == 1u64
+    }
 }
