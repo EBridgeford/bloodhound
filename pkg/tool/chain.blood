@@ -47,6 +47,8 @@ pub struct ChainFacts {
     pub running_ns: u64, pub pushed_off_ns: u64, pub waking_ns: u64, pub timer_ns: u64, pub unknown_ns: u64
     pub pieces_total: u64, pub threads: u64, pub processes: u64, pub samples: u64
     pub functions: Vec<ChainFunction>
+    /// the share of the running time on the chain that is in none of `functions`
+    pub other_share: f64
     pub not_known: Vec<ChainUnknown>, pub more_not_known: u64, pub more_not_known_ns: u64
     pub rows: Vec<ChainStretch>
     /// The pieces in order of time; those nearest the end when there are too many.
@@ -63,7 +65,8 @@ priv fn kind_word(kind: u8) -> str {
 priv fn why_word(why: u8) -> str {
     match why {
         1u8 => "a signal", 2u8 => "one of several threads", 3u8 => "not traced", 4u8 => "not seen: kernel or outside the run"
-        5u8 => "not recorded for this call", 6u8 => "who made the thread is not known", _ => ""
+        5u8 => "not recorded for this call", 6u8 => "who made the thread is not known"
+        7u8 => "the call is not known", _ => ""
     }
 }
 
@@ -237,6 +240,8 @@ pub fn chain_facts(run: str, span: Span) -> ChainFacts needs { Store } fails { Q
         })
     }
 
+    let listed = 0.0
+    for r in rows { listed = listed + r.share }
     let not_known = Vec.new<ChainUnknown>()
     let more_ns = 0u64
     for g in c.gaps {
@@ -269,7 +274,7 @@ pub fn chain_facts(run: str, span: Span) -> ChainFacts needs { Store } fails { Q
         waking_ns: c.kinds[bh_store.CHAIN_WAKING.to_u64()], timer_ns: c.kinds[bh_store.CHAIN_TIMER.to_u64()]
         unknown_ns: c.kinds[bh_store.CHAIN_UNKNOWN.to_u64()]
         pieces_total: c.pieces_total, threads: c.threads_on, processes: c.processes_on, samples: c.samples
-        functions: rows, more_not_known: c.gaps.len() - not_known.len(), more_not_known_ns: more_ns, not_known
+        other_share: if running == 0u64 { 0.0 } else { std.num.max(1.0 - listed, 0.0) }, functions: rows, more_not_known: c.gaps.len() - not_known.len(), more_not_known_ns: more_ns, not_known
         rows: stretches, pieces_left_out: c.pieces_total - pieces.len(), pieces
         stopped: c.stopped.clone(), lost_records: c.lost_records, cut: name(c.cut, 200u64)
     }
@@ -312,7 +317,8 @@ priv fn stretch_text(r: ChainStretch, unit: Unit, caps: ChainCaps) -> str {
     }
     // the largest function and the largest wait, and any state the two leave unsaid
     let what = Vec.new<str>()
-    if !r.functions.is_empty() {
+    // a function on a few per cent of a stretch says nothing about it
+    if !r.functions.is_empty() && r.functions[0u64].share >= 0.05 {
         let f = r.functions[0u64]
         what.push("${whole_pct(f.share)} ${f.id} ${function_name(f.name, caps.width)}")
     }
@@ -359,10 +365,16 @@ priv fn chain_lines(c: ChainFacts, caps: ChainCaps) -> str {
     out.push(totals_text(c))
     if !c.functions.is_empty() {
         out.push("running on the chain by function, in parts (${count(c.samples)} samples; ± in points):")
-        for i in 0u64..std.num.min(c.functions.len(), caps.functions) {
+        let rest = c.other_share
+        for i in 0u64..c.functions.len() {
             let f = c.functions[i]
-            out.push("  ${whole_pct(f.share)} ±${(f.range * 100.0 + 0.5).to_u64()}  ${f.id} ${function_name(f.name, caps.width)}  ${f.program}")
+            if i < caps.functions {
+                out.push("  ${whole_pct(f.share)} ±${(f.range * 100.0 + 0.5).to_u64()}  ${f.id} ${function_name(f.name, caps.width)}  ${f.program}")
+            } else {
+                rest = rest + f.share
+            }
         }
+        if rest >= 0.005 { out.push("  ${whole_pct(rest)}  in other functions and in running time with no sample") }
     }
     if !c.not_known.is_empty() {
         out.push("not known who ended the wait, so the chain stays on the thread:")

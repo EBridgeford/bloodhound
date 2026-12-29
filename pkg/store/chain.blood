@@ -25,6 +25,7 @@ pub const WHY_NOT_TRACED: u8 = 3u8
 pub const WHY_NOT_SEEN: u8 = 4u8
 pub const WHY_NOT_RECORDED: u8 = 5u8  // no row: a call for which this is not recorded, or not known to be one
 pub const WHY_NO_CREATOR: u8 = 6u8    // the thread's beginning, and who made it is not known
+pub const WHY_NO_CALL: u8 = 7u8       // the call it was blocked in is not known
 
 /// Pieces kept, those nearest the end first; further ones are counted.
 pub const CHAIN_PIECES: u64 = 10000u64
@@ -33,6 +34,10 @@ priv const GAP_INTERVALS: u64 = 200000u64
 /// Groups of unknown waits that are told what ran meanwhile.
 priv const GAPS_TOLD: u64 = 3u64
 
+// the calls whose waits have rows while they are traced
+priv const SYS_WAIT4: u16 = 61u16
+priv const SYS_FUTEX: u16 = 202u16
+priv const SYS_WAITID: u16 = 247u16
 priv const SYS_NANOSLEEP: u16 = 35u16
 priv const SYS_CLOCK_NANOSLEEP: u16 = 230u16
 
@@ -357,6 +362,14 @@ priv fn Walker.stop(mut w: Walker, e: bh_runlog.Event) {
             w.stays(CHAIN_TIMER, WHY_NONE, from, e.site)
             return
         }
+        // such a call not seen by the trace is one the tracing was off for
+        if (call == SYS_FUTEX || call == SYS_WAIT4 || call == SYS_WAITID) && e.kind != bh_runlog.WAIT_TRACED {
+            why = WHY_NOT_TRACED
+        } else if call == bh_runlog.NO_CALL {
+            why = WHY_NO_CALL
+        }
+    } else {
+        why = WHY_NO_CALL
     }
     w.stays(CHAIN_UNKNOWN, why, from, e.site)
 }
