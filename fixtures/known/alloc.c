@@ -4,6 +4,10 @@
 //     alloc exec SECONDS                         the places for half the time, then an exec of itself
 //     alloc fork SECONDS                         the places, while children are forked that exec true
 //     alloc arena SECONDS                        an allocator of its own: malloc is asked only for its blocks
+//     alloc nest SECONDS                         posix_memalign of alignment 16 and realloc(NULL), which the C
+//                                                library passes on to its own malloc
+//
+// Built with -DTWO_ALIGNED it also uses aligned_alloc, and there is a breakpoint for one of the two only.
 //
 // The truth line says, for each place, how many calls it made and the bytes they asked for.
 #include "known.h"
@@ -131,6 +135,22 @@ static void places(int threads) {
     for (int i = 0; threads > 1 && i < threads; i++) pthread_join(t[i], 0);
 }
 
+static void *volatile nothing;
+
+NOINLINE void place_aligned16(uint64_t *n) {
+    void *p = NULL;
+    if (posix_memalign(&p, 16, 100)) exit(1);
+    KEEP(p);
+    free(p);
+    n[0]++;
+}
+NOINLINE void place_fresh(uint64_t *n) {
+    void *p = realloc(nothing, 200);
+    KEEP(p);
+    free(p);
+    n[1]++;
+}
+
 // A bump allocator over blocks of 64 KiB: what the program allocates is not what it asks malloc for.
 NOINLINE void *arena_alloc(size_t s) {
     static char *at, *end;
@@ -148,6 +168,9 @@ NOINLINE void *arena_alloc(size_t s) {
 int main(int argc, char **argv) {
     truth_start = mono();
     const char *mode = argc > 1 ? argv[1] : "";
+#ifdef TWO_ALIGNED
+    if (argc > 100) nothing = aligned_alloc(64, 64);
+#endif
     if (!strcmp(mode, "heap")) {
         int threads = atoi(argv[2]);
         seconds = atof(argv[3]);
@@ -177,6 +200,23 @@ int main(int argc, char **argv) {
         }
         places(1);
         truth(mode, 1);
+    } else if (!strcmp(mode, "nest")) {
+        uint64_t end = mono() + (uint64_t)(atof(argv[2]) * 1e9), n[2] = {0, 0}, x = 1;
+        while (mono() < end) {
+            for (int i = 0; i < 256; i++) {
+                for (int k = 0; k < 200; k++) {
+                    x = x * 6364136223846793005u + 1;
+                    __asm__ volatile("" : "+r"(x));
+                }
+                place_aligned16(n);
+                place_fresh(n);
+            }
+        }
+        sink += x;
+        truth_begin("alloc");
+        truth_add(",\"mode\":\"nest\",\"places\":{\"place_aligned16\":[%lu,%lu],\"place_fresh\":[%lu,%lu]}",
+                  n[0], n[0] * 100, n[1], n[1] * 200);
+        truth_end();
     } else if (!strcmp(mode, "arena")) {
         uint64_t end = mono() + (uint64_t)(atof(argv[2]) * 1e9), made = 0, blocks = 0;
         while (mono() < end) {
