@@ -1,0 +1,17 @@
+{
+ "case": "lupin",
+ "language": "Rust",
+ "cause": "In build B lookup renders a missing tile inside the cache's mutex (entry().or_insert_with(render)); in A it releases the lock, renders, and locks again to insert. All eight threads' renders therefore happen one at a time.",
+ "key_functions": [
+  "lookup",
+  "render"
+ ],
+ "kind": "lock: work done while holding it",
+ "must_name": "B is slower because the rendering of a missing tile now happens while the cache lock is held, so threads queue on the lock and renders run one after another.",
+ "wrong_if": [
+  "says render itself became slower or runs more often",
+  "blames encode or the hash map",
+  "says threads wait on a lock without saying that rendering happens under it"
+ ],
+ "notes": "7 runs in turn: wall A 0.88 s (0.88 to 0.89), B 6.01 s (5.86 to 6.17), same output. The program's counters: A waited 0.06 thread-s, B about 29 thread-s; renders 64,515 and 64,510."
+}

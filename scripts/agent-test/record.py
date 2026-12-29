@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Records both builds of each case, taken in turn. Needs a quiet machine.
 
-usage: record.py [--arm bloodhound|perf]... [--runs N] [--bloodhound PATH] [CASE...]
+usage: record.py [--arm bloodhound|perf]... [--runs N] [--bloodhound PATH] [--run-option=OPTION]... [CASE...]
+
+A "where" case of fixtures/agents-waits is recorded from build A only.
 """
 import argparse
 import json
@@ -25,18 +27,18 @@ def checked(argv, cwd, env=None):
         raise SystemExit(f"{' '.join(argv)} failed ({done.returncode}):\n{done.stderr[-2000:]}")
 
 
-def turns(runs):
-    return [build for _ in range(runs) for build in "ab"]
+def turns(runs, builds="ab"):
+    return [build for _ in range(runs) for build in builds]
 
 
-def record_bloodhound(name, runs, program):
+def record_bloodhound(name, runs, program, run_options=()):
     top = common.case_dir(name)
     home = top / "bloodhound"
     shutil.rmtree(home, ignore_errors=True)
     env = dict(os.environ, BLOODHOUND_HOME=str(home))
-    builds = turns(runs)
+    builds = turns(runs, common.builds(name))
     for build in builds:
-        checked([program, "run", common.binary(name, build)], top, env)
+        checked([program, "run", *run_options, common.binary(name, build)], top, env)
     # Odd runs are A and even runs are B; the trial tells the agent this.
     (top / "bloodhound.json").write_text(json.dumps(
         {f"r{n}": build.upper() for n, build in enumerate(builds, 1)}))
@@ -64,6 +66,7 @@ def main():
     args.add_argument("--runs", type=int, default=3)
     args.add_argument("--stat-runs", type=int, default=5)
     args.add_argument("--bloodhound", default=os.environ.get("BLOODHOUND_BIN", "bloodhound"))
+    args.add_argument("--run-option", action="append", default=[], help="passed to `bloodhound run`")
     args.add_argument("case", nargs="*")
     opt = args.parse_args()
     arms = opt.arm or ["bloodhound", "perf"]
@@ -81,7 +84,7 @@ def main():
         note = "  (machine is not quiet)" if load > 1.5 else ""
         print(f"{name}: load {load:.2f} on {os.cpu_count()} CPUs{note}", flush=True)
         if "bloodhound" in arms:
-            record_bloodhound(name, opt.runs, os.path.abspath(program))
+            record_bloodhound(name, opt.runs, os.path.abspath(program), opt.run_option)
         if "perf" in arms:
             record_perf(name, opt.runs, perf, opt.stat_runs)
 

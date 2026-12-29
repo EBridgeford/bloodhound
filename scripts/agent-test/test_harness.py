@@ -62,6 +62,17 @@ class Sandbox(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertIn("refused:", self.see(line, "perf"))
 
+    def test_nothing_runs(self):
+        for line in ["bloodhound diff --runs 2 'true' 'true'", "bloodhound diff --runs=2 'true' 'true'",
+                     "bloodhound diff --calls --allocs --runs 2 'true' 'true'", "bloodhound diff r1 r2 --runs 2",
+                     "bloodhound --json diff '--runs' 2 a b", 'bloodhound diff --ru""ns 2 a b']:
+            with self.subTest(line=line):
+                self.assertIn("refused:", self.see(line))
+        for line in ["perf script record sleep 1", "perf script -F ip record true", "perf script report x",
+                     "perf script flamegraph true", "perf script -- true"]:
+            with self.subTest(line=line):
+                self.assertIn("refused:", self.see(line, "perf"))
+
     def test_cut(self):
         (common.case_dir(self.case) / "perf" / "stat.a.txt").write_text("x" * 40000)
         out = self.see("cat stat.a.txt", "perf")

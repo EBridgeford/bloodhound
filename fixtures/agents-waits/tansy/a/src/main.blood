@@ -1,0 +1,105 @@
+namespace tansy
+
+// Document mill: load records, unpack them, seal them, and collect the seals; a search index is built on the side.
+
+const RECORDS: u64 = 600u64
+const SEAL_ROUNDS: u64 = 2000000u64
+const LOAD_ROUNDS: u64 = 120000u64
+const UNPACK_ROUNDS: u64 = 250000u64
+const INDEXERS: u64 = 3u64
+const INDEX_ROUNDS: u64 = 600000000u64
+
+@overflow(wrap)
+fn mix(x: u64) -> u64 {
+    let a = (x ^ (x >> 31u64)) * 0x7FB5D329728EA185u64
+    a ^ (a >> 29u64)
+}
+
+@inline(never)
+fn load_record(n: u64) -> u64 {
+    let h = n
+    for i in 0u64..LOAD_ROUNDS { h = mix(h ^ i) }
+    h
+}
+
+@inline(never)
+fn unpack_record(packed: u64) -> u64 {
+    let h = packed
+    for i in 0u64..UNPACK_ROUNDS { h = mix(h ^ i) }
+    h
+}
+
+@inline(never)
+fn seal_record(plain: u64) -> u64 {
+    let h = plain
+    for i in 0u64..SEAL_ROUNDS { h = mix(h ^ i) }
+    h
+}
+
+@inline(never)
+fn index_shard(shard: u64) -> u64 {
+    let h = shard
+    for i in 0u64..INDEX_ROUNDS { h = mix(h ^ i) }
+    h
+}
+
+fn load_stage(out: std.sync.Channel<u64>) {
+    for n in 0u64..RECORDS {
+        let _ = out.send(load_record(n)).is_ok()
+    }
+    std.sync.Channel.close(out)
+}
+
+fn unpack_stage(input: std.sync.Channel<u64>, out: std.sync.Channel<u64>) {
+    loop {
+        let item = try { input.recv()? } catch { std.sync.ChannelClosed => break }
+        let _ = out.send(unpack_record(item)).is_ok()
+    }
+    std.sync.Channel.close(out)
+}
+
+fn seal_stage(input: std.sync.Channel<u64>, out: std.sync.Channel<u64>) {
+    loop {
+        let item = try { input.recv()? } catch { std.sync.ChannelClosed => break }
+        let _ = out.send(seal_record(item)).is_ok()
+    }
+    std.sync.Channel.close(out)
+}
+
+@overflow(wrap)
+fn mill() -> (u64, u64) needs { std.tasks.Tasks } {
+    let loaded = std.sync.Channel<u64>.new(4u64)
+    let unpacked = std.sync.Channel<u64>.new(4u64)
+    let sealed = std.sync.Channel<u64>.new(4u64)
+    let result = scope {
+        let first = fork { index_shard(1u64) }
+        let second = fork { index_shard(2u64) }
+        let third = fork { index_shard(3u64) }
+        let loader = fork { load_stage(loaded) }
+        let unpacker = fork { unpack_stage(loaded, unpacked) }
+        let sealer = fork { seal_stage(unpacked, sealed) }
+        let total = 0u64
+        loop {
+            let item = try { sealed.recv()? } catch { std.sync.ChannelClosed => break }
+            total = total + item
+        }
+        loader.join_ok()
+        unpacker.join_ok()
+        sealer.join_ok()
+        let index = first.join_ok() ^ second.join_ok() ^ third.join_ok()
+        (total, index)
+    }
+    std.sync.Channel.release(move loaded)
+    std.sync.Channel.release(move unpacked)
+    std.sync.Channel.release(move sealed)
+    result
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    provide { std.tasks.PoolTasks } {
+        let (total, index) = mill()
+        let line = "records=${RECORDS} seals=${total} index=${index}\n"
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str(line).view_of()) ?? ()
+    }
+    0u8
+}

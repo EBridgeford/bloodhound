@@ -1,0 +1,17 @@
+{
+ "case": "osprey",
+ "language": "C",
+ "cause": "The end waits for coordinator, which waits for the exporter, which after the loader waits (waitpid) for a child process; the child writes every field of the export with its own write call (write_rows). Buffering the writes removes almost all of it. The previewer threads use more CPU but run in parallel and end earlier.",
+ "key_functions": [
+  "write_rows",
+  "exporter"
+ ],
+ "kind": "delay through threads and a waited-for child: many tiny writes",
+ "must_name": "The run's length is set by the child process writing the export (write_rows), and what it spends it on is one small write system call per field.",
+ "wrong_if": [
+  "says render_preview or the previewers determine the run time",
+  "says load_ledger is the main part",
+  "names the waiting threads only, without the child's writes"
+ ],
+ "notes": "7 runs in turn: wall 1.99 s (1.98 to 1.99). Writes buffered: 0.65 s (0.64 to 0.65). Previews removed: 1.98 s. The program's clocks: the child took most of the time before the export was done."
+}

@@ -1,0 +1,4 @@
+{
+ "question": "where",
+ "ask": "This nightly job prepares previews, loads a ledger and writes it out to a file, and it is slower than we would like. What determines how long it takes before the program is finished, and what is that part spending its time on?"
+}

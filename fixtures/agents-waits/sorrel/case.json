@@ -1,0 +1,4 @@
+{
+ "question": "where",
+ "ask": "This gateway's memory use keeps climbing the longer it runs. Which part of the program is responsible for the memory that is never given back?"
+}

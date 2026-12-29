@@ -1,0 +1,15 @@
+{
+ "case": "marten",
+ "language": "C",
+ "cause": "split_fields mallocs every field of every record (30 million of 32.5 million requests, 127 B on average, freed a batch at a time). The 4 MiB batch buffers are most of the bytes but only 2,500 requests and cost nothing measurable; the checksum is real arithmetic but asks for no memory.",
+ "key_functions": [
+  "split_fields"
+ ],
+ "kind": "allocation: many small requests in one place",
+ "must_name": "Most requests come from split_fields, and they are small (roughly tens to a couple of hundred bytes).",
+ "wrong_if": [
+  "names the large batch buffers (load_batch / main's 4 MiB malloc) as the source of the problem",
+  "names the line buffer or checksum as where most requests come from"
+ ],
+ "notes": "7 runs in turn: wall 1.69 s (1.69 to 1.71). Fields in fixed storage: 1.24 s (27% back). Batch buffer fixed: 1.69 s. Checksum halved: 1.42 s, so the checksum costs about as much as the requests; an answer may say either is larger. Counts are the program's own."
+}

@@ -1,0 +1,12 @@
+[package]
+name = "quartz"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+alt = []
+
+[profile.release]
+debug = true
+
+[workspace]
