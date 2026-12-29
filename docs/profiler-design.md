@@ -222,6 +222,7 @@ CPU time, so important ones stay short. `t1` (thread) and `p1` (process) count w
     bloodhound show [RUN...] memory [--from S] [--to S] [--slices N]
     bloodhound around ID [RUN]
     bloodhound diff A B            A and B are r1, r1..r5 or r1,r3
+    bloodhound diff --runs N [--calls] [--allocs] 'COMMAND A' 'COMMAND B'
     bloodhound query [RUN...] [--from S] [--to S] "SQL"      or query --schema [TABLE]
 
 - Everything after PROGRAM belongs to it. Options of `run` come before it. `--` is accepted and not needed.
@@ -229,7 +230,7 @@ CPU time, so important ones stay short. `t1` (thread) and `p1` (process) count w
   the like sent to `bloodhound` go to the target; the profile is still finished.
 - If the profiler cannot work, the program still runs, and one line on stderr says what is missing.
 - `--json` before or after any command's arguments (but before PROGRAM for `run`) gives the same facts as JSON.
-- Exit codes: `run` gives the program's; the others 0, or 2 for a wrong request.
+- Exit codes: `run` gives the program's; the others 0, or 2 for a wrong request; `diff --runs` 1 when a run fails.
 - The summary is at most 2,048 bytes, `diff` at most 3,000, one `--code` listing at most 3,000, a thread, a chain or memory at most 3,000 (more only when over 20 slices are asked for) and `query --schema` at most 2,048. Rows
   left out are counted.
 - `query` prints at most 30 rows as text, or as many as the statement's LIMIT. When rows are left out, the first line says how many, and so does a
@@ -240,6 +241,37 @@ CPU time, so important ones stay short. `t1` (thread) and `p1` (process) count w
   waits: `not in this run`). An ID that no run knows is named on stderr with exit code 2, after the others are printed.
 - `diff` leaves out a function on over 95 % of the samples on both sides with the same own time (`main` and what calls it), and counts
   these in one line. Counts of 100 million and more are printed with four digits; `--json` has them whole.
+
+### Repeated runs: `diff --runs`
+
+`diff --runs N` records N runs (1 to 50) of each of two commands and prints `diff` of them, so they can be shown and queried
+like any runs. The code is `pkg/tool/repeat.blood`.
+
+- Each command is one word of the command line, split into words by the shell's quoting rules (quotes, backslash). Nothing is
+  expanded and no shell runs it: an unquoted `$`, `` ` ``, `|`, `;`, `<`, `>`, `*`, `&`, `~` or newline is refused. `sh -c '...'` runs
+  one, and the shell is then part of the recording.
+- One warm-up run of each side comes first, recorded like the others so that the caches of the program and of the profiler
+  are filled, and then removed. Its run number is not used again.
+- The recorded runs alternate A B B A A B B A .., so that a steady drift of the machine or the program falls on both
+  sides alike. With an odd N the sides are not exactly balanced against a drift: A's median is one run earlier than B's.
+- The programs' stdin and stdout are `/dev/null`; stderr goes to a file in memory, of which the last 5 lines are shown when
+  a run fails. A program that looks at what its streams are sees no terminal.
+- A run that does not exit with 0, a warm-up too, stops everything: stderr says which run, how it ended and its last lines,
+  and which runs were finished; exit code 1, no comparison.
+- A signal (Ctrl-C) reaches the program as under `run`. Its run is saved and not counted, the finished runs are kept and
+  named, nothing is compared, and `bloodhound` ends by SIGINT.
+- With a terminal on stderr, one line there follows each run. The comparison is on stdout, after one line that gives the
+  order, the runs and, when the 1-minute load before the first run was half the CPUs or more, that load. `--json` adds
+  `order` (a letter a recorded run), `warm_ups`, `warm_ups_compared` and `load` to `diff`'s JSON.
+
+With several runs a side, every change `diff` prints says `ranges overlap` or `ranges apart`: whether some value lies
+between the lowest and highest of both sides. This is a fact about the runs made, not a test. For two equal programs, and
+runs that do not depend on each other, the ranges of one metric are apart by chance in 2 of C(2N, N) comparisons: 10 % with
+N = 3, 0.8 % with N = 5, 0.001 % with N = 10. One comparison prints many metrics, functions and places, chosen because
+their medians differ, so among them some are apart by chance; runs close in time are also not independent. Ranges apart
+with a small N say that a difference is worth repeating, not that it is real, and ranges that overlap do not show that two
+programs are alike: a difference smaller than the spread between runs is not seen. Neither says anything about other
+inputs or machines.
 
 ### Which functions get a row
 

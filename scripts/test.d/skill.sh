@@ -47,6 +47,7 @@ while IFS= read -r span; do
         "query --schema") args=(query --schema) ;;
         "show r1 t1 --from 2 --to 3 --slices 40") args=(show r1 t1 --from 0.2 --to 0.3 --slices 40) ;;
         "bloodhound diff A B" | "diff") args=(diff r1 r2) ;;
+        "diff --runs 5 'OLD' 'NEW'") args=(diff --runs 5 "$RFX noop" "$RFX noop") ;;
         "r1,r3") args=(diff r1,r3 r2,r4) ;;
         "--schema") args=(query --schema) ;;
         "r1..r5") args=(diff r1..r5 r6..r10) ;;

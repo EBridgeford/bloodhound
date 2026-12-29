@@ -17,6 +17,7 @@ priv const STDERR_TAIL: u64 = 4096u64
 priv const STDERR_LINES: u64 = 5u64
 
 /// `code` is the exit code. After a signal that stopped the runs, `signal` is it, and bloodhound ends by it.
+@derive(Copy)
 pub struct Repeated { pub code: u8, pub signal: i32 }
 
 /// Whether recorded run `i` (from 0) is of A. The order is A B B A A B B A.., so that a steady drift of the
@@ -71,6 +72,7 @@ fn moved_up(fd: i64) -> i64 needs { bh_sys.Sys, bh_sys.Raw } {
 
 // The three standard streams of bloodhound while they stand for those of a recorded program: stdin and stdout are
 // /dev/null and stderr is a file in memory, read when the run fails.
+@derive(Copy)
 priv struct Streams { saved: [i64; 3], errors: i64 }
 
 // Replaces the standard streams; .None, with them unchanged, when that cannot be done. `page` is a zeroed page,
@@ -160,6 +162,7 @@ fn kept_text(k: Kept, n: u64) -> str {
     "finished runs: A ${k.a.len()} of ${n} (${a}), B ${k.b.len()} of ${n} (${b}); no comparison"
 }
 
+@derive(Copy)
 priv enum Stop {
     /// Every run is made.
     None,
