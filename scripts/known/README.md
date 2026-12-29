@@ -49,7 +49,7 @@ their calls and, like each step's function against its thread CPU time, within 2
 
 `wakers` (cases also `wakers-rs`, `wakers-blood`) and `contend` check the tables `wakes` and `locks` and the columns `how`,
 `woken_by`, `woken_at`, `waker_function` and `lock` of `events` (docs/profiler-design.md, "Who ended a wait"). They wait for
-that feature: `WAKES = False` in `check.py` keeps them out of `gate` and `all` (the gate says "not checked"); naming them
+that feature: `WAKES = True` in `check.py` keeps them out of `gate` and `all` (the gate says "not checked"); naming them
 runs them. Set it to `True` when the recorder has it. `--truth wakers contend` needs no profiler.
 
 | Program | Truth: for each wait, who ended it, how, from which function, on which word | Why it is right |
