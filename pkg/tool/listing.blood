@@ -3,6 +3,8 @@ namespace bloodhound
 // `show fN --code`: the function's instructions with the samples on each, in at most CODE_LIMIT bytes.
 
 pub const CODE_LIMIT: u64 = 3000u64
+/// What the text takes; JSON has CODE_LIMIT.
+priv const TEXT_LIMIT: u64 = 2400u64
 
 /// `skipped` instructions before this one are left out, which had `skipped_samples` samples.
 @derive(std.Json)
@@ -25,14 +27,15 @@ pub struct CodeFacts {
 
 fn jumps(i: bh_store.Instruction) -> bool { i.flow == "jmp" || i.flow == "jcc" }
 
-// What is shown when everything fits: the instructions with samples, calls, jumps and jump targets.
+// What is shown when everything fits: the instructions with two samples or more, calls, jumps and jump targets.
+// The line for what is left out says how many samples were on it.
 fn whole(code: bh_store.Code) -> Vec<bool> {
     let targets = Set.new<u64>()
     for i in code.instructions {
         if i.to is .Some(t) { targets.insert(t) }
     }
     let out = Vec.new<bool>()
-    for i in code.instructions { out.push(i.samples > 0u64 || jumps(i) || i.flow == "call" || targets.contains(i.at)) }
+    for i in code.instructions { out.push(i.samples > 1u64 || jumps(i) || i.flow == "call" || targets.contains(i.at)) }
     // a line saying one instruction is left out is as long as the instruction
     for k in 1u64..std.num.max(out.len(), 1u64) - 1u64 {
         if !out[k] && out[k - 1u64] && out[k + 1u64] { out[k] = true }
@@ -75,7 +78,8 @@ fn by_weight(code: bh_store.Code) -> Vec<Keeper> {
         let i = code.instructions[k].clone()
         let w = if weight[k] != 0u64 { weight[k] }
             else if i.flow == "call" { if hot[k] { top } else { i.samples * 2u64 + 1u64 } }
-            else { i.samples * 2u64 }
+            else if i.samples > 1u64 { i.samples * 2u64 }
+            else { 0u64 }
         if w > 0u64 { out.push(Keeper { weight: w, at: k }) }
     }
     out.sort_by { a, b => b.weight.cmp(a.weight).then(a.at.cmp(b.at)) }
@@ -152,8 +156,9 @@ pub fn code_output(run: str, id: str, json: bool) -> str needs { Store } fails {
     let f = ask(run, "SELECT name FROM functions WHERE id=${quote(id)}")?
     let title = if f.len() > 0u64 { name(f.str_at(0u64, 0u64), 100u64) } else { "" }
     let code = Store.code(run, id_number(id))?
+    let limit = if json { CODE_LIMIT } else { TEXT_LIMIT }
     let all = rendered(run, id, title, code, whole(code), json)
-    if all.len() <= CODE_LIMIT { return all }
+    if all.len() <= limit { return all }
     let ranked = by_weight(code)
     // the most of the ranked instructions that fit
     let fits = 0u64
@@ -164,7 +169,7 @@ pub fn code_output(run: str, id: str, json: bool) -> str needs { Store } fails {
         let keep: Vec<bool> = Vec.filled(code.instructions.len(), false)
         for k in 0u64..mid { keep[ranked[k].at] = true }
         let out = rendered(run, id, title, code, keep, json)
-        if out.len() <= CODE_LIMIT {
+        if out.len() <= limit {
             fits = mid
             best = out
         } else {

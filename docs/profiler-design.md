@@ -248,6 +248,32 @@ CPU time, so important ones stay short. `t1` (thread) and `p1` (process) count w
 - Exit codes: `run` gives the program's; the others 0, or 2 for a wrong request; `diff --runs` 1 when a run fails.
 - The summary is at most 2,048 bytes, `diff` at most 3,000, one `--code` listing at most 3,000, a thread, a chain or memory at most 3,000 (more only when over 20 slices are asked for) and `query --schema` at most 2,048. Rows
   left out are counted.
+### What the text leaves out
+
+The text is shorter than `--json`, which keeps these rows (up to the facts' own caps). Each list counts what it did not show.
+
+- A function with one sample or less, or whose 95 % sampling range is as large as its share, is not a row of the summary, of
+  its parts or of a chain's functions; a thread's samples by function leave out those of one. A row of page faults is left out
+  for a sampled share inside its range, or under 0.5 % of the faults.
+- `show fN`: at most 5 lines, 3 callers, 3 callees, each with at least two samples and a twentieth of the largest row's, and 3
+  places blocked inside it.
+- `show wN`: 6 frames, 3 of the longest waits, and the lengths that hold a fiftieth of the waits or of the blocked time, the
+  others added up.
+- `show` with several runs: lines under a heading that an earlier run has too are replaced by `the same N lines as in r1`.
+- `show memory`: 10 rows of time unless `--slices` asks otherwise.
+- `show fN --code`: an instruction with one sample is left out like one with none (the line that counts them says how many
+  samples they had), and the text is at most 2,400 bytes.
+- `show t1`: a slice that mostly ran with one sample at most names no function, and such neighbours are joined; so are
+  mostly blocked neighbours in which no function has half, when they waited at one place, the process's other threads were
+  in the same function (when one had over 60 %) and other processes either ran or did not.
+
+`diff` does not list a change that is beyond the runs' range but too small to mean much: under 1 % of the larger median or
+under 1 ms for a time, under 0.1 % for a count, under 0.1 % or 1 KB for bytes. A count or bytes that were nothing on one side
+are always listed, The sizes come from what the numbers resolve:
+exact counters of two equal programs differ by far less than 0.1 %, and thread times by up to about 1 %. One line names the
+totals left out this way with B's median, another counts the functions, blocked places and call places. Notes on what a run
+lost or reduced are said once, with the runs they are true of.
+
 - `query` prints at most 30 rows as text, or as many as the statement's LIMIT. When rows are left out, the first line says how many, and so does a
   line on stderr. `--json` holds every row.
 - `diff` compares no wakes. When the compared runs' totals are of different formats it says in one line, never left out, which were
@@ -316,14 +342,15 @@ Without an ID they mean `t1`, the main thread. It is part of `show` because it a
 - Running, blocked and pushed-off time in a slice is exact. Functions are the parts of the slice by the rule above, but opened over 50 % and
   listed from 10 %, at most 3. Samples share the running time; a wait counts with its own length at the place it happened.
 - `±` is the most a share can be off by sampling, in points of the slice, 95 %. Under 20 samples the line says how many there were.
-- Neighbours are joined when the same function has at least half of both and both are mostly blocked or neither is.
+- Neighbours are joined when the same function has at least half of both and both are mostly blocked or neither is (the text
+  joins more, see above).
 - A slice blocked for half its time or more also shows running time of the process's other threads, with their functions, and of other processes
   by program name. It states what ran at the time, not that the thread waited for it.
 - Where the order of events was dropped, the slice says that it is not known.
 
 ### Page faults and resident memory
 
-`show memory` (`memory` stands where an ID does) gives the sum of resident memory over the range in about 20 rows, joined where
+`show memory` (`memory` stands where an ID does) gives the sum of resident memory over the range in about 10 rows (20 in JSON), joined where
 it stayed level, each with its change and the faults taken in it, with the function that took most; then the functions by
 faults, the highest sum read with the processes holding it, and the kernel's peak of the largest single process. A function's
 library and compiler-made callees count for it, as in "in parts". A library function is a row only for the stacks with no
@@ -454,7 +481,7 @@ backward jumps do not count.
 `show fN --code` lists the function's instructions with the samples on each, call targets named, jumps with their target as an offset,
 and the source line where it changes. With a precise sampler the address is the sampled instruction itself; the sampler is named.
 Samples include those in code inlined into the function. For an inlined function, only its instructions within the function that got
-the most samples of it are shown, and the listing says so. Instructions without samples that are not calls, jumps or jump targets are
+the most samples of it are shown, and the listing says so. Instructions without samples (in the text: with one at most) that are not calls, jumps or jump targets are
 left out and counted; when that is still too long, those with the most samples are kept, with the calls and the backward jumps of loops
 that hold a tenth of the samples or more.
 - No output names a cause, judges a number or suggests a command.

@@ -367,15 +367,18 @@ priv fn chain_lines(c: ChainFacts, caps: ChainCaps) -> str {
     if !c.functions.is_empty() {
         out.push("running on the chain by function, in parts (${count(c.samples)} samples; ± in points):")
         let rest = c.other_share
+        let small = 0u64
         for i in 0u64..c.functions.len() {
             let f = c.functions[i]
-            if i < caps.functions {
+            if i < caps.functions && !unresolved(f.share, f.range, c.samples) {
                 out.push("  ${whole_pct(f.share)} ±${(f.range * 100.0 + 0.5).to_u64()}  ${f.id} ${function_name(f.name, caps.width)}  ${f.program}")
             } else {
                 rest = rest + f.share
+                if i < caps.functions { small = small + 1u64 }
             }
         }
-        if rest >= 0.005 { out.push("  ${whole_pct(rest)}  in other functions and in running time with no sample") }
+        let among = if small > 0u64 { ", ${amount(small, "function", "functions")} within sampling's range among them" } else { "" }
+        if rest >= 0.005 || small > 0u64 { out.push("  ${whole_pct(rest)}  in other functions and in running time with no sample${among}") }
     }
     if !c.not_known.is_empty() {
         out.push("not known who ended the wait, so the chain stays on the thread:")

@@ -149,5 +149,6 @@ pub fn function_allocs(run: str, id: str) -> str needs { Store } fails { QueryEr
         "${estimated_count(t.num(0u64, 0u64) ?? 0u64, t.num(0u64, 1u64))} calls, ${estimated_bytes(t.num(0u64, 2u64) ?? 0u64, t.num(0u64, 3u64))}"
     }
     let with = "${estimated_count(t.num(0u64, 4u64) ?? 0u64, t.num(0u64, 5u64))} calls, ${estimated_bytes(t.num(0u64, 6u64) ?? 0u64, t.num(0u64, 7u64))}"
+    if own == with { return "allocations through the C library, estimated${seen}: own = with callees ${with}" }
     "allocations through the C library, estimated${seen}: own ${own}; with callees ${with}"
 }

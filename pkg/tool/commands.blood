@@ -47,6 +47,42 @@ fn show_one(run: str, id: str, json: bool, code: bool, span: Span, mut gone: Vec
     }
 }
 
+// The lines of `text` as blocks: a line that is not indented and the indented lines under it.
+fn blocks(text: str) -> Vec<Vec<str>> {
+    let out = Vec.new<Vec<str>>()
+    for l in text.lines() {
+        if out.is_empty() || !l.starts_with(" ") { out.push(Vec.new<str>()) }
+        out[out.len() - 1u64].push(l.clone())
+    }
+    out
+}
+
+fn body(block: Vec<str>) -> str { std.text.join([block[i].clone() for i in 1u64..block.len()], "\n") }
+
+/// `text`, the block of one ID in one run, with the lines under a heading that an earlier run's text of the same ID
+/// has too replaced by the name of that run.
+fn without_repeats(text: str, earlier: Vec<(str, str)>) -> str {
+    if earlier.is_empty() { return text.clone() }
+    let seen = Map.new<str, str>()
+    for e in earlier {
+        for b in blocks(e.1) {
+            if b.len() > 3u64 && seen.lookup(body(b)).is_none() { seen.insert(body(b), e.0.clone()) }
+        }
+    }
+    let out = Vec.new<str>()
+    for b in blocks(text) {
+        let had: Option<str> = if b.len() > 3u64 { seen.lookup(body(b)) } else { .None }
+        match had {
+            .Some(run) => {
+                out.push(b[0u64].clone())
+                out.push("  the same ${b.len() - 1u64} lines as in ${run}")
+            },
+            .None => for l in b { out.push(l.clone()) },
+        }
+    }
+    lines_text(out)
+}
+
 // Whether `run` holds anything of `id`.
 fn known(run: str, id: str) -> bool needs { Store } fails { QueryError } {
     if id == "chain" || id == "memory" { return true }
@@ -105,8 +141,15 @@ fn show(runs: [str], ids: [str], json: bool, code: bool, span: Span) -> Reply ne
                 unknown.push(id.clone())
                 continue
             }
+            let earlier = Vec.new<(str, str)>()
             for i in 0u64..picked.len() {
-                parts.push(if held[i] { show_one(picked[i], id, json, code, span, mut gone)? } else { absent(picked[i], id, json) })
+                let text = if held[i] { show_one(picked[i], id, json, code, span, mut gone)? } else { absent(picked[i], id, json) }
+                if json {
+                    parts.push(text)
+                } else {
+                    parts.push(without_repeats(text, earlier))
+                    earlier.push((picked[i].clone(), text))
+                }
             }
         }
     }

@@ -64,11 +64,34 @@ fn site_rows(sites: Vec<bh_store.CallSite>, names: Table, row: Map<str, u64>) ->
     (out, left)
 }
 
+// Rows of a text block, the largest first; the rest, and every place seen in one sample only, are counted.
+priv const LINES_SHOWN: u64 = 5u64
+priv const SITES_SHOWN: u64 = 3u64
+priv const INSIDE_SHOWN: u64 = 3u64
+priv const FRAMES_SHOWN: u64 = 6u64
+priv const LONGEST_SHOWN: u64 = 3u64
+
+// A row is worth its line when it has two samples or more and a twentieth of the largest row's.
+fn worth(samples: u64, largest: u64) -> bool { samples >= 2u64 && samples * 20u64 >= largest }
+
+fn sites_text(head: str, sites: Vec<SiteRow>, more: u64, mut out: Vec<str>) {
+    if sites.is_empty() { return }
+    out.push("${head}, samples:")
+    let shown = 0u64
+    for c in sites {
+        if shown == SITES_SHOWN || !worth(c.samples, sites[0u64].samples) { break }
+        out.push(site_text(c))
+        shown = shown + 1u64
+    }
+    let left = sites.len() - shown + more
+    if left > 0u64 { out.push("  ${count(left)} more${if shown == 0u64 { ", none with more than one sample" } else { "" }}") }
+}
+
 fn site_text(c: SiteRow) -> str {
     let at = if c.at.is_empty() { "" } else { "  ${c.at}" }
     let inlined = if c.inlined { ", inlined" } else { "" }
     let looped = if c.in_loop { ", in a loop" } else { "" }
-    "  ${count(c.samples)}  ${c.name}${at}${inlined}${looped}"
+    "  ${count(c.samples)}  ${function_name(c.name, 60u64)}${at}${inlined}${looped}"
 }
 
 pub fn function_facts(run: str, id: str) -> FunctionFacts needs { Store } fails { QueryError } {
@@ -189,29 +212,30 @@ pub fn function_text(f: FunctionFacts) -> str {
     if !f.allocations.is_empty() { out.push(f.allocations.clone()) }
     if !f.lines.is_empty() {
         out.push("own samples by line: samples, share of own code")
+        let shown = 0u64
         for l in f.lines {
+            if shown == LINES_SHOWN || !worth(l.samples, f.lines[0u64].samples) { break }
+            shown = shown + 1u64
             let where_ = match l.line {
                 .Some(n) => "${l.file}:${n}",
                 .None => if l.file.is_empty() { "line not recorded" } else { "${l.file}: line not recorded" },
             }
             out.push("  ${count(l.samples)}  ${pct(l.share_of_own)}  ${where_}")
         }
-        if f.more_lines > 0u64 { out.push("  ${amount(f.more_lines, "more line", "more lines")}") }
+        let left = f.lines.len() - shown + f.more_lines
+        if left > 0u64 { out.push("  ${amount(left, "more line", "more lines")}") }
     }
-    if !f.callers.is_empty() {
-        out.push("called from, samples:")
-        for c in f.callers { out.push(site_text(c)) }
-        if f.more_callers > 0u64 { out.push("  ${count(f.more_callers)} more") }
-    }
-    if !f.callees.is_empty() {
-        out.push("calls, samples:")
-        for c in f.callees { out.push(site_text(c)) }
-        if f.more_callees > 0u64 { out.push("  ${count(f.more_callees)} more") }
-    }
+    sites_text("called from", f.callers, f.more_callers, mut out)
+    sites_text("calls", f.callees, f.more_callees, mut out)
     if !f.waits_inside.is_empty() {
         out.push("blocked inside it (with callees), exact times:")
-        for w in f.waits_inside { out.push("  ${w.id}  ${dur(w.total_ns)}  ${amount(w.count, "time", "times")}  ${w.call}  ${w.place}") }
-        if f.more_waits_inside > 0u64 { out.push("  ${amount(f.more_waits_inside, "more place", "more places")}") }
+        let shown = std.num.min(INSIDE_SHOWN, f.waits_inside.len())
+        for i in 0u64..shown {
+            let w = f.waits_inside[i].clone()
+            out.push("  ${w.id}  ${dur(w.total_ns)}  ${amount(w.count, "time", "times")}  ${w.call}  ${middle(w.place, 60u64)}")
+        }
+        let left = f.waits_inside.len() - shown + f.more_waits_inside
+        if left > 0u64 { out.push("  ${amount(left, "more place", "more places")}") }
     }
     if !f.calls.is_empty() {
         out.push("system calls made in it, ${f.calls_counted}: count, time in the kernel, time blocked")
@@ -292,19 +316,39 @@ pub fn wait_text(w: WaitFacts) -> str {
     if w.ended is .Some(e) { ends_lines(e, mut out) }
     if !w.stack.is_empty() {
         out.push("stack with the most blocked time, innermost first:")
-        for s in w.stack { out.push("  ${s}") }
-        if w.more_frames > 0u64 { out.push("  ${amount(w.more_frames, "more frame", "more frames")}") }
+        let shown = std.num.min(FRAMES_SHOWN, w.stack.len())
+        for i in 0u64..shown { out.push("  ${middle(w.stack[i], 64u64)}") }
+        let left = w.stack.len() - shown + w.more_frames
+        if left > 0u64 { out.push("  ${amount(left, "more frame", "more frames")}") }
     } else {
         out.push("stack: not recorded")
     }
     if !w.lengths.is_empty() {
-        out.push("by length, exact:")
-        for l in w.lengths { out.push("  ${dur(l.from_ns)} to ${dur(l.to_ns)}: ${amount(l.count, "wait", "waits")}, ${dur(l.total_ns)}") }
+        // lengths that hold under a fiftieth of the waits and of the time are added up
+        let each = Vec.new<str>()
+        let other_waits = 0u64
+        let other_ns = 0u64
+        for l in w.lengths {
+            if l.count * 50u64 < w.row.count && l.total_ns * 50u64 < w.row.total_ns {
+                other_waits = other_waits + l.count
+                other_ns = other_ns + l.total_ns
+                continue
+            }
+            each.push("${dur(l.from_ns)}: ${amount(l.count, "wait", "waits")}, ${dur(l.total_ns)}")
+        }
+        out.push("by length, exact, each from that length to twice it: ${std.text.join(each, "; ")}")
+        if other_waits > 0u64 { out.push("  and ${amount(other_waits, "wait", "waits")} of other lengths, ${dur(other_ns)}") }
     }
     if !w.longest.is_empty() {
-        out.push("among the run's 100 longest waits: time in the run, thread, length")
-        for l in w.longest { out.push("  at ${dur(l.t_ns)}  ${l.thread}  ${dur(l.dur_ns)}") }
-        if w.more_longest > 0u64 { out.push("  ${count(w.more_longest)} more") }
+        let shown = std.num.min(LONGEST_SHOWN, w.longest.len())
+        let each = Vec.new<str>()
+        for i in 0u64..shown {
+            let l = w.longest[i].clone()
+            each.push("${l.thread} ${dur(l.dur_ns)} at ${dur(l.t_ns)}")
+        }
+        let left = w.longest.len() - shown + w.more_longest
+        if left > 0u64 { each.push("${count(left)} more") }
+        out.push("among the run's 100 longest waits: ${std.text.join(each, "; ")}")
     }
     lines_text(out)
 }

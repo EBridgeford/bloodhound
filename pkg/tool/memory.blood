@@ -4,6 +4,8 @@ namespace bloodhound
 
 pub const MEMORY_LIMIT: u64 = 3000u64
 pub const MEMORY_ROWS: u64 = 20u64
+/// Slices of the text when none are asked for; JSON has MEMORY_ROWS.
+priv const TEXT_ROWS: u64 = 10u64
 priv const MEMORY_FUNCTIONS: u64 = 8u64
 
 /// A function's faults. `own` are those taken in it and in library code it called, `with_callees` those with it on
@@ -258,14 +260,20 @@ priv fn memory_lines(m: MemoryFacts, width: u64, functions: u64) -> str {
             "sampled${since}${lost}, ± 95 %"
         } else { "exact" }
         out.push("page faults in program code by function, ${how} (${count(m.faults)} faults; a fault is a first touch of a 4 KB or 2 MB page): own, with callees")
-        for i in 0u64..std.num.min(functions, m.functions.len()) {
+        let shown = 0u64
+        let more = m.more_functions
+        let share = m.more_functions_share
+        for i in 0u64..m.functions.len() {
             let f = m.functions[i].clone()
+            // a sampled share inside its range says nothing, and neither does one under half a percent
+            if shown == functions || f.with_callees_share < 0.005 || (f.with_callees_range > 0.0 && f.with_callees_range >= f.with_callees_share) {
+                more = more + 1u64
+                share = share + f.own_share
+                continue
+            }
+            shown = shown + 1u64
             out.push("  ${f.id}  ${ranged_share(f.own_share, f.own_range)}  ${ranged_share(f.with_callees_share, f.with_callees_range)}  ${function_name(f.name, width)}  ${f.at}")
         }
-        let shown = std.num.min(functions, m.functions.len())
-        let more = m.more_functions + (m.functions.len() - shown)
-        let share = m.more_functions_share
-        for i in shown..m.functions.len() { share = share + m.functions[i].own_share }
         if more > 0u64 { out.push("  ${amount(more, "more function", "more functions")}, ${pct(share)}") }
         if !m.exact && m.in_program is .Some(all) && m.unseen > all / 100u64 {
             out.push("in the whole run the records stand for ${count(all - std.num.min(m.unseen, all))} of ${count(all)} faults; the ranges allow for the rest")
@@ -309,6 +317,6 @@ pub fn memory_text(m: MemoryFacts, slices: u64) -> str {
 }
 
 pub fn memory_output(run: str, span: Span, json: bool) -> str needs { Store } fails { QueryError } {
-    let m = memory_facts(run, span)?
+    let m = memory_facts(run, if json || span.slices > 0u64 { span } else { Span { slices: TEXT_ROWS, ..span } })?
     if json { std.json.encode(m) } else { memory_text(m, span.slices) }
 }

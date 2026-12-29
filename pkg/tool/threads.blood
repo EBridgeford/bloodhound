@@ -50,7 +50,15 @@ pub fn thread_text(t: ThreadFacts) -> str {
     out.push("exact: running ${dur_or(t.running_ns)}, pushed off CPU ${dur_or(t.pushed_off_ns)}, blocked ${dur_or(t.blocked_ns)}; ${amount_or(t.samples, "sample", "samples")}")
     if !t.functions.is_empty() {
         out.push("most samples by function:")
-        for f in t.functions { out.push("  ${count(f.samples)}  ${f.function}  ${f.name}") }
+        let single = 0u64
+        for f in t.functions {
+            if f.samples < 2u64 {
+                single = single + 1u64
+                continue
+            }
+            out.push("  ${count(f.samples)}  ${f.function}  ${f.name}")
+        }
+        if single > 0u64 { out.push("  ${amount(single, "function", "functions")} of one sample") }
     }
     if !t.waits.is_empty() {
         out.push("most blocked time by place:")
@@ -62,7 +70,7 @@ pub fn thread_text(t: ThreadFacts) -> str {
 
 /// A thread's totals and its time in slices; only the slices when a part of the run or their number is asked for.
 pub fn thread_output(run: str, id: str, span: Span, json: bool) -> str needs { Store } fails { QueryError } {
-    let slices = timeline_facts(run, id, span)?
+    let slices = timeline_facts(run, id, span, !json)?
     if !span.whole() { return if json { std.json.encode(slices) } else { timeline_text(slices, TIMELINE_LIMIT) } }
     let t = thread_facts(run, id)?
     if json {
