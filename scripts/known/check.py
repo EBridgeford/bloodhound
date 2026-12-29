@@ -750,7 +750,10 @@ def clock_offset(waits, events):
             for start, end, _ in mine[a:b]:
                 lo, hi = end - w["to"], start - w["from"]
                 # here lo and hi bound start_on_profiler - start_on_program
-                if lo <= hi and (near_to is not None or end - start >= (w["to"] - w["from"]) // 2):
+                # the waits of milliseconds sleep for most of them: a shorter event of the thread near one is another's,
+                # and would fit at many offsets
+                length = w["to"] - w["from"]
+                if lo <= hi and (end - start >= length // 2 or (near_to is not None and length < 3_000_000)):
                     out.append((lo, hi))
         return out
 
@@ -921,7 +924,9 @@ def check_wakes(label, res, counts):
     by_phase = collections.defaultdict(list)
     for i, w in enumerate(waits):
         by_phase[w["phase"]].append(i)
-    exact(f"{label}: phases of the truth", sorted(counts), sorted(by_phase))
+    # a phase of MANY_WAKERS has no wait when its threads never overlapped, as when starting one takes long
+    exact(f"{label}: phases of the truth", sorted(p for p in counts if counts[p] is not None or p in by_phase),
+          sorted(by_phase))
     # Calls made as fast as contend makes them are traced in windows (the cost limit). A wait whose call was not seen
     # has an event and no `how`: those phases are then not asked for every wait, only for no wrong one.
     windowed = any(r["what"] == "futex_partial" for r in res.tables["reductions"])
