@@ -281,7 +281,9 @@ fn Core.end_stop(mut c: Core, slot: u32, t: u64) {
     c.threads.recs[s].blocked_ns += dur
     let inside = th.call != bh_runlog.NO_CALL && !c.gaps.spans(th.call_t, th.since)
     let traced = inside && th.call_ok
-    let outside = th.out_off == th.since && th.out_ok && t > th.out_end
+    // read during this stop: the read was over before the thread ran again
+    let read = th.out_off == th.since && t > th.out_end
+    let outside = read && th.out_ok
     if inside { c.threads.live[s].call_blocked += dur }
     if c.check && traced && outside {
         if th.out_stack == th.call_stack { c.same += 1u64 } else { c.differ += 1u64 }
@@ -296,6 +298,11 @@ fn Core.end_stop(mut c: Core, slot: u32, t: u64) {
     } else if outside {
         what = bh_runlog.WAIT_OUTSIDE
         st = th.out_stack
+        call = th.out_nr
+    } else if inside {
+        // the trace and the read say the call even where neither has the whole stack
+        call = th.call
+    } else if read {
         call = th.out_nr
     }
     let site = c.stacks.site(st, what, call)

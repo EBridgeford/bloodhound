@@ -165,6 +165,22 @@ test "an outside read counts only for the stop it was made in" {
     assert event(c, 1u64).kind == bh_runlog.WAIT_LAST
 }
 
+test "a wait without a whole stack still has the call that was read or traced" {
+    let c = app()
+    c.switch(MS, APP, APP, true, false)
+    let .Some(w) = c.next_want(10u64 * MS, 5u64 * MS) else { assert false; return }
+    c.outside(w, 11u64 * MS, false, 35u16, ips(4500u64, 4600u64).view_of())
+    c.switch(20u64 * MS, APP, APP, false, false)
+    assert event(c, 0u64).kind == bh_runlog.WAIT_LAST
+    assert site_of(c, 0u64).call == 35u16
+    // a traced call whose stack was not read whole
+    c.enter(21u64 * MS, APP, APP, 202u16, ips(4300u64, 4400u64).view_of(), false)
+    c.switch(22u64 * MS, APP, APP, true, false)
+    c.switch(23u64 * MS, APP, APP, false, false)
+    assert event(c, 1u64).kind == bh_runlog.WAIT_LAST
+    assert site_of(c, 1u64).call == 202u16
+}
+
 test "a new thread waits for a CPU until its first switch in; a reused id is a new thread" {
     let c = app()
     c.fork(MS, APP, APP, 101u32, APP)

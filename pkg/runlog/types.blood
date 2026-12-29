@@ -7,7 +7,7 @@ pub const SAMPLE: u8 = 0u8        // a CPU sample. `ns` holds cycles, the sample
 pub const PUSHED: u8 = 1u8        // pushed off the CPU while it could run
 pub const WAIT_TRACED: u8 = 2u8   // blocked; the stack comes from the traced system call
 pub const WAIT_OUTSIDE: u8 = 3u8  // blocked; the stack was read from outside during the same stop
-pub const WAIT_LAST: u8 = 4u8     // blocked; the stack is only the thread's last CPU sample before it
+pub const WAIT_LAST: u8 = 4u8     // blocked; the stack is only the thread's last CPU sample before it. The call may be known.
 pub const CALL: u8 = 5u8          // a traced system call. `ns` is its whole time, `blocked_ns` the part spent blocked
 // events only
 pub const START: u8 = 6u8

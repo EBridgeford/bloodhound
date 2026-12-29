@@ -1087,6 +1087,45 @@ def check_chain(label, res):
           [f for f in truth["not_on_chain"] if any(is_function(n, f) for n in listed)])
 
 
+def check_held(label, res):
+    """Every sleep and every long lock wait has its call, and so has the chain of waits."""
+    truth = res.truth[0]
+    tids = {str(t["id"]): t["tid"] for t in res.tables["threads"]}
+    calls = {w["id"]: w["call"] for w in res.tables["waits"]}
+    waits = [(tids[e["thread"]], calls.get(e["wait"]), e["dur_ns"]) for e in res.tables["events"] if is_wait(e)]
+    # a wait under 6 ms may be over before the recorder looks
+    long = [w for w in waits if w[2] >= 6e6]
+    exact(f"{label}: waits of 6 ms or more with no call named", 0, sum(c in (None, "") for _, c, _ in long))
+
+    def compare(what, spans, call):
+        mine = {s["tid"] for s in spans}
+        want = [s["ns"] for s in spans if s["ns"] >= 6e6]
+        got = [ns for tid, c, ns in long if tid in mine and c == call]
+        exact(f"{label}: {what}, waits in {call}", len(want), len(got))
+        near(f"{label}: {what}, total", sum(want), sum(got), max(CHAIN_MARGIN, sum(want) // 20))
+
+    compare("sleeps under the lock", truth["sleeps"], "clock_nanosleep")
+    compare("waits for the lock", truth["locks"], "futex")
+    c = json.loads(show(res.home, "chain", "--json"))
+    # which of several exits ended the join of the sleeper is not always known: the chain then stays on the main
+    # thread's join, whose call is named
+    # Judged against the time asleep: the chain also holds the program's start-up.
+    asleep = sum(s["ns"] for s in truth["sleeps"]) + truth["last_sleep_ns"]
+    named = sum(u["ns"] for u in c["not_known"] if u["call"] in ("futex", "clock_nanosleep"))
+    line(f"{label}: chain's timer or waits with their call", f">= 95 % of the {asleep} ns asleep",
+         f"{c['timer_ns'] + named} ns ({c['timer_ns']} timer)", "-", "-", c["timer_ns"] + named >= 0.95 * asleep)
+
+
+def case_held():
+    programs = [("held", [exe("held")]), ("held-nofp", [exe("held-nofp")])]
+    if python := shutil.which("python3"):
+        programs.append(("held-py", [python, "-I", str(ROOT / "fixtures" / "known" / "held.py")]))
+    else:
+        print("known: held-py: skipped, no python3")
+    for label, argv in programs:
+        simple(label, argv, lambda res, l=label: check_held(l, res), stdout="held done\n")
+
+
 def case_chain():
     for program in ("chain", "chain-rs"):
         simple(program, [exe(program)], lambda res, p=program: check_chain(p, res), stdout="chain done\n")
@@ -1694,7 +1733,7 @@ CASES = {
     "memory": case_memory, "recurse": case_recurse, "shorts": case_shorts, "deaths": case_deaths, "io": case_io,
     "nofp": case_nofp, "tree": case_tree, "calls_more": case_calls_more, "full_disk": case_full_disk,
     "missing": case_missing, "leaf": case_leaf, "wakers": case_wakers, "contend": case_contend, "phases": case_phases,
-    "chain": case_chain, "mem": case_mem,
+    "chain": case_chain, "held": case_held, "mem": case_mem,
 }
 
 
