@@ -196,7 +196,7 @@ The compiler building this repository cold, again and again, for 3,603 s: 20,915
 
 ## Allocations (`run --allocs`)
 
-**What was measured** on the desktop (16 CPUs, AMD), at commit afc8f49, 9 interleaved rounds of plain, `run` and
+**What was measured** on the desktop (16 CPUs, AMD), at commit 7b2f233, 9 interleaved rounds of plain, `run` and
 `run --allocs`. "Added" is the CPU of all processes (program and profiler) with the flag less without, in percent of the
 plain run: median [lowest .. highest].
 
