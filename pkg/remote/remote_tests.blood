@@ -102,3 +102,32 @@ fn eviction_check() needs { Files } {
     Tables.trim(mut t)
     assert Tables.known(t, "image 2") is .Some(_) && Tables.bytes(t) < 1024u64
 }
+
+test "a short read through the kept blocks gives what the file holds, also across blocks and at its end" {
+    provide { Files } { near_check() }
+}
+
+fn near_check() needs { Files } {
+    let t = Tables.new()
+    let .Some(slot) = Tables.open(mut t, "/proc/self/exe", 0u64) else { assert false; return }
+    let st = std.sys.zero_stat()
+    match try Files.stat_of(t.files[slot].fd, mut st) {
+        .Ok(_) => {},
+        .Err(_) => assert false,
+    }
+    let size = std.sys.stat_size(st).to_u64()
+    // more places than there are blocks, so that some are taken over and read again
+    for k in 0u64..200u64 {
+        let off = (k % 90u64) * 1500u64 + 1000u64
+        let n = 1u64 + k % 128u64
+        let want = File.bytes(t.files[slot], off, n)
+        let got = File.near(mut t.files[slot], off, n)
+        assert got == want
+    }
+    for off in [size - 3u64, size, size + 5000u64] {
+        let want = File.bytes(t.files[slot], off, 64u64)
+        let got = File.near(mut t.files[slot], off, 64u64)
+        assert got == want
+    }
+    Tables.close(mut t)
+}
