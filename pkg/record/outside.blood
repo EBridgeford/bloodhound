@@ -13,7 +13,8 @@ pub fn Outside.look(mut o: Outside, mut core: Core, w: Want, start_ns: u64) need
     let got = o.reader.read(w.pid, w.tid, mut o.ips)
     let end = bh_sys.mono_ns().saturating_sub(start_ns)
     let exact = got.state == .Exact
-    let nr = if got.nr < bh_runlog.NO_CALL.to_u64() { got.nr.to_u16() } else { bh_runlog.NO_CALL }
+    // the number stands also when the stack is not proved, but not when the thread ran during the read
+    let nr = if got.state != .Running && got.nr < bh_runlog.NO_CALL.to_u64() { got.nr.to_u16() } else { bh_runlog.NO_CALL }
     core.outside(w, end, exact, nr, o.ips.view_of())
 }
 

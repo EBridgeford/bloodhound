@@ -66,7 +66,7 @@ another is refused in one sentence.
 | Program code against kernel time | Sampled by the kernel's clock tick | `rusage`, whole process tree |
 | CPU by function, line, stack | Sampled | Precise sampling of user code |
 | Blocked time by place, stack exact | Exact time, exact stack | `futex` traced, or the stack read from outside during the same stop |
-| Blocked time by place, last sample before | Exact time, place only the nearest known | The thread's last CPU sample |
+| Blocked time by place, last sample before | Exact time, place only the nearest known | The thread's last CPU sample. The call is named when the trace or an outside read said it, without a whole stack |
 | `futex` calls by place | Exact while traced | Trace events. If tracing was off for part of the run, the count is called partial, with the share of time covered |
 | Read and write calls and bytes | Exact, whole process tree | `/proc/PID/io` at exit, before the target is reaped |
 | `wait4` by place | Exact while traced | Trace events, with `futex` |

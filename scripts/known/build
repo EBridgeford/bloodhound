@@ -22,7 +22,7 @@ cc_ -o "$OUT/split-c" split.c
 cc_ -o "$OUT/tiny" tiny.c tiny.S
 # small leaf functions without a frame
 cc_ -momit-leaf-frame-pointer -o "$OUT/leaf-c" leaf.c
-for p in waits crowd pingpong memory recurse shorts deaths io tree wakers contend phases chain mem repeat; do
+for p in held waits crowd pingpong memory recurse shorts deaths io tree wakers contend phases chain mem repeat; do
     cc_ -o "$OUT/$p" "$p.c"
 done
 cc_ -o "$OUT/alloc" alloc.c -lm
@@ -32,6 +32,7 @@ cc_ -DCALLS=5000 -DITERS=200000 -o "$OUT/calls-often" calls_more.c
 cc_ -DCALLS=500 -DITERS=2000000 -o "$OUT/calls-slow" calls_more.c
 
 NOFP=(-O2 -Wall -Wextra -Wno-unused-function -pthread -fomit-frame-pointer -fno-optimize-sibling-calls)
+clang "${NOFP[@]}" -g -o "$OUT/held-nofp" held.c
 clang "${NOFP[@]}" -g -o "$OUT/nofp" nofp.c
 clang "${NOFP[@]}" -o "$OUT/noline" nofp.c
 clang "${NOFP[@]}" -s -o "$OUT/stripped" nofp.c

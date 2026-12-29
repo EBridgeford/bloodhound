@@ -26,7 +26,9 @@ Reads the user call stack of a thread blocked in the kernel, from outside: no pt
 - The kernel does not give rbp. It is computed from the function's instructions and checked against the call
   before `[rbp+8]`. Functions without unwind rules are taken only when that call goes to their start, or when a
   known rbp fits their prologue exactly.
-- Each return address must follow a call, and in frames located through rbp the call must reach the function.
+- Each return address must follow a call, and in frames located through rbp the call must reach the function:
+  directly, through direct tail jumps, or by a tail jump through a register (the frame left just before it), whose
+  target cannot be checked, as that of an indirect call cannot.
 - In mappings that can be unloaded, the code before each frame's address is compared with the file's.
 
 Not proved, among others: `alloca` or unknown alignment in a function that needs rbp; an aligned frame where
