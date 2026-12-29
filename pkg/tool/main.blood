@@ -31,6 +31,10 @@ fn dispatch(argv: [str]) -> u8
         provide { Store.Home(home_dir()), Recorder.Live(home_dir()) } {
             match line.command {
                 .Run { options, args } => pass_on(run_program(options, args.view_of(), line.json)),
+                .Repeat { options, n, a, b } => {
+                    let done = repeat_runs(home_dir(), options, n, a.view_of(), b.view_of(), line.json)
+                    if done.signal != 0i32 { pass_on(done.signal) } else { done.code }
+                },
                 _ => try {
                     let r = answer(move line)?
                     say(r.out.clone())

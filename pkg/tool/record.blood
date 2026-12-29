@@ -10,8 +10,8 @@ pub struct RecordOptions {
     pub allocs: bool
 }
 
-/// `status` is as wait4 gives it.
-pub struct Recorded { pub run: str, pub status: i32 }
+/// `status` is as wait4 gives it. `problem` says what could not be recorded, or is "".
+pub struct Recorded { pub run: str, pub status: i32, pub problem: str }
 
 /// The recorder runs the program whenever it can be run at all, forwards signals to it and leaves its
 /// streams alone.

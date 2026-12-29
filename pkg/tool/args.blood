@@ -9,6 +9,7 @@ pub enum Command {
     Show { runs: Vec<str>, ids: Vec<str>, code: bool, span: Span },   // `ids` may hold "chain" and "memory"
     Around { id: str, run: Option<str> },
     Diff { a: Vec<str>, b: Vec<str> },
+    Repeat { options: RecordOptions, n: u64, a: Vec<str>, b: Vec<str> },   // the words of each command
     Query { runs: Vec<str>, from_ns: u64, to_ns: u64, sql: str },
     Schema { table: str },
     Help,
@@ -23,11 +24,71 @@ pub const USAGE: str = r#"usage: bloodhound run [--calls] [--allocs] PROGRAM ARG
        bloodhound show [RUN] memory [--from S] [--to S] [--slices N]  resident memory, page faults by function
        bloodhound around ID [RUN]
        bloodhound diff A B            A and B are r1, r1..r5 or r1,r3
+       bloodhound diff --runs N 'COMMAND' 'COMMAND'   record N runs of each, A B B A.., and compare
+              [--calls] [--allocs] as of run; a command is split into words, nothing expanded, no shell
        bloodhound query [RUN...] [--from S] [--to S] "SQL"
        bloodhound query --schema [TABLE]
 --json gives the same facts as JSON."#
 
 pub const MOST_RUNS: u64 = 1000u64
+/// The most runs a side that `diff --runs` records.
+pub const MOST_REPEATS: u64 = 50u64
+
+// What a shell would act on, where it is not quoted.
+fn shell_only(c: u8) -> bool {
+    c == 36u8 || c == 124u8 || c == 59u8 || c == 60u8 || c == 62u8 || c == 42u8 || c == 38u8 || c == 126u8 || c == 96u8 || c == 10u8
+}
+
+/// A command split into words by the shell's quoting rules: blanks separate, '...' is literal, in "..." a backslash
+/// escapes only $ ` " \ and a newline, elsewhere it escapes the next character. Nothing is expanded, so a command
+/// that needs a shell is refused.
+pub fn shell_words(command: str) -> Vec<str> fails { UsageError } {
+    let out = Vec.new<str>()
+    let word = std.bytes.Bytes.new()
+    // a word can be empty: ''
+    let begun = false
+    let quote = 0u8
+    let i = 0u64
+    while i < command.len() {
+        let c = command.byte(i)
+        let next = if i + 1u64 < command.len() { command.byte(i + 1u64) } else { 0u8 }
+        i = i + 1u64
+        if quote == 39u8 {
+            if c == 39u8 { quote = 0u8 } else { word.push_byte(c) }
+        } else if quote == 34u8 {
+            if c == 34u8 { quote = 0u8 }
+            else if c == 92u8 && (next == 36u8 || next == 96u8 || next == 34u8 || next == 92u8 || next == 10u8) {
+                if next != 10u8 { word.push_byte(next) }
+                i = i + 1u64
+            }
+            else { word.push_byte(c) }
+        } else if c == 32u8 || c == 9u8 {
+            if begun { out.push(word.to_str() ?? "") }
+            word = std.bytes.Bytes.new()
+            begun = false
+        } else if c == 39u8 || c == 34u8 {
+            quote = c
+            begun = true
+        } else if c == 92u8 {
+            if i >= command.len() { fail UsageError { msg: "a command ends in a backslash" } }
+            if next != 10u8 {
+                word.push_byte(next)
+                begun = true
+            }
+            i = i + 1u64
+        } else if shell_only(c) {
+            let what = if c == 10u8 { "a newline" } else { command[i - 1u64..i].clone() }
+            fail UsageError { msg: "a command with an unquoted ${what} needs a shell, and none is run: use sh -c '...' (the shell is then part of the recording)" }
+        } else {
+            word.push_byte(c)
+            begun = true
+        }
+    }
+    if quote != 0u8 { fail UsageError { msg: "a command has a quote that is not closed" } }
+    if begun { out.push(word.to_str() ?? "") }
+    if out.is_empty() { fail UsageError { msg: "a command is empty" } }
+    out
+}
 
 /// "r12" -> 12.
 pub fn run_number(s: str) -> Option<u64> {
@@ -135,6 +196,9 @@ pub fn parse(argv: [str]) -> Line fails { UsageError } {
     let from_ns = 0u64
     let to_ns = 0u64
     let slices = 0u64
+    let repeats = 0u64
+    let calls = false
+    let allocs = false
     let options = true
     while i < argv.len() {
         let a = argv[i].clone()
@@ -143,6 +207,14 @@ pub fn parse(argv: [str]) -> Line fails { UsageError } {
         else if options && a == "--" { options = false }
         else if options && verb == "query" && a == "--schema" { schema = true }
         else if options && verb == "show" && a == "--code" { code = true }
+        else if options && verb == "diff" && a == "--calls" { calls = true }
+        else if options && verb == "diff" && a == "--allocs" { allocs = true }
+        else if options && verb == "diff" && a == "--runs" {
+            let n = if i < argv.len() { digits(argv[i]) ?? 0u64 } else { 0u64 }
+            if n == 0u64 || n > MOST_REPEATS { fail UsageError { msg: "--runs needs a number from 1 to ${MOST_REPEATS}" } }
+            i = i + 1u64
+            repeats = n
+        }
         else if options && verb == "show" && a == "--slices" {
             let n = if i < argv.len() { digits(argv[i]) ?? 0u64 } else { 0u64 }
             if n == 0u64 || n > MOST_SLICES { fail UsageError { msg: "--slices needs a number from 1 to ${MOST_SLICES}" } }
@@ -160,7 +232,12 @@ pub fn parse(argv: [str]) -> Line fails { UsageError } {
     }
     let command = if verb == "show" { show_command(rest.view_of(), code, Span { from_ns, to_ns, slices })? }
         else if verb == "around" { around_command(rest.view_of())? }
+        else if verb == "diff" && repeats > 0u64 {
+            if rest.len() != 2u64 { fail UsageError { msg: "diff --runs needs two commands, A and B, each one word: 'program args'" } }
+            Command.Repeat { options: RecordOptions { calls, allocs }, n: repeats, a: shell_words(rest[0u64])?, b: shell_words(rest[1u64])? }
+        }
         else if verb == "diff" {
+            if calls || allocs { fail UsageError { msg: "--calls and --allocs are for diff --runs, which records" } }
             if rest.len() != 2u64 { fail UsageError { msg: "diff needs two run lists, A and B" } }
             Command.Diff { a: parse_runs(rest[0u64])?, b: parse_runs(rest[1u64])? }
         }

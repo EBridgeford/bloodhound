@@ -113,8 +113,7 @@ pub layer Recorder.Live(move home: str): Recorder needs {
         if done.dir.is_empty() {
             fail RecordError.NotSaved { why: "nothing was recorded: ${done.problem}", status: done.status }
         }
-        if !done.problem.is_empty() { std.sys.Stdio.eprintln("bloodhound: ${name(done.problem, 300u64)}") }
         let run = std.path.file_name(done.dir) ?? ""
-        Recorded { run, status: done.status }
+        Recorded { run, status: done.status, problem: done.problem.clone() }
     }
 }
