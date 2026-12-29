@@ -95,6 +95,10 @@ so that a storm of calls can lose only calls and never a stop or a sample.
    samples, the sample rate halves too (twice at most), at any check. With `--calls` tracing stays on whatever it costs, and the summary
    says what that is.
 
+The events of `wait4` and `waitid` cost a program even when it makes neither call, for the kernel schedules every event of a thread
+at each switch: on two threads handing a turn back and forth 200,000 times they added about 30 points to a cost that was already
+far above 5% (170% to 210% of the CPU time). On programs that switch seldom no difference shows.
+
 Counts in the windows are exact and are never scaled up: they are of the share of the run in `runs.futex_traced`. Waits in the gaps get
 the last sample before them or an outside read. One `futex_partial` reduction covers all the windows and says how many there were.
 
