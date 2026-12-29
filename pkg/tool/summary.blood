@@ -419,7 +419,7 @@ priv fn shape(run: str, facts: Facts, caps: Caps) -> Summary {
     if n == 0u64 { missing.push("CPU time by function") }
     if r.num(0u64, 23u64).is_none() { missing.push("threads too short to sample") }
     if r.num(0u64, 26u64).is_none() { missing.push("lost kernel records") }
-    if traced.is_none() { missing.push("futex and wait4 calls by place") }
+    if traced.is_none() { missing.push("futex calls by place") }
     missing.push(if others { "counts of system calls outside the traced set" } else { "counts and places of other system calls that did not block" })
     missing.push(if facts.wakes { "wake-ups in other calls, uncontended locks" } else { "wake-ups" })
     missing.push("kernel code")
@@ -518,8 +518,10 @@ pub fn call_row(c: Table, i: u64, width: u64) -> CallRow {
 
 /// One line for each kind of reduction: how often and over what time.
 pub fn reductions_of(run: str) -> Vec<str> needs { Store } fails { QueryError } {
-    let t = ask(run, "SELECT what,count(*),min(from_ns),max(to_ns) FROM reductions WHERE run=${quote(run)} AND what NOT IN ('cut','not_opened','faults_sampled','allocs','allocs_own','allocs_not_counted') GROUP BY what ORDER BY what LIMIT 6")?
+    let t = ask(run, "SELECT what,count(*),min(from_ns),max(to_ns) FROM reductions WHERE run=${quote(run)} AND what NOT IN ('cut','not_opened','futex_late','faults_sampled','allocs','allocs_own','allocs_not_counted') GROUP BY what ORDER BY what LIMIT 6")?
     let out = Vec.new<str>()
+    let late = ask(run, "SELECT detail FROM reductions WHERE run=${quote(run)} AND what='futex_late' LIMIT 1")?
+    for i in 0u64..late.len() { out.push(name(late.str_at(i, 0u64), 170u64)) }
     let whole = ask(run, "SELECT detail FROM reductions WHERE run=${quote(run)} AND what='not_opened' LIMIT 3")?
     for i in 0u64..whole.len() { out.push("whole run: ${name(whole.str_at(i, 0u64), 170u64)}") }
     for i in 0u64..t.len() {
@@ -673,7 +675,7 @@ pub fn summary_text(s: Summary) -> str {
         for c in s.calls { out.push(call_line(c)) }
         if s.more_calls > 0u64 { out.push("  ${if s.calls.is_empty() { amount(s.more_calls, "place", "places") } else { "${count(s.more_calls)} more" }}") }
     } else if !partial_note(s.futex_traced).is_empty() {
-        out.push("futex and wait4 calls: none seen, ${partial_note(s.futex_traced)}${windows_note(s.futex_windows)}${lost_calls_note(s.lost_call_records)}")
+        out.push("futex calls: none seen, ${partial_note(s.futex_traced)}${windows_note(s.futex_windows)}${lost_calls_note(s.lost_call_records)}")
     }
     if (s.short_threads ?? 0u64) > 0u64 {
         out.push("threads too short to sample well: ${count_or(s.short_threads)}, running ${dur_or(s.short_threads_ns)} in all, ${amount_or(s.short_threads_samples, "sample", "samples")}")

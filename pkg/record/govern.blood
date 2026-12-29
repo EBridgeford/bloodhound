@@ -7,6 +7,8 @@ const MOST_REDUCTIONS: u64 = 200u64
 const DROPS_APART: u64 = 1000000u64
 const DROPPED: str = "events_dropped"
 pub const FAULTS_SAMPLED: str = "faults_sampled"
+/// the reduction that says from when traced calls were recorded
+pub const CALLS_LATE: str = "futex_late"
 /// how often the limits are applied, and the length of a window of tracing
 const CHECK_EVERY: u64 = 50000000u64
 /// switching tracing takes longer with more threads: a window lasts this many times as long as the switch at least
@@ -27,6 +29,9 @@ pub struct Governor {
     faults: u64             // the period of the fault events that count, 1 for every fault
     cpu_ns: u64             // the target's CPU time at the last check
     held: u64               // checks before tracing may be switched again
+    full: bool              // --full: every fault while that fits, and periods rather than windows after
+    thinned: bool           // faults are counted in one window of FAULT_WINDOWS
+    faults_on: bool         // whether this window is one
     list: Vec<bh_runlog.Reduction>
 }
 
@@ -35,8 +40,43 @@ const NOT_YET: u64 = 18446744073709551615u64
 pub fn Governor.new(start_ns: u64) -> Governor {
     Governor {
         limit: Limit.new(), disk_level: 0u64, level: 0u64, sampling: true, tracing: true, random: start_ns | 1u64,
-        start_ns, traced_ns: 0u64, since: 0u64, windows: 1u64, off_first: NOT_YET, faults: 1u64, cpu_ns: 0u64, held: 0u64, list: []
+        start_ns, traced_ns: 0u64, since: 0u64, windows: 1u64, off_first: NOT_YET, faults: 1u64, cpu_ns: 0u64, held: 0u64,
+        full: true, thinned: false, faults_on: true, list: []
     }
+}
+
+/// without --full page faults are sampled from the start
+pub fn Governor.sparse_from_start(mut g: Governor) {
+    g.full = false
+    g.faults = FAULT_PERIOD
+    g.limit.sample_faults()
+    let n = FAULT_PERIOD
+    g.begin(0u64, FAULTS_SAMPLED, "1 in $n page faults of each thread's on each CPU")
+}
+
+/// traced calls wait to be opened: until then the run has a gap in them
+pub fn Governor.wait_for_calls(mut g: Governor, mut core: Core) {
+    g.limit.without_calls()
+    g.tracing = false
+    core.gaps.open(0u64)
+}
+
+/// the events opened during the run are all there: enable them
+pub fn Governor.open_calls(mut g: Governor, mut s: Session, mut core: Core, cpu_ns: u64) needs { bh_sys.Sys } {
+    s.tracing(true)
+    let after = g.now()
+    core.gaps.close(after)
+    g.tracing = true
+    g.since = after
+    let seen = seen_of(core)
+    g.limit.calls_opened(cpu_ns, seen)
+    let from = seconds(after)
+    g.begin(after, CALLS_LATE, "locks and wake-ups recorded from $from on; --full records them from the start")
+}
+
+priv fn seen_of(core: Core) -> Seen {
+    Seen { samples: core.samples, switches: core.switches, enters: core.enters, exits: core.leaves, faults: core.faults,
+        faults_sampled: core.faults_sampled }
 }
 
 /// start a reduction of `what` at `t`; it lasts until `end` closes it, or the run does
@@ -158,8 +198,7 @@ pub fn Governor.check(
 ) needs { bh_sys.Sys } {
     g.account(t)
     g.cpu_ns = cpu_ns
-    let seen = Seen { samples: core.samples, switches: core.switches, enters: core.enters, exits: core.leaves, faults: core.faults,
-        faults_sampled: core.faults_sampled }
+    let seen = seen_of(core)
     let draw = Option<u64>.None
     if g.held > 0u64 { g.held -= 1u64 } else { draw = .Some(g.draw() % CERTAIN) }
     g.limit.check(cpu_ns, own_ns, seen, draw)
@@ -179,19 +218,40 @@ pub fn Governor.check(
         s.sampling(on)
     }
 
-    if s.traces.len() > 0u64 && g.limit.tracing != g.tracing { g.switch(mut s, mut core, mut d, g.limit.tracing) }
-    g.fault_events(mut s, t)
+    if s.traces.len() > 0u64 && !g.limit.unopened && g.limit.tracing != g.tracing {
+        g.switch(mut s, mut core, mut d, g.limit.tracing)
+    }
+    g.fault_events(mut s, mut d, t)
+    if g.thinned {
+        let counts = g.draw() % FAULT_WINDOWS == 0u64
+        if counts != g.faults_on {
+            g.faults_on = counts
+            s.sparse_faults(counts)
+        }
+    }
 }
 
 /// between checks: a burst of faults must not wait for the next one
-pub fn Governor.burst(mut g: Governor, mut s: Session, core: Core, t: u64) needs { bh_sys.Sys } {
-    if g.faults == 1u64 && g.limit.faults_spread(g.cpu_ns, core.faults, 0u64) { g.fault_events(mut s, t) }
+pub fn Governor.burst(mut g: Governor, mut s: Session, core: Core, mut d: Decoder, t: u64) needs { bh_sys.Sys } {
+    if g.faults == 1u64 && g.limit.faults_spread(g.cpu_ns, core.faults, 0u64) { g.fault_events(mut s, mut d, t) }
 }
 
 /// move the page fault events to the period the limit says
-fn Governor.fault_events(mut g: Governor, mut s: Session, t: u64) needs { bh_sys.Sys } {
+fn Governor.fault_events(mut g: Governor, mut s: Session, mut d: Decoder, t: u64) needs { bh_sys.Sys } {
     let period = g.limit.fault_period()
-    if !s.has_faults() || period == g.faults { return }
+    if !s.has_faults() || period == g.faults || g.thinned { return }
+    if !g.full {
+        if period != FAULT_COARSE_PERIOD { return }
+        let n = FAULT_PERIOD * FAULT_WINDOWS
+        let first = FAULT_PERIOD
+        let windows = FAULT_WINDOWS
+        g.end(t, FAULTS_SAMPLED)
+        g.begin(t, FAULTS_SAMPLED, "after it 1 in $first in 1 of $windows windows, so 1 in $n")
+        g.faults = n
+        g.thinned = true
+        d.thin_from = t
+        return
+    }
     let first = FAULT_PERIOD
     if g.faults == 1u64 {
         g.begin(t, FAULTS_SAMPLED, "every page fault until then, after it 1 in $first of each thread's on each CPU")

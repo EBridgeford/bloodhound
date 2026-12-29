@@ -8,6 +8,8 @@ pub struct RecordOptions {
     pub calls: bool
     /// --allocs: count allocations through the C library.
     pub allocs: bool
+    /// --full: trace locks and record faults from the first instant.
+    pub full: bool
 }
 
 /// `status` is as wait4 gives it. `problem` says what could not be recorded, or is "".

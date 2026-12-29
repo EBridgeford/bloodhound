@@ -54,21 +54,23 @@ fn start(o: Options, exe: str, args: Vec<str>, signals: i32) -> Outcome
         .Err(e) => { fail NotStarted { program: exe.clone(), reason: "cannot be started (error ${e.errno})" } },
     }
     ignore_file_limit()
-    let wanted: Vec<str> = if o.stops { wanted_calls(o.calls) } else { [] }
+    // unless asked for, the calls are opened during the run, when it can pay for them
+    let late = o.stops && !o.calls && !o.full
+    let wanted: Vec<str> = if o.stops && !late { wanted_calls(o.calls) } else { [] }
     let ids = bh_traceid.find(o.home.clone(), wanted.view_of())
     let search = std.sys.Env.var("LD_LIBRARY_PATH") ?? ""
     let deep = !keeps_frame_pointers(exe.clone(), search)
-    let session = Session.open(held.pid, ids.found.clone(), deep, o.stops, o.allocs)
+    let session = Session.open(held.pid, ids.found.clone(), deep, o.stops, o.allocs, o.full)
     for m in ids.missing { session.missing.push(untraced(m.name, m.reason)) }
     let odd = session.missing.clone()
     let allocs = if o.allocs && session.usable() { Allocations.open(held.pid, exe, deep, session) } else { Allocations.new(false) }
-    if !o.calls { session.missing.push("System calls other than futex and wait4 are not recorded.") }
+    if !o.calls { session.missing.push("System calls other than futex are not recorded.") }
     session.missing.push("Kernel code is not recorded.")
     let out = Outcome {}
     if !session.usable() {
         out = unrecorded(move held, signals, std.text.join(session.missing.clone(), " "))
     } else {
-        let meta = describe_run(session, args)
+        let meta = describe_run(session, args, late)
         let made = try claim_run(o.home.clone(), meta)
         match move made {
             .Ok(claimed) => {
@@ -86,21 +88,16 @@ fn start(o: Options, exe: str, args: Vec<str>, signals: i32) -> Outcome
     out
 }
 
-/// The calls to trace: with `all` every call of the table. Without it those that say where a program waited and who
-/// ended the wait. waitid is left out: its callers mostly wait on a process descriptor, which proves nothing about
-/// who ended the wait, and every traced event costs at each context switch. `exit` has no return to trace: its entry
-/// says where the stack of a thread was, for pthread_join.
+/// The calls to trace: with `all` every call of the table, else futex alone, which says where a program waited on a
+/// lock and who ended the wait. A wait4 long enough to be read from outside needs no event: its arguments are read
+/// there, and the end of the child says who ended it. Each traced event costs every thread that is started.
 fn wanted_calls(all: bool) -> Vec<str> {
-    let wanted: Vec<str> = if all { bh_traceid.call_names() } else { ["futex", "wait4"] }
-    wanted.push("exit")
-    wanted
+    if all { bh_traceid.call_names() } else { ["futex"] }
 }
 
 /// what is not known when the call `name` cannot be traced, in one sentence
 pub fn untraced(name: str, reason: str) -> str {
-    if name == "exit" {
-        "Which thread's end woke a pthread_join is not known: ${name} is not traced. ${reason}"
-    } else if name == "wait4" || name == "waitid" {
+    if name == "wait4" || name == "waitid" {
         "Which child's end woke a ${name} is not known: it is not traced. ${reason}"
     } else {
         "${name} is not traced: ${reason}"
@@ -125,12 +122,12 @@ priv fn now_unix() -> u64 needs { bh_sys.Sys } {
     if v < 0i64 { 0u64 } else { v.to_u64() }
 }
 
-priv fn describe_run(s: Session, args: Vec<str>) -> bh_runlog.Meta needs { bh_sys.Sys } {
+priv fn describe_run(s: Session, args: Vec<str>, late: bool) -> bh_runlog.Meta needs { bh_sys.Sys } {
+    // `late`: the run means to trace futex; how much of it did is in its traced time
     let traced: Vec<u16> = []
+    if late { traced.push(SYS_FUTEX) }
     if s.traces.len() > 0u64 {
-        for c in s.calls {
-            if c.nr.to_u16() != SYS_EXIT { traced.push(c.nr.to_u16()) }
-        }
+        for c in s.calls { traced.push(c.nr.to_u16()) }
     }
     bh_runlog.Meta {
         args: args.clone(), cwd: bh_sys.realpath("."), started_unix_ns: now_unix(), sampler: s.sampler.clone(),
@@ -393,11 +390,50 @@ priv fn check_disk(mut w: bh_runlog.Writer, mut told: Told, mut g: Governor, mut
     }
 }
 
+priv fn own_cpu() -> u64 needs { bh_sys.Sys } { bh_sys.Sys.clock_ns(PROCESS_CPU_CLOCK).to_u64() }
+
+/// Look up the trace IDs and start opening the events of futex on the running program. .Some says why it cannot be.
+priv fn begin_late(home: str, mut late: Late, mut s: Session, t: u64) -> Option<str>
+    needs { std.sys.Fs, bh_sys.Sys, bh_traceid.Probe }
+{
+    let wanted = wanted_calls(false)
+    let ids = bh_traceid.find(home, wanted.view_of())
+    let found = ids.found.clone()
+    let why = ""
+    for m in ids.missing { why = m.reason.clone() }
+    bh_traceid.Ids.release(move ids)
+    late.begin(t)
+    if found.len() == 0u64 {
+        late.end()
+        return .Some(if why == "" { "no trace ID was found" } else { why })
+    }
+    s.will_follow(found)
+    .None
+}
+
+/// why the calls of a run that never traced them did not
+priv fn not_paid(cpu_ns: u64, wall_ns: u64, started: u64, events: u64) -> str {
+    if started.saturating_mul(events * PRICE_INHERIT_TRACE) > std.num.max(cpu_ns, wall_ns) / LATE_COST_PART {
+        "tracing them costs every thread that starts, too much for a run that starts this many"
+    } else if cpu_ns < LATE_CPU_NS {
+        "the run was too short, or too little of it waited between threads, for their cost"
+    } else {
+        "the run had too many threads at once for their cost"
+    }
+}
+
+/// what the estimate holds beyond the limits', when the first `before` threads inherited no event of a traced call
+priv fn estimate_beyond(started: Started, each: Inherits, switches: u64, before: u64) -> u64 {
+    let without = Inherits { traces: 0u64, others: each.others, counters: each.counters }
+    let after = started.threads.saturating_sub(before)
+    beyond_limits(started, without, switches) + after * each.traces * PRICE_INHERIT_TRACE
+}
+
 /// release the held program and record it until it ends
 priv fn watch(
     o: Options, exe: str, args: Vec<str>, move held: bh_sys.HeldChild, mut s: Session, mut allocs: Allocations,
     move writer: bh_runlog.Writer, dir: str, signals: i32, odd: Vec<str>
-) -> Outcome needs { std.sys.Fs, bh_remote.Files, bh_sys.Sys, bh_sys.Raw } {
+) -> Outcome needs { std.sys.Fs, bh_remote.Files, bh_sys.Sys, bh_sys.Raw, bh_traceid.Probe } {
     let w = writer
     let pid = held.pid
     let parts = exe.split("/")
@@ -428,6 +464,14 @@ priv fn watch(
     g.limit.asked = o.calls
     g.limit.off = !o.stops
     g.limit.copies = s.deep
+    let late = Late.new(o.stops && !o.calls && !o.full && s.traces.len() == 0u64)
+    if late.waiting() { g.wait_for_calls(mut core) }
+    if o.stops && !o.full && s.has_faults() { g.sparse_from_start() }
+    // threads the run had started when its calls were opened, which inherited none of their events
+    let started_before = 0u64
+    let why_untraced = ""
+    // the recorder's CPU time for opening them, once, like its start: the limits are not held against it
+    let opening_ns = 0u64
     // what could not be opened holds for the whole run
     for why in odd { g.begin(0u64, "not_opened", why.clone()) }
     let cpu0 = bh_sys.Sys.clock_ns(PROCESS_CPU_CLOCK).to_u64()
@@ -474,7 +518,7 @@ priv fn watch(
         }
         fill(mut s, mut core, start_ns, now)
         merge(mut s, mut heads, now - LAG_NS, mut d, mut core, mut w, mut told, mut g, start_ns)
-        g.burst(mut s, core, t)
+        g.burst(mut s, core, mut d, t)
         if t >= memory.due() { memory.read(core, t) }
         hand_on(mut w, mut told, mut g, mut core, t)
         forget_gone(mut outside, mut d, mut core)
@@ -489,8 +533,37 @@ priv fn watch(
         if t >= next_check {
             let cpu = core.threads.cpu_ns(t.saturating_sub(LAG_NS))
             let own = bh_sys.Sys.clock_ns(PROCESS_CPU_CLOCK).to_u64() - cpu0
-            g.check(mut s, mut core, mut d, t, cpu, own)
+            g.check(mut s, mut core, mut d, t, cpu, own.saturating_sub(opening_ns))
             next_check = t + CHECK_EVERY
+            if late.waiting() && late_pays(cpu, t, core.threads.live_count(), core.started().threads, s.events_to_follow()) {
+                let before = own_cpu()
+                if begin_late(o.home.clone(), mut late, mut s, t) is .Some(why) { why_untraced = why }
+                opening_ns += own_cpu() - before
+            }
+        }
+        if late.due() is .Some(at) && t >= at {
+            let rings = s.rings.len()
+            let before = own_cpu()
+            match late.pass(mut s, core, t, start_ns) {
+                .More => {},
+                .Complete => {
+                    started_before = core.started().threads
+                    late.end()
+                    d.kinds = s.record_kinds()
+                    let nrs: Vec<u16> = []
+                    for c in s.calls { nrs.push(c.nr.to_u16()) }
+                    d.calls = nrs
+                    core.doubles = true
+                    g.open_calls(mut s, mut core, core.threads.cpu_ns(t))
+                },
+                .Failed { why } => {
+                    why_untraced = why.clone()
+                    late.end()
+                    s.unfollow()
+                },
+            }
+            for i in rings..s.rings.len() { ready.add(s.rings[i].fd) }
+            opening_ns += own_cpu() - before
         }
         if t >= next_flush {
             let done: Result<(), std.sys.IoError> = try { let _ = w.flush(flushed_to, t)? }
@@ -510,6 +583,7 @@ priv fn watch(
         // sleep until the next thing to do; a ring a quarter full wakes us before that
         let wait = std.num.min(std.num.min(next_check, next_flush), next_lists).saturating_sub(t)
         wait = std.num.min(wait, TICK_NS)
+        if late.due() is .Some(at) { wait = std.num.min(wait, at.saturating_sub(t)) }
         wait = std.num.min(wait, memory.due().saturating_sub(t))
         if core.next_due(age) is .Some(due) { wait = std.num.min(wait, due.saturating_sub(t)) }
         for i in 0u64..s.rings.len() {
@@ -519,6 +593,12 @@ priv fn watch(
         timeout = (wait / 1000000u64 + 1u64).to_i32()
     }
 
+    // events still being opened are of no use now
+    if late.opening() {
+        why_untraced = "the program ended while their events were being opened"
+        late.end()
+        s.unfollow()
+    }
     s.stop()
     for i in 0u64..s.execs.len() { names.ring(mut core, mut s.execs[i], start_ns) }
     let stopped_at = bh_sys.mono_ns()
@@ -536,6 +616,13 @@ priv fn watch(
     let left = core.finish(ended_at)
     hand_on(mut w, mut told, mut g, mut core, ended_at)
     most_stored = std.num.max(most_stored, core.bytes() + MEMORY_OF_WRITER)
+
+    if why_untraced != "" {
+        g.begin(0u64, "not_opened", "Locks and wake-ups are not recorded: $why_untraced.")
+    } else if late.waiting() {
+        let reason = not_paid(core.threads.cpu_ns(ended_at), ended_at, core.started().threads, s.events_to_follow())
+        g.begin(0u64, "not_opened", "Locks and wake-ups are not recorded: $reason; run --full.")
+    }
 
     let counters: Vec<bh_runlog.Counter> = []
     let multiplexed: Vec<str> = []
@@ -596,7 +683,8 @@ priv fn watch(
     let last = bh_runlog.Final {
         status: ended.status, wall_ns: ended_at, user_ns: ended.user_ns, kernel_ns: ended.kernel_ns, counters,
         traced_ns: if s.calls.len() > 0u64 { traced } else { 0u64 }, own_cpu_ns: own,
-        est_cost_ns: g.limit.estimate(seen, own) + beyond_limits(core.started(), s.inherits(), seen.switches), records: d.records, samples: core.samples
+        est_cost_ns: g.limit.estimate(seen, own) + estimate_beyond(core.started(), s.inherits(), seen.switches, started_before),
+        records: d.records, samples: core.samples
     }
     let finished: Result<(), std.sys.IoError> = try {
         w.totals(core.stacks.epoch, core.stacks.counts.view_of(), core.stacks.buckets.view_of())?

@@ -51,11 +51,18 @@ pub struct Reader {
     tables: Tables
     text: Vec<u8>
     counts: Stats
+    args: (u64, u64)
+    sp: u64
 }
+
+/// the first and third argument of the call the last read found, when it found one
+pub fn Reader.args(r: Reader) -> (u64, u64) { r.args }
+/// and the user stack pointer it found
+pub fn Reader.sp(r: Reader) -> u64 { r.sp }
 
 pub fn Reader.new() -> Reader {
     Reader {
-        targets: Map.new(), threads: Map.new(), tables: Tables.new(), text: Vec.filled(512u64, 0u8),
+        targets: Map.new(), threads: Map.new(), tables: Tables.new(), text: Vec.filled(512u64, 0u8), args: (0u64, 0u64), sp: 0u64,
         counts: Stats { reads: 0u64, exact: 0u64, inexact: 0u64, running: 0u64, refused: 0u64, reloads: 0u64, tables: 0u64, dropped: 0u64, table_bytes: 0u64 }
     }
 }
@@ -159,6 +166,23 @@ pub fn parse_syscall(d: [u8]) -> Option<(u64, u64, u64)> {
     .Some((nr, sp, pc))
 }
 
+// The first and third argument of the call, from the same line.
+pub fn syscall_args(d: [u8]) -> (u64, u64) {
+    let a0 = 0u64
+    let a2 = 0u64
+    let i = 0u64
+    while i < d.len() && d[i] != ' ' { i += 1u64 }
+    for k in 0u64..3u64 {
+        while i < d.len() && d[i] == ' ' { i += 1u64 }
+        if i + 1u64 < d.len() && d[i] == '0' && d[i + 1u64] == 'x' { i += 2u64 }
+        let f = number(d, i, 16u64)
+        if k == 0u64 { a0 = f.0 }
+        if k == 2u64 { a2 = f.0 }
+        i = f.1
+    }
+    (a0, a2)
+}
+
 fn finish(mut r: Reader, state: State, nr: u64, reason: str) -> Got {
     match state {
         .Exact => r.counts.exact += 1u64,
@@ -190,11 +214,13 @@ pub fn Reader.read(mut r: Reader, pid: u32, tid: u32, mut ips: Vec<u64>) -> Got 
     if n == 0u64 { return finish(mut r, .Refused, NO_CALL, "the thread is gone, or not permitted") }
     if r.text[0u64] == 'r' { return finish(mut r, .Running, NO_CALL, "running") }
     let at = Stopped { nr: NO_CALL, sp: 0u64, pc: 0u64 }
+    r.args = syscall_args(r.text.view_of()[0u64..n])
     if parse_syscall(r.text.view_of()[0u64..n]) is .Some(f) {
         at = Stopped { nr: f.0, sp: f.1, pc: f.2 }
     } else {
         return finish(mut r, .Refused, NO_CALL, "unexpected /proc syscall line")
     }
+    r.sp = at.sp
     if at.pc == 0u64 || at.sp == 0u64 { return finish(mut r, .Refused, at.nr, "the thread is exiting") }
 
     let t = match r.targets.remove(pid) {

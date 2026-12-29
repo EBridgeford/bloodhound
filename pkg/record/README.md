@@ -5,7 +5,7 @@ merges the rings in time order and writes the run through `bh_runlog`.
 
 ## API
 
-    bh_record.record(Options { home, calls, check }, args) -> Outcome    fails { NotStarted }
+    bh_record.record(Options { home, calls, full, check }, args) -> Outcome    fails { NotStarted }
 
 It fails only when the program cannot be started. When it cannot be recorded it runs all the same and `problem`
 says why; `dir` is then "". The caller provides `bh_sys.Sys.Live`, `bh_sys.Raw`, `bh_sys.Child`,
@@ -19,6 +19,7 @@ says why; `dir` is then "". The caller provides `bh_sys.Sys.Live`, `bh_sys.Raw`,
 | `core.blood` | The state machine: records in time order to threads, stops, calls, events. No I/O |
 | `stacks.blood`, `threads.blood`, `procs.blood`, `gaps.blood`, `block.blood` | Its parts |
 | `attrs.blood`, `session.blood`, `rings.blood` | Events, rings, time order across rings |
+| `attach.blood` | Opening the calls' events on running threads (without `--full` or `--calls`) |
 | `frames.blood`, `deep.blood` | Whether a program keeps frame pointers; callers from copies of the stack |
 | `leaf.blood` | Callers that the frame pointer chain skips |
 | `wakes.blood`, `ends.blood`, `places.blood` | Who ended each wait (no I/O); its rows, sums and locks; where a shared word is |
@@ -27,6 +28,13 @@ says why; `dir` is then "". The caller provides `bh_sys.Sys.Live`, `bh_sys.Raw`,
 | `limit.blood`, `disk.blood`, `govern.blood` | Cost and disk budgets, the estimate that is reported, and the reductions |
 | `sink.blood` | State machine to `bh_runlog.Writer` |
 | `allocs.blood`, `image.blood`, `windows.blood` | `--allocs`: breakpoints in windows; where the allocator is; how long a window is (docs/profiler-design.md, "Allocations") |
+
+## Calls opened during the run
+
+The rule is in docs/profiler-design.md, "Locks, opened late". `record.blood` asks `late_pays` at each check, then runs one
+`Late.pass` a few ms apart, so that the rings are drained between passes. Coverage is judged from each thread's creator
+and start time in `Core`; the events are enabled only after a pass that opened nothing. From then on `Core` drops second
+records (`doubled_enter`, `doubled_leave`), and `limit.blood` measures and windows the calls as usual.
 
 ## Tracing in windows
 
@@ -43,7 +51,8 @@ was taken is the larger part, so a burst moves each byte a bounded number of tim
 
 ## Page faults and resident memory
 
-Three page fault events on each CPU, one for every fault and ones with periods 37 and 599, write into a ring of 64 pages of their own. A
+One page fault event on each CPU, with period 37; with `--full` also one for every fault and one with period 599, all
+into a ring of 64 pages of their own. A
 switch is by enable and disable, which reaches the copies threads inherited; a new period would not. The sample type has no
 `PERF_SAMPLE_PERIOD`: with it the kernel overflows at every fault whatever the period. The weight of a record follows from
 which event wrote it. A merge that takes over 0.5 ms empties the rings again, because
@@ -118,11 +127,11 @@ call is not exact. Every measured first frame needed 8 or 16 bytes.
 - Without frame pointers a call's record is about 1.2 KB. A program making 500,000 traced calls a second loses
   some records (stated as lost), and a call deeper than 1 KB of stack is partial.
 - A frame larger than the copy cuts every stack below it.
-- By default each thread inherits 11 events for each CPU (switches, exec names, samples, 5 trace events and three page
-  fault events: every one, one in 37 and one in 599), and five counters. On 16 CPUs starting and ending a thread then
-  costs about 0.7 ms of CPU more, most of it the trace events: 6 to 9 us each, against about 1 us for the others,
-  enabled or not (measured with a program that opens such events on itself). The limits do not count it, since closing
-  windows does not give it back; the reported estimate does.
+- By default a thread inherits, for each CPU, the events of switches, exec names, samples and one of page faults, and
+  the counters; once the calls are opened, two of `futex` more, about 7 us each against about 1 us for the others,
+  enabled or not. With `--full` those from the start and two more page fault events. The limits do not count it, since
+  closing windows does not give it back; the reported estimate does.
+- A wait that began before the calls were opened has no `how`, and a `pthread_join` or `wait4` under 5 ms no call.
 - Exact counters are reprogrammed at switches: a program that mostly switches threads pays for them.
 - The thread and process lists grow with the run; past a few tens of thousands of threads stored data passes 16 MB.
 - A program that ends within about a millisecond of `exec` may have no arguments recorded.

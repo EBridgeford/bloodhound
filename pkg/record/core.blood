@@ -17,8 +17,16 @@ priv fn apart(a: u64, b: u64) -> u64 { if a > b { a - b } else { b - a } }
 /// how far apart the two records of one exec can be stamped
 const SAME_EXEC: u64 = 50000u64
 
-/// the calls that say who ended a wait, and the one that says where a thread's stack was when it ended
-pub const SYS_EXIT: u16 = 60u16
+/// two records of one entry or return, from a thread that has its events twice, are this close
+const DOUBLED_NS: u64 = 50000u64
+/// sibling waits for a child that are remembered
+const REAPERS: u64 = 16u64
+
+// wait4's options that let it return for another reason than a child's end, or wait for only some children
+const WNOHANG: u64 = 1u64
+const WNOT_FOR_EXIT: u64 = 2u64 | 8u64 | 0x20000000u64 | 0x80000000u64
+
+/// the calls that say who ended a wait
 pub const SYS_WAIT4: u16 = 61u16
 pub const SYS_FUTEX: u16 = 202u16
 pub const SYS_WAITID: u16 = 247u16
@@ -64,6 +72,10 @@ pub struct Core {
     unmatched: u64
     same: u64
     differ: u64
+    /// calls were opened on running threads, some of which may have their events twice
+    doubles: bool
+    /// the latest waits for a child that ended: process slot, thread, end
+    reapers: Vec<(u32, u32, u64)>
 }
 
 pub fn Core.new(main_pid: u32, name: str, exe: str, args: Vec<str>, outside_on: bool, check: bool) -> Core {
@@ -71,7 +83,8 @@ pub fn Core.new(main_pid: u32, name: str, exe: str, args: Vec<str>, outside_on: 
         stacks: Stacks.new(), wakes: Wakes.new(), ends: Ends.new(), threads: Threads.new(), procs: Procs.new(), out: Vec.with_capacity(HELD_EVENTS), slow: Slowest.new()
         gaps: Gaps.new(), cache: Tab.new(CACHE_SLOTS), wants: [], wants_at: 0u64, described: Map.new(), losses: [], ended: []
         addrs: Vec.with_capacity(HEADROOM), main_pid, latest: 0u64, main_exec_seen: false, check, outside_on, samples: 0u64, sample_weight: 0u64, faults: 0u64, faults_sampled: 0u64, fault_spread: 0u64, fault_stood_for: 0u64, switches: 0u64, execs: 0u64
-        enters: 0u64, leaves: 0u64, lost: 0u64, lost_calls: 0u64, unmatched: 0u64, same: 0u64, differ: 0u64
+        enters: 0u64, leaves: 0u64, lost: 0u64, lost_calls: 0u64, unmatched: 0u64, same: 0u64, differ: 0u64,
+        doubles: false, reapers: []
     }
     let p = c.procs.add(main_pid, 0u32, 0u64)
     c.procs.recs[p.to_u64()].name = name.clone()
@@ -181,7 +194,10 @@ pub fn Core.futex(
     let .Some(slot) = c.threads.find(tid) else { return }
     let s = slot.to_u64()
     let (file, offset) = c.procs.below(c.threads.live[s].proc, addr)
-    let f = Futex { op, addr, place, addr2, place2, val, val3, stack: c.threads.live[s].call_stack, file, offset }
+    let f = Futex {
+        op, addr, place, addr2, place2, val, val3, stack: c.threads.live[s].call_stack, file, offset,
+        joins: c.joined_by(slot, op, val)
+    }
     if is_wait_op(op) {
         c.wakes.wait_enter(t, c.caller(slot), f, c.gaps)
     } else {
@@ -190,18 +206,51 @@ pub fn Core.futex(
     c.take()
 }
 
+/// The thread whose end the wait waits for, as far as its arguments say: glibc's pthread_join sleeps on the word that
+/// holds the thread's id, not marked private, until the kernel clears it as the thread ends.
+fn Core.joined_by(c: Core, slot: u32, op: u32, val: u32) -> u32 {
+    if (op & OP_PRIVATE) != 0u32 || !is_bitset_wait(op) || val == 0u32 { return bh_runlog.NO_THREAD }
+    let .Some(other) = c.threads.find(val) else { return bh_runlog.NO_THREAD }
+    let th = c.threads.live[other.to_u64()]
+    if other == slot || th.proc != c.threads.live[slot.to_u64()].proc { return bh_runlog.NO_THREAD }
+    th.id
+}
+
+/// whether this is a second record of the entry the thread is in; counted, as it cost the program too
+pub fn Core.doubled_enter(mut c: Core, t: u64, tid: u32, nr: u16, key: u64) -> bool {
+    if !c.doubles { return false }
+    let .Some(slot) = c.threads.find(tid) else { return false }
+    let s = slot.to_u64()
+    let th = c.threads.live[s]
+    if th.call == nr && th.call_key == key && t.saturating_sub(th.call_t) < DOUBLED_NS {
+        c.enters += 1u64
+        return true
+    }
+    c.threads.live[s].call_key = key
+    false
+}
+
+/// whether this is a second record of the return the thread just made
+pub fn Core.doubled_leave(mut c: Core, t: u64, tid: u32, nr: u16, ret: i64) -> bool {
+    if !c.doubles { return false }
+    let .Some(slot) = c.threads.find(tid) else { return false }
+    let s = slot.to_u64()
+    let th = c.threads.live[s]
+    if th.call == bh_runlog.NO_CALL && th.ret_nr == nr && th.ret == ret && t.saturating_sub(th.ret_t) < DOUBLED_NS {
+        c.leaves += 1u64
+        return true
+    }
+    c.threads.live[s].ret_t = t
+    c.threads.live[s].ret_nr = nr
+    c.threads.live[s].ret = ret
+    false
+}
+
 /// the thread has just entered wait4, or waitid; `wanted` is the child waitid names by number, else 0
 pub fn Core.child_wait(mut c: Core, t: u64, tid: u32, wanted: u64) {
     let .Some(slot) = c.threads.find(tid) else { return }
     c.wakes.child_enter(t, c.caller(slot), wanted)
     c.take()
-}
-
-/// the thread is calling `exit` with its stack pointer at `sp`
-pub fn Core.exiting(mut c: Core, t: u64, tid: u32, pid: u32, sp: u64) {
-    let slot = c.thread(tid, pid, t)
-    let who = c.caller(slot)
-    c.wakes.thread_exit(t, who.proc, who.thread, sp)
 }
 
 /// records from `from` to `to` may be missing although no record says so: what waits saw then is not whole
@@ -311,10 +360,41 @@ fn Core.end_stop(mut c: Core, slot: u32, t: u64) {
     c.emit(slot, what, th.since, dur, site)
     if inside && has_waker(th.call) {
         c.wakes.stopped(th.id, Stop { t: th.since, dur, stack: st, what, call })
+    } else if read && th.out_nr == SYS_WAIT4 {
+        c.waited_for_child(slot, Stop { t: th.since, dur, stack: st, what, call })
     }
     c.slow.offer(bh_runlog.SlowWait {
         epoch: c.stacks.epoch, event: bh_runlog.Event { thread: th.id, kind: what, t_ns: th.since, dur_ns: dur, site }
     })
+}
+
+/// A stop in a wait4 that was not traced, its arguments read from outside: the end of a child it waits for that
+/// came during the stop woke it, unless another thread of its process waits for children too.
+fn Core.waited_for_child(mut c: Core, slot: u32, stop: Stop) {
+    let s = slot.to_u64()
+    let th = c.threads.live[s]
+    let end = stop.t + stop.dur
+    let wanted = th.out_a0 & 0xffffffffu64
+    // every child, or one by number; a process group is not known
+    let any = wanted == 0xffffffffu64
+    if !any && (wanted == 0u64 || wanted > 0x7fffffffu64) { return }
+    if (th.out_a2 & (WNOHANG | WNOT_FOR_EXIT)) != 0u64 { return }
+    let shared = false
+    for i in 0u64..c.threads.live.len() {
+        let o = c.threads.live[i]
+        if i == s || o.tid == 0u32 || o.proc != th.proc { continue }
+        let waits = o.off && o.out_off == o.since && (o.out_nr == SYS_WAIT4 || o.out_nr == SYS_WAITID)
+        let calls = o.call == SYS_WAIT4 || o.call == SYS_WAITID
+        if waits || calls { shared = true }
+    }
+    for r in c.reapers {
+        if r.0 == th.proc && r.1 != th.id && r.2 > stop.t { shared = true }
+    }
+    if c.reapers.len() >= REAPERS { let _ = c.reapers.remove(0u64) ?? (0u32, 0u32, 0u64) }
+    c.reapers.push((th.proc, th.id, end))
+    let who = c.caller(slot)
+    c.wakes.child_stop(who, stop, if any { 0u32 } else { wanted.to_u32() }, shared)
+    c.take()
 }
 
 /// a switch record: `out` when the thread left its CPU, `preempted` when it could have run on
@@ -365,7 +445,18 @@ fn Core.end_thread(mut c: Core, slot: u32, t: u64) {
 }
 
 pub fn Core.exit(mut c: Core, t: u64, tid: u32) {
-    if c.threads.find(tid) is .Some(slot) { c.end_thread(slot, t) }
+    let .Some(slot) = c.threads.find(tid) else { return }
+    let who = c.caller(slot)
+    let sp = c.threads.live[slot.to_u64()].user_sp
+    let born = c.threads.recs[slot.to_u64()].start_ns
+    c.end_thread(slot, t)
+    c.wakes.thread_ended(t, who.proc, who.thread, sp, born)
+    c.take()
+}
+
+/// the thread's user stack pointer was seen at `sp`
+pub fn Core.stack_at(mut c: Core, tid: u32, sp: u64) {
+    if c.threads.find(tid) is .Some(slot) { c.threads.live[slot.to_u64()].user_sp = sp }
 }
 
 /// the threads, processes and execs seen after the first program's
@@ -500,6 +591,14 @@ pub fn Core.next_want(mut c: Core, now: u64, age: u64) -> Option<Want> {
 /// when the oldest unread stop will be due, if any
 pub fn Core.next_due(c: Core, age: u64) -> Option<u64> {
     if c.wants_at < c.wants.len() { .Some(c.wants[c.wants_at].off + age) } else { .None }
+}
+
+/// the first and third argument of the call read from outside during the same stop
+pub fn Core.outside_args(mut c: Core, w: Want, a0: u64, a2: u64) {
+    let s = w.slot.to_u64()
+    if c.threads.live[s].tid != w.tid || c.threads.live[s].since != w.off || !c.threads.live[s].off { return }
+    c.threads.live[s].out_a0 = a0
+    c.threads.live[s].out_a2 = a2
 }
 
 /// a stack read from outside, finished at `end`; it counts only if the thread is still in the same stop

@@ -198,7 +198,9 @@ pub fn memory_facts(run: str, span: Span) -> MemoryFacts needs { Store } fails {
     }
     MemoryFacts {
         id: "memory", run: run.clone(), from_ns: v.from_ns, to_ns: v.to_ns, read_every_ns: v.interval_ns, rows
-        faults: whole, faults_recorded: v.faults_recorded, exact: v.spread == 0u64 && v.lost == 0u64
+        faults: whole, faults_recorded: v.faults_recorded,
+        // a run that sampled from the start is not exact even where no record came
+        exact: v.spread == 0u64 && v.lost == 0u64 && v.sampled_from_ns == 0u64
         sampled_from_ns: if v.sampled_from_ns > 0u64 { Option.Some(v.sampled_from_ns) } else { Option.None }
         lost_records: v.lost, unseen: v.unseen, in_program: v.in_program, in_all: v.in_all
         more_functions: list.len() - listed.len()
@@ -253,7 +255,11 @@ priv fn memory_lines(m: MemoryFacts, width: u64, functions: u64) -> str {
         let how = if !m.exact && m.sampled_from_ns.is_none() {
             "every fault but ${count(m.lost_records)} whose records were lost"
         } else if !m.exact {
-            let since = match m.sampled_from_ns { .Some(t) => " from ${dur(t)} on 1 in 37 or fewer", .None => "" }
+            // 1 is the start of the run
+            let since = match m.sampled_from_ns {
+                .Some(t) => if t <= 1u64 { " 1 in 37 or fewer" } else { " from ${dur(t)} on 1 in 37 or fewer" },
+                .None => "",
+            }
             let lost = if m.lost_records > 0u64 { ", ${count(m.lost_records)} records lost" } else { "" }
             "sampled${since}${lost}, ± 95 %"
         } else { "exact" }

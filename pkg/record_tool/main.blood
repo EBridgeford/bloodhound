@@ -158,7 +158,7 @@ pub fn main() -> u8 {
         let options = bh_record.Options { home: args[0u64].clone() }
         let i = 2u64
         while i < args.len() && args[i] != "--" {
-            if args[i] == "--calls" { options.calls = true } else if args[i] == "--check" { options.check = true } else if args[i] == "--samples-only" { options.stops = false } else { return usage() }
+            if args[i] == "--calls" { options.calls = true } else if args[i] == "--full" { options.full = true } else if args[i] == "--check" { options.check = true } else if args[i] == "--samples-only" { options.stops = false } else { return usage() }
             i += 1u64
         }
         let program: Vec<str> = []

@@ -1,0 +1,140 @@
+namespace bh_record
+
+// Opening the events of traced calls during the run, when the program has turned out to run long enough to pay for
+// them. Its threads exist by then. Each pass opens the events on every thread that may not have them; a pass that
+// finds none is the last, and then they are all enabled.
+//
+// A thread inherits what its creator has when it is made. It surely has everything when its creator did from the
+// start of its own life, or had it opened COVERED_AFTER_NS before. Any other is opened, and one covered twice gives
+// every record twice, which Core drops.
+
+/// longer than the kernel takes from giving a new thread its events to writing the record of its start, and than
+/// records are merged behind the clock
+const COVERED_AFTER_NS: u64 = 3000000u64
+/// a program that starts threads faster than they can be followed stays untraced
+const GIVE_UP_NS: u64 = 2000000000u64
+
+const WAITING: u8 = 0u8
+const OPENING: u8 = 1u8
+const OVER: u8 = 2u8
+
+pub struct Late {
+    phase: u8
+    since: u64
+    /// when the next pass may run
+    next: u64
+    /// threads by number: from when what they start has every event, 0 for from the start of their own life
+    covered: Map<u32, u64>
+    /// threads opened on, by id, and when
+    opened: Map<u32, u64>
+    /// ids listed by /proc of which no record has been read yet
+    unknown: Set<u32>
+    last_open: u64
+    /// threads the run had started when the events were enabled
+    started_before: u64
+}
+
+/// `wanted` false for a run that traces its calls from the start, or not at all
+pub fn Late.new(wanted: bool) -> Late {
+    Late {
+        phase: if wanted { WAITING } else { OVER }, since: 0u64, next: 0u64, covered: Map.new(), opened: Map.new(),
+        unknown: Set.new(), last_open: 0u64, started_before: 0u64
+    }
+}
+
+/// the calls are not traced yet and may still be
+pub fn Late.waiting(l: Late) -> bool { l.phase == WAITING }
+pub fn Late.opening(l: Late) -> bool { l.phase == OPENING }
+
+pub fn Late.begin(mut l: Late, t: u64) {
+    l.phase = OPENING
+    l.since = t
+    l.next = t
+}
+
+pub fn Late.end(mut l: Late) { l.phase = OVER }
+
+/// when the next pass is due
+pub fn Late.due(l: Late) -> Option<u64> { if l.phase == OPENING { .Some(l.next) } else { .None } }
+
+pub enum Pass {
+    /// another pass is needed
+    More,
+    /// every thread is covered: enable
+    Complete,
+    Failed { why: str },
+}
+
+/// the ids of the threads of `pid` as /proc lists them
+priv fn tasks_of(pid: u32) -> Vec<u32> needs { std.sys.Fs } {
+    let out: Vec<u32> = []
+    let listed = std.sys.Fs.list("/proc/$pid/task") ?? []
+    for e in listed {
+        let n = std.num.parse_u64(e.name.clone()) ?? 0u64
+        if n > 0u64 { out.push(n.to_u32()) }
+    }
+    out
+}
+
+priv fn Late.open(mut l: Late, mut s: Session, tid: u32, start_ns: u64) -> Followed needs { bh_sys.Sys } {
+    let done = s.follow(tid.to_i32())
+    l.last_open = bh_sys.mono_ns() - start_ns
+    l.opened.insert(tid, l.last_open)
+    done
+}
+
+/// one pass at run time `t`
+pub fn Late.pass(mut l: Late, mut s: Session, core: Core, t: u64, start_ns: u64) -> Pass needs { bh_sys.Sys, std.sys.Fs } {
+    if t.saturating_sub(l.since) > GIVE_UP_NS { return .Failed { why: "threads started faster than they could be followed" } }
+    let opened = 0u64
+    let deferred = 0u64
+    // by number, so that a creator is judged before what it created
+    let slots: Vec<(u32, u64)> = []
+    for i in 0u64..core.threads.live.len() {
+        if core.threads.live[i].tid != 0u32 { slots.push((core.threads.live[i].id, i)) }
+    }
+    slots.sort_by { (a: (u32, u64), b: (u32, u64)) -> std.Ordering => a.0.cmp(b.0) }
+    for x in slots {
+        let (id, i) = x
+        if l.covered.contains(id) { continue }
+        let tid = core.threads.live[i].tid
+        if l.opened.get_view(tid) is .Some(when) {
+            // not one of an earlier thread with the same id
+            if when >= core.threads.recs[i].start_ns {
+                l.covered.insert(id, when)
+                continue
+            }
+        }
+        let creator = core.threads.recs[i].creator
+        if l.covered.lookup(creator) is .Some(from) {
+            if from == 0u64 || core.threads.recs[i].start_ns > from + COVERED_AFTER_NS {
+                l.covered.insert(id, 0u64)
+                continue
+            }
+        }
+        opened += 1u64
+        match l.open(mut s, tid, start_ns) {
+            .Done => l.covered.insert(id, l.last_open),
+            .Gone => {},
+            .Failed { why } => return .Failed { why: why.clone() },
+        }
+    }
+    let pids: Set<u32> = Set.new()
+    for i in 0u64..core.threads.live.len() {
+        if core.threads.live[i].tid != 0u32 { let _ = pids.insert(core.threads.live[i].pid) }
+    }
+    for pid in pids.items_view() {
+        for tid in tasks_of(pid) {
+            if core.threads.find(tid).is_some() || l.opened.contains(tid) { continue }
+            // its record may still be on the way; if it is not there next time, it was lost
+            if l.unknown.insert(tid) {
+                deferred += 1u64
+                continue
+            }
+            opened += 1u64
+            if l.open(mut s, tid, start_ns) is .Failed { why } { return .Failed { why: why.clone() } }
+        }
+    }
+    l.next = bh_sys.mono_ns() - start_ns + COVERED_AFTER_NS
+    if opened == 0u64 && deferred == 0u64 && t >= l.last_open + COVERED_AFTER_NS { .Complete } else { .More }
+}

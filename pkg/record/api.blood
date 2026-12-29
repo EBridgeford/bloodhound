@@ -4,6 +4,8 @@ pub struct Options {
     home: str
     /// trace the wider set of system calls, not only futex
     calls: bool = false
+    /// everything from the first instant: futex traced from the start, and every page fault while that fits
+    full: bool = false
     /// count allocations through the C library's allocator by hardware breakpoints
     allocs: bool = false
     /// read the stacks of traced waits from outside too, and count whether both ways agree

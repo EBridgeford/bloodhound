@@ -17,7 +17,8 @@ pub enum Command {
 
 pub struct Line { pub json: bool, pub command: Command }
 
-pub const USAGE: str = r#"usage: bloodhound run [--calls] [--allocs] PROGRAM ARGS...   --allocs: estimate allocations
+pub const USAGE: str = r#"usage: bloodhound run [--full] [--calls] [--allocs] PROGRAM ARGS...   --allocs: estimate allocations
+              --full: locks and wake-ups, and every page fault, from the start (costs more, mostly per thread)
        bloodhound show [RUN...] [ID...] [--code]
        bloodhound show [RUN] t1 [--from S] [--to S] [--slices N]
        bloodhound show [RUN] chain [--from S] [--to S] [--slices N]   waits that lead to the end of t1
@@ -25,7 +26,7 @@ pub const USAGE: str = r#"usage: bloodhound run [--calls] [--allocs] PROGRAM ARG
        bloodhound around ID [RUN]
        bloodhound diff A B            A and B are r1, r1..r5 or r1,r3
        bloodhound diff --runs N 'COMMAND' 'COMMAND'   record N runs of each, A B B A.., and compare
-              [--calls] [--allocs] as of run; a command is split into words, nothing expanded, no shell
+              [--full] [--calls] [--allocs] as of run; a command is split into words, nothing expanded, no shell
        bloodhound query [RUN...] [--from S] [--to S] "SQL"
        bloodhound query --schema [TABLE]
 --json gives the same facts as JSON."#
@@ -175,19 +176,21 @@ pub fn parse(argv: [str]) -> Line fails { UsageError } {
         // Options of run end at the program's name or at --; the rest is the program's.
         let calls = false
         let allocs = false
+        let full = false
         while i < argv.len() && argv[i].starts_with("-") {
             let option = argv[i].clone()
             i = i + 1u64
             if option == "--" { break }
             if option == "--calls" { calls = true }
             else if option == "--allocs" { allocs = true }
+            else if option == "--full" { full = true }
             else if option == "--json" { json = true }
             else { fail UsageError { msg: "unknown option of run: ${name(option, 40u64)}" } }
         }
         if i >= argv.len() { fail UsageError { msg: "run needs a program" } }
         let args = Vec.new<str>()
         for k in i..argv.len() { args.push(argv[k].clone()) }
-        return Line { json, command: Command.Run { options: RecordOptions { calls, allocs }, args } }
+        return Line { json, command: Command.Run { options: RecordOptions { calls, allocs, full }, args } }
     }
 
     let rest = Vec.new<str>()
@@ -199,6 +202,7 @@ pub fn parse(argv: [str]) -> Line fails { UsageError } {
     let repeats = 0u64
     let calls = false
     let allocs = false
+    let full = false
     let options = true
     while i < argv.len() {
         let a = argv[i].clone()
@@ -209,6 +213,7 @@ pub fn parse(argv: [str]) -> Line fails { UsageError } {
         else if options && verb == "show" && a == "--code" { code = true }
         else if options && verb == "diff" && a == "--calls" { calls = true }
         else if options && verb == "diff" && a == "--allocs" { allocs = true }
+        else if options && verb == "diff" && a == "--full" { full = true }
         else if options && verb == "diff" && a == "--runs" {
             let n = if i < argv.len() { digits(argv[i]) ?? 0u64 } else { 0u64 }
             if n == 0u64 || n > MOST_REPEATS { fail UsageError { msg: "--runs needs a number from 1 to ${MOST_REPEATS}" } }
@@ -234,10 +239,10 @@ pub fn parse(argv: [str]) -> Line fails { UsageError } {
         else if verb == "around" { around_command(rest.view_of())? }
         else if verb == "diff" && repeats > 0u64 {
             if rest.len() != 2u64 { fail UsageError { msg: "diff --runs needs two commands, A and B, each one word: 'program args'" } }
-            Command.Repeat { options: RecordOptions { calls, allocs }, n: repeats, a: shell_words(rest[0u64])?, b: shell_words(rest[1u64])? }
+            Command.Repeat { options: RecordOptions { calls, allocs, full }, n: repeats, a: shell_words(rest[0u64])?, b: shell_words(rest[1u64])? }
         }
         else if verb == "diff" {
-            if calls || allocs { fail UsageError { msg: "--calls and --allocs are for diff --runs, which records" } }
+            if calls || allocs || full { fail UsageError { msg: "--calls, --allocs and --full are for diff --runs, which records" } }
             if rest.len() != 2u64 { fail UsageError { msg: "diff needs two run lists, A and B" } }
             Command.Diff { a: parse_runs(rest[0u64])?, b: parse_runs(rest[1u64])? }
         }
