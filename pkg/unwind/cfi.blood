@@ -197,11 +197,7 @@ pub struct Machine {
 }
 
 pub fn fresh_rules() -> Vec<RegRule> {
-    let v: Vec<RegRule> = Vec.new()
-    for i in 0u64..NREGS {
-        v.push(.Unset)
-    }
-    v
+    Vec.filled(NREGS, RegRule.Unset)
 }
 
 pub fn new_machine() -> Machine {

@@ -228,7 +228,7 @@ pub struct Abbrev { pub code: u64, pub tag: u64, pub children: bool, pub attrs: 
         if code == 0u64 { break }
         let tag = uleb(d, mut c)?
         let ch = fixed(d, mut c, 1u64)?
-        let attrs = Vec.new<AttrSpec>()
+        let attrs = Vec.with_capacity<AttrSpec>(8u64)
         while true {
             let name = uleb(d, mut c)?
             let form = uleb(d, mut c)?
