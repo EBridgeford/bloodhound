@@ -55,7 +55,6 @@ struct EpollRound { who: Caller, stop: Stop, pipes: Vec<u64> }
 pub struct Polls {
     priv pollers: Vec<Watcher>
     priv kids: Map<u32, Offspring>
-    priv unread: Vec<u32>    // pids that exec'd and were not read
     priv gone: Vec<Closer>
     priv next_gone: u64
     priv rounds: Vec<EpollRound>
@@ -63,7 +62,7 @@ pub struct Polls {
 }
 
 pub fn Polls.new() -> Polls {
-    Polls { pollers: [], kids: Map.new(), unread: [], gone: [], next_gone: 0u64, rounds: [], stir: false }
+    Polls { pollers: [], kids: Map.new(), gone: [], next_gone: 0u64, rounds: [], stir: false }
 }
 
 /// a new process; `thread` is the index of its first
@@ -77,13 +76,26 @@ pub fn Polls.execed(mut p: Polls, pid: u32) {
     kid.execed = true
     kid.read = false
     p.kids.insert(pid, kid)
-    p.unread.push(pid)
 }
 
 /// the process ended at `t`
 pub fn Polls.died(mut p: Polls, pid: u32, t: u64) {
-    for i in 0u64..p.pollers.len() {
-        if p.pollers[i].pid == pid { p.pollers[i].seen_end = 0u64 }
+    // its threads' places are free for others
+    let i = 0u64
+    while i < p.pollers.len() {
+        if p.pollers[i].pid != pid {
+            i += 1u64
+            continue
+        }
+        let last = p.pollers.len() - 1u64
+        if i < last {
+            let pipes = p.pollers[last].pipes.clone()
+            p.pollers[i] = Watcher {
+                thread: p.pollers[last].thread, pid: p.pollers[last].pid, epfd: p.pollers[last].epfd, pipes,
+                read_at: p.pollers[last].read_at, wanted: p.pollers[last].wanted, seen_end: p.pollers[last].seen_end
+            }
+        }
+        p.pollers.truncate(last)
     }
     let .Some(kid) = p.kids.lookup(pid) else { return }
     let _ = p.kids.remove(pid)
@@ -203,20 +215,17 @@ pub fn Polls.set_read(mut p: Polls, thread: u32, now: u64, pipes: Vec<u64>) {
     }
 }
 
-/// children of processes that wait in epoll which are to be read now, at most KIDS_A_ROUND of them
+/// children of processes that wait in epoll which have exec'd and are to be read now, at most KIDS_A_ROUND of them
 pub fn Polls.kids_wanted(mut p: Polls) -> Vec<u32> {
     let out: Vec<u32> = []
-    let rest: Vec<u32> = []
-    for pid in p.unread {
-        let .Some(kid) = p.kids.lookup(pid) else { continue }
-        if kid.read { continue }
-        let polled = false
+    for e in p.kids.entries() {
+        if !e.1.execed || e.1.read || out.len() >= KIDS_A_ROUND { continue }
         for i in 0u64..p.pollers.len() {
-            if p.pollers[i].pid == kid.ppid { polled = true }
+            if p.pollers[i].pid != e.1.ppid { continue }
+            out.push(e.0)
+            break
         }
-        if polled && out.len() < KIDS_A_ROUND { out.push(pid) } else { rest.push(pid) }
     }
-    p.unread = rest
     p.stir = false
     out
 }
