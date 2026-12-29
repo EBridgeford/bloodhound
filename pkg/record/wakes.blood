@@ -567,6 +567,8 @@ priv fn Wakes.wake_done(mut w: Wakes, c: u32, t: u64, ret: Option<i64>) {
     w.drop_call(c)
     w.settle(word)
     w.settle(word2)
+    w.drop_word(word)
+    w.drop_word(word2)
 }
 
 /// a call whose return was lost: the waits it is attached to are not whole
@@ -729,6 +731,8 @@ priv fn Wakes.wait_done(mut w: Wakes, i: u32, t: u64, ret: Option<i64>, gaps: Ga
     }
     w.settle(word)
     w.settle(word2)
+    w.drop_word(word)
+    w.drop_word(word2)
 }
 
 /// decide every wait that something has changed for

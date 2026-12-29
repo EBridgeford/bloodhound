@@ -34,6 +34,12 @@ says why; `dir` is then "". The caller provides `bh_sys.Sys.Live`, `bh_sys.Raw`,
 more, everything before the oldest dropped one is distrusted. A wait is taken for traced only when its entry was seen and no gap
 lies between the entry and the block.
 
+## Bursts of calls
+
+In a burst merging takes longer than a ring of calls has room for, so the rings are emptied again every 128 records
+merged, while under 96 MiB is held for merging. A stage at least doubles when it grows and is compacted only when what
+was taken is the larger part, so a burst moves each byte a bounded number of times.
+
 ## Who ended a wait
 
 The rule is in docs/profiler-design.md and in `wakes.blood`, which holds only calls that are going on and waits that are undecided,

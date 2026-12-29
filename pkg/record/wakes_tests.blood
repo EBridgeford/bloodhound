@@ -361,3 +361,19 @@ test "a wait still going on when the run ends has no row" {
     w.abandon_open()
     assert w.out.is_empty()
 }
+
+test "a word nobody waits on or wakes is not kept" {
+    let w = Wakes.new()
+    for i in 0u64..100u64 {
+        w.wake(i, mine(2u32), futex_call(PRIVATE_WAKE, WORD + i * 4u64, .Private))
+        w.done(i, 2u32, 0i64)
+    }
+    let f = futex_call(133u32, OTHER, .Private)      // WAKE_OP, private
+    f.addr2 = WORD
+    w.wake(200u64, mine(2u32), f)
+    w.wait_on(201u64, mine(1u32), futex_call(132u32 - 4u32, OTHER, .Private))
+    w.done(202u64, 2u32, 1i64)
+    w.woke(203u64, 1u32, 0i64)
+    w.finish_pending()
+    assert w.word_ids.len() == 0u64
+}

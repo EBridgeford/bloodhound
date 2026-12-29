@@ -8,7 +8,8 @@ pub fn Ring.fill(mut r: Ring) -> u64 needs { bh_sys.Raw } {
     std.sync.fence(std.sync.Ordering.Acquire)
     let n = head.saturating_sub(r.tail)
     if n == 0u64 || n > r.size { return 0u64 }
-    if r.lo > 0u64 {
+    // what was taken is dropped once it is the larger part, or the room is needed: each byte moves once or twice
+    if r.lo > 0u64 && (r.lo >= r.hi - r.lo || r.hi + n > r.stage.len()) {
         let keep = r.hi - r.lo
         if keep > 0u64 {
             let from = r.lo
@@ -18,7 +19,8 @@ pub fn Ring.fill(mut r: Ring) -> u64 needs { bh_sys.Raw } {
         r.hi = keep
     }
     if r.hi + n > r.stage.len() {
-        let want = r.hi + n + r.size
+        // at least doubled, so that a burst does not copy what is held over and over
+        let want = std.num.max(r.hi + n + r.size, r.stage.len() * 2u64)
         r.stage.resize(want, 0u8)
     }
     let start = r.tail % r.size
