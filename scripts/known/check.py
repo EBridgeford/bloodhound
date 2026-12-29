@@ -1333,7 +1333,7 @@ def faults_by_name(res):
     out = collections.defaultdict(lambda: {"own": 0, "own_share": 0.0, "own_range": 0.0, "counted": None})
     for r in res.tables["faults"]:
         name = str(names.get(str(r["function"])))
-        out[name] = {k: r[k] for k in ("own", "own_share", "own_range", "counted")}
+        out[name] = {k: r[k] for k in ("own", "total", "own_share", "own_range", "counted")}
     return out
 
 
@@ -1348,8 +1348,9 @@ def check_exact_faults(label, res, want):
     got = faults_by_name(res)
     exact(f"{label}: every fault recorded", ["exact"], sorted({f["counted"] for f in got.values()}))
     for name, pages in want.items():
-        own = sum(f["own"] for n, f in got.items() if is_function(n, name))
-        near(f"{label}: faults in {name}", pages, own, PAGES_SLACK, "faults")
+        # with callees: in Rust the write itself is a library function inlined into the program's
+        total = sum(f["total"] for n, f in got.items() if is_function(n, name))
+        near(f"{label}: faults in {name}", pages, total, PAGES_SLACK, "faults")
     check_mem_text(label, res)
 
 
