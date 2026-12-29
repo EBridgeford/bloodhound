@@ -31,23 +31,21 @@ pub fn write_wrapped(data_base: u64, data: u64, at: u64, src: [u8]) needs { Raw 
 }
 
 pub fn load_u64(addr: u64) -> u64 needs { Raw } {
-    let b = std.bytes.Bytes.zeroed(8u64)
-    copy_in(mut b, 0u64, addr, 8u64)
-    let rd = std.bytes.Reader.new(b.view_of())
-    rd.u64_le() ?? 0u64
+    let b: [u8; 8] = [0u8; 8]
+    let _ = Raw.c_memcpy_from(mut b, addr, 8u64)
+    std.bytes.load_u64_le(b, 0u64)
 }
 
 pub fn load_u32(addr: u64) -> u32 needs { Raw } {
-    let b = std.bytes.Bytes.zeroed(4u64)
-    copy_in(mut b, 0u64, addr, 4u64)
-    let rd = std.bytes.Reader.new(b.view_of())
-    rd.u32_le() ?? 0u32
+    let b: [u8; 4] = [0u8; 4]
+    let _ = Raw.c_memcpy_from(mut b, addr, 4u64)
+    std.bytes.load_u32_le(b, 0u64)
 }
 
 pub fn store_u64(addr: u64, v: u64) needs { Raw } {
-    let b = std.bytes.Bytes.zeroed(8u64)
-    b.put_u64_le(0u64, v)
-    copy_out(addr, b.view_of())
+    let b: [u8; 8] = [0u8; 8]
+    for i in 0u64..8u64 { b[i] = ((v >> (8u64 * i)) & 255u64).to_u8() }
+    copy_out(addr, b)
 }
 
 // Rounds x up to a multiple of 8.

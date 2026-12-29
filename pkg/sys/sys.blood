@@ -295,17 +295,16 @@ pub layer Sys.Live: Sys needs { Raw, Child } {
         }
     }
     fn clock_ns(clockid: i32) -> i64 {
-        let ts = std.bytes.Bytes.zeroed(16u64)
+        let ts: [u8; 16] = [0u8; 16]
         let r = {
-            match try Raw.c_clock_gettime(clockid, mut ts.slice_mut(0u64, 16u64)) {
+            match try Raw.c_clock_gettime(clockid, mut ts) {
                 .Ok(_) => 0i64,
                 .Err(e) => neg_errno(e),
             }
         }
         if r < 0i64 { return r }
-        let rd = std.bytes.Reader.new(ts.view_of())
-        let sec = rd.u64_le() ?? 0u64
-        let nsec = rd.u64_le() ?? 0u64
+        let sec = std.bytes.load_u64_le(ts, 0u64)
+        let nsec = std.bytes.load_u64_le(ts, 8u64)
         (sec * 1000000000u64 + nsec).to_i64()
     }
     fn getpid() -> i64 {
