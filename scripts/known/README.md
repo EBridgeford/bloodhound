@@ -36,6 +36,15 @@ and lifetimes, the thread or process CPU clock for work.
 | `phases` | futex calls in each of four 2 s phases, at a set rate, so many that tracing runs in windows | Counts exact. The program's clock starts a moment after the run's |
 | `deaths` | Output and exit status without the profiler | Exact |
 
+## The chain of waits
+
+`chain` (C) and `chain-rs` check `show chain`: programs whose chain from the end of the main thread is known by
+construction (`fixtures/known/chain.c`, `chain.rs`): threads handing on by semaphore, lock and join, a child process, a
+sleep, a pipe read (the gap, C only), and threads that run all the time and are on no chain. Checked: the threads in
+order, each step's length and boundary within 10 ms (what a time slice on a busy machine can put between the program's
+clock read and the call that follows it), the states adding up to the length, the sleep and the gap, and each step's
+function against its thread CPU time.
+
 ## Who ended a wait
 
 `wakers` (cases also `wakers-rs`, `wakers-blood`) and `contend` check the tables `wakes` and `locks` and the columns `how`,

@@ -127,7 +127,7 @@ Without a run the latest is used. Times are ns. Columns are exact unless marked.
 | `wait_times` | `run, wait, count, total_ns, max_ns, stack_is` | Times exact. `stack_is` is `exact` or `last sample before` |
 | `wait_lengths` | `run, wait, from_ns, to_ns, count, total_ns` | Exact |
 | `calls` | `run, call, function, count, total_ns, blocked_ns, counted` | `counted` is `exact` or `partial` |
-| `threads` | `run, id, tid, process, name, start_ns, end_ns, running_ns, pushed_off_ns, blocked_ns, samples` | Exact |
+| `threads` | `run, id, tid, process, name, start_ns, end_ns, running_ns, pushed_off_ns, blocked_ns, samples, creator` | Exact. `creator` is the thread that made it, NULL when not known |
 | `processes` | `run, id, pid, parent, name, command, start_ns, end_ns, threads, running_ns` | Exact |
 | `wakes` | `run, wait, how, function, place, lock, count, total_ns, max_ns` | How waits in `futex`, `wait4` and `waitid` ended. `how` is `thread`, `thread exit`, `child exit`, `timeout`, `signal`, `one of several`, `not traced` or `not seen`. `function` and `place` are where the waker made its call; `function` by the rule of `calls.function`. Exact where it names a waker. From the sums, so whole when rows were dropped |
 | `locks` | `run, id, process, name, address, waits, total_ns` | Words that threads waited on with `futex`. `id` is `k1`, `k2` ... by total waiting time, within the run. `name` is a data symbol of a binary and the offset in it (`jobq::QUEUE+8`) for a word in the writable data of a file that is still the recorded one, else NULL. `address` is text, `0x...` |
@@ -158,6 +158,7 @@ CPU time, so important ones stay short. `t1` (thread) and `p1` (process) count w
     bloodhound run [--calls] PROGRAM ARGS...
     bloodhound show [RUN...] [ID...] [--code]
     bloodhound show [RUN...] [t1] [--from S] [--to S] [--slices N]
+    bloodhound show [RUN...] chain [--from S] [--to S] [--slices N]
     bloodhound around ID [RUN]
     bloodhound diff A B            A and B are r1, r1..r5 or r1,r3
     bloodhound query [RUN...] [--from S] [--to S] "SQL"      or query --schema [TABLE]
@@ -168,7 +169,7 @@ CPU time, so important ones stay short. `t1` (thread) and `p1` (process) count w
 - If the profiler cannot work, the program still runs, and one line on stderr says what is missing.
 - `--json` before or after any command's arguments (but before PROGRAM for `run`) gives the same facts as JSON.
 - Exit codes: `run` gives the program's; the others 0, or 2 for a wrong request.
-- The summary is at most 2,048 bytes, `diff` at most 3,000, one `--code` listing at most 3,000, a thread at most 3,000 (more only when over 20 slices are asked for) and `query --schema` at most 2,048. Rows
+- The summary is at most 2,048 bytes, `diff` at most 3,000, one `--code` listing at most 3,000, a thread or a chain at most 3,000 (more only when over 20 slices are asked for) and `query --schema` at most 2,048. Rows
   left out are counted.
 - `query` prints at most 30 rows as text, or as many as the statement's LIMIT. When rows are left out, the first line says how many, and so does a
   line on stderr. `--json` holds every row.
@@ -269,6 +270,38 @@ wake-ups in other calls and uncontended locks; for a run with no rows it says wa
 That a thread woke a wait is said only for `how` = `thread`. A lock taken without waiting is not seen, so nothing here says who
 had a lock at a given time.
 
+### The chain of waits behind the end of a run
+
+`show chain` walks back from the end of the main thread through who woke whom, across threads and processes, to `--from`
+(the start); `--to` moves the end, which is always on `t1`. At each moment the chain is on one thread, so its states add
+up to the length of the range. Other threads may have run at the same time, and shortening a piece on the chain can make
+another chain the longest.
+
+The rule (`pkg/store/chain.blood`), at thread X and time T:
+
+- X ran or was pushed off the CPU back to the end of its last blocked stop before T.
+- That stop, by how it ended: woken by a thread: from the call to X running is "waking up", and the chain goes on with
+  the waker at the time of its call. A thread's exit: the same, with that thread. A child's exit: the same, with the
+  thread of the child that ended last. A timeout, or a stop in `nanosleep` or `clock_nanosleep` where the call is
+  known: a timer, on X. Anything else (a signal, one of several, not traced, not seen, or a call for which who ends it
+  is not recorded, such as `read` or `epoll_wait`): **not known**, on X, and the chain goes on with X before the stop.
+  A waker is never guessed.
+- At X's beginning it goes on with the thread that made X; the wait for X's first CPU is "starting", counted with pushed
+  off. A thread whose creator is not recorded ends the walk: the rest is not known.
+- Where events were dropped or cannot be read, the walk starts later and says so.
+
+It reads the event blocks once, latest end first, holding the events of the blocks whose times overlap (normally one
+block, about 25,000 events), one interval for each thread, the rows of `wakes` (8 MiB on disk at most), up to 10,000
+pieces and 200,000 intervals of unknown waits. A second reading, block by block, says what ran during the three largest
+groups of unknown waits.
+
+The text (at most 3,000 bytes; more only for over 20 rows) gives the time by state, the running time on the chain by
+function (the parts rule; ± from sampling) with the program that had most of it, the places where the chain could not go
+on with what ran meanwhile, and the chain over time: about 20 rows (`--slices` up to 200), each with its thread and its
+largest function or wait. A stretch on one thread of a 40th of the range or more is its own row before neighbours are
+joined. `--json` has all pieces, the latest 10,000 when there are more. Limits: time of a waker blocked in a call that
+is not recorded stays on the waiter; lost switch records make a wait count as running (the text says when records were
+lost); a run of an older version has no creators, so its chain ends at the first thread's beginning it meets.
 ### Call sites
 
 `show fN` lists where samples passed into and out of the function, one row for each call site: samples, the function on the far side,
