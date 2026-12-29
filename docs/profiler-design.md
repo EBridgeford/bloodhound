@@ -382,13 +382,17 @@ time it was blocked: only that stop ended with the call's return.
 - A private word is one (process, address). A shared word is what the process has mapped there, read from `/proc/PID/maps`: the same
   file and offset in two processes are one word. When a shared wake of another process cannot be placed, shared waits it overlaps
   get no waker.
-- glibc's `pthread_join` sleeps with `FUTEX_WAIT_BITSET`, not marked private, on the word that holds the joined thread's id, with that
-  id as the value. Such a wait, returning 0, is ended by that thread's end when the record of its end comes during the wait or up
-  to 10 ms after it (the kernel wakes the joiner before it writes the record) and no traced wake call on that address went on during
-  it. Any other value or operation is an ordinary wait (musl's join is woken by a wake call).
+- A wait that could be `pthread_join`'s is `FUTEX_WAIT_BITSET` for any bit, not marked private, on the process's own
+  memory, returning 0, with no traced wake call on the word during it. Older glibc waits for the joined thread's id, which
+  names it. Later glibc (2.44 here) waits for a state in the joined thread's own block at the top of its stack: the thread
+  is then the one of the process whose stack pointer, as last seen at a sample, traced call or outside read, lies within
+  16 KiB below the word, 16 KiB being the smallest stack a thread may have, and which was started before the wait began.
+  Its end must be recorded during the wait or up to 10 ms after it (the kernel wakes the joiner before it writes the
+  record); two such threads, or one never seen, leave the wait `not seen`. This is what glibc's layout gives, not
+  something the kernel states. musl's join is woken by a wake call and needs no rule.
 - A `wait4` that was not traced, in a stop read from outside (so over 5 ms): without `WNOHANG`, `WUNTRACED`, `WCONTINUED`,
   `__WCLONE` or `__WNOTHREAD`, and for any child or one by number, it was woken by the first such child's end recorded during the
-  stop. Not known: a process group; another thread of the process also waiting for children during the stop (`one of several`; one
+  stop that no earlier wait was given. Not known: a process group; another thread of the process also waiting for children during the stop (`one of several`; one
   that only polls with `WNOHANG` is not seen); records lost then; a child's end in the millisecond before the stop. Shorter waits
   have no call and no row.
 - A traced `wait4` or `waitid` (`--calls`) ends with the child it returned, when the record of that child's end came before the waiter ran again. A child
