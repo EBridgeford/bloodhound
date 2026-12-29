@@ -23,18 +23,19 @@ fn region(pages: usize) -> *mut u8 {
 }
 
 macro_rules! touch {
-    ($name:ident) => {
+    // each writes its own value, so that the compiler does not fold the three into one
+    ($name:ident, $value:literal) => {
         #[inline(never)]
         fn $name(p: *mut u8, pages: usize) {
             for i in 0..pages {
-                unsafe { p.add(i * PAGE).write_volatile(1) }
+                unsafe { p.add(i * PAGE).write_volatile($value) }
             }
         }
     };
 }
-touch!(rs_a);
-touch!(rs_b);
-touch!(rs_c);
+touch!(rs_a, 1);
+touch!(rs_b, 2);
+touch!(rs_c, 3);
 
 fn in_pieces(fill: fn(*mut u8, usize), p: *mut u8, pages: usize) {
     for done in (0..pages).step_by(500) {
