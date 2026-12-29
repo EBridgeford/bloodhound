@@ -35,6 +35,7 @@ pub struct Core {
     stacks: Stacks
     wakes: Wakes
     ends: Ends
+    polls: Polls
     threads: Threads
     procs: Procs
     out: Vec<Out>
@@ -80,7 +81,7 @@ pub struct Core {
 
 pub fn Core.new(main_pid: u32, name: str, exe: str, args: Vec<str>, outside_on: bool, check: bool) -> Core {
     let c = Core {
-        stacks: Stacks.new(), wakes: Wakes.new(), ends: Ends.new(), threads: Threads.new(), procs: Procs.new(), out: Vec.with_capacity(HELD_EVENTS), slow: Slowest.new()
+        stacks: Stacks.new(), wakes: Wakes.new(), ends: Ends.new(), polls: Polls.new(), threads: Threads.new(), procs: Procs.new(), out: Vec.with_capacity(HELD_EVENTS), slow: Slowest.new()
         gaps: Gaps.new(), cache: Tab.new(CACHE_SLOTS), wants: [], wants_at: 0u64, described: Map.new(), losses: [], ended: []
         addrs: Vec.with_capacity(HEADROOM), main_pid, latest: 0u64, main_exec_seen: false, check, outside_on, samples: 0u64, sample_weight: 0u64, faults: 0u64, faults_sampled: 0u64, fault_spread: 0u64, fault_stood_for: 0u64, switches: 0u64, execs: 0u64
         enters: 0u64, leaves: 0u64, lost: 0u64, lost_calls: 0u64, unmatched: 0u64, same: 0u64, differ: 0u64,
@@ -172,6 +173,7 @@ fn Core.take(mut c: Core) {
 
 /// decide every wait that is over, before its epoch is written
 pub fn Core.settle_waits(mut c: Core) {
+    c.polls.decide(std.u64.MAX, mut c.wakes.out)
     c.wakes.finish_pending()
     c.take()
 }
@@ -363,6 +365,8 @@ fn Core.end_stop(mut c: Core, slot: u32, t: u64) {
     } else if read && th.out_nr == SYS_WAIT4 {
         c.waited_for_child(slot, Stop { t: th.since, dur, stack: st, what, call })
     }
+    let epfd = if read && is_epoll_wait(th.out_nr) { Option<u32>.Some(th.out_a0.to_u32()) } else { Option<u32>.None }
+    c.polls.stopped(c.caller(slot), Stop { t: th.since, dur, stack: st, what, call }, epfd, !traced && (!read || th.out_nr == bh_runlog.NO_CALL))
     c.slow.offer(bh_runlog.SlowWait {
         epoch: c.stacks.epoch, event: bh_runlog.Event { thread: th.id, kind: what, t_ns: th.since, dur_ns: dur, site }
     })
@@ -401,6 +405,10 @@ fn Core.waited_for_child(mut c: Core, slot: u32, stop: Stop) {
 pub fn Core.switch(mut c: Core, t: u64, tid: u32, pid: u32, out: bool, preempted: bool) {
     c.switches += 1u64
     c.latest = std.num.max(c.latest, t)
+    if c.polls.due(t) {
+        c.polls.decide(t, mut c.wakes.out)
+        c.take()
+    }
     if tid == 0u32 { return }
     // the last switch of a thread comes after its exit record
     if out && c.threads.find(tid).is_none() { return }
@@ -439,6 +447,7 @@ fn Core.end_thread(mut c: Core, slot: u32, t: u64) {
     let leader = c.procs.slots[proc.to_u64()].leader
     if c.procs.leave(proc, t) {
         c.wakes.process_ended(t, pid, ppid, leader)
+        c.polls.died(pid, t)
         let _ = c.described.remove(pid)
         c.ended.push(pid)
     }
@@ -487,6 +496,7 @@ pub fn Core.fork(mut c: Core, t: u64, pid: u32, ppid: u32, tid: u32, ptid: u32) 
     // it waits for a CPU until its first switch in
     let slot = c.new_thread(tid, pid, proc, name, t, true, creator)
     c.emit(slot, bh_runlog.START, t, 0u64, bh_runlog.NO_SITE)
+    if pid != ppid { c.polls.born(pid, ppid, c.threads.live[slot.to_u64()].id) }
 }
 
 /// a name record: a program was exec'd, or a thread renamed itself
@@ -516,6 +526,7 @@ pub fn Core.comm(mut c: Core, t: u64, pid: u32, tid: u32, name: str, exec: bool)
         c.procs.exec(proc, name)
     }
     c.procs.slots[proc.to_u64()].exec_t = t
+    c.polls.execed(pid)
     c.emit(slot, bh_runlog.EXEC, t, 0u64, bh_runlog.NO_SITE)
     // what was read of a later exec stays for its own record
     let mine = false
@@ -599,6 +610,8 @@ pub fn Core.outside_args(mut c: Core, w: Want, a0: u64, a2: u64) {
     if c.threads.live[s].tid != w.tid || c.threads.live[s].since != w.off || !c.threads.live[s].off { return }
     c.threads.live[s].out_a0 = a0
     c.threads.live[s].out_a2 = a2
+    let th = c.threads.live[s]
+    if th.out_off == th.since && is_epoll_wait(th.out_nr) { c.polls.waiting(th.id, th.pid, a0.to_u32(), th.out_end) }
 }
 
 /// a stack read from outside, finished at `end`; it counts only if the thread is still in the same stop
@@ -667,6 +680,7 @@ pub fn Core.finish(mut c: Core, at: u64) -> u64 {
         c.threads.recs[i].end_ns = t
         c.procs.recs[th.proc.to_u64()].end_ns = t
     }
+    c.polls.decide(std.u64.MAX, mut c.wakes.out)
     c.wakes.finish_pending()
     c.take()
     left.len()

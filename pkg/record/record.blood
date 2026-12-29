@@ -532,6 +532,7 @@ priv fn watch(
             outside.look(mut core, want, start_ns)
             reads += 1u64
         }
+        read_pipes(mut core, t)
 
         if t >= next_check {
             let cpu = core.threads.cpu_ns(t.saturating_sub(LAG_NS))

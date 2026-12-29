@@ -23,6 +23,7 @@ says why; `dir` is then "". The caller provides `bh_sys.Sys.Live`, `bh_sys.Raw`,
 | `frames.blood`, `deep.blood` | Whether a program keeps frame pointers; callers from copies of the stack |
 | `leaf.blood` | Callers that the frame pointer chain skips |
 | `wakes.blood`, `ends.blood`, `places.blood` | Who ended each wait (no I/O); its rows, sums and locks; where a shared word is |
+| `pipes.blood` | Waits in epoll during which a child's pipe closed: observed, not proved |
 | `decode.blood`, `wrappers.blood` | Records to calls on the state machine; frames libc's walk skips |
 | `names.blood`, `outside.blood` | `/proc` of a program just exec'd; stacks read from outside |
 | `limit.blood`, `disk.blood`, `govern.blood` | Cost and disk budgets, the estimate that is reported, and the reductions |

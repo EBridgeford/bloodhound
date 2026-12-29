@@ -67,6 +67,9 @@ pub const BY_SIGNAL: u8 = 4u8        // the call was interrupted
 pub const BY_SEVERAL: u8 = 5u8       // calls of more than one thread could have
 pub const NOT_TRACED: u8 = 6u8       // tracing was off, or records were lost, for some of the wait
 pub const NOT_SEEN: u8 = 7u8         // traced throughout, and no call seen that could have: the kernel, or a process outside the run
+/// NOT PROVED: a wait in epoll during which the last process known to write to a pipe of its set ended. `waker` is
+/// that process's first thread and `wake_ns` its end; readers must never show it as a proved waker.
+pub const PIPE_CLOSED: u8 = 8u8
 
 pub const NO_THREAD: u32 = 4294967295u32
 pub const NO_LOCK: u32 = 4294967295u32
