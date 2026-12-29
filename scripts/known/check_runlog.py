@@ -26,7 +26,7 @@ import zstandard
 
 NO_SITE = 0xFFFFFFFF
 M64 = (1 << 64) - 1
-SAMPLE, PUSHED, WAIT_TRACED, WAIT_LAST, CALL = 0, 1, 2, 4, 5
+SAMPLE, PUSHED, WAIT_TRACED, WAIT_LAST, CALL, FAULT = 0, 1, 2, 4, 5, 9
 PENDING_FILE = 0xFFFFFFFF
 THREAD_MAX = 1 << 22
 DICT_MAX = 131072
@@ -178,7 +178,7 @@ def block_events(b, data):
 
 
 def end_of(kind, t, dur):
-    return t if kind == SAMPLE else min(M64, t + dur)
+    return t if kind in (SAMPLE, FAULT) else min(M64, t + dur)
 
 
 def pending(path):
@@ -267,7 +267,7 @@ def decode(path):
         c = Cur(content)
         if kind == 1:
             version = c.int()
-            assert version in (3, 4, 5), "version"
+            assert version in (3, 4, 5, 6), "version"
             r["args"] = c.list(c.text)
             r["cwd"], r["started"], r["sampler"] = c.text(), c.int(), c.text()
             c.int(), c.int()
@@ -354,6 +354,11 @@ def decode(path):
             r["end"] = [c.int(), c.int(), c.int(), c.int(), c.list(lambda: [c.text(), c.int()])] + [c.int() for _ in range(5)]
         elif kind in (11, 12):
             continue    # sums of wakes and locks: bh_runlog's own tests read them
+        elif kind == 14:    # resident memory: parsed to its end, the values left to bh_runlog's tests
+            c.byte()
+            c.list(lambda: [c.site(), c.int(), c.int()])
+        elif kind == 15:
+            c.list(lambda: [c.int(), c.int()])
         else:
             raise AssertionError(f"kind {kind} in stacks")
         c.done()
@@ -450,7 +455,7 @@ def decode(path):
                     s["blocked"] += dur
                 if kind == PUSHED or WAIT_TRACED <= kind <= WAIT_LAST:
                     s["stops"] += 1
-            if kind <= CALL and site != NO_SITE:
+            if (kind <= CALL or kind == FAULT) and site != NO_SITE:
                 count(site, 1, dur, dur, blocked)
                 if WAIT_TRACED <= kind <= WAIT_LAST:
                     bucket(site, max(dur.bit_length() - 1, 0), 1, dur)

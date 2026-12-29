@@ -1,0 +1,257 @@
+namespace bh_record
+
+// Resident memory of the run's live processes, read from /proc while the program runs. Each process counts the pages
+// it shares with others, so a sum over processes counts those more than once.
+
+/// how far apart the readings are at first; twice as far each time there are MOST_TICKS of them
+const FIRST_INTERVAL: u64 = 50000000u64
+const MOST_TICKS: u64 = 2048u64
+/// With many processes not all are read each time: those that hold the most, whose files stay open, and in turn
+/// this many others. A process's last reading stands until the next one.
+const LARGEST: u64 = 32u64
+const IN_TURN: u64 = 16u64
+/// the processes whose own series is kept: the first, and the largest at each reading
+const SERIES: u64 = 8u64
+/// readings between two of the first process's own peak (VmHWM)
+const PEAK_EVERY: u64 = 20u64
+
+@derive(Copy)
+priv struct Watch {
+    uid: u32          // the process's index
+    pid: u32
+    fd: i32           // its statm, -1 when not held open
+    bytes: u64        // the last reading, 0 while never read
+    peak: u64         // the most that was read, or VmHWM
+    told: u64         // the peak last written
+}
+
+pub struct Memory {
+    watched: Vec<Watch>
+    interval: u64
+    next: u64
+    ticks: u64          // readings in `points`
+    taken: u64          // readings so far
+    turn: u64
+    points: Vec<bh_runlog.MemPoint>   // of one reading together, the sum first
+    written: u64        // those the writer has
+    rewrite: bool       // some it has were thinned away
+    gone: Vec<bh_runlog.MemPeak>      // peaks of processes that ended, not yet written
+    peak: u64           // the highest sum
+    peak_at: u64
+    scratch: u64        // a page for paths and what is read, 0 for none
+}
+
+pub fn Memory.new() -> Memory needs { bh_sys.Sys } {
+    let p = bh_sys.Sys.map_anon(4096u64)
+    Memory {
+        watched: [], interval: FIRST_INTERVAL, next: 0u64, ticks: 0u64, taken: 0u64, turn: 0u64, points: [], written: 0u64,
+        rewrite: false, gone: [], peak: 0u64, peak_at: 0u64, scratch: if p < 0i64 { 0u64 } else { p.to_u64() }
+    }
+}
+
+/// when the next reading is due
+pub fn Memory.due(m: Memory) -> u64 { m.next }
+
+pub fn Memory.interval_ns(m: Memory) -> u64 { m.interval }
+
+priv fn open_path(scratch: u64, path: str) -> i32 needs { bh_sys.Sys, bh_sys.Raw } {
+    let p = std.bytes.Bytes.new()
+    p.push_str(path)
+    p.push_byte(0u8)
+    let _ = bh_sys.Sys.poke(scratch, p.view_of())
+    // open, O_CLOEXEC
+    match try bh_sys.Raw.c_syscall6(2i64, scratch.to_i64(), 524288i64, 0i64, 0i64, 0i64) {
+        .Ok(fd) => fd.to_i32(),
+        .Err(_) => -1i32,
+    }
+}
+
+/// the second number of a statm file, in bytes; 0 when it cannot be read, as of a process that has ended
+priv fn resident(scratch: u64, fd: i32) -> u64 needs { bh_sys.Sys, bh_sys.Raw } {
+    let n = match try bh_sys.Raw.c_syscall6(17i64, fd.to_i64(), (scratch + 256u64).to_i64(), 128i64, 0i64, 0i64) {
+        .Ok(n) => n,
+        .Err(_) => 0i64,
+    }
+    if n <= 0i64 { return 0u64 }
+    let b = std.bytes.Bytes.zeroed(128u64)
+    let _ = bh_sys.Sys.peek(scratch + 256u64, mut b.slice_mut(0u64, 128u64))
+    let i = 0u64
+    let len = std.num.min(n.to_u64(), 128u64)
+    while i < len && b.byte(i) != ' ' { i += 1u64 }
+    i += 1u64
+    let pages = 0u64
+    while i < len && b.byte(i) >= '0' && b.byte(i) <= '9' {
+        pages = pages * 10u64 + (b.byte(i) - '0').to_u64()
+        i += 1u64
+    }
+    pages * 4096u64
+}
+
+/// the kernel's own peak of the process since it last exec'd
+fn high_water(pid: u32) -> u64 needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/$pid/status") ?? ""
+    for line in text.lines() {
+        if !line.starts_with("VmHWM:") { continue }
+        for word in line.split(" ") {
+            let n: Option<u64> = try std.num.parse_u64(word.trim().clone())
+            if n is .Some(kb) { return kb * 1024u64 }
+        }
+    }
+    0u64
+}
+
+/// make the list of watched processes that of the live ones
+fn Memory.follow(mut m: Memory, core: Core) needs { bh_sys.Sys } {
+    let at: Map<u32, u64> = Map.new()
+    for i in 0u64..m.watched.len() { at.insert(m.watched[i].uid, i) }
+    let next: Vec<Watch> = []
+    for s in 0u64..core.procs.slots.len() {
+        let uid = core.procs.slots[s].uid
+        if uid == NO_PROC { continue }
+        if at.lookup(uid) is .Some(i) {
+            next.push(m.watched[i])
+            let _ = at.remove(uid)
+        } else {
+            next.push(Watch { uid, pid: core.procs.slots[s].pid, fd: -1i32, bytes: 0u64, peak: 0u64, told: 0u64 })
+        }
+    }
+    for i in 0u64..m.watched.len() {
+        let w = m.watched[i]
+        if at.lookup(w.uid).is_none() { continue }
+        if w.fd >= 0i32 { let _ = bh_sys.Sys.close(w.fd) }
+        if w.peak > w.told { m.gone.push(bh_runlog.MemPeak { process: w.uid, bytes: w.peak }) }
+    }
+    m.watched = next
+}
+
+fn Memory.read_one(mut m: Memory, i: u64, hold: bool) needs { bh_sys.Sys, bh_sys.Raw, std.sys.Fs } {
+    let w = m.watched[i]
+    let fd = if w.fd >= 0i32 { w.fd } else { open_path(m.scratch, "/proc/${w.pid}/statm") }
+    if fd < 0i32 { return }
+    let bytes = resident(m.scratch, fd)
+    if hold {
+        m.watched[i].fd = fd
+    } else {
+        let _ = bh_sys.Sys.close(fd)
+        m.watched[i].fd = -1i32
+    }
+    // no memory: it is ending, and what was read last stands until it is gone
+    if bytes == 0u64 { return }
+    let first = w.bytes == 0u64
+    m.watched[i].bytes = bytes
+    m.watched[i].peak = std.num.max(m.watched[i].peak, bytes)
+    if first || (w.uid == 0u32 && m.taken % PEAK_EVERY == 0u64) || i == m.taken % std.num.max(m.watched.len(), 1u64) {
+        m.watched[i].peak = std.num.max(m.watched[i].peak, high_water(w.pid))
+    }
+}
+
+/// one reading at run time `t`
+pub fn Memory.read(mut m: Memory, core: Core, t: u64) needs { bh_sys.Sys, bh_sys.Raw, std.sys.Fs } {
+    m.next = t + m.interval
+    // before its exec the first process still has the recorder's memory
+    if !core.main_exec_seen || m.scratch == 0u64 { return }
+    m.follow(core)
+    let order: Vec<u64> = [i for i in 0u64..m.watched.len()]
+    let sizes: Vec<u64> = [w.bytes for w in m.watched]
+    order.sort_by { (a: u64, b: u64) -> std.Ordering => sizes[b].cmp(sizes[a]).then(a.cmp(b)) }
+    let held = 0u64
+    let chosen: Vec<bool> = Vec.filled(m.watched.len(), false)
+    for i in order {
+        if held == LARGEST { break }
+        if sizes[i] == 0u64 { break }
+        chosen[i] = true
+        held += 1u64
+    }
+    // those never read come first among the others, then in turn
+    let others = 0u64
+    let n = m.watched.len()
+    for i in 0u64..n {
+        if others == IN_TURN { break }
+        if !chosen[i] && sizes[i] == 0u64 {
+            m.read_one(i, false)
+            others += 1u64
+        }
+    }
+    let k = 0u64
+    while k < n && others < IN_TURN {
+        let i = (m.turn + k) % n
+        if !chosen[i] && sizes[i] != 0u64 {
+            m.read_one(i, false)
+            others += 1u64
+        }
+        k += 1u64
+    }
+    if n > 0u64 { m.turn = (m.turn + std.num.max(k, 1u64)) % n }
+    for i in 0u64..n { if chosen[i] { m.read_one(i, true) } }
+    m.taken += 1u64
+    m.note(t)
+}
+
+/// keep the sum at `t` and the series
+fn Memory.note(mut m: Memory, t: u64) {
+    let sum = 0u64
+    for w in m.watched { sum += w.bytes }
+    if sum == 0u64 { return }
+    m.points.push(bh_runlog.MemPoint { process: bh_runlog.NO_PROCESS, t_ns: t, bytes: sum })
+    let order: Vec<u64> = [i for i in 0u64..m.watched.len() if m.watched[i].bytes > 0u64]
+    let sizes: Vec<u64> = [if w.uid == 0u32 { std.u64.MAX } else { w.bytes } for w in m.watched]
+    order.sort_by { (a: u64, b: u64) -> std.Ordering => sizes[b].cmp(sizes[a]).then(a.cmp(b)) }
+    for k in 0u64..std.num.min(order.len(), SERIES) {
+        let w = m.watched[order[k]]
+        m.points.push(bh_runlog.MemPoint { process: w.uid, t_ns: t, bytes: w.bytes })
+    }
+    if sum > m.peak {
+        m.peak = sum
+        m.peak_at = t
+    }
+    m.ticks += 1u64
+    if m.ticks >= MOST_TICKS { m.thin() }
+}
+
+/// leave out every other reading, but not the one of the highest sum
+fn Memory.thin(mut m: Memory) {
+    let kept: Vec<bh_runlog.MemPoint> = Vec.with_capacity(m.points.len() / 2u64 + SERIES)
+    let tick = 0u64
+    let last = std.u64.MAX
+    let count = 0u64
+    for p in m.points {
+        if p.t_ns != last {
+            last = p.t_ns
+            tick += 1u64
+            if tick % 2u64 == 0u64 || p.t_ns == m.peak_at { count += 1u64 }
+        }
+        if tick % 2u64 == 0u64 || p.t_ns == m.peak_at { kept.push(p) }
+    }
+    m.points = kept
+    m.ticks = count
+    m.interval *= 2u64
+    m.rewrite = true
+}
+
+/// write what the writer does not have
+pub fn Memory.save(mut m: Memory, mut w: bh_runlog.Writer) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if m.rewrite {
+        w.memory(true, m.points.view_of())?
+    } else if m.points.len() > m.written {
+        w.memory(false, m.points[m.written..m.points.len()])?
+    }
+    m.rewrite = false
+    m.written = m.points.len()
+    let peaks = std.mem.replace(mut m.gone, [])
+    for i in 0u64..m.watched.len() {
+        let x = m.watched[i]
+        if x.peak <= x.told { continue }
+        peaks.push(bh_runlog.MemPeak { process: x.uid, bytes: x.peak })
+        m.watched[i].told = x.peak
+    }
+    if !peaks.is_empty() { w.peaks(peaks.view_of())? }
+}
+
+pub fn Memory.close(mut m: Memory) needs { bh_sys.Sys } {
+    for w in m.watched {
+        if w.fd >= 0i32 { let _ = bh_sys.Sys.close(w.fd) }
+    }
+    m.watched.clear()
+    if m.scratch != 0u64 { let _ = bh_sys.Sys.munmap(m.scratch, 4096u64) }
+    m.scratch = 0u64
+}

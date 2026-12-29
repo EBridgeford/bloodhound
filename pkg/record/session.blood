@@ -17,8 +17,14 @@ const EXEC_PAGES: u64 = 2u64
 /// the smallest ring worth having
 const LEAST_PAGES: u64 = 8u64
 
-/// what a sample record stands for: 1 a CPU sample, 2 + 2k entry of traced call k, 3 + 2k its exit
+/// the ring of page fault samples; one that is full loses only those
+const FAULT_PAGES: u64 = 64u64
+
+/// what a sample record stands for: 1 a CPU sample, 2 + 2k entry of traced call k, 3 + 2k its exit, or a page fault
+/// taken from the events that record every one, or one in FAULT_PERIOD
 pub const IS_SAMPLE: u32 = 1u32
+pub const IS_FAULT: u32 = 4294901761u32
+pub const IS_FAULT_SPARSE: u32 = 4294901762u32
 
 pub struct Ring {
     fd: i32
@@ -29,6 +35,7 @@ pub struct Ring {
     hi: u64
     tail: u64
     calls: bool        // carries traced calls and nothing else
+    faults: bool       // carries page fault samples and nothing else
     last: u64          // when the record last taken from it happened
 }
 
@@ -37,6 +44,8 @@ pub struct Session {
     execs: Vec<Ring>
     samplers: Vec<i32>
     traces: Vec<i32>
+    fault_each: Vec<i32>
+    fault_sparse: Vec<i32>
     kinds: Map<u64, u32>
     counters: Vec<(str, i32)>
     fds: Vec<i32>
@@ -90,7 +99,7 @@ priv fn map_ring(fd: i32, pages: u64) -> Option<Ring> needs { bh_sys.Sys } {
     if got < 0i64 { return .None }
     .Some(Ring {
         fd, base: got.to_u64(), size, stage: std.bytes.Bytes.zeroed(size * 2u64), lo: 0u64, hi: 0u64,
-        tail: 0u64, calls: false, last: 0u64
+        tail: 0u64, calls: false, faults: false, last: 0u64
     })
 }
 
@@ -207,7 +216,7 @@ fn Session.open_counters(mut s: Session, pid: i32) needs { bh_sys.Sys } {
 pub fn Session.open(pid: i32, move calls: Vec<bh_traceid.Found>, deep: bool, stops: bool) -> Session
     needs { bh_sys.Sys, bh_sys.Raw, std.sys.Fs } {
     let s = Session {
-        rings: [], execs: [], samplers: [], traces: [], kinds: Map.new(), counters: [], fds: [], sampler: "", period: 0u64,
+        rings: [], execs: [], samplers: [], traces: [], fault_each: [], fault_sparse: [], kinds: Map.new(), counters: [], fds: [], sampler: "", period: 0u64,
         missing: [], calls, deep
     }
     let call_pages = CALL_PAGES
@@ -252,9 +261,70 @@ pub fn Session.open(pid: i32, move calls: Vec<bh_traceid.Found>, deep: bool, sto
     if room < RING_PAGES || (call_pages < most && s.traces.len() > 0u64) {
         s.missing.push("The limit on locked memory left room for smaller buffers only (${room * 4u64} KiB and ${call_pages * 4u64} KiB for each CPU), so more records can be lost.")
     }
+    // last, so that nothing else loses its ring to them
+    let fault_pages = FAULT_PAGES
+    while !s.fault_rings(pid, cpus, fault_pages, at) {
+        if fault_pages == LEAST_PAGES {
+            s.missing.push("Page faults by place are not recorded: the events could not be opened, or the limit on locked memory left no room.")
+            break
+        }
+        fault_pages = fault_pages / 2u64
+    }
     let _ = bh_sys.Sys.munmap(at, PAGE)
     s.open_counters(pid)
     s
+}
+
+/// The page fault events on every CPU, both kinds into one ring. False when that failed; nothing is left open then.
+fn Session.fault_rings(mut s: Session, pid: i32, cpus: Vec<i32>, pages: u64, at: u64) -> bool needs { bh_sys.Sys } {
+    let events = s.fds.len()
+    let rings = s.rings.len()
+    let whole = true
+    for cpu in cpus {
+        let wake = pages * PAGE / 4u64
+        let each = open_event(fault_attr(1u64, true, s.deep, wake), pid, cpu)
+        if each < 0i64 {
+            whole = false
+            break
+        }
+        let fd = each.to_i32()
+        s.fds.push(fd)
+        if map_ring(fd, pages) is .Some(r) {
+            let ring = r
+            ring.faults = true
+            s.rings.push(ring)
+        } else {
+            whole = false
+            break
+        }
+        s.id_of(fd, at, IS_FAULT)
+        s.fault_each.push(fd)
+        let sparse = open_event(fault_attr(FAULT_PERIOD, false, s.deep, wake), pid, cpu)
+        if !s.redirect(sparse, fd, at, IS_FAULT_SPARSE) {
+            whole = false
+            break
+        }
+        s.fault_sparse.push(sparse.to_i32())
+    }
+    if whole { return true }
+    while s.rings.len() > rings {
+        let last = s.rings.len() - 1u64
+        let _ = bh_sys.Sys.munmap(s.rings[last].base, s.rings[last].size + PAGE)
+        s.rings.truncate(last)
+    }
+    for i in events..s.fds.len() { close_fd(s.fds[i]) }
+    s.fds.truncate(events)
+    s.fault_each.clear()
+    s.fault_sparse.clear()
+    false
+}
+
+pub fn Session.has_faults(s: Session) -> bool { s.fault_each.len() > 0u64 }
+
+/// which fault events count: 1 every fault, 2 one in FAULT_PERIOD, 0 neither
+pub fn Session.faults(s: Session, which: u64) needs { bh_sys.Sys } {
+    if which != 1u64 { set_all(s.fault_each.view_of(), false) }
+    set_all(s.fault_sparse.view_of(), which == 2u64)
 }
 
 /// the event of switches, mappings and thread starts on every CPU, with its ring, and the one of names
@@ -362,6 +432,7 @@ pub fn Session.tracing(s: Session, on: bool) needs { bh_sys.Sys } { set_all(s.tr
 pub fn Session.stop(s: Session) needs { bh_sys.Sys } {
     set_all(s.samplers.view_of(), false)
     set_all(s.traces.view_of(), false)
+    s.faults(0u64)
     for r in s.rings { let _ = bh_sys.Sys.ioctl(r.fd, IOC_DISABLE, 0u64) }
 }
 

@@ -14,7 +14,7 @@ priv const NONE: u32 = 4294967295u32
 priv fn kind_name(what: u8) -> str {
     match what {
         0u8 => "sample", 1u8 => "pushed off CPU", 2u8 | 3u8 | 4u8 => "blocked"
-        5u8 => "call", 6u8 => "start", 7u8 => "end", 8u8 => "exec", _ => "unknown"
+        5u8 => "call", 6u8 => "start", 7u8 => "end", 8u8 => "exec", 9u8 => "fault", _ => "unknown"
     }
 }
 
@@ -193,7 +193,9 @@ priv fn stack_rows(name: str, run: bh_runlog.Run, stored: Stored, move tree: Tre
         let wait = if bh_runlog.is_wait(s.what) { wait_of(run, stored, site, mut scratch) } else { NONE }
         if constrains(plan, "wait") && !allows(plan, "wait", number_name("w", wait)) { continue }
         // a sample's `ns` is cycles: give its share of the program's time
-        let total = if s.what == bh_runlog.SAMPLE { opt_int(part_ns(s.ns, weight, stored.program_ns)) } else { int(s.ns) }
+        let total = if s.what == bh_runlog.SAMPLE {
+            opt_int(part_ns(s.ns, weight, stored.program_ns))
+        } else if s.what == bh_runlog.FAULT { bsqlite.OwnedVal.Null } else { int(s.ns) }
         let path: bsqlite.OwnedVal = if plan.no_path {
             .Null
         } else if plan.lazy_path {
@@ -215,7 +217,7 @@ priv fn stack_rows(name: str, run: bh_runlog.Run, stored: Stored, move tree: Tre
         }
         rows.add(STACKS, [
             text(name), id_text("s", i + 1), number_or_null("f", function), number_or_null("w", wait), text(kind)
-            some_text(call), int(s.n), total, path
+            some_text(call), int(if s.what == bh_runlog.FAULT { s.ns } else { s.n }), total, path
         ])
     }
     if plan.lazy_path { texts.trees.push((tree.paths, stored.names.clone())) }
@@ -270,7 +272,7 @@ priv fn event_rows(
         if constrains(plan, "thread") && !allows(plan, "thread", number_name("t", thread)) { continue }
         let timed = e.kind == bh_runlog.PUSHED || bh_runlog.is_wait(e.kind) || e.kind == bh_runlog.CALL
         rows.add(EVENTS, [
-            text(name), int(e.t_ns), number_or_null("t", thread), text(kind), if timed { int(e.dur_ns) } else { .Null }
+            text(name), int(e.t_ns), number_or_null("t", thread), text(kind), if timed || e.kind == bh_runlog.FAULT { int(e.dur_ns) } else { .Null }
             number_or_null("f", function), number_or_null("w", place)
             if known { id_text("s", of_site[i].to_u64() + 1) } else { .Null }
             if how is .Some(h) { text(h) } else { .Null }, number_or_null("t", by), woken_at, number_or_null("f", waker), lock_number(lock)

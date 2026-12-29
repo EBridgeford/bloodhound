@@ -23,10 +23,13 @@ const TYPE_HARDWARE: u64 = 0u64
 const TYPE_SOFTWARE: u64 = 1u64
 const TYPE_TRACEPOINT: u64 = 2u64
 const SW_CPU_CLOCK: u64 = 0u64
+const SW_PAGE_FAULTS: u64 = 2u64
 const SW_DUMMY: u64 = 9u64
 
 // sample_type: IDENTIFIER | IP | TID | TIME
 const ST_EXIT: u64 = 65543u64
+// and CALLCHAIN, without PERIOD: asked for it, the kernel makes a software event overflow at every count
+const ST_FAULT: u64 = 65575u64
 // and CALLCHAIN, PERIOD
 const ST_SAMPLE: u64 = 65831u64
 // ST_EXIT with CALLCHAIN and STACK_USER
@@ -115,6 +118,17 @@ fn thread_exit_attr(id: u64, wake: u64) -> std.bytes.Bytes {
     let a = attr(TYPE_TRACEPOINT, id, 1u64, ST_EXIT | ST_RAW | ST_REGS_USER, F_WATERMARK)
     a.put_u32_le(48u64, wake.to_u32())
     a.put_u64_le(80u64, USER_SP)
+    a
+}
+
+/// Page faults taken in user mode, a sample with its call chain at every `period`th of each thread and CPU. The kernel
+/// counts from the first one, so up to `period - 1` faults of each such count end without a sample. `from_exec`
+/// starts it at the program's exec; without it it waits to be enabled.
+fn fault_attr(period: u64, from_exec: bool, deep: bool, wake: u64) -> std.bytes.Bytes {
+    let a = attr(TYPE_SOFTWARE, SW_PAGE_FAULTS, period, ST_FAULT, F_WATERMARK)
+    if !from_exec { a.put_u64_le(40u64, (BASE ^ F_ENABLE_ON_EXEC) | F_WATERMARK) }
+    a.put_u32_le(48u64, wake.to_u32())
+    with_stack(mut a, if deep { CALL_COPY } else { LEAF_COPY })
     a
 }
 

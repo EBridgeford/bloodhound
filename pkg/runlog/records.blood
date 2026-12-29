@@ -177,6 +177,46 @@ priv fn get_totals(mut c: Cur, sites: u64) -> (Vec<Counts>, Vec<Bucket>) fails {
     (counts, buckets)
 }
 
+priv fn put_memory(mut b: std.bytes.Bytes, reset: bool, list: [MemPoint]) {
+    b.push_byte(if reset { 1u8 } else { 0u8 })
+    put_int(mut b, list.len())
+    let last = 0u64
+    for i in 0u64..list.len() {
+        // NO_PROCESS takes one byte, like no site
+        put_site(mut b, list[i].process)
+        put_int(mut b, delta(last, list[i].t_ns))
+        put_int(mut b, list[i].bytes)
+        last = list[i].t_ns
+    }
+}
+
+priv fn get_memory(mut c: Cur, mut into: Vec<MemPoint>) fails { Bad } {
+    if c.byte()? == 1u8 { into.clear() }
+    let last = 0u64
+    for _ in 0u64..c.count()? {
+        let process = c.site()?
+        let t_ns = undelta(last, c.int()?)
+        let bytes = c.int()?
+        into.push(MemPoint { process, t_ns, bytes })
+        last = t_ns
+    }
+}
+
+priv fn put_peaks(mut b: std.bytes.Bytes, list: [MemPeak]) {
+    put_int(mut b, list.len())
+    for i in 0u64..list.len() {
+        put_int(mut b, list[i].process.to_u64())
+        put_int(mut b, list[i].bytes)
+    }
+}
+
+priv fn get_peaks(mut c: Cur, mut into: Map<u32, u64>) fails { Bad } {
+    for _ in 0u64..c.count()? {
+        let process = c.index()?
+        into.insert(process, c.int()?)
+    }
+}
+
 priv fn put_reductions(mut b: std.bytes.Bytes, list: [Reduction]) {
     put_int(mut b, list.len())
     for i in 0u64..list.len() {

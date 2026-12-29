@@ -6,7 +6,7 @@ pub struct UsageError { pub msg: str }
 
 pub enum Command {
     Run { options: RecordOptions, args: Vec<str> },
-    Show { runs: Vec<str>, ids: Vec<str>, code: bool, span: Span },   // `ids` may hold "chain"
+    Show { runs: Vec<str>, ids: Vec<str>, code: bool, span: Span },   // `ids` may hold "chain" and "memory"
     Around { id: str, run: Option<str> },
     Diff { a: Vec<str>, b: Vec<str> },
     Query { runs: Vec<str>, from_ns: u64, to_ns: u64, sql: str },
@@ -20,6 +20,7 @@ pub const USAGE: str = r#"usage: bloodhound run [--calls] PROGRAM ARGS...
        bloodhound show [RUN...] [ID...] [--code]
        bloodhound show [RUN] t1 [--from S] [--to S] [--slices N]
        bloodhound show [RUN] chain [--from S] [--to S] [--slices N]   waits that lead to the end of t1
+       bloodhound show [RUN] memory [--from S] [--to S] [--slices N]  resident memory, page faults by function
        bloodhound around ID [RUN]
        bloodhound diff A B            A and B are r1, r1..r5 or r1,r3
        bloodhound query [RUN...] [--from S] [--to S] "SQL"
@@ -43,8 +44,8 @@ fn digits(s: str) -> Option<u64> {
 }
 
 pub fn is_id(s: str) -> bool {
-    // the chain of waits behind the end of a run stands where an ID does
-    if s == "chain" { return true }
+    // the chain of waits behind the end of a run, and its memory, stand where an ID does
+    if s == "chain" || s == "memory" { return true }
     if s.len() < 2u64 { return false }
     let kind = s.byte(0u64)
     (kind == 102u8 || kind == 119u8 || kind == 116u8 || kind == 112u8) && digits(s[1u64..s.len()]).is_some()
@@ -203,7 +204,7 @@ fn show_command(rest: [str], code: bool, span: Span) -> Command fails { UsageErr
         if span.from_ns >= span.to_ns && span.to_ns != 0u64 { fail UsageError { msg: "--from is not before --to" } }
         // the main thread of the run
         if ids.is_empty() { ids.push("t1") }
-        if ids.any({ id => !id.starts_with("t") && id != "chain" }) { fail UsageError { msg: "--from, --to and --slices are for a thread (t1) or chain" } }
+        if ids.any({ id => !id.starts_with("t") && id != "chain" && id != "memory" }) { fail UsageError { msg: "--from, --to and --slices are for a thread (t1), chain or memory" } }
     }
     Command.Show { runs, ids, code, span }
 }

@@ -13,6 +13,15 @@ pub struct SiteRow { pub samples: u64, pub name: str, pub at: str, pub in_loop: 
 @derive(std.Json)
 pub struct InsideWait { pub id: str, pub call: str, pub place: str, pub total_ns: u64, pub count: u64 }
 
+/// The page faults taken in a function itself (the innermost on the stack) and with it on the stack. `counted` is
+/// "exact", "SAMPLED" or "partial".
+@derive(std.Json)
+pub struct FunctionFaults {
+    pub own: u64, pub own_share: f64, pub own_range: f64
+    pub with_callees: u64, pub with_callees_share: f64, pub with_callees_range: f64
+    pub counted: str
+}
+
 @derive(std.Json)
 pub struct FunctionFacts {
     pub id: str, pub run: str, pub name: str, pub at: str, pub module: str
@@ -26,6 +35,7 @@ pub struct FunctionFacts {
     pub binary_gone: Vec<str>
     pub waits_inside: Vec<InsideWait>, pub more_waits_inside: u64
     pub calls: Vec<CallRow>, pub more_calls: u64, pub calls_counted: str
+    pub page_faults: Option<FunctionFaults>
 }
 
 /// Whether events of this run were dropped, so that sums over them are of the kept ones only.
@@ -112,7 +122,16 @@ pub fn function_facts(run: str, id: str) -> FunctionFacts needs { Store } fails 
         if i < 6u64 { calls.push(call_row(k, i, 40u64)) }
     }
 
+    let p = ask(run, "SELECT own,own_share,own_range,total,total_share,total_range,counted FROM faults WHERE run=${at} AND function=${key}")?
+    let page_faults: Option<FunctionFaults> = if p.len() == 0u64 { .None } else {
+        .Some(FunctionFaults {
+            own: p.num(0u64, 0u64) ?? 0u64, own_share: p.real(0u64, 1u64) ?? 0.0, own_range: p.real(0u64, 2u64) ?? 0.0
+            with_callees: p.num(0u64, 3u64) ?? 0u64, with_callees_share: p.real(0u64, 4u64) ?? 0.0
+            with_callees_range: p.real(0u64, 5u64) ?? 0.0, counted: name(p.str_at(0u64, 6u64), 12u64)
+        })
+    }
     FunctionFacts {
+        page_faults
         id: id.clone(), run: run.clone()
         name: name(raw, 160u64)
         at: location(f.str_at(0u64, 1u64), f.num(0u64, 2u64), f.str_at(0u64, 3u64), 80u64)
@@ -159,6 +178,11 @@ pub fn function_text(f: FunctionFacts) -> str {
         out.push("running: no samples in this run")
     } else {
         out.push("running, sampled (${amount(f.samples, "sample", "samples")}): own code ${pct(f.own_share)} ±${fixed(f.own_range * 100.0, 1u64)} = ${dur_or(f.own_ns)}; with callees ${pct(f.with_callees_share)} ±${fixed(f.with_callees_range * 100.0, 1u64)} = ${dur_or(f.with_callees_ns)}")
+    }
+    if f.page_faults is .Some(p) {
+        let range = if p.own_range > 0.0 { " ±${fixed(p.own_range * 100.0, 1u64)}" } else { "" }
+        let with = if p.with_callees_range > 0.0 { " ±${fixed(p.with_callees_range * 100.0, 1u64)}" } else { "" }
+        out.push("page faults, ${p.counted}: own code ${count(p.own)} (${pct(p.own_share)}${range}), with callees ${count(p.with_callees)} (${pct(p.with_callees_share)}${with})")
     }
     if !f.lines.is_empty() {
         out.push("own samples by line: samples, share of own code")

@@ -504,6 +504,21 @@ pub fn Writer.losses(mut w: Writer, list: [Loss]) needs { std.sys.Fs } fails { s
 
 // Each of these holds the whole list as it is now; the last one written is the one a reader takes.
 
+/// Points of resident memory. With `reset` they replace those written before (the recorder thins them when the run
+/// grows long); without it they are added.
+pub fn Writer.memory(mut w: Writer, reset: bool, list: [MemPoint]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.pack.begin()
+    put_memory(mut w.pack.raw, reset, list)
+    w.keep(MEMORY)?
+}
+
+/// the peaks that changed: the last one for a process stands
+pub fn Writer.peaks(mut w: Writer, list: [MemPeak]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    w.pack.begin()
+    put_peaks(mut w.pack.raw, list)
+    w.keep(PEAKS)?
+}
+
 pub fn Writer.reductions(mut w: Writer, list: [Reduction]) needs { std.sys.Fs } fails { std.sys.IoError } {
     w.pack.begin()
     put_reductions(mut w.pack.raw, list)

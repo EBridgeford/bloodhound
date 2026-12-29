@@ -119,3 +119,7 @@ INSERT INTO locks VALUES
 -- t3 woke t2's longest wait, and was off the CPU for part of it
 UPDATE events SET how='thread', woken_by='t3', woken_at=79000000, waker_function='f7', lock='k1' WHERE run='r1' AND t_ns=50000000;
 UPDATE events SET how='timeout', lock='k1' WHERE run='r1' AND t_ns=90000000;
+ALTER TABLE runs ADD COLUMN peak_rss INTEGER;
+ALTER TABLE processes ADD COLUMN peak_rss INTEGER;
+CREATE TABLE faults(run TEXT, function TEXT, own INTEGER, total INTEGER, own_share REAL, total_share REAL, counted TEXT, own_range REAL, total_range REAL);
+CREATE TABLE memory(run TEXT, process TEXT, t_ns INTEGER, resident_bytes INTEGER);

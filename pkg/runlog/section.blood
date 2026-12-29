@@ -20,10 +20,12 @@ priv const FINAL: u8 = 10u8
 priv const WAKE_COUNTS: u8 = 11u8
 priv const LOCKS: u8 = 12u8
 priv const WAKES: u8 = 13u8        // in `wakes` only
+priv const MEMORY: u8 = 14u8
+priv const PEAKS: u8 = 15u8
 
-/// the format of the runs written. One of VERSION_READ on is read: 3 has no `wakes`, sums or locks, and 3 and 4 say
-/// nothing of a thread's creator.
-priv const VERSION: u64 = 5u64
+/// the format of the runs written. One of VERSION_READ on is read: 3 has no `wakes`, sums or locks, 3 and 4 say
+/// nothing of a thread's creator, and 3 to 5 have no faults or resident memory.
+priv const VERSION: u64 = 6u64
 priv const VERSION_READ: u64 = 3u64
 
 /// buffers reused for every section written, so that writing does not allocate once they have grown
@@ -94,7 +96,7 @@ priv fn header_at(b: [u8], at: u64) -> Option<Head> {
     if b.len() - at < HEADER { return .None }
     if b[at] != 66u8 || b[at + 1u64] != 72u8 || b[at + 3u64] != 0u8 { return .None }
     let h = Head { kind: b[at + 2u64], stored: get_le(b, at + 4u64), raw: get_le(b, at + 8u64), crc: get_le(b, at + 12u64) }
-    if h.kind < META || h.kind > WAKES || h.raw > RAW_MAX || h.stored > RAW_MAX { return .None }
+    if h.kind < META || h.kind > PEAKS || h.raw > RAW_MAX || h.stored > RAW_MAX { return .None }
     .Some(h)
 }
 

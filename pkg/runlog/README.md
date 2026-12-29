@@ -96,7 +96,7 @@ An `add_*` call that fails has still added its item.
 
 | Name | Holds |
 |---|---|
-| `stacks` | sections of kinds 1, 2, 4 to 12 |
+| `stacks` | sections of kinds 1, 2, 4 to 12, 14 and 15 |
 | `wakes` | sections of kind 13 only; made with the first row |
 | `events.0000`, `events.0001`, ... | sections of kind 3 only; a new file starts before one would pass 8 MiB |
 | `pending` | what has been added since the last flush (below); removed by `finish` |
@@ -130,7 +130,7 @@ fit, or content that does not parse to exactly its end.
 
 ## Kinds
 
-**1 meta** (first section of `stacks`): `int` version (5; 4, whose threads name no creator, and 3, which also has no kinds 11 to 13, are read too; others are refused); list of `text` args; `text` cwd; `int` started_unix_ns;
+**1 meta** (first section of `stacks`): `int` version (6; 3 to 5 are read too and have no page faults or kinds 14 and 15, 3 and 4 name no thread's creator, and 3 has no kinds 11 to 13; others are refused); list of `text` args; `text` cwd; `int` started_unix_ns;
 `text` sampler; `int` period; `int` outside_after_ns; list of `int` traced; list of `text` missing.
 
 **2 table**: `int` epoch; `byte` restart; list of files (`text` path, `text` build_id, `int` size, `int` mtime_ns);
@@ -193,6 +193,15 @@ one another.
 column, rows in order of t_ns and thread: n `int` thread; n `diff(previous t_ns, t_ns)` from lo; n `int` dur_ns; n
 `byte` how; n `site`-coded waker thread; n wake_ns, as `int` when there is no waker and else
 `diff(t_ns + dur_ns, wake_ns)`; n `site`-coded lock; n `site` waiter's; n `site` waker's.
+
+**14 resident memory**: `byte` 1 when these replace all points before (the writer thins them as the run grows), else 0;
+list of `site`-coded process index (none 2^32-1: the sum over the processes), `diff(previous t_ns, t_ns)` from 0, `int`
+bytes.
+
+**15 peaks**: list of `int` process index, `int` bytes of resident memory. The last one for a process stands.
+
+A page fault is an event and a site of kind 9. Its `dur_ns` is the number of faults the record stands for (1 when every
+fault is recorded), and it counts in totals and histograms as a sample does.
 
 ## pending
 

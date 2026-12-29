@@ -109,21 +109,31 @@ fn value_number(v: bsqlite.OwnedVal) -> u32 {
     (std.num.parse_u64(s[1..s.len()].clone()) ?? NONE.to_u64()).to_u32()
 }
 
-/// Whether the file has table `t` as it is now: one made before there were wakes and locks has neither, and one made
-/// before threads named their creator lacks that column.
+/// Whether the file has table `t` as it is now: one made before there were wakes and locks, or faults and resident
+/// memory, has neither, and one made before threads named their creator, or runs and processes their peak, lacks
+/// that column.
 priv fn has_table(path: str, mut db: bsqlite.Database, t: u64) -> bool needs { std.sys.Fs } fails { Error } {
-    if t != WAKES && t != LOCKS && t != THREADS { return true }
+    if !lacked_by_some(t) { return true }
     let name = table_name(t)
-    let column = if t == THREADS { "creator TEXT" } else { "" }
+    let column = added_column(t)
     let found = try { db.query("SELECT 1 FROM sqlite_master WHERE name = '$name' AND instr(sql, '$column') >= 0")? } catch {
         e => fail damaged(path, bsqlite.error_text(e))
     }
     !found.rows.is_empty()
 }
 
+/// the tables that files of an older version may lack, whole or a last column of
+priv fn lacked_by_some(t: u64) -> bool {
+    t == WAKES || t == LOCKS || t == FAULTS || t == MEMORY || !added_column(t).is_empty()
+}
+
+priv fn added_column(t: u64) -> str {
+    match t { THREADS => "creator TEXT", RUNS | PROCESSES => "peak_rss", _ => "" }
+}
+
 /// Copies table `t` of one run's file, if it has it. A function or wait already there is not repeated.
 priv fn copy_table(path: str, mut db: bsqlite.Database, t: u64, mut seen: Set<str>, mut rows: Rows) needs { std.sys.Fs } fails { Error } {
-    if t != THREADS && !has_table(path, mut db, t)? { return }
+    if added_column(t).is_empty() && !has_table(path, mut db, t)? { return }
     let set = read_table(path, mut db, t)?
     for row in set.rows {
         if (t == FUNCTIONS || t == WAITS) && !row.vals.is_empty() {
@@ -131,7 +141,7 @@ priv fn copy_table(path: str, mut db: bsqlite.Database, t: u64, mut seen: Set<st
             if !seen.insert(key) { continue }
         }
         let vals = row.vals.clone()
-        if t == THREADS && vals.len() < column_count(THREADS) { vals.push(.Null) }
+        if !added_column(t).is_empty() && vals.len() < column_count(t) { vals.push(.Null) }
         rows.add(t, vals)
     }
 }
@@ -262,7 +272,7 @@ pub fn Store.query(
         defer bsqlite.Database.close(move db)
         // a table an older file lacks is read as empty, below
         let whole = true
-        for t in [WAKES, LOCKS, THREADS] {
+        for t in [RUNS, THREADS, PROCESSES, WAKES, LOCKS, FAULTS, MEMORY] {
             if named[t] && !has_table(path, mut db, t)? { whole = false }
         }
         if whole { return run_select(mut db, sql, limit)? }

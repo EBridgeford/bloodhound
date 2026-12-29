@@ -6,6 +6,7 @@ namespace bh_record
 const MOST_REDUCTIONS: u64 = 200u64
 const DROPS_APART: u64 = 1000000u64
 const DROPPED: str = "events_dropped"
+pub const FAULTS_SAMPLED: str = "faults_sampled"
 /// how often the limits are applied, and the length of a window of tracing
 const CHECK_EVERY: u64 = 50000000u64
 /// switching tracing takes longer with more threads: a window lasts this many times as long as the switch at least
@@ -23,6 +24,9 @@ pub struct Governor {
     since: u64              // when tracing was last looked at
     windows: u64            // the stretches of tracing so far
     off_first: u64          // when tracing was first switched off, NOT_YET before
+    faults: u64             // which fault events count: 1 every fault, 2 one in FAULT_PERIOD, 0 neither
+    cpu_ns: u64             // the target's CPU time at the last check
+    fault_level_most: u64
     held: u64               // checks before tracing may be switched again
     list: Vec<bh_runlog.Reduction>
 }
@@ -32,7 +36,7 @@ const NOT_YET: u64 = 18446744073709551615u64
 pub fn Governor.new(start_ns: u64) -> Governor {
     Governor {
         limit: Limit.new(), disk_level: 0u64, level: 0u64, sampling: true, tracing: true, random: start_ns | 1u64,
-        start_ns, traced_ns: 0u64, since: 0u64, windows: 1u64, off_first: NOT_YET, held: 0u64, list: []
+        start_ns, traced_ns: 0u64, since: 0u64, windows: 1u64, off_first: NOT_YET, faults: 1u64, cpu_ns: 0u64, fault_level_most: 0u64, held: 0u64, list: []
     }
 }
 
@@ -154,7 +158,8 @@ pub fn Governor.check(
     mut g: Governor, mut s: Session, mut core: Core, mut d: Decoder, t: u64, cpu_ns: u64, own_ns: u64
 ) needs { bh_sys.Sys } {
     g.account(t)
-    let seen = Seen { samples: core.samples, switches: core.switches, enters: core.enters, exits: core.leaves }
+    g.cpu_ns = cpu_ns
+    let seen = Seen { samples: core.samples, switches: core.switches, enters: core.enters, exits: core.leaves, faults: core.faults }
     let draw = Option<u64>.None
     if g.held > 0u64 { g.held -= 1u64 } else { draw = .Some(g.draw() % CERTAIN) }
     g.limit.check(cpu_ns, own_ns, seen, draw)
@@ -175,6 +180,36 @@ pub fn Governor.check(
     }
 
     if s.traces.len() > 0u64 && g.limit.tracing != g.tracing { g.switch(mut s, mut core, mut d, g.limit.tracing) }
+    g.fault_events(mut s, mut d, t)
+}
+
+/// between checks: a burst of faults must not wait for the next one
+pub fn Governor.burst(mut g: Governor, mut s: Session, core: Core, mut d: Decoder, t: u64) needs { bh_sys.Sys } {
+    if g.faults == 1u64 && g.limit.faults_spread(g.cpu_ns, core.faults, 0u64) { g.fault_events(mut s, mut d, t) }
+}
+
+/// move the page fault events to what the limit says, in random windows of checks when only part of the time counts
+fn Governor.fault_events(mut g: Governor, mut s: Session, mut d: Decoder, t: u64) needs { bh_sys.Sys } {
+    if !s.has_faults() || !g.limit.fault_sparse { return }
+    let level = g.limit.fault_level
+    let on = level == 0u64 || (g.draw() & ((1u64 << level) - 1u64)) == 0u64
+    let want = if on { 2u64 } else { 0u64 }
+    if on { d.fault_windows(t, 1u64 << level) }
+    g.fault_level_most = std.num.max(g.fault_level_most, level)
+    if want == g.faults { return }
+    if g.faults == 1u64 {
+        g.begin(t, FAULTS_SAMPLED, "every page fault until then, after it 1 in 37 of each thread's on each CPU")
+    }
+    g.faults = want
+    s.faults(want)
+}
+
+/// when the sampling of faults began, 0 when every one was recorded
+pub fn Governor.faults_sampled_from(g: Governor) -> u64 {
+    for r in g.list {
+        if r.what == FAULTS_SAMPLED { return std.num.max(r.t_ns, 1u64) }
+    }
+    0u64
 }
 
 /// say which later programs of the run have callers that follow frame pointers only

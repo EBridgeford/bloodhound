@@ -3,8 +3,8 @@ namespace bh_store
 // What `query --schema` says: every table and its columns in short, and more about one of them when asked.
 
 priv const HEAD: str = r#"Times are ns. NULL: not recorded. Read-only; ";" splits statements.
-f12 (function), w3 (wait): the same in every run. t1 (thread), p1 (process), s1 (stack), k1 (lock): within one run.
-Every table but functions and waits starts with column run. `query --schema TABLE` says more.
+f12 (function), w3 (wait): same in all runs. t1 (thread), p1 (process), s1 (stack), k1 (lock): per run.
+All tables but functions and waits start with column run. `query --schema TABLE` says more.
 "#
 
 /// One line for a table: whether its numbers are exact or SAMPLED, and its columns after `run`.
@@ -19,11 +19,13 @@ priv fn short(t: u64) -> str {
         7 => ("", "counted: 'exact' or 'partial'")
         8 => ("exact", "")
         9 => ("exact", "")
-        11 => ("exact", "100 longest waits")
-        13 => ("", "function, place: the waker's")
-        14 => ("", "futex words")
-        15 => ("", "a sample's total_ns is SAMPLED; kind: 'sample', 'pushed off CPU', 'blocked', 'call'; path: outermost first, ' > '")
-        16 => ("exact", "kind also start, end, exec; over 1000000 rows needs --from, --to")
+        11 => ("exact", "longest 100")
+        13 => ("", "waker's function, place")
+        14 => ("", "")
+        15 => ("", "")
+        16 => ("", "NULL process: sum")
+        17 => ("", "sample total_ns: SAMPLED; path: outer > inner")
+        18 => ("", "kind also start,end,exec")
         _ => ("", "")
     }
     let columns: Vec<str> = []
@@ -62,8 +64,10 @@ priv fn long(t: u64) -> str {
         11 => "The 100 longest waits, exact. t_ns: when in the run it began."
         13 => "How waits in futex, wait4 and waitid ended. how: 'thread', 'thread exit' (pthread_join), 'child exit', 'timeout', 'signal', 'one of several' (threads could have), 'not traced', 'not seen' (the kernel, or outside the run). A waker is named only when proved. function, place: where it made its call. lock: a locks.id."
         14 => "Words threads waited on with futex. waits, total_ns: waits on it. name: symbol+offset in a binary's writable data, else NULL. A lock taken without waiting is not seen."
-        15 => "Read from the run's files. id is within the run. total_ns of a sample is SAMPLED. path is outermost first, joined with ' > '."
-        _ => "Every event in order, read from the run's files. --from and --to limit it, and past 1000000 events a range is needed. kind: those of stacks, and start, end, exec. stack is a stacks.id. how, woken_by (a thread), woken_at (when it made its call), waker_function, lock: of a wait, as in wakes."
+        15 => "Page faults taken in program code (user mode), by function. own: the function innermost; total: anywhere on the stack. counted 'exact': every fault; 'SAMPLED': one in 37 or fewer after a while, own_range and total_range are 95 % ranges of the shares; 'partial': records were lost. A fault is a first touch of a page, which may be 4 KB or 2 MB, not bytes."
+        16 => "Resident memory read from /proc while the run went on. process NULL: the sum over the processes, shared pages counted in each."
+        17 => "Read from the run's files. id is within the run. total_ns of a sample is SAMPLED. kind: 'sample', 'pushed off CPU', 'blocked', 'call', 'fault'. count of a fault stack: faults; total_ns NULL. path is outermost first, joined with ' > '."
+        _ => "Every event in order, read from the run's files. --from and --to limit it, and past 1000000 events a range is needed. kind: those of stacks, and start, end, exec. A fault's dur_ns is the number of faults it stands for. stack is a stacks.id. how, woken_by (a thread), woken_at (when it made its call), waker_function, lock: of a wait, as in wakes."
     }
 }
 

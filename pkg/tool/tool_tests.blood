@@ -33,6 +33,8 @@ layer Store.File(move path: str): Store needs { std.sys.Fs } {
     }
     fn call_sites(run: str, function: u32) -> bh_store.CallSites fails { QueryError } { made_sites(function) }
     fn tree(run: str) -> bh_store.CallTree fails { QueryError } { made_tree(query_file(path, "SELECT function,self_samples,self_ns FROM cpu WHERE run=${quote(run)}", ALL_ROWS)?) }
+    fn fault_tree(run: str) -> bh_store.FaultTree fails { QueryError } { bh_store.FaultTree { tree: bh_store.CallTree { parent: [0u32], func: [0u32], n: [0u64], ns: [0.0] }, spread: 0u64 } }
+    fn memory(run: str, from_ns: u64, to_ns: u64, slices: u64) -> bh_store.MemoryView fails { QueryError } { fail QueryError { msg: "no memory here" } }
     fn timeline(run: str, thread: u32, from_ns: u64, to_ns: u64, slices: u64) -> bh_store.Timeline fails { QueryError } { made_timeline() }
     fn chain(run: str, from_ns: u64, to_ns: u64, rows: u64) -> bh_store.Chain fails { QueryError } { made_chain() }
     fn code(run: str, function: u32) -> bh_store.Code fails { QueryError } { made_code(run) }
@@ -346,7 +348,7 @@ fn hostile() -> str {
     sql.push_str("UPDATE waits SET place='${long} < '||char(0x9b)||CAST(x'c3' AS TEXT), call=CAST(x'ffff' AS TEXT);")
     sql.push_str("UPDATE threads SET name='${long}'||char(7);")
     for i in 10u64..1310u64 {
-        sql.push_str("INSERT INTO processes VALUES('r1','p${i}',${i},'p1','${i}${long}'||char(10),'${long}',0,1,1,${i});")
+        sql.push_str("INSERT INTO processes VALUES('r1','p${i}',${i},'p1','${i}${long}'||char(10),'${long}',0,1,1,${i},NULL);")
     }
     for i in 10u64..60u64 {
         let id = "f${i}"
@@ -516,7 +518,7 @@ test "around a wait" {
 }
 
 // Waits of one place each: a thread that joins, a parent that waits for two children, and calls that have no rows.
-const OTHER_ENDS: str = "INSERT INTO events VALUES ('r1',70000000,'t3','blocked',4000000,'f3','w2','s4',NULL,NULL,NULL,NULL,NULL); INSERT INTO waits VALUES ('w3','futex','jobq::main'),('w4','wait4','jobq::main'),('w5','epoll_pwait2','jobq::serve'); INSERT INTO wait_times VALUES ('r1','w3',2,40000000,30000000,'exact'),('r1','w4',3,70000000,40000000,'exact'),('r1','w5',1,5000000,5000000,'exact'); INSERT INTO slowest VALUES ('r1','w3',100000000,'t1',30000000,'exact'),('r1','w4',200000000,'t1',40000000,'exact'),('r1','w5',300000000,'t1',5000000,'exact'); INSERT INTO processes VALUES ('r1','p2',200,'p1','sh','sh -c true',0,1,1,1),('r1','p3',201,'p1','cc1','cc1',0,1,1,1); INSERT INTO threads VALUES ('r1','t4',200,'p2','sh',220000000,241000000,0,0,0,0),('r1','t5',201,'p3','cc1',0,1,0,0,0,0); INSERT INTO wakes VALUES ('r1','w3','thread exit',NULL,NULL,NULL,2,40000000,30000000),('r1','w4','child exit',NULL,NULL,NULL,3,70000000,40000000); INSERT INTO events VALUES ('r1',100000000,'t1','blocked',30000000,'f3','w3','s4','thread exit','t3',129000000,NULL,NULL),('r1',200000000,'t1','blocked',40000000,'f3','w4','s4','child exit','t4',239000000,NULL,NULL),('r1',260000000,'t1','blocked',20000000,'f3','w4','s4','child exit','t4',279000000,NULL,NULL),('r1',290000000,'t1','blocked',10000000,'f3','w4','s4','child exit','t5',299000000,NULL,NULL),('r1',300000000,'t1','blocked',5000000,'f3','w5','s4',NULL,NULL,NULL,NULL,NULL)"
+const OTHER_ENDS: str = "INSERT INTO events VALUES ('r1',70000000,'t3','blocked',4000000,'f3','w2','s4',NULL,NULL,NULL,NULL,NULL); INSERT INTO waits VALUES ('w3','futex','jobq::main'),('w4','wait4','jobq::main'),('w5','epoll_pwait2','jobq::serve'); INSERT INTO wait_times VALUES ('r1','w3',2,40000000,30000000,'exact'),('r1','w4',3,70000000,40000000,'exact'),('r1','w5',1,5000000,5000000,'exact'); INSERT INTO slowest VALUES ('r1','w3',100000000,'t1',30000000,'exact'),('r1','w4',200000000,'t1',40000000,'exact'),('r1','w5',300000000,'t1',5000000,'exact'); INSERT INTO processes VALUES ('r1','p2',200,'p1','sh','sh -c true',0,1,1,1,NULL),('r1','p3',201,'p1','cc1','cc1',0,1,1,1,NULL); INSERT INTO threads VALUES ('r1','t4',200,'p2','sh',220000000,241000000,0,0,0,0),('r1','t5',201,'p3','cc1',0,1,0,0,0,0); INSERT INTO wakes VALUES ('r1','w3','thread exit',NULL,NULL,NULL,2,40000000,30000000),('r1','w4','child exit',NULL,NULL,NULL,3,70000000,40000000); INSERT INTO events VALUES ('r1',100000000,'t1','blocked',30000000,'f3','w3','s4','thread exit','t3',129000000,NULL,NULL),('r1',200000000,'t1','blocked',40000000,'f3','w4','s4','child exit','t4',239000000,NULL,NULL),('r1',260000000,'t1','blocked',20000000,'f3','w4','s4','child exit','t4',279000000,NULL,NULL),('r1',290000000,'t1','blocked',10000000,'f3','w4','s4','child exit','t5',299000000,NULL,NULL),('r1',300000000,'t1','blocked',5000000,'f3','w5','s4',NULL,NULL,NULL,NULL,NULL)"
 
 test "how the waits of a place ended" {
     provide { std.sys.Host } {

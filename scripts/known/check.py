@@ -229,7 +229,9 @@ def common(label, res):
     """The run is whole, losses and reductions are shown, each thread's time adds up, events are in order."""
     run = res.tables.run()
     exact(f"{label}: run complete", True, bool(run["complete"]))
-    lost, reduced = run["lost_records"] or 0, res.tables["reductions"]
+    lost = run["lost_records"] or 0
+    # sampling page faults is said where they are shown (show memory), not in the summary
+    reduced = [r for r in res.tables["reductions"] if r["what"] != "faults_sampled"]
     line(f"{label}: lost records (P7)", 0, lost, "-", "shown if any", lost == 0 or "lost" in res.stderr)
     if reduced:
         words = ("reduced", "partial", "dropped", "closed", "stopped", "halved", "rate")
@@ -1321,12 +1323,93 @@ def case_phases():
         simple(label, [exe("phases"), *args], check_phases(label, bool(args)), stdout="phases done\n")
 
 
+# A fault of a page the program names may be one more or less for each region: its first byte, malloc's header.
+PAGES_SLACK = 3
+MB = 1 << 20
+
+
+def faults_by_name(res):
+    names = res.tables.function_names()
+    out = collections.defaultdict(lambda: {"own": 0, "own_share": 0.0, "own_range": 0.0, "counted": None})
+    for r in res.tables["faults"]:
+        name = str(names.get(str(r["function"])))
+        out[name] = {k: r[k] for k in ("own", "total", "own_share", "own_range", "counted")}
+    return out
+
+
+def check_mem_text(label, res):
+    text = show(res.home, "memory")
+    line(f"{label}: show memory size", "<= 3000 B", f"{len(text.encode())} B", "-", 3000, len(text.encode()) <= 3000)
+    exact(f"{label}: JSON and text have the same functions", True,
+          all(f"  {f['id']}  " in text for f in json.loads(show(res.home, "memory", "--json"))["functions"][:2]))
+
+
+def check_exact_faults(label, res, want):
+    got = faults_by_name(res)
+    exact(f"{label}: every fault recorded", ["exact"], sorted({f["counted"] for f in got.values()}))
+    for name, pages in want.items():
+        # with callees: in Rust the write itself is a library function inlined into the program's
+        total = sum(f["total"] for n, f in got.items() if is_function(n, name))
+        near(f"{label}: faults in {name}", pages, total, PAGES_SLACK, "faults")
+    check_mem_text(label, res)
+
+
+def check_mem_phases(res, label="mem phases"):
+    """mem.c's phases, or the same in Rust."""
+    truth = res.truth[0]
+    check_exact_faults(label, res, truth["faults"])
+    sums = sorted((r["t_ns"], r["resident_bytes"]) for r in res.tables["memory"] if r["process"] is None)
+    before = 0
+    for step in truth["steps"]:
+        # the last reading in the pause before the program read its own; the two clocks start a moment apart
+        read = [b for t, b in sums if before < t <= step["t_ns"]]
+        near(f"{label}: resident after {step['step']}", step["resident"] / MB, read[-1] / MB if read else None,
+             1.0, "MB")
+        before = step["t_ns"]
+    highest = max(s["resident"] for s in truth["steps"])
+    near(f"{label}: highest sum", highest / MB, res.tables.run()["peak_rss"] / MB, 1.0, "MB")
+
+
+def check_mem_shares(label, res):
+    """Sampled: the total near the truth, each share within its range (half again, so that a gate does not fail
+    once in twenty)."""
+    want = res.truth[0]["faults"]
+    got, made = faults_by_name(res), sum(want.values())
+    sampled = json.loads(show(res.home, "memory", "--json"))
+    near(f"{label}: faults stood for", made, sampled["faults"], 0.04 * made, "faults")
+    for name, pages in want.items():
+        near(f"{label}: share of {name}", 100 * pages / made, 100 * got[name]["own_share"],
+             150 * got[name]["own_range"] + 0.5, "points")
+    check_mem_text(label, res)
+
+
+def check_mem_tree(res):
+    truth = res.truth[0]
+    check_exact_faults("mem tree", res, truth["faults"])
+    peaks = sorted(r["peak_rss"] or 0 for r in res.tables["processes"])
+    exact("mem tree: two processes with a peak", True, len(peaks) == 2 and peaks[0] > 0)
+    # the child holds its 9,000 pages and the parent's 3,000, which it shares
+    near("mem tree: child's highest", 12000 * 4096 / MB, peaks[-1] / MB, 3.0, "MB")
+
+
+def case_mem():
+    for args, check in (
+        (["phases"], check_mem_phases),
+        (["large"], lambda res: check_mem_shares("mem large", res)),
+        (["beat", "2"], lambda res: check_mem_shares("mem beat 2", res)),
+        (["beat", "8"], lambda res: check_mem_shares("mem beat 8", res)),
+        (["tree"], check_mem_tree),
+    ):
+        simple(" ".join(["mem", *args]), [exe("mem"), *args], check)
+    simple("mem rust", [exe("mem-rs")], lambda res: check_mem_phases(res, "mem rust"))
+
+
 CASES = {
     "split": case_split, "tiny": case_tiny, "waits": case_waits, "crowd": case_crowd, "pingpong": case_pingpong,
     "memory": case_memory, "recurse": case_recurse, "shorts": case_shorts, "deaths": case_deaths, "io": case_io,
     "nofp": case_nofp, "tree": case_tree, "calls_more": case_calls_more, "full_disk": case_full_disk,
     "missing": case_missing, "leaf": case_leaf, "wakers": case_wakers, "contend": case_contend, "phases": case_phases,
-    "chain": case_chain,
+    "chain": case_chain, "mem": case_mem,
 }
 
 
