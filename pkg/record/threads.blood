@@ -25,6 +25,14 @@ pub struct Th {
     out_ok: bool
     out_nr: u16
     out_stack: Stack
+    out_a0: u64        // of the call read from outside: its first and third argument
+    out_a2: u64
+    // to tell a second record of one entry or return (calls opened on running threads)
+    call_key: u64
+    user_sp: u64       // where its user stack pointer was last seen, 0 for never
+    ret_t: u64
+    ret_nr: u16
+    ret: i64
 }
 
 pub struct Threads {
@@ -66,7 +74,8 @@ pub fn Threads.add(mut t: Threads, tid: u32, pid: u32, proc: u32, name: str, now
     let th = Th {
         id, tid, pid, proc, off, preempted: true, since: now, call: bh_runlog.NO_CALL, call_t: 0u64, call_blocked: 0u64,
         call_ok: false, call_stack: NO_STACK, last: NO_STACK, out_off: std.u64.MAX, out_end: 0u64, out_ok: false,
-        out_nr: bh_runlog.NO_CALL, out_stack: NO_STACK
+        out_nr: bh_runlog.NO_CALL, out_stack: NO_STACK, out_a0: 0u64, out_a2: 0u64, call_key: 0u64, user_sp: 0u64, ret_t: 0u64,
+        ret_nr: bh_runlog.NO_CALL, ret: 0i64
     }
     let slot: u32 = 0u32
     if t.free.len() > 0u64 {

@@ -107,7 +107,7 @@ pub layer Recorder.Live(move home: str): Recorder needs {
     fn record(options: RecordOptions, args: [str]) -> Recorded fails { RecordError } {
         let argv = Vec.new<str>()
         for a in args { argv.push(a.clone()) }
-        let done = try { bh_record.record(bh_record.Options { home: home.clone(), calls: options.calls, allocs: options.allocs }, argv)? } catch {
+        let done = try { bh_record.record(bh_record.Options { home: home.clone(), calls: options.calls, allocs: options.allocs, full: options.full }, argv)? } catch {
             bh_record.NotStarted { program, reason } => fail RecordError.NotStarted { why: "${program}: ${reason}" },
         }
         if done.dir.is_empty() {

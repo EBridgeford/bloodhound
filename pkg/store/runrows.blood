@@ -65,9 +65,8 @@ priv fn run_row(name: str, run: bh_runlog.Run, totals: Totals, samples: u64, all
         cost = .Some(e.est_cost_ns)
         let status = std.num.max(e.status, 0i32).to_u64()
         if status & 0x7Fu64 == 0 { code = int((status >> 8u64) & 0xFFu64) } else { signal = int(status & 0x7Fu64) }
-        if !run.meta.traced.contains(FUTEX) {
-            futex = bsqlite.OwnedVal.Real(0.0)
-        } else if e.wall_ns > 0 {
+        // .Null when futex was never traced, which is not the same as none
+        if run.meta.traced.contains(FUTEX) && e.traced_ns > 0u64 && e.wall_ns > 0 {
             futex = share(std.num.min(e.traced_ns, e.wall_ns), e.wall_ns)
         }
     }

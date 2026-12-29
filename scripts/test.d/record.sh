@@ -117,7 +117,8 @@ def places(r, site, program):
 
 # --- waits of known length
 prog = os.path.join(known, "waits")
-r = record("waits", [prog], truth=True)
+# a short program: its locks are traced only when asked for
+r = record("waits", [prog], truth=True, flags=["--full"])
 check(r["exit"] == 0 and r["stdout"] == "waits done\n", f"waits: exit {r['exit']}, output {r['stdout']!r}")
 sound(r, "waits")
 truth = r["truth"][0]
@@ -214,7 +215,7 @@ note(f"crowd: {pushed / 1e9:.1f} s pushed off against {blocked / 1e9:.2f} s bloc
 # --- both ways of getting a stack must agree
 same = differ = 0
 for name, program in [("check-waits", [prog]), ("check-ping", [os.path.join(known, "pingpong")])]:
-    r = record(name, program, flags=["--check"])
+    r = record(name, program, flags=["--full", "--check"])
     sound(r, name)
     same, differ = same + r["same"], differ + r["differ"]
 check(same > 0 and differ == 0, f"outside reads against traced stacks: {same} same, {differ} differ")
@@ -314,7 +315,7 @@ for program in ("leaf-c", "leaf-rs"):
 
 # the same for a system call made by a leaf itself
 path = os.path.join(known, "leaf-c")
-r = record("leaf-waits", [path, "waits"])
+r = record("leaf-waits", [path, "waits"], flags=["--full"])
 sound(r, "leaf waits")
 waits = {}
 for w in r["waits"]:
@@ -338,7 +339,7 @@ for name, program in [("split-c", "split-c"), ("waits-fp", "waits")]:
 
 # lock waits several calls deep: exact, named, and never different from a read from outside
 path = os.path.join(known, "frameless")
-r = record("locks", [path, "locks"], flags=["--check"], truth=True)
+r = record("locks", [path, "locks"], flags=["--full", "--check"], truth=True)
 sound(r, "lock waits")
 check(r["differ"] == 0 and r["same"] > 0, f"lock waits: {r['same']} same, {r['differ']} differ against reads from outside")
 waits = {}

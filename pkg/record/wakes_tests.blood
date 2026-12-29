@@ -17,7 +17,7 @@ fn mine(thread: u32) -> Caller { Caller { thread, uid: 0u32, pid: 100u32, proc: 
 fn theirs(thread: u32) -> Caller { Caller { thread, uid: 1u32, pid: 200u32, proc: 2u64 } }
 
 fn futex_call(op: u32, addr: u64, place: Place) -> Futex {
-    Futex { op, addr, place, addr2: 0u64, place2: .Private, val: 1u32, val3: 0u32, stack: NO_STACK, file: 0u32, offset: 0u64 }
+    Futex { op, addr, place, addr2: 0u64, place2: .Private, val: 1u32, val3: 0u32, stack: NO_STACK, file: 0u32, offset: 0u64, joins: bh_runlog.NO_THREAD }
 }
 
 fn Wakes.wait_on(mut w: Wakes, ms: u64, who: Caller, f: Futex) {
@@ -269,38 +269,113 @@ test "waits of a shared word are not counted off: a waiter outside the run may h
     assert how(w, 4u32) == bh_runlog.BY_SEVERAL
 }
 
-/// thread 1 joins: it waits on WORD, shared, in memory of its process alone
-fn joining() -> Wakes {
+/// thread 1 joins: it waits on WORD, shared, in memory of its process alone. `named` is the thread whose id it waits
+/// for, as older glibc does; with none the value is a state, as later glibc waits
+fn joining(named: u32) -> Wakes {
     let w = Wakes.new()
-    w.wait_on(0u64, mine(1u32), futex_call(0u32, WORD, .Local))
+    let f = futex_call(OP_WAIT_BITSET, WORD, .Local)
+    f.val3 = 4294967295u32
+    f.joins = named
+    w.wait_on(0u64, mine(1u32), f)
     w
 }
 
-test "a thread that exits with its stack just below the word ended the wait" {
-    let w = joining()
-    w.thread_exit(at(1u64), 1u64, 5u32, WORD - 3000u64)
+/// thread 5 of the first process ends, its stack just below the word
+fn Wakes.five_ends(mut w: Wakes, ms: u64) { w.thread_ended(at(ms), 1u64, 5u32, WORD - 3000u64, 0u64) }
+
+test "the thread a join was for ended during it: its end woke it" {
+    for named in [5u32, bh_runlog.NO_THREAD] {
+        let w = joining(named)
+        w.five_ends(1u64)
+        w.woke(2u64, 1u32, 0i64)
+        assert how(w, 1u32) == bh_runlog.BY_THREAD_EXIT
+        assert waker(w, 1u32) == 5u32
+    }
+}
+
+test "the record of the thread's end may come after the joiner ran" {
+    let w = joining(bh_runlog.NO_THREAD)
     w.woke(2u64, 1u32, 0i64)
+    assert how(w, 1u32) == 255u8
+    w.five_ends(4u64)
     assert how(w, 1u32) == bh_runlog.BY_THREAD_EXIT
-    assert waker(w, 1u32) == 5u32
+    assert w.out[0u64].wake_ns == at(2u64)
 }
 
-test "of two small stacks next to each other the nearer one is the word's" {
-    let w = joining()
-    // 16 KiB stacks: the neighbour below ends 16 KiB under this one, and exits later
-    w.thread_exit(at(1u64), 1u64, 5u32, WORD - 3000u64)
-    w.thread_exit(at(2u64), 1u64, 6u32, WORD - 3000u64 - 16384u64)
+test "an end elsewhere is not the one waited for" {
+    let w = joining(bh_runlog.NO_THREAD)
+    w.thread_ended(at(1u64), 1u64, 5u32, WORD + 64u64, 0u64)                  // above the word
+    w.thread_ended(at(1u64), 1u64, 6u32, WORD - STACK_BELOW - 64u64, 0u64)    // too far below
+    w.thread_ended(at(1u64), 2u64, 7u32, WORD - 3000u64, 0u64)                // another process
+    w.thread_ended(at(1u64), 1u64, 8u32, 0u64, 0u64)                          // its stack was never seen
     w.woke(3u64, 1u32, 0i64)
-    assert waker(w, 1u32) == 5u32
-}
-
-test "an exit elsewhere is not the one waited for" {
-    let w = joining()
-    w.thread_exit(at(1u64), 1u64, 5u32, WORD + 64u64)                  // above the word
-    w.thread_exit(at(1u64), 1u64, 6u32, WORD - STACK_BELOW - 64u64)    // too far below
-    w.thread_exit(at(1u64), 2u64, 7u32, WORD - 3000u64)                // another process
-    w.thread_exit(at(5u64), 1u64, 8u32, WORD - 3000u64)                // after the waiter ran
-    w.woke(3u64, 1u32, 0i64)
+    w.thread_ended(at(50u64), 1u64, 9u32, WORD - 3000u64, 0u64)               // long after
+    w.finish_pending()
     assert how(w, 1u32) == bh_runlog.NOT_SEEN
+}
+
+test "a thread made after the wait began is not the joined one, though its stack is the same" {
+    let w = joining(bh_runlog.NO_THREAD)
+    w.woke(2u64, 1u32, 0i64)
+    w.thread_ended(at(7u64), 1u64, 6u32, WORD - 3000u64, at(3u64))
+    w.finish_pending()
+    assert how(w, 1u32) == bh_runlog.NOT_SEEN
+}
+
+test "two ends next to the word, or a wake call on it, leave the thread unknown to the join rule" {
+    let two = joining(bh_runlog.NO_THREAD)
+    two.five_ends(1u64)
+    two.thread_ended(at(1u64), 1u64, 6u32, WORD - 9000u64, 0u64)
+    two.woke(2u64, 1u32, 0i64)
+    assert how(two, 1u32) == bh_runlog.NOT_SEEN
+    let woken = joining(bh_runlog.NO_THREAD)
+    woken.wake(1u64, mine(2u32), futex_call(1u32, WORD, .Local))
+    woken.done(1u64, 2u32, 1i64)
+    woken.five_ends(1u64)
+    woken.woke(2u64, 1u32, 0i64)
+    assert how(woken, 1u32) == bh_runlog.BY_THREAD
+    assert waker(woken, 1u32) == 2u32
+}
+
+/// thread 1, stopped from 10 ms to 30 ms in a wait4 that was not traced
+fn Wakes.reaping(mut w: Wakes, child: u32, shared: bool) {
+    w.child_stop(mine(1u32), Stop { t: at(10u64), dur: 20u64 * MS, stack: NO_STACK, what: 0u8, call: 61u16 }, child, shared)
+}
+
+test "an untraced wait4 ends with the first end of a child it waits for during the stop" {
+    let w = Wakes.new()
+    w.process_ended(at(15u64), 201u32, 100u32, 8u32)
+    w.process_ended(at(20u64), 200u32, 100u32, 9u32)
+    w.reaping(0u32, false)
+    assert how(w, 1u32) == bh_runlog.BY_CHILD_EXIT
+    assert waker(w, 1u32) == 8u32
+    let named = Wakes.new()
+    named.process_ended(at(15u64), 201u32, 100u32, 8u32)
+    named.process_ended(at(20u64), 200u32, 100u32, 9u32)
+    named.reaping(200u32, false)
+    assert waker(named, 1u32) == 9u32
+}
+
+test "an untraced wait4 says nothing it cannot prove" {
+    let other = Wakes.new()
+    other.process_ended(at(15u64), 201u32, 999u32, 8u32)    // not a child
+    other.process_ended(at(35u64), 202u32, 100u32, 9u32)    // after it ran
+    other.reaping(0u32, false)
+    assert how(other, 1u32) == bh_runlog.NOT_SEEN
+    let edge = Wakes.new()
+    edge.process_ended(at(10u64) - MS / 2u64, 201u32, 100u32, 8u32)
+    edge.process_ended(at(20u64), 202u32, 100u32, 9u32)
+    edge.reaping(0u32, false)
+    assert how(edge, 1u32) == bh_runlog.NOT_SEEN
+    let shared = Wakes.new()
+    shared.process_ended(at(15u64), 201u32, 100u32, 8u32)
+    shared.reaping(0u32, true)
+    assert how(shared, 1u32) == bh_runlog.BY_SEVERAL
+    let lost = Wakes.new()
+    lost.lost(at(12u64), at(13u64))
+    lost.process_ended(at(15u64), 201u32, 100u32, 8u32)
+    lost.reaping(0u32, false)
+    assert how(lost, 1u32) == bh_runlog.NOT_TRACED
 }
 
 fn waiting_for_child(wanted: u64) -> Wakes {

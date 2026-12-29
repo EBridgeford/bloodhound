@@ -230,7 +230,8 @@ fn join_phase() {
         thread::scope(|s| {
             let h = s.spawn(|| {
                 let r = take();
-                nap_ms(5);
+                // long enough that the thread's own wait is read, which says where its stack is
+                nap_ms(12);
                 waking(r, None);
             });
             let r = ask("r_join", "thread exit", None);

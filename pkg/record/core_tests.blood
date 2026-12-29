@@ -606,6 +606,73 @@ test "throttled tracing is time without tracing, once for events stopped togethe
 
 test "waitid is traced with every call only" {
     let by_default = wanted_calls(false)
-    assert by_default.len() == 3u64 && by_default.contains("futex") && by_default.contains("wait4") && by_default.contains("exit")
-    assert wanted_calls(true).contains("waitid")
+    assert by_default.len() == 1u64 && by_default.contains("futex")
+    assert wanted_calls(true).contains("waitid") && wanted_calls(true).contains("wait4")
+}
+
+/// the two records a thread with its events twice makes of one entry or return, as the decoder hands them on
+fn Core.enter_twice(mut c: Core, t: u64, key: u64) -> u64 {
+    let seen = 0u64
+    for k in 0u64..2u64 {
+        if !c.doubled_enter(t + k * 2000u64, APP, 202u16, key) {
+            c.enter(t + k * 2000u64, APP, APP, 202u16, ips(4300u64, 4400u64).view_of(), true)
+            seen += 1u64
+        }
+    }
+    seen
+}
+
+fn Core.leave_twice(mut c: Core, t: u64, ret: i64) {
+    for k in 0u64..2u64 {
+        if !c.doubled_leave(t + k * 2000u64, APP, 202u16, ret) { c.leave(t + k * 2000u64, APP, 202u16, ret) }
+    }
+}
+
+test "a thread with its events twice counts each call once" {
+    let c = app()
+    c.doubles = true
+    assert c.enter_twice(MS, 7u64) == 1u64
+    c.leave_twice(MS + 10000u64, 1i64)
+    // the same call again, after its return: not a second record
+    assert c.enter_twice(MS + 20000u64, 7u64) == 1u64
+    c.leave_twice(MS + 30000u64, 1i64)
+    // other arguments while in a call: its return was lost, both are counted
+    assert c.enter_twice(2u64 * MS, 7u64) == 1u64
+    assert c.enter_twice(2u64 * MS + 10000u64, 8u64) == 1u64
+    c.leave_twice(2u64 * MS + 20000u64, 0i64)
+    let calls = 0u64
+    for i in 0u64..c.out.len() {
+        if c.out[i].event.kind == bh_runlog.CALL { calls += 1u64 }
+    }
+    assert calls == 4u64
+    // the second record of a wake's return says no wake was missed
+    assert !c.wakes.suspect.spans(MS + 30000u64, MS + 40000u64)
+}
+
+test "calls are opened once a run can pay for what each thread inherits" {
+    let second = 1000u64 * MS
+    // busy: 3 s of CPU, and 100 threads at 32 events cost 22 ms, within 1 %
+    assert late_pays(3u64 * second, 4u64 * second, 1u64, 100u64, 32u64)
+    assert !late_pays(3u64 * second, 4u64 * second, 1u64, 200u64, 32u64)
+    assert !late_pays(2u64 * second, 2u64 * second, 4u64, 1u64, 32u64)
+    // waiting: two threads, under a quarter of a CPU
+    assert late_pays(10u64 * MS, 500u64 * MS, 2u64, 1u64, 32u64)
+    assert !late_pays(10u64 * MS, 400u64 * MS, 2u64, 1u64, 32u64)
+    assert !late_pays(10u64 * MS, 500u64 * MS, 1u64, 0u64, 32u64)
+    assert !late_pays(200u64 * MS, 500u64 * MS, 2u64, 1u64, 32u64)
+    assert !late_pays(10u64 * MS, second, 201u64, 1u64, 32u64)
+}
+
+test "a stop in wait4 read from outside ends with the child that ended during it" {
+    let c = app()
+    c.fork(MS, 200u32, APP, 200u32, APP)
+    c.switch(2u64 * MS, APP, APP, true, false)
+    let .Some(w) = c.next_want(20u64 * MS, 5u64 * MS) else { assert false; return }
+    c.outside(w, 9u64 * MS, true, 61u16, ips(4500u64, 4600u64).view_of())
+    c.outside_args(w, 4294967295u64, 0u64)
+    c.exit(10u64 * MS, 200u32)
+    c.switch(11u64 * MS, APP, APP, false, false)
+    c.settle_waits()
+    assert c.ends.rows.len() == 1u64
+    assert c.ends.rows[0u64].how == bh_runlog.BY_CHILD_EXIT
 }

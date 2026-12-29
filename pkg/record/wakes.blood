@@ -44,14 +44,17 @@ pub const PENDING_PER_WORD: u64 = 128u64
 pub const PENDING_ALL: u64 = 4096u64
 /// threads that ended and processes that ended, the latest of each
 const EXITS: u64 = 256u64
+/// A thread's stack pointer lies at most this far below the word `pthread_join` waits on. The smallest stack a thread may
+/// have is 16 KiB, so no other thread's stack comes this close
+pub const STACK_BELOW: u64 = 16384u64
 /// shared wake calls whose word may be any of the shared ones
 const SHARED: u64 = 64u64
 /// how long before a wait an exit that ends it can be
 const EXIT_BEFORE_NS: u64 = 10000000u64
-/// a thread's stack pointer at exit lies at most this far below the word `pthread_join` waits on
-pub const STACK_BELOW: u64 = 65536u64
-/// two exits this close are of one stack used again
-const SAME_STACK: u64 = 4096u64
+/// The kernel wakes a thread's joiner before it writes the record of the thread's end: how much later that can come
+const EXIT_AFTER_NS: u64 = 10000000u64
+/// a child that ended this close before a stop may have woken it: the record comes before the parent is told
+const CHILD_EDGE_NS: u64 = 1000000u64
 
 /// where a futex word is, as far as it can be told. Calls meet on a word only when it is surely the same.
 @derive(Copy)
@@ -77,6 +80,8 @@ pub struct Futex {
     stack: Stack       // of the call
     file: u32          // for the lock: the mapped file below the word, and the word's offset in it
     offset: u64
+    /// the thread of the process whose id the wait names as the word's value, bh_runlog.NO_THREAD for none
+    joins: u32
 }
 
 /// a blocked stop inside a call: its event
@@ -131,7 +136,8 @@ priv struct Wait {
     over_t: u64
     exit_by: u32             // the thread whose end could have, or NONE
     exit_t: u64
-    exit_unsure: bool        // exits were forgotten that could have been nearer
+    joins: u32               // as in Futex
+    called: bool             // a wake call on its word went on during it
 }
 
 priv struct Waking {
@@ -160,7 +166,19 @@ priv struct Word {
 }
 
 @derive(Copy)
-priv struct Left { proc: u64, thread: u32, sp: u64, t: u64 }
+priv struct Left { proc: u64, thread: u32, sp: u64, born: u64, t: u64 }
+
+/// whether the thread that ended is one the wait, which may be a pthread_join's, was for
+priv fn Wakes.joined(w: Wakes, n: u64, x: Left) -> bool {
+    // older glibc waits for the thread's id; later glibc for a state, in the thread's own block at the top of its stack
+    let named = w.waits[n].joins
+    if named != NONE { return x.thread == named }
+    // a thread made after the wait began is not the one, though it may run on the same stack
+    if x.born >= w.waits[n].enter { return false }
+    let addr = w.waits[n].addr
+    x.proc == w.waits[n].who.proc && x.thread != w.waits[n].who.thread && x.sp != 0u64 && x.sp < addr
+        && addr - x.sp < STACK_BELOW
+}
 
 @derive(Copy)
 priv struct Reaped { pid: u32, ppid: u32, thread: u32, t: u64 }
@@ -185,7 +203,10 @@ pub struct Wakes {
     priv again: Vec<u32>
     priv exits: Vec<Left>
     priv next_exit: u64
-    priv exits_lost: u64
+    /// waits that end with a thread whose end has no record yet
+    priv joining: Vec<u32>
+    /// the latest time of a child's end that was forgotten
+    priv children_lost: u64
     priv children: Vec<Reaped>
     priv next_child: u64
     priv shared_unknown: SharedRing
@@ -199,7 +220,7 @@ pub struct Wakes {
 pub fn Wakes.new() -> Wakes {
     Wakes {
         words: [], free_words: [], word_ids: Map.new(), waits: [], free_waits: [], calls: [], free_calls: [],
-        of_thread: Map.new(), pending: [], again: [], exits: [], next_exit: 0u64, exits_lost: 0u64, children: [],
+        of_thread: Map.new(), pending: [], again: [], exits: [], next_exit: 0u64, joining: [], children_lost: 0u64, children: [],
         next_child: 0u64, shared_unknown: SharedRing { list: [], next: 0u64, lost: 0u64 },
         shared_object: SharedRing { list: [], next: 0u64, lost: 0u64 }, suspect: Gaps.new(), out: []
     }
@@ -210,6 +231,9 @@ pub fn is_wait_op(op: u32) -> bool {
     let c = op & OP_CMD
     c == OP_WAIT || c == OP_WAIT_BITSET || c == OP_LOCK_PI || c == OP_LOCK_PI2 || c == OP_WAIT_REQUEUE_PI
 }
+
+/// the wait that pthread_join makes
+pub fn is_bitset_wait(op: u32) -> bool { (op & OP_CMD) == OP_WAIT_BITSET }
 
 pub fn is_wake_op(op: u32) -> bool {
     let c = op & OP_CMD
@@ -353,7 +377,7 @@ priv fn blank(who: Caller, t: u64) -> Wait {
         live: true, open: true, child: false, who, cmd: 0u32, private: false, place: .Unknown, addr: 0u64, file: 0u32,
         offset: 0u64, mask: ALL_BITS, wanted: 0u64, enter: t, exit: 0u64, upper: 0u64, returned: false, ret: 0i64,
         holed: false, untracked: false, poisoned: false, stop: NO_STOP, stopped: false, word: NONE, word2: NONE,
-        calls: [], over: NONE, over_t: 0u64, exit_by: NONE, exit_t: 0u64, exit_unsure: false
+        calls: [], over: NONE, over_t: 0u64, exit_by: NONE, exit_t: 0u64, joins: NONE, called: false
     }
 }
 
@@ -362,7 +386,9 @@ priv fn Wakes.attach(mut w: Wakes, c: u32, i: u32) {
     let k = c.to_u64()
     let n = i.to_u64()
     if w.calls[k].who.thread == w.waits[n].who.thread || !meets(w.calls[k].cmd, w.waits[n].cmd) { return }
-    if (w.calls[k].mask & w.waits[n].mask) == 0u32 || w.waits[n].untracked || w.waits[n].calls.contains(c) { return }
+    if (w.calls[k].mask & w.waits[n].mask) == 0u32 { return }
+    w.waits[n].called = true
+    if w.waits[n].untracked || w.waits[n].calls.contains(c) { return }
     if w.waits[n].calls.len() >= CALLS_PER_WAIT {
         w.waits[n].over = merge_thread(w.waits[n].over, w.calls[k].who.thread)
         w.waits[n].over_t = w.calls[k].enter
@@ -426,6 +452,7 @@ pub fn Wakes.wait_enter(mut w: Wakes, t: u64, who: Caller, f: Futex, gaps: Gaps)
     x.addr = f.addr
     x.file = f.file
     x.offset = f.offset
+    x.joins = f.joins
     if cmd == OP_WAIT_BITSET { x.mask = f.val3 }
     let i = w.new_wait(move x)
     w.of_thread.insert(who.thread, i * 2u32)
@@ -617,17 +644,25 @@ pub fn Wakes.lost(mut w: Wakes, from: u64, to: u64) {
     w.work()
 }
 
-/// a thread called `exit` with its stack pointer at `sp`
-pub fn Wakes.thread_exit(mut w: Wakes, t: u64, proc: u64, thread: u32, sp: u64) {
-    let x = Left { proc, thread, sp, t }
+/// The thread numbered `thread` of the process `proc`, started at `born`, ended, its stack pointer last seen at `sp`
+/// (0: never seen). A wait for that, seen to return before this record came, ended with it.
+pub fn Wakes.thread_ended(mut w: Wakes, t: u64, proc: u64, thread: u32, sp: u64, born: u64) {
+    let x = Left { proc, thread, sp, born, t }
     if w.exits.len() < EXITS {
         w.exits.push(x)
-        return
+    } else {
+        w.exits[w.next_exit % EXITS] = x
+        w.next_exit += 1u64
     }
-    let at = w.next_exit % EXITS
-    w.exits_lost = std.num.max(w.exits_lost, w.exits[at].t)
-    w.exits[at] = x
-    w.next_exit += 1u64
+    let waiting = w.joining.clone()
+    for i in waiting {
+        let n = i.to_u64()
+        if t > w.waits[n].exit + EXIT_AFTER_NS {
+            w.say(i, bh_runlog.NOT_SEEN)
+        } else if w.joined(n, x) {
+            w.finish(i, bh_runlog.BY_THREAD_EXIT, thread, std.num.min(t, w.waits[n].upper), false, NO_STACK)
+        }
+    }
 }
 
 /// the last thread of a process ended; `thread` is its first one
@@ -638,37 +673,47 @@ pub fn Wakes.process_ended(mut w: Wakes, t: u64, pid: u32, ppid: u32, thread: u3
         return
     }
     let at = w.next_child % EXITS
+    w.children_lost = std.num.max(w.children_lost, w.children[at].t)
     w.children[at] = x
     w.next_child += 1u64
 }
 
-/// The thread whose end could have woken the wait `n`: of those of its process that called exit before it ran again
-/// and not long before it began, the one whose stack pointer is nearest below the word. An exit of the same stack
-/// used again is the later one.
-priv fn Wakes.find_exit(mut w: Wakes, n: u64) {
-    let proc = w.waits[n].who.proc
-    let me = w.waits[n].who.thread
-    let addr = w.waits[n].addr
-    let upper = w.waits[n].upper
-    let enter = w.waits[n].enter
-    let near = 0u64
-    let found = false
-    for x in w.exits {
-        if x.proc != proc || x.thread == me || x.t >= upper || x.t + EXIT_BEFORE_NS <= enter { continue }
-        if x.sp >= addr || addr - x.sp >= STACK_BELOW { continue }
-        if !found || x.sp > near { near = x.sp }
-        found = true
+/// A stop in a wait4 for `child` (0: any) that no traced call says anything of: the first end of such a child during
+/// it woke the thread. `shared`: another thread of the process waited for children too, and may have taken it.
+pub fn Wakes.child_stop(mut w: Wakes, who: Caller, stop: Stop, child: u32, shared: bool) {
+    let end = stop.t + stop.dur
+    let how = bh_runlog.NOT_SEEN
+    let waker = bh_runlog.NO_THREAD
+    let wake_ns = 0u64
+    if w.suspect.spans(stop.t, end) || w.children_lost + CHILD_EDGE_NS >= stop.t {
+        how = bh_runlog.NOT_TRACED
+    } else if shared {
+        how = bh_runlog.BY_SEVERAL
+    } else {
+        let at = Option<u64>.None
+        for i in 0u64..w.children.len() {
+            let x = w.children[i]
+            if x.ppid != who.pid || (child != 0u32 && x.pid != child) { continue }
+            if x.t >= end || x.t + CHILD_EDGE_NS < stop.t { continue }
+            let earlier = match at { .Some(j) => x.t < w.children[j].t, .None => true }
+            if earlier { at = .Some(i) }
+        }
+        // one just before the stop began may or may not be what woke it
+        if at is .Some(i) {
+            let x = w.children[i]
+            if x.t >= stop.t {
+                how = bh_runlog.BY_CHILD_EXIT
+                waker = x.thread
+                wake_ns = x.t
+                // this wait took it: it is no other's
+                w.children[i].ppid = 0u32
+            }
+        }
     }
-    if !found { return }
-    let latest = 0u64
-    for x in w.exits {
-        if x.proc != proc || x.thread == me || x.t >= upper || x.t + EXIT_BEFORE_NS <= enter { continue }
-        if x.sp >= addr || x.sp + SAME_STACK <= near || x.t < latest { continue }
-        latest = x.t
-        w.waits[n].exit_by = x.thread
-        w.waits[n].exit_t = x.t
-    }
-    w.waits[n].exit_unsure = w.exits_lost + EXIT_BEFORE_NS > enter
+    w.out.push(Answer {
+        who, stop, how, waker, wake_ns, has_call: false, waker_stack: NO_STACK, word: false, addr: 0u64, file: 0u32,
+        offset: 0u64
+    })
 }
 
 priv fn Wakes.wait_done(mut w: Wakes, i: u32, t: u64, ret: Option<i64>, gaps: Gaps) {
@@ -711,7 +756,11 @@ priv fn Wakes.wait_done(mut w: Wakes, i: u32, t: u64, ret: Option<i64>, gaps: Ga
         }
         let own = match w.waits[n].place { .Local => true, .Unknown => true, _ => false }
         // the kernel's wake as a thread ends is a shared one, on the memory of its process
-        if own && (cmd == OP_WAIT || cmd == OP_WAIT_BITSET) { w.find_exit(n) }
+        if own && cmd == OP_WAIT_BITSET && w.join(i) {
+            w.drop_word(word)
+            w.drop_word(word2)
+            return
+        }
     }
     w.again.push(i)
     w.work()
@@ -733,6 +782,28 @@ priv fn Wakes.wait_done(mut w: Wakes, i: u32, t: u64, ret: Option<i64>, gaps: Ga
     w.settle(word2)
     w.drop_word(word)
     w.drop_word(word2)
+}
+
+/// A returned wait that may be a pthread_join's, with no wake call on its word: the thread it was for ended. True when
+/// the record of that end has not come yet, and the wait is held for it.
+priv fn Wakes.join(mut w: Wakes, i: u32) -> bool {
+    let n = i.to_u64()
+    if w.waits[n].called || w.waits[n].holed || w.waits[n].poisoned { return false }
+    let enter = w.waits[n].enter
+    let found = 0u64
+    for x in w.exits {
+        if x.t < enter || x.t > w.waits[n].upper + EXIT_AFTER_NS || !w.joined(n, x) { continue }
+        found += 1u64
+        w.waits[n].exit_by = x.thread
+        w.waits[n].exit_t = std.num.min(x.t, w.waits[n].upper)
+    }
+    // two threads of small stacks next to each other: which one is not known
+    if found > 1u64 { w.waits[n].exit_by = NONE }
+    if found > 0u64 { return false }
+    w.waits[n].word = NONE
+    w.waits[n].word2 = NONE
+    w.joining.push(i)
+    true
 }
 
 /// decide every wait that something has changed for
@@ -766,6 +837,7 @@ priv fn Wakes.finish(mut w: Wakes, i: u32, how: u8, waker: u32, wake_ns: u64, ha
     let word = w.waits[n].word
     if word != NONE { take_out(mut w.words[word.to_u64()].pending, i) }
     take_out(mut w.pending, i)
+    take_out(mut w.joining, i)
     w.waits[n].live = false
     w.free_waits.push(i)
     w.drop_word(word)
@@ -855,11 +927,7 @@ priv fn Wakes.decide(mut w: Wakes, i: u32) {
     }
     if threads == MIXED { return }
     if latest == NONE && w.waits[n].over == NONE {
-        if w.waits[n].exit_unsure {
-            w.give_up(i)
-        } else {
-            w.finish(i, bh_runlog.BY_THREAD_EXIT, threads, w.waits[n].exit_t, false, NO_STACK)
-        }
+        w.finish(i, bh_runlog.BY_THREAD_EXIT, threads, w.waits[n].exit_t, false, NO_STACK)
         return
     }
     if latest == NONE {
@@ -921,6 +989,8 @@ priv fn Wakes.decide_then_give_up(mut w: Wakes, over: Vec<u32>) {
 
 /// Decide every wait that is over, as at the end of a stack table's epoch.
 pub fn Wakes.finish_pending(mut w: Wakes) {
+    let joining = w.joining.clone()
+    for i in joining { w.say(i, bh_runlog.NOT_SEEN) }
     let over = w.pending.clone()
     w.decide_then_give_up(over)
 }

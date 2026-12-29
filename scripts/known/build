@@ -22,7 +22,7 @@ cc_ -o "$OUT/split-c" split.c
 cc_ -o "$OUT/tiny" tiny.c tiny.S
 # small leaf functions without a frame
 cc_ -momit-leaf-frame-pointer -o "$OUT/leaf-c" leaf.c
-for p in held waits crowd pingpong memory recurse shorts deaths io tree wakers contend phases chain mem repeat; do
+for p in held waits crowd pingpong memory recurse shorts deaths io tree wakers contend phases chain mem repeat late; do
     cc_ -o "$OUT/$p" "$p.c"
 done
 cc_ -o "$OUT/alloc" alloc.c -lm

@@ -42,6 +42,8 @@ pub struct Decoder {
     places: Places
     /// page fault records the ring had no room for
     fault_lost: u64
+    /// from when the events of FAULT_PERIOD count in one window of FAULT_WINDOWS only
+    thin_from: u64
 }
 
 pub fn Decoder.new(move kinds: Map<u64, u32>, move calls: Vec<u16>, start_ns: u64) -> Decoder {
@@ -49,7 +51,7 @@ pub fn Decoder.new(move kinds: Map<u64, u32>, move calls: Vec<u16>, start_ns: u6
         kinds, calls, wrappers: Wrappers.new(), start_ns, weight_times: 1u64, ips: Vec.with_capacity(HEADROOM),
         records: 0u64, throttle: Throttle.new(), execed: [], partial: 0u64, deep: Deep.new(false), leaf: Deep.new(false), unproved: 0u64,
         cut: 0u64,
-        joined: 0u64, unframed: [], judged: 0u64, places: Places.new(), fault_lost: 0u64
+        joined: 0u64, unframed: [], judged: 0u64, places: Places.new(), fault_lost: 0u64, thin_from: std.u64.MAX
     }
 }
 
@@ -98,7 +100,16 @@ pub fn copied(b: [u8], at: u64, end: u64) -> Option<Copied> {
 
 /// the calls whose records carry their arguments, or what they returned
 pub fn carries_args(nr: u16) -> bool {
-    nr == SYS_FUTEX || nr == SYS_WAIT4 || nr == SYS_WAITID || nr == SYS_EXIT
+    nr == SYS_FUTEX || nr == SYS_WAIT4 || nr == SYS_WAITID
+}
+
+/// one number for the arguments at `data` of an entry, to tell a second record of one entry from another call
+priv fn arguments_key(b: [u8], data: u64) -> u64 {
+    let h = 0u64
+    for i in 0u64..6u64 {
+        if data + 24u64 + 8u64 * i <= b.len() { h = mix(h, u64_at(b, data + 16u64 + 8u64 * i)) }
+    }
+    h
 }
 
 /// the raw data at `at`, its size first: where it starts and where what follows does. Its own start holds the call's
@@ -151,7 +162,15 @@ fn Decoder.sample(mut d: Decoder, mut core: Core, b: [u8], at: u64, end: u64, t:
     if kind == 0u32 { return }
     if kind == IS_FAULT || kind == IS_FAULT_SPARSE || kind == IS_FAULT_COARSE {
         // the registers are those of the faulting instruction, so the chain needs no allowance for skid
-        let weight = if kind == IS_FAULT { 1u64 } else if kind == IS_FAULT_SPARSE { FAULT_PERIOD } else { FAULT_COARSE_PERIOD }
+        let weight = if kind == IS_FAULT {
+            1u64
+        } else if kind == IS_FAULT_COARSE {
+            FAULT_COARSE_PERIOD
+        } else if t >= d.thin_from {
+            FAULT_PERIOD * FAULT_WINDOWS
+        } else {
+            FAULT_PERIOD
+        }
         let after = chain(b, at + 40u64, end, mut d.ips)
         if d.ips.len() == 0u64 {
             d.ips.push(ip)
@@ -171,6 +190,7 @@ fn Decoder.sample(mut d: Decoder, mut core: Core, b: [u8], at: u64, end: u64, t:
         if at + 48u64 > end { return }
         let weight = u64_at(b, at + 40u64) * d.weight_times
         let after = chain(b, at + 48u64, end, mut d.ips)
+        if copied(b, after, end) is .Some(c) { core.stack_at(tid, c.regs.sp) }
         if d.deep.on && copied(b, after, end) is .Some(c) {
             let proc = core.proc_for(pid, t)
             match d.deep.unwind(core.procs, proc, tid, c.regs, b[c.from..c.from + c.len], mut d.ips) {
@@ -209,16 +229,7 @@ fn Decoder.sample(mut d: Decoder, mut core: Core, b: [u8], at: u64, end: u64, t:
             let .Some(raw) = raw_at(b, at + 40u64, end) else { return }
             ret = u64_at(b, raw.0 + 16u64).to_i64()
         }
-        core.leave(t, tid, nr, ret)
-        return
-    }
-    if nr == SYS_EXIT {
-        // the number in the data checks the trace ID; behind it the registers: their form, then rsp
-        let .Some(raw) = raw_at(b, at + 40u64, end) else { return }
-        if u32_at(b, raw.0 + 8u64) != SYS_EXIT.to_u64().to_u32() || raw.1 + 16u64 > end || u64_at(b, raw.1) == 0u64 {
-            return
-        }
-        core.exiting(t, tid, pid, u64_at(b, raw.1 + 8u64))
+        if !core.doubled_leave(t, tid, nr, ret) { core.leave(t, tid, nr, ret) }
         return
     }
     let after = chain(b, at + 40u64, end, mut d.ips)
@@ -227,21 +238,18 @@ fn Decoder.sample(mut d: Decoder, mut core: Core, b: [u8], at: u64, end: u64, t:
         let .Some(raw) = raw_at(b, after, end) else { return }
         data = raw.0
         after = raw.1
+        if core.doubled_enter(t, tid, nr, arguments_key(b, data)) { return }
     }
-    // the copied stack: its size, the bytes, and how many of them are the stack's
+    // the registers and the copy of the stack
     let whole = false
-    if d.deep.on {
-        if copied(b, after, end) is .Some(c) {
-            let proc = core.proc_for(pid, t)
+    if copied(b, after, end) is .Some(c) {
+        core.stack_at(tid, c.regs.sp)
+        let proc = core.proc_for(pid, t)
+        let stack = b[c.from..c.from + c.len]
+        if d.deep.on {
             // a joined stack is not proved, so a wait in this call is read from outside instead
-            whole = d.deep.unwind(core.procs, proc, tid, c.regs, b[c.from..c.from + c.len], mut d.ips) is .Whole
-        }
-    } else if after + 8u64 <= end {
-        let size = u64_at(b, after)
-        if size > 0u64 && size <= end - after - 8u64 && after + 16u64 + size <= end {
-            let got = std.num.min(u64_at(b, after + 8u64 + size), size)
-            let proc = core.proc_for(pid, t)
-            let stack = b[after + 8u64..after + 8u64 + got]
+            whole = d.deep.unwind(core.procs, proc, tid, c.regs, stack, mut d.ips) is .Whole
+        } else {
             whole = d.wrappers.fix(core.procs, proc, mut d.ips, stack)
             // a call made by the program's own code, in a function that may have no frame; the copy starts at rsp
             if d.ips.len() > 0u64 && !d.wrappers.covers(core.procs, proc, d.ips[0u64]) {

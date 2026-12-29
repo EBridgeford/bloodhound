@@ -63,6 +63,32 @@ pub const FAULT_COARSE_ALLOWANCE_NS: u64 = 15000000u64
 /// primes, so that only a loop whose pattern of faults repeats with the period could be seen at one point of it
 pub const FAULT_PERIOD: u64 = 37u64
 pub const FAULT_COARSE_PERIOD: u64 = 599u64
+/// Without --full a thread inherits the event of FAULT_PERIOD alone. When its records cost too much it counts in one
+/// window of FAULT_WINDOWS, picked at random, and a record stands for that many times more.
+pub const FAULT_WINDOWS: u64 = 16u64
+
+// Unless asked for, the events of traced calls are opened only once the run can pay for them. Each thread started
+// from then on inherits them, PRICE_INHERIT_TRACE each (32 of them on 16 CPUs, about 0.2 ms), which is most of what
+// recording a program of many threads or a short one would cost.
+
+/// a program that has used this much CPU time runs long enough
+pub const LATE_CPU_NS: u64 = 3000000000u64
+/// So does one that has run this long with two threads or processes and uses under a quarter of a CPU: it waits,
+/// which is what the calls explain.
+pub const LATE_WALL_NS: u64 = 500000000u64
+/// threads started so far times what each would inherit is at most 1 in this of the CPU time (or wall time, waiting)
+pub const LATE_COST_PART: u64 = 100u64
+/// opening on every live thread takes 32 events each
+pub const LATE_MOST_LIVE: u64 = 200u64
+
+/// whether the calls can be paid for now. `events` is what a thread would inherit for them.
+pub fn late_pays(cpu_ns: u64, wall_ns: u64, live: u64, started: u64, events: u64) -> bool {
+    if live > LATE_MOST_LIVE { return false }
+    let cost = started.saturating_mul(events * PRICE_INHERIT_TRACE)
+    let busy = cpu_ns >= LATE_CPU_NS && cost <= cpu_ns / LATE_COST_PART
+    let waits = wall_ns >= LATE_WALL_NS && live >= 2u64 && cpu_ns < wall_ns / 4u64
+    busy || (waits && cost <= wall_ns / LATE_COST_PART)
+}
 
 /// samples may cost this share of the target's CPU time, in thousandths, and everything together this
 pub const SAMPLE_SHARE: u64 = 9u64
@@ -102,6 +128,7 @@ pub struct Limit {
     windowed: bool         // the calls did not fit once: tracing is drawn at each check from then on
     off: bool              // nothing is limited: the cost itself is being measured
     asked: bool            // the calls were asked for, so tracing stays on whatever it costs
+    unopened: bool         // the calls are not traced yet: there is nothing to measure or switch
     copies: bool           // records carry copies of the stack, which cost more
     mark_cpu: u64
     mark_samples: u64
@@ -118,7 +145,7 @@ pub struct Limit {
 
 pub fn Limit.new() -> Limit {
     Limit {
-        level: 0u64, tracing: true, windowed: false, off: false, asked: false, copies: false, mark_cpu: 0u64, mark_samples: 0u64,
+        level: 0u64, tracing: true, windowed: false, off: false, asked: false, unopened: false, copies: false, mark_cpu: 0u64, mark_samples: 0u64,
         last_cpu: 0u64, last_enters: 0u64, last_exits: 0u64, traced_cost: 0u64, traced_cpu: 0u64,
         fault_period: 1u64, fault_mark_cpu: 0u64
     }
@@ -153,6 +180,24 @@ pub fn Limit.faults_spread(mut l: Limit, cpu_ns: u64, faults: u64, lost: u64) ->
     l.fault_period = FAULT_PERIOD
     l.fault_mark_cpu = cpu_ns
     true
+}
+
+/// faults are sampled at one in FAULT_PERIOD from the start
+pub fn Limit.sample_faults(mut l: Limit) { l.fault_period = FAULT_PERIOD }
+
+/// the calls are opened later, if at all
+pub fn Limit.without_calls(mut l: Limit) {
+    l.unopened = true
+    l.tracing = false
+}
+
+/// their events have just been enabled, at this CPU time of the program's
+pub fn Limit.calls_opened(mut l: Limit, cpu_ns: u64, seen: Seen) {
+    l.unopened = false
+    l.tracing = true
+    l.last_cpu = cpu_ns
+    l.last_enters = seen.enters
+    l.last_exits = seen.exits
 }
 
 /// one fault in this many is recorded
@@ -224,7 +269,7 @@ pub fn Limit.check(mut l: Limit, cpu_ns: u64, own_ns: u64, seen: Seen, draw: Opt
     {
         l.give_way(cpu_ns, seen)
     }
-    if l.asked { return }
+    if l.asked || l.unopened { return }
     l.measure(cpu_ns, seen)
     if l.judged(seen, own_ns) > allowed(cpu_ns, TOTAL_SHARE) {
         l.windowed = true

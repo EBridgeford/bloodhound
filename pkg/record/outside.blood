@@ -16,6 +16,11 @@ pub fn Outside.look(mut o: Outside, mut core: Core, w: Want, start_ns: u64) need
     // the number stands also when the stack is not proved, but not when the thread ran during the read
     let nr = if got.state != .Running && got.nr < bh_runlog.NO_CALL.to_u64() { got.nr.to_u16() } else { bh_runlog.NO_CALL }
     core.outside(w, end, exact, nr, o.ips.view_of())
+    if nr != bh_runlog.NO_CALL {
+        let (a0, a2) = o.reader.args()
+        core.outside_args(w, a0, a2)
+        core.stack_at(w.tid, o.reader.sp())
+    }
 }
 
 /// the process exec'd or ended

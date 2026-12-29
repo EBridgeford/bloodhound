@@ -57,6 +57,12 @@ pub struct Session {
     calls: Vec<bh_traceid.Found>
     /// records carry the registers and a copy of the stack: the program keeps no frame pointers
     deep: bool
+    cpus: Vec<i32>
+    /// for calls opened during the run: each CPU's event that owns its ring of calls, -1 for none yet, and the ring's size
+    owners: Vec<i32>
+    call_pages: u64
+    /// the events of traced calls that each thread inherits
+    each_traces: u64
 }
 
 fn open_event(a: std.bytes.Bytes, pid: i32, cpu: i32) -> i64 needs { bh_sys.Sys } {
@@ -213,18 +219,22 @@ fn Session.open_counters(mut s: Session, pid: i32) needs { bh_sys.Sys } {
     }
 }
 
-/// open everything for the held child `pid`. `calls` are traced; `wake` bytes of a ring wake the reader.
+/// Open everything for the held child `pid`. `calls` are traced from the start; with none, `Session.follow` opens
+/// them later. Without `full` page faults are one in FAULT_PERIOD from the start.
 /// Returns .None when not even switches can be recorded, with the reason in `missing`.
 /// `leave_room` halves the rings of calls and faults, for those of `--allocs`.
-pub fn Session.open(pid: i32, move calls: Vec<bh_traceid.Found>, deep: bool, stops: bool, leave_room: bool) -> Session
+pub fn Session.open(pid: i32, move calls: Vec<bh_traceid.Found>, deep: bool, stops: bool, leave_room: bool, full: bool) -> Session
     needs { bh_sys.Sys, bh_sys.Raw, std.sys.Fs } {
     let s = Session {
         rings: [], execs: [], samplers: [], traces: [], fault_each: [], fault_sparse: [], fault_coarse: [], kinds: Map.new(), counters: [], fds: [], sampler: "", period: 0u64,
-        missing: [], calls, deep
+        missing: [], calls, deep, cpus: [], owners: [], call_pages: 0u64, each_traces: 0u64
     }
     let call_pages = if leave_room { CALL_PAGES / 2u64 } else { CALL_PAGES }
     raise_fd_limit()
     let cpus = online_cpus()
+    s.cpus = cpus.clone()
+    for _ in cpus { s.owners.push(-1i32) }
+    s.call_pages = call_pages
     let at = scratch()
     if at == 0u64 {
         s.missing.push("No memory for the recorder.")
@@ -266,7 +276,7 @@ pub fn Session.open(pid: i32, move calls: Vec<bh_traceid.Found>, deep: bool, sto
     }
     // last, so that nothing else loses its ring to them
     let fault_pages = if leave_room { FAULT_PAGES / 2u64 } else { FAULT_PAGES }
-    while !s.fault_rings(pid, cpus, fault_pages, at) {
+    while !s.fault_rings(pid, cpus, fault_pages, at, full) {
         if fault_pages == LEAST_PAGES {
             s.missing.push("Page faults by place are not recorded: the events could not be opened, or the limit on locked memory left no room.")
             break
@@ -275,17 +285,20 @@ pub fn Session.open(pid: i32, move calls: Vec<bh_traceid.Found>, deep: bool, sto
     }
     let _ = bh_sys.Sys.munmap(at, PAGE)
     s.open_counters(pid)
+    s.each_traces = s.traces.len()
     s
 }
 
-/// The page fault events on every CPU, all kinds into one ring. False when that failed; nothing is left open then.
-fn Session.fault_rings(mut s: Session, pid: i32, cpus: Vec<i32>, pages: u64, at: u64) -> bool needs { bh_sys.Sys } {
+/// The page fault events on every CPU, all kinds into one ring: with `full` every fault and the two periods, else
+/// FAULT_PERIOD alone, so that a thread inherits one. False when that failed; nothing is left open then.
+fn Session.fault_rings(mut s: Session, pid: i32, cpus: Vec<i32>, pages: u64, at: u64, full: bool) -> bool needs { bh_sys.Sys } {
     let events = s.fds.len()
     let rings = s.rings.len()
     let whole = true
     for cpu in cpus {
         let wake = pages * PAGE / 4u64
-        let each = open_event(fault_attr(1u64, true, s.deep, wake), pid, cpu)
+        let first = if full { 1u64 } else { FAULT_PERIOD }
+        let each = open_event(fault_attr(first, true, s.deep, wake), pid, cpu)
         if each < 0i64 {
             whole = false
             break
@@ -299,6 +312,11 @@ fn Session.fault_rings(mut s: Session, pid: i32, cpus: Vec<i32>, pages: u64, at:
         } else {
             whole = false
             break
+        }
+        if !full {
+            s.id_of(fd, at, IS_FAULT_SPARSE)
+            s.fault_sparse.push(fd)
+            continue
         }
         s.id_of(fd, at, IS_FAULT)
         s.fault_each.push(fd)
@@ -333,10 +351,113 @@ fn Session.fault_rings(mut s: Session, pid: i32, cpus: Vec<i32>, pages: u64, at:
 /// and its counters, which are one for all CPUs.
 pub fn Session.inherits(s: Session) -> Inherits {
     let counters = s.counters.len()
-    Inherits { traces: s.traces.len(), others: s.fds.len() - s.traces.len() - counters, counters }
+    Inherits { traces: s.each_traces, others: s.fds.len() - s.traces.len() - counters, counters }
 }
 
-pub fn Session.has_faults(s: Session) -> bool { s.fault_each.len() > 0u64 }
+pub fn Session.has_faults(s: Session) -> bool { s.fault_each.len() > 0u64 || s.fault_sparse.len() > 0u64 }
+
+/// the events that inherit into each thread for the calls that `follow` opens: entry and exit on every CPU
+pub fn Session.events_to_follow(s: Session) -> u64 { 2u64 * s.cpus.len() }
+
+/// the page fault events of FAULT_PERIOD on or off, for windows of them
+pub fn Session.sparse_faults(s: Session, on: bool) needs { bh_sys.Sys } { set_all(s.fault_sparse.view_of(), on) }
+
+/// whether a thread was followed, had ended, or could not be followed
+pub enum Followed { Done, Gone, Failed { why: str } }
+
+/// name the calls that `follow` opens
+pub fn Session.will_follow(mut s: Session, move calls: Vec<bh_traceid.Found>) { s.calls = calls }
+
+/// the event for the entry or exit of a call on a thread that exists, waiting to be enabled
+priv fn late(mut a: std.bytes.Bytes) {
+    let flags = std.bytes.load_u64_le(a.view_of(), 40u64)
+    a.put_u64_le(40u64, flags & (std.u64.MAX ^ F_ENABLE_ON_EXEC))
+}
+
+/// a ring of calls for the event `fd`, smaller ones when the limit on locked memory is near
+priv fn Session.call_ring(mut s: Session, fd: i32) -> bool needs { bh_sys.Sys } {
+    let pages = s.call_pages
+    loop {
+        if map_ring(fd, pages) is .Some(r) {
+            let ring = r
+            ring.calls = true
+            ring.last = bh_sys.mono_ns()
+            s.rings.push(ring)
+            s.call_pages = pages
+            return true
+        }
+        if pages == LEAST_PAGES { return false }
+        pages = pages / 2u64
+    }
+}
+
+/// Open the events of the calls on the running thread `tid`, disabled: `tracing` enables them all, and what threads
+/// inherited of them.
+pub fn Session.follow(mut s: Session, tid: i32) -> Followed needs { bh_sys.Sys } {
+    let at = scratch()
+    if at == 0u64 { return .Failed { why: "no memory" } }
+    let done = s.follow_each(tid, at)
+    let _ = bh_sys.Sys.munmap(at, PAGE)
+    done
+}
+
+priv fn Session.follow_each(mut s: Session, tid: i32, at: u64) -> Followed needs { bh_sys.Sys } {
+    let wake = s.call_pages * PAGE / 4u64
+    for c in 0u64..s.cpus.len() {
+        for i in 0u64..s.calls.len() {
+            let nr = s.calls[i].nr.to_u16()
+            for side in 0u64..2u64 {
+                let attr = if side == 0u64 {
+                    enter_attr(s.calls[i].enter, wake, s.deep, nr)
+                } else {
+                    exit_attr(s.calls[i].exit, nr)
+                }
+                late(mut attr)
+                let fd = open_event(attr, tid, s.cpus[c])
+                if fd == -bh_sys.ESRCH { return .Gone }
+                if fd < 0i64 { return .Failed { why: "the kernel refused an event (error ${-fd})" } }
+                let kind = (2u64 + 2u64 * i + side).to_u32()
+                if s.owners[c] < 0i32 {
+                    let f = fd.to_i32()
+                    if !s.call_ring(f) {
+                        close_fd(f)
+                        return .Failed { why: "the limit on locked memory leaves no room for their buffers" }
+                    }
+                    s.owners[c] = f
+                    s.fds.push(f)
+                    s.id_of(f, at, kind)
+                } else if !s.redirect(fd, s.owners[c], at, kind) {
+                    return .Failed { why: "the kernel refused to join an event to its buffer" }
+                }
+                s.traces.push(fd.to_i32())
+            }
+        }
+    }
+    .Done
+}
+
+/// close what `follow` opened
+pub fn Session.unfollow(mut s: Session) needs { bh_sys.Sys } {
+    let gone: Set<i32> = Set.new()
+    for fd in s.traces { let _ = gone.insert(fd) }
+    let kept: Vec<i32> = []
+    for fd in s.fds {
+        if !gone.contains(fd) { kept.push(fd) }
+    }
+    while s.rings.len() > 0u64 && s.rings[s.rings.len() - 1u64].calls {
+        let last = s.rings.len() - 1u64
+        let _ = bh_sys.Sys.munmap(s.rings[last].base, s.rings[last].size + PAGE)
+        s.rings.truncate(last)
+    }
+    for fd in s.traces { close_fd(fd) }
+    s.fds = kept
+    s.traces.clear()
+    s.calls.clear()
+    for i in 0u64..s.owners.len() { s.owners[i] = -1i32 }
+}
+
+/// the kinds of the events, by the id their records carry
+pub fn Session.record_kinds(s: Session) -> Map<u64, u32> { s.kinds.clone() }
 
 /// which fault events count: those of this period, none for 0. The one of every fault cannot come back.
 pub fn Session.faults(s: Session, period: u64) needs { bh_sys.Sys } {
@@ -374,14 +495,8 @@ fn Session.call_rings(mut s: Session, pid: i32, cpus: Vec<i32>, pages: u64, at: 
             let name = s.calls[i].name.clone()
             if refused.contains(name.clone()) { continue }
             let nr = s.calls[i].nr.to_u16()
-            let attr = if nr == SYS_EXIT {
-                thread_exit_attr(s.calls[i].enter, pages * PAGE / 4u64)
-            } else {
-                enter_attr(s.calls[i].enter, pages * PAGE / 4u64, s.deep, nr)
-            }
-            let enter = open_event(attr, pid, cpu)
-            // `exit` never returns
-            let exit = if nr == SYS_EXIT { -1i64 } else { open_event(exit_attr(s.calls[i].exit, nr), pid, cpu) }
+            let enter = open_event(enter_attr(s.calls[i].enter, pages * PAGE / 4u64, s.deep, nr), pid, cpu)
+            let exit = open_event(exit_attr(s.calls[i].exit, nr), pid, cpu)
             let ok_enter = false
             if owner < 0i32 && enter >= 0i64 {
                 if map_ring(enter.to_i32(), pages) is .Some(r) {
@@ -398,13 +513,13 @@ fn Session.call_rings(mut s: Session, pid: i32, cpus: Vec<i32>, pages: u64, at: 
             } else {
                 ok_enter = s.redirect(enter, owner, at, (2u64 + 2u64 * i).to_u32())
             }
-            let ok_exit = room && (nr == SYS_EXIT || s.redirect(exit, owner, at, (3u64 + 2u64 * i).to_u32()))
+            let ok_exit = room && s.redirect(exit, owner, at, (3u64 + 2u64 * i).to_u32())
             if !room {
                 if exit >= 0i64 { close_fd(exit.to_i32()) }
                 break
             }
             if ok_enter { s.traces.push(enter.to_i32()) }
-            if ok_exit && nr != SYS_EXIT { s.traces.push(exit.to_i32()) }
+            if ok_exit { s.traces.push(exit.to_i32()) }
             if !ok_enter || !ok_exit {
                 let _ = refused.insert(name.clone())
                 s.missing.push(untraced(name, "The kernel refused the event."))
