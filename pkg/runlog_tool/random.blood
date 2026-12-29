@@ -160,7 +160,7 @@ priv fn fill_run(mut w: bh_runlog.Writer, seed: u64) needs { std.sys.Fs, bh_sys.
         if !killed || epoch + 1u64 < epochs { w.totals(e, t.counts.view_of(), t.buckets.view_of())? }
     }
     let threads = [
-        bh_runlog.Thread { tid: 100u32 + i.to_u32(), pid: 100u32 + (i / 3u64).to_u32(), name: "t${i}", start_ns: i, end_ns: from, run_ns: r.below(from), blocked_ns: r.below(from), pushed_ns: r.below(from), samples: r.below(5000u64), stops: r.below(5000u64) }
+        bh_runlog.Thread { tid: 100u32 + i.to_u32(), pid: 100u32 + (i / 3u64).to_u32(), name: "t${i}", start_ns: i, end_ns: from, run_ns: r.below(from), blocked_ns: r.below(from), pushed_ns: r.below(from), samples: r.below(5000u64), stops: r.below(5000u64), creator: if i == 0u64 { bh_runlog.NO_THREAD } else { r.below(i).to_u32() } }
         for i in 0u64..5u64
     ]
     // in two pieces, the second saying again what the first said of one

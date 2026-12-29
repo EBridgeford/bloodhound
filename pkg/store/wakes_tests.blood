@@ -82,6 +82,9 @@ layer RunSource.Woken(run: bh_runlog.Run, events: Vec<bh_runlog.Event>, rows: Ve
     fn events(_run: bh_runlog.Run, from_ns: u64, to_ns: u64) -> bh_runlog.Events fails { LoadError } {
         bh_runlog.Events { list: [e for e in events if e.t_ns <= to_ns && bh_runlog.end_of(e) >= from_ns], cut: "" }
     }
+    fn block(_run: bh_runlog.Run, _index: u64) -> bh_runlog.Events fails { LoadError } {
+        bh_runlog.Events { list: [e for e in events], cut: "" }
+    }
     fn wakes(_run: bh_runlog.Run, from_ns: u64, to_ns: u64) -> bh_runlog.Wakes fails { LoadError } {
         bh_runlog.Wakes { list: [w for w in rows if w.t_ns <= to_ns && w.t_ns + w.dur_ns >= from_ns], cut: "" }
     }

@@ -63,10 +63,11 @@ priv fn put_threads(mut b: std.bytes.Bytes, index: [u32], list: [Thread]) {
         put_int(mut b, list[i].pushed_ns)
         put_int(mut b, list[i].samples)
         put_int(mut b, list[i].stops)
+        put_site(mut b, list[i].creator)
     }
 }
 
-priv fn get_threads(mut c: Cur, mut into: Map<u32, Thread>) fails { Bad } {
+priv fn get_threads(mut c: Cur, version: u64, mut into: Map<u32, Thread>) fails { Bad } {
     for _ in 0u64..c.count()? {
         let index = c.index()?
         let tid = c.int32()?
@@ -79,7 +80,9 @@ priv fn get_threads(mut c: Cur, mut into: Map<u32, Thread>) fails { Bad } {
         let pushed_ns = c.int()?
         let samples = c.int()?
         let stops = c.int()?
-        into.insert(index, Thread { tid, pid, name, start_ns, end_ns, run_ns, blocked_ns, pushed_ns, samples, stops })
+        // NO_SITE and NO_THREAD are the same number
+        let creator = if version >= 5u64 { c.site()? } else { NO_THREAD }
+        into.insert(index, Thread { tid, pid, name, start_ns, end_ns, run_ns, blocked_ns, pushed_ns, samples, stops, creator })
     }
 }
 

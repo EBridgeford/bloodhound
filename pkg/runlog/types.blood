@@ -43,6 +43,7 @@ pub struct Thread {
     pub start_ns: u64, pub end_ns: u64    // end is the end of the run if the thread was still alive
     pub run_ns: u64, pub blocked_ns: u64, pub pushed_ns: u64
     pub samples: u64, pub stops: u64
+    pub creator: u32                      // the thread that made it, or NO_THREAD when not known
 }
 
 pub struct Process {

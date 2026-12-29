@@ -45,7 +45,7 @@ priv fn table_columns(t: u64) -> str {
         5 => "run TEXT, wait TEXT, count INTEGER, total_ns INTEGER, max_ns INTEGER, stack_is TEXT"
         6 => "run TEXT, wait TEXT, from_ns INTEGER, to_ns INTEGER, count INTEGER, total_ns INTEGER"
         7 => "run TEXT, call TEXT, function TEXT, count INTEGER, total_ns INTEGER, blocked_ns INTEGER, counted TEXT"
-        8 => "run TEXT, id TEXT, tid INTEGER, process TEXT, name TEXT, start_ns INTEGER, end_ns INTEGER, running_ns INTEGER, pushed_off_ns INTEGER, blocked_ns INTEGER, samples INTEGER"
+        8 => "run TEXT, id TEXT, tid INTEGER, process TEXT, name TEXT, start_ns INTEGER, end_ns INTEGER, running_ns INTEGER, pushed_off_ns INTEGER, blocked_ns INTEGER, samples INTEGER, creator TEXT"
         9 => "run TEXT, id TEXT, pid INTEGER, parent TEXT, name TEXT, command TEXT, start_ns INTEGER, end_ns INTEGER, threads INTEGER, running_ns INTEGER"
         10 => "run TEXT, from_ns INTEGER, to_ns INTEGER, what TEXT, detail TEXT"
         11 => "run TEXT, wait TEXT, t_ns INTEGER, thread TEXT, dur_ns INTEGER, stack_is TEXT"
@@ -55,6 +55,12 @@ priv fn table_columns(t: u64) -> str {
         15 => "run TEXT, id TEXT, function TEXT, wait TEXT, kind TEXT, call TEXT, count INTEGER, total_ns INTEGER, path TEXT"
         _ => "run TEXT, t_ns INTEGER, thread TEXT, kind TEXT, dur_ns INTEGER, function TEXT, wait TEXT, stack TEXT, how TEXT, woken_by TEXT, woken_at INTEGER, waker_function TEXT, lock TEXT"
     }
+}
+
+priv fn column_count(t: u64) -> u64 {
+    let n = 0u64
+    for _ in table_columns(t).split(", ") { n += 1u64 }
+    n
 }
 
 /// Rows not yet in a database, by table.

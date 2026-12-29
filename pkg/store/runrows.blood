@@ -172,6 +172,7 @@ priv fn thread_rows(name: str, run: bh_runlog.Run, mut rows: Rows) {
             text(name), id_text("t", k + 1), int(t.tid.to_u64())
             if owner is .Some(p) { id_text("p", p.to_u64()) } else { .Null }
             text(t.name), int(t.start_ns), int(t.end_ns), int(t.run_ns), int(t.pushed_ns), int(t.blocked_ns), int(t.samples)
+            number_or_null("t", ids.of_thread(t.creator))
         ])
     }
     for k in 0..ids.processes.len() {

@@ -101,7 +101,7 @@ priv fn feed(mut w: bh_runlog.Writer, counter: u64, seed: u64) needs { std.sys.F
             let from = named.saturating_sub(2u64)
             let index = [t.to_u32() for t in from..threads]
             let list = [
-                bh_runlog.Thread { tid: tid_of(t), pid: pid_of(t), name: "t$t", start_ns: 0u64, end_ns: i, run_ns: 1u64, blocked_ns: 1u64, pushed_ns: 1u64, samples: 1u64, stops: 1u64 }
+                bh_runlog.Thread { tid: tid_of(t), pid: pid_of(t), name: "t$t", start_ns: 0u64, end_ns: i, run_ns: 1u64, blocked_ns: 1u64, pushed_ns: 1u64, samples: 1u64, stops: 1u64, creator: bh_runlog.NO_THREAD }
                 for t in from..threads
             ]
             w.threads_at(index.view_of(), list.view_of())?

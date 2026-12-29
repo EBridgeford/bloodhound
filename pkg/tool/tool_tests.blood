@@ -34,6 +34,7 @@ layer Store.File(move path: str): Store needs { std.sys.Fs } {
     fn call_sites(run: str, function: u32) -> bh_store.CallSites fails { QueryError } { made_sites(function) }
     fn tree(run: str) -> bh_store.CallTree fails { QueryError } { made_tree(query_file(path, "SELECT function,self_samples,self_ns FROM cpu WHERE run=${quote(run)}", ALL_ROWS)?) }
     fn timeline(run: str, thread: u32, from_ns: u64, to_ns: u64, slices: u64) -> bh_store.Timeline fails { QueryError } { made_timeline() }
+    fn chain(run: str, from_ns: u64, to_ns: u64, rows: u64) -> bh_store.Chain fails { QueryError } { made_chain() }
     fn code(run: str, function: u32) -> bh_store.Code fails { QueryError } { made_code(run) }
 }
 
@@ -69,6 +70,45 @@ fn made_timeline() -> bh_store.Timeline {
         made_slice(4u64, 0u64, 0u64, []),
     ]
     bh_store.Timeline { parent: [0u32, 0u32, 1u32, 1u32, 1u32], func: [0u32, 3u32, 1u32, 5u32, 6u32], slices, cut: "" }
+}
+
+fn made_chain() -> bh_store.Chain {
+    let second = 1000000000u64
+    let kinds: Vec<u64> = [second / 2u64, 0u64, 0u64, 0u64, second / 10u64, second * 4u64 / 10u64]
+    bh_store.Chain {
+        end_thread: 1u32, from_ns: 0u64, to_ns: second, kinds: kinds.clone()
+        pieces: [
+            bh_store.ChainPiece { thread: 2u32, kind: bh_store.CHAIN_RUNNING, why: bh_store.WHY_NONE, from_ns: 0u64, to_ns: second / 2u64, wait: 0u32 }
+            bh_store.ChainPiece { thread: 1u32, kind: bh_store.CHAIN_TIMER, why: bh_store.WHY_NONE, from_ns: second / 2u64, to_ns: second * 6u64 / 10u64, wait: 1u32 }
+            bh_store.ChainPiece { thread: 1u32, kind: bh_store.CHAIN_UNKNOWN, why: bh_store.WHY_NOT_RECORDED, from_ns: second * 6u64 / 10u64, to_ns: second, wait: 1u32 }
+        ]
+        pieces_total: 3u64, threads_on: 2u64, processes_on: 1u64, samples: 100u64
+        parent: [0u32, 0u32, 1u32], func: [0u32, 3u32, 1u32], at: [moment(2u32, 1u32, 100u64, second / 2u64)]
+        rows: [
+            bh_store.ChainRow { from_ns: 0u64, to_ns: second / 2u64, threads: [(2u32, second / 2u64)], kinds: [second / 2u64, 0u64, 0u64, 0u64, 0u64, 0u64], at: [moment(2u32, 0u32, 100u64, second / 2u64)] }
+            bh_store.ChainRow { from_ns: second / 2u64, to_ns: second, threads: [(1u32, second / 2u64)], kinds: [0u64, 0u64, 0u64, 0u64, second / 10u64, second * 4u64 / 10u64], at: [moment(0u32, 1u32, 0u64, second / 2u64)] }
+        ]
+        gaps: [bh_store.ChainGap { thread: 1u32, wait: 1u32, why: bh_store.WHY_NOT_RECORDED, count: 1u64, ns: second * 4u64 / 10u64, threads: 1u64, told: true, mates_ns: second / 10u64, ran: [] }]
+        stopped: "", lost_records: 0u64, cut: ""
+    }
+}
+
+test "show chain: the states add up to the length, the unknown wait is said, and pieces are whole in JSON" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bh-tool")?
+        defer std.r#test.TempDir.close(move dir)?
+        provide { Store.File(made(dir.path(), "")?) } {
+            let c = chain_facts("r1", Span { from_ns: 0u64, to_ns: 0u64, slices: 0u64 })?
+            assert c.running_ns + c.pushed_off_ns + c.waking_ns + c.timer_ns + c.unknown_ns == c.to_ns - c.from_ns
+            let text = chain_output("r1", Span { from_ns: 0u64, to_ns: 0u64, slices: 0u64 }, false)?
+            assert text.len() <= CHAIN_LIMIT
+            assert_has(text, "not known who ended the wait 400.0 ms 40%")
+            assert_has(text, "[not recorded for this call]")
+            assert_has(text, "parse")
+            assert_no_judging(text)
+            assert_has(chain_output("r1", Span { from_ns: 0u64, to_ns: 0u64, slices: 0u64 }, true)?, "\"pieces\":[{\"from_ns\":0")
+        }
+    }
 }
 
 fn made_site(other: u32, line: u32, in_loop: bool, inlined: bool, samples: u64) -> bh_store.CallSite {

@@ -147,7 +147,7 @@ fn Reading.recover_threads(mut r: Reading) {
         if s.tid != 0u32 { found += 1u64 }
         r.run.threads.push(Thread {
             tid: s.tid, pid: s.pid, name: "", start_ns: s.lo_ns, end_ns: s.hi_ns, run_ns: 0u64
-            blocked_ns: s.blocked_ns, pushed_ns: s.pushed_ns, samples: s.samples, stops: s.stops
+            blocked_ns: s.blocked_ns, pushed_ns: s.pushed_ns, samples: s.samples, stops: s.stops, creator: NO_THREAD
         })
     }
     r.recover_processes()

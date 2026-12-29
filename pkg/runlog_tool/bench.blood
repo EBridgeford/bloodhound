@@ -89,7 +89,7 @@ priv fn bench_write(mut w: bh_runlog.Writer, blocks: u64) needs { std.sys.Fs, st
         flush_ns += cpu_ns() - b
     }
     let threads = [
-        bh_runlog.Thread { tid: 100u32 + i.to_u32(), pid: 100u32, name: "t$i", start_ns: 0u64, end_ns: blocks * HALF_SECOND, run_ns: 0u64, blocked_ns: 0u64, pushed_ns: 0u64, samples: 0u64, stops: 0u64 }
+        bh_runlog.Thread { tid: 100u32 + i.to_u32(), pid: 100u32, name: "t$i", start_ns: 0u64, end_ns: blocks * HALF_SECOND, run_ns: 0u64, blocked_ns: 0u64, pushed_ns: 0u64, samples: 0u64, stops: 0u64, creator: bh_runlog.NO_THREAD }
         for i in 0u64..16u64
     ]
     let index = [i.to_u32() for i in 0u64..16u64]

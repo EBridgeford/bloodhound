@@ -691,7 +691,7 @@ test "buckets are powers of two" {
 }
 
 priv fn thread_named(name: str, end_ns: u64) -> Thread {
-    Thread { tid: 9u32, pid: 9u32, name: name.clone(), start_ns: 0u64, end_ns, run_ns: 1u64, blocked_ns: 0u64, pushed_ns: 0u64, samples: 0u64, stops: 0u64 }
+    Thread { tid: 9u32, pid: 9u32, name: name.clone(), start_ns: 0u64, end_ns, run_ns: 1u64, blocked_ns: 0u64, pushed_ns: 0u64, samples: 0u64, stops: 0u64, creator: NO_THREAD }
 }
 
 priv fn process_named(pid: u32, name: str) -> Process {

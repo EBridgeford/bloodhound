@@ -37,6 +37,7 @@ struct Reading {
     run: Run
     book: Book = Book {}
     open: Option<Open> = .None
+    version: u64 = VERSION       // the format `stacks` says it is written in
     done: Set<u32>
     threads: Map<u32, Thread>
     processes: Map<u32, Process>
@@ -224,7 +225,7 @@ priv fn Reading.section(mut r: Reading, kind: u8, move raw: Vec<u8>, take: |move
     if kind == META {
         r.run.meta = get_meta(mut c)?
     } else if kind == THREADS {
-        get_threads(mut c, mut r.threads)?
+        get_threads(mut c, r.version, mut r.threads)?
     } else if kind == PROCESSES {
         get_processes(mut c, mut r.processes)?
     } else if kind == REDUCTIONS {
@@ -279,6 +280,7 @@ priv fn Reading.survey(mut r: Reading, fd: std.os.Fd, size: u64) needs { std.sys
                     path: "${r.run.dir} was recorded by another version of bloodhound (format $version, this one reads $VERSION_READ to $VERSION)"
                 }
             }
+            r.version = version
         }
         at += HEADER + h.stored
     }
