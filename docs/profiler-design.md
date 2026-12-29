@@ -67,12 +67,12 @@ another is refused in one sentence.
 | CPU by function, line, stack | Sampled | Precise sampling of user code |
 | Blocked time by place, stack exact | Exact time, exact stack | `futex` traced, or the stack read from outside during the same stop |
 | Blocked time by place, last sample before | Exact time, place only the nearest known | The thread's last CPU sample. The call is named when the trace or an outside read said it, without a whole stack |
-| `futex` calls by place | Exact while traced | Trace events. If tracing was off for part of the run, the count is called partial, with the share of time covered |
+| `futex` calls by place | Exact while traced | Trace events, opened during the run unless `--full` ("Locks, opened late"). If tracing was off for part of the run, the count is called partial, with the share of time covered; never traced, it is not recorded, not zero |
 | Read and write calls and bytes | Exact, whole process tree | `/proc/PID/io` at exit, before the target is reaped |
-| `wait4` by place | Exact while traced | Trace events, with `futex` |
+| `wait4` by place | A wait over 5 ms | Its call and arguments are read from `/proc/PID/task/TID/syscall` during the stop; counted only with `--calls` |
 | Other system calls | Not recorded, and listed as such | With `--calls`: exact count, time and place |
 | Instructions, cycles, cache and branch misses, page faults | Exact | Counters inherited by all threads |
-| Page faults by function | Exact while few, then sampled | The kernel's page fault event, user mode only |
+| Page faults by function | Sampled; with `--full` exact while few, then sampled | The kernel's page fault event, user mode only |
 | Resident memory over time and its peaks | Read at intervals | `/proc/PID/statm` and `VmHWM` of the live processes; the largest process's peak from `wait4` |
 | Callers in a program without frame pointers | Sampled, or exact for a traced call read whole | A copy of the stack (8 KB a sample, 1 KB a call) and unwind tables. One cut short is joined to the thread's last whole stack (`joined_stacks`), or counted in `cut_stacks`. A joined one is never called exact |
 | Threads too short to sample | Exact CPU time, too few samples | Threads that ran under 10 ms: how many, their CPU time, and the samples they got |
@@ -141,7 +141,7 @@ It wakes at least every 5 ms, on `epoll`. Each CPU has a ring of 64 pages for sa
 so that a storm of calls can lose only calls and never a stop or a sample.
 
 1. Samples may use 0.9%. Above that the rate halves, down to 125 a second. Weights keep shares right.
-2. Everything together may use 3.5%, by prices that are too low for some programs. While it fits, `futex` tracing is on all the time.
+2. Everything together may use 3.5%, by prices that are too low for some programs. While it fits, `futex` tracing, once opened, is on all the time.
    Once it does not, tracing runs in windows for the rest of the run, never closed for good: each check (every 50 ms) draws whether it is
    on, with a chance that makes calls cost what the rest leaves of the total, as measured in earlier windows (the newest weighing most),
    less what was overspent or plus what was left. A burst of calls lowers the chance and a calm time raises it again, up to always on.
@@ -152,10 +152,24 @@ so that a storm of calls can lose only calls and never a stop or a sample.
    says what that is.
 
 Every traced event costs a program at each context switch, whether it makes the call or not, for the kernel schedules each event
-of a thread there. On `pingpong 200000` (two threads that switch constantly and hardly call any traced call; 1.1 s of CPU alone),
-medians of 11 interleaved runs, twice, in points of that time: recording with no traced event costs 148 (one series), `futex` adds
-26 (one series), `wait4` 13 to 19, the entry of `exit` 6 to 9. `waitid` would add 13 to 15 more and is traced with `--calls` only:
-most of its callers wait on a process descriptor, which says nothing of who ended the wait.
+of a thread there. It also costs every thread that is ever started: about 7 us for each event and CPU, enabled or not, against under
+1 us for another event. So by default only the entry and return of `futex` are traced. `wait4` is read from outside, and the end of
+a thread waking `pthread_join` needs no event of its own (see "Who ended a wait"). `--calls` traces every call of the table, `waitid`
+and `wait4` among them.
+
+### Locks, opened late
+
+Unless `--full` or `--calls` asks, no trace event is opened at the start and no trace ID is looked up. A run that turns out to be
+long enough opens them on its running threads (`pkg/record/attach.blood`, `late_pays` in `limit.blood`): after 3 s of CPU time; or
+after 0.5 s of wall time with two or more threads that use under a quarter of a CPU. In both cases the threads started so far, at 32
+events of 7 us each, must be at most 1 % of the CPU time (waiting: or of the wall time), and at most 200 threads may be alive.
+
+Each pass opens the events, disabled, on every thread of the run that may not have them, from the fork records checked against
+`/proc/PID/task`. A thread inherits what its creator has when it is made; one made while its creator was being opened is opened
+too, and has its events twice: a second record of an entry or return, within 50 us of the first and with the same data, is dropped.
+A pass that opens nothing ends it: all are enabled. A program that starts threads faster than passes can follow them for 2 s stays
+untraced, and so does one where an event cannot be opened; the run says why. Up to then the run has a gap like any other: waits are
+not traced. One line says from when locks were recorded (`futex_late`), or that they were not and why.
 
 Counts in the windows are exact and are never scaled up: they are of the share of the run in `runs.futex_traced`. Waits in the gaps get
 the last sample before them or an outside read. One `futex_partial` reduction covers all the windows and says how many there were.
@@ -163,9 +177,12 @@ the last sample before them or an outside read. One `futex_partial` reduction co
 Every change is a reduction record: when, what, and why. Other kinds of reduction: `counters_multiplexed`, `calls_partial` (the kernel held
 traced calls back), `cut` (an unfinished run: what could not be read back). Stops and starts of threads are never reduced.
 
-**Page faults give way first.** A record costs about 1.5 us of the program's CPU time and 1 us of the recorder's (measured
-on short stacks: 1.2 to 1.4 us in all). While all of them fit 0.3 % of the program's CPU time and 10 ms more (4,000 records),
-every fault is recorded. From then on one in 37 of each thread's on each CPU is, and stands for 37. When the records of those
+**Page faults give way first.** By default one in 37 of each thread's faults on each CPU is recorded from the start and stands for
+37, from one event a CPU, so a thread inherits one; a short program then has few records or none, and the exact total is the kernel's
+counter. When the records of those cost too much (the rule below), the event counts in one window of 16 (50 ms each, picked at
+random) and a record stands for 592. With `--full`, a record costs about 1.5 us of the program's CPU time and 1 us of the recorder's (measured
+on short stacks: 1.2 to 1.4 us in all), and while all of them fit 0.3 % of the program's CPU time and 10 ms more (4,000 records),
+every fault is recorded. From then on one in 37 is. When the records of those
 cost more than 0.3 % of the CPU time since and 15 ms, one in 599 is, and stands for 599. A total over 3.5 % does not do this:
 each count of a thread on a CPU ends with up to a period of faults that no record stands for, which at 599 was 11 % of a cold
 compiler build (3.2 million faults, 1,149 threads, 1,700 such counts) and at 37 is 1 %. Their ring is 64 pages a CPU
@@ -230,14 +247,14 @@ CPU time, so important ones stay short. `t1` (thread) and `p1` (process) count w
 
 ## Commands
 
-    bloodhound run [--calls] PROGRAM ARGS...
+    bloodhound run [--full] [--calls] [--allocs] PROGRAM ARGS...
     bloodhound show [RUN...] [ID...] [--code]
     bloodhound show [RUN...] [t1] [--from S] [--to S] [--slices N]
     bloodhound show [RUN...] chain [--from S] [--to S] [--slices N]
     bloodhound show [RUN...] memory [--from S] [--to S] [--slices N]
     bloodhound around ID [RUN]
     bloodhound diff A B            A and B are r1, r1..r5 or r1,r3
-    bloodhound diff --runs N [--calls] [--allocs] 'COMMAND A' 'COMMAND B'
+    bloodhound diff --runs N [--full] [--calls] [--allocs] 'COMMAND A' 'COMMAND B'
     bloodhound query [RUN...] [--from S] [--to S] "SQL"      or query --schema [TABLE]
 
 - Everything after PROGRAM belongs to it. Options of `run` come before it. `--` is accepted and not needed.
@@ -352,8 +369,7 @@ many thousands of faults in that time can lose records.
 
 ### Who ended a wait
 
-The recorder keeps the arguments and the return value of every traced `futex`, `wait4` and `waitid` call (`waitid` with `--calls` only), and the stack
-pointer of a thread calling `exit`. The rule (`pkg/record/wakes.blood`) reads them in time order. A call has one row, for the last
+The recorder keeps the arguments and the return value of every traced `futex` call (with `--calls` of `wait4` and `waitid` too). The rule (`pkg/record/wakes.blood`) reads them in time order. A call has one row, for the last
 time it was blocked: only that stop ended with the call's return.
 
 - What the return says needs nothing else: a timeout, or a signal.
@@ -366,10 +382,16 @@ time it was blocked: only that stop ended with the call's return.
 - A private word is one (process, address). A shared word is what the process has mapped there, read from `/proc/PID/maps`: the same
   file and offset in two processes are one word. When a shared wake of another process cannot be placed, shared waits it overlaps
   get no waker.
-- A wait that could be `pthread_join`'s (shared, on the process's own memory) is also ended by the `exit` of a thread of the process
-  whose stack pointer lies within 64 KiB below the word, the nearest such. This is what glibc's thread layout gives, not something the
-  kernel states: a word at another place above a thread's stack would be read the same way.
-- A `wait4` or `waitid` ends with the child it returned, when the record of that child's end came before the waiter ran again. A child
+- glibc's `pthread_join` sleeps with `FUTEX_WAIT_BITSET`, not marked private, on the word that holds the joined thread's id, with that
+  id as the value. Such a wait, returning 0, is ended by that thread's end when the record of its end comes during the wait or up
+  to 10 ms after it (the kernel wakes the joiner before it writes the record) and no traced wake call on that address went on during
+  it. Any other value or operation is an ordinary wait (musl's join is woken by a wake call).
+- A `wait4` that was not traced, in a stop read from outside (so over 5 ms): without `WNOHANG`, `WUNTRACED`, `WCONTINUED`,
+  `__WCLONE` or `__WNOTHREAD`, and for any child or one by number, it was woken by the first such child's end recorded during the
+  stop. Not known: a process group; another thread of the process also waiting for children during the stop (`one of several`; one
+  that only polls with `WNOHANG` is not seen); records lost then; a child's end in the millisecond before the stop. Shorter waits
+  have no call and no row.
+- A traced `wait4` or `waitid` (`--calls`) ends with the child it returned, when the record of that child's end came before the waiter ran again. A child
   that only stopped or went on has no such record and is not said to have ended.
 - `one of several`: more than one thread is left, or a bound was hit (a word with more than 256 waiters, 128 ended waits or 32 wake
   calls undecided). `not traced`: tracing was off, or records were lost or may have been (a ring found almost full), during some of
