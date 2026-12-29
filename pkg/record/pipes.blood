@@ -256,7 +256,7 @@ pub fn pipe_of(link: str) -> u64 {
 }
 
 priv fn link_of(path: str) -> str needs { std.sys.Fs } {
-    std.sys.Fs.read_link(path) catch { _ => "" }
+    std.sys.Fs.read_link(path) ?? ""
 }
 
 /// Read what is wanted: the sets of threads blocked in an epoll wait, then the outputs of their processes' children.
@@ -264,7 +264,7 @@ pub fn read_pipes(mut core: Core, now: u64) needs { std.sys.Fs } {
     if !core.polls.stirred() { return }
     for w in core.polls.sets_wanted() {
         let (thread, pid, epfd) = w
-        let text = std.sys.Fs.read_text("/proc/$pid/fdinfo/$epfd") catch { _ => "" }
+        let text = std.sys.Fs.read_text("/proc/$pid/fdinfo/$epfd") ?? ""
         core.polls.set_read(thread, now, members_of(text))
     }
     for pid in core.polls.kids_wanted() {
