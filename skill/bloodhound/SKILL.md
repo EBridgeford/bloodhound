@@ -18,7 +18,7 @@ description: Where a program's time went. Use to measure or compare runs of a pr
 
 No RUN: latest. f, w IDs hold across runs. `--json`.
 
-Who released a lock: `show w1`, `around w1`. Wakers only if proved; uncontended locks unseen.
+Who released a lock: `show w1`, `around w1`. Wakers only if proved ("not proved": a child's pipe closed in an epoll wait). Uncontended locks unseen.
 
 The numbers:
 - Without `--full`, locks are recorded late, in short runs never.

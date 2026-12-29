@@ -1820,13 +1820,62 @@ def case_repeat_equal():
          f"{separate} of {total} = {100 * separate / total:.1f} % ({dict(by)})", "-", "-", None)
 
 
+# ---- a pipe that closed during a wait in epoll: pipes.c. Observed, never proved (docs/profiler-design.md) ----
+
+def check_pipes(label, res):
+    """Every observation against the program's own account of what each round of a wait found closed."""
+    rounds = [t for t in res.truth]
+    threads = {x["id"]: x for x in res.tables["threads"]}
+    pids = {p["id"]: p["pid"] for p in res.tables["processes"]}
+    events = collections.defaultdict(list)
+    for e in res.tables["events"]:
+        if is_wait(e):
+            events[threads[e["thread"]]["tid"]].append((e["t_ns"], e["t_ns"] + e["dur_ns"], e))
+    off = clock_offset(rounds, events)
+    mine = events[rounds[0]["tid"]]
+    seen, wrong, waker, talk = set(), [], 0, 0
+    for start, end, e in mine:
+        if e["pipe_closed_by"] is None:
+            continue
+        waker += e["woken_by"] is not None or e["woken_at"] is not None or e["how"] != "pipe closed (not proved)"
+        named = pids[threads[e["pipe_closed_by"]]["process"]]
+        i = max(range(len(rounds)), key=lambda i: min(end, rounds[i]["to"] + off) - max(start, rounds[i]["from"] + off))
+        r = rounds[i]
+        seen.add(i)
+        later = not r["enders"] and not r["data"] and i + 1 < len(rounds) and named in rounds[i + 1]["enders"]
+        if named not in r["enders"] and not later:
+            # the case made to go wrong: data from one child ended the round as another child ended
+            if r["phase"] == "talk":
+                talk += 1
+            else:
+                wrong.append((r["phase"], named))
+    exact(f"{label}: observations in the waker columns", 0, waker)
+    exact(f"{label}: wrong child named outside the case made for it", [], wrong[:5])
+    ends = [i for i, r in enumerate(rounds) if any(r["enders"]) and r["phase"] not in ("same", "short", "talk")]
+    got = sum(i in seen or i - 1 in seen for i in ends)
+    line(f"{label}: children's ends observed", f">= 60 % of {len(ends)}", f"{got}", "-", "60 %", got >= len(ends) * 0.6)
+    line(f"{label}: named wrongly in the case made for it", "-", str(talk), "-", "-", None)
+
+    c = json.loads(show(res.home, "chain", "--json"))
+    length = c["to_ns"] - c["from_ns"]
+    exact(f"{label}: the three shares add up to the length, ns", length, c["proved_ns"] + c["not_proved_ns"] + c["unknown_ns"])
+    line(f"{label}: chain reaches into children", "> 0 ns", f"{c['not_proved_ns']} ns", "-", "-", c["not_proved_ns"] > 0)
+    # the children are processes that nothing is proved to have waited for
+    exact(f"{label}: proved pieces on another thread than the first", 0,
+          sum(not p["not_proved"] and p["kind"] != "not known" and p["thread"] != "t1" for p in c["pieces"]))
+
+
+def case_pipes():
+    simple("pipes", [exe("pipes"), "1"], lambda res: check_pipes("pipes", res), stdout="pipes done\n")
+
+
 CASES = {
     "repeat": case_repeat, "repeat_equal": case_repeat_equal,
     "allocs": case_allocs, "split": case_split, "tiny": case_tiny, "waits": case_waits, "crowd": case_crowd, "pingpong": case_pingpong,
     "memory": case_memory, "recurse": case_recurse, "shorts": case_shorts, "deaths": case_deaths, "io": case_io,
     "nofp": case_nofp, "tree": case_tree, "calls_more": case_calls_more, "full_disk": case_full_disk,
     "missing": case_missing, "leaf": case_leaf, "wakers": case_wakers, "contend": case_contend, "phases": case_phases,
-    "chain": case_chain, "held": case_held, "mem": case_mem, "late": case_late,
+    "chain": case_chain, "held": case_held, "mem": case_mem, "pipes": case_pipes, "late": case_late,
 }
 
 
