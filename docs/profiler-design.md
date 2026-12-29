@@ -79,6 +79,46 @@ another is refused in one sentence.
 
 A number that was reduced, lost or partial is never printed as if it were whole.
 
+## Allocations
+
+`run --allocs` estimates the calls of the C library's allocator, their bytes, and where they come from. Nothing of it is
+opened or changed without the flag.
+
+**How.** Hardware execution breakpoints on `malloc`, `calloc`, `realloc` and one of `posix_memalign` and `aligned_alloc`
+(four debug registers), opened on the held program, inherited by its threads and processes, and given their addresses once
+the C library is mapped (a static program's own, when it has symbols). No code is changed and there is no ptrace. A hit is
+about 1.4 us of the program's time, so they are on only in a window of each slot (10 ms in the first second, then 50 ms),
+at a random place in it, and the window's length follows the hit rate (0.6 % to 16 % of the slot, hits at most 2.2 % of CPU).
+The breakpoints and a count of user instructions form one group on each CPU. The estimate of a slot is hits in the window /
+instructions in the window × instructions in the slot: per instruction, so that the slowing inside the window does not
+enter. Each hit keeps the function, the size asked for, the thread, the return address and the callers.
+
+**Ranges** are 95 %, from how the rate differs between neighbouring windows, with a floor of 1 % of a total (0.3 points of
+a share) for what the method itself may be off by. They are not given (`±?`, NULL) with fewer than 20 windows, with less than
+half the instructions in usable slots, or for a quantity held as unevenly as by fewer than 10 equal windows.
+
+**Counted once.** glibc passes `realloc(NULL, n)`, and aligned requests of 16 bytes or less, on to its `malloc`. The inner
+hit is dropped: the same thread, size, return address and stack pointer as the hit before, or a return address inside the
+outer function.
+
+**No numbers at all**, with the reason in the output, when:
+- any process exec's a program after the first (the addresses then mean other code); so also a shell script or a wrapper;
+- the program is static without a symbol `malloc` (stripped), or defines `malloc` itself, or a mapped library does;
+- it imports two of the aligned allocation functions;
+- no debug register or instruction counter is free, the counters were multiplexed, or the limit on locked memory is used up
+  (another profiler running);
+- there are more than 300 threads, or switching a window took over 5 ms;
+- more than 2 % of the instructions ran before the breakpoints were armed (a run of a few tens of milliseconds);
+- records of exec were lost.
+
+**What is not seen:** allocations of an allocator of the program's own, of the Blood runtime, of `mmap`, and calls of the
+aligned functions that have no breakpoint (`memalign`, `valloc`, and of `aligned_alloc` / `posix_memalign` the other one,
+called by a library). Only the recognised cases are named (the Blood runtime, jemalloc, mimalloc, tcmalloc); a program's own
+arena shows only as the blocks it asks `malloc` for. The stretch before arming is taken to be like the rest. A function's
+own allocations are those where it is the innermost of the program's functions, library code counting for its caller.
+
+**Cost,** measured, is in docs/profiler-results.md.
+
 ## Cost limit
 
 The recorder keeps an estimate of what it costs the target: its own CPU time, plus a measured price for each kernel record by kind. It
@@ -129,10 +169,11 @@ Without a run the latest is used. Times are ns. Columns are exact unless marked.
 
 | Table | Columns | Kind |
 |---|---|---|
-| `runs` | `run, command, wall_ns, exit_code, signal, processes, threads, running_ns, program_ns, kernel_ns, pushed_off_ns, blocked_ns, samples, sampler, instructions, cycles, cache_misses, branch_misses, page_faults, read_calls, read_bytes, write_calls, write_bytes, futex_traced, short_threads, short_threads_ns, short_threads_samples, lost_records, lost_call_records, own_cpu_ns, est_cost_ns, complete, peak_rss` | Exact, except `program_ns` and `kernel_ns` (kernel's clock tick). NULL means not recorded. `futex_traced` is the share of the run it was on. `peak_rss` is the highest sum of resident memory that was read, in bytes |
+| `runs` | `run, command, wall_ns, exit_code, signal, processes, threads, running_ns, program_ns, kernel_ns, pushed_off_ns, blocked_ns, samples, sampler, instructions, cycles, cache_misses, branch_misses, page_faults, read_calls, read_bytes, write_calls, write_bytes, futex_traced, short_threads, short_threads_ns, short_threads_samples, lost_records, lost_call_records, own_cpu_ns, est_cost_ns, complete, peak_rss, alloc_count, alloc_count_range, alloc_bytes, alloc_bytes_range, alloc_windows` | Exact, except `program_ns` and `kernel_ns` (kernel's clock tick). NULL means not recorded. `futex_traced` is the share of the run it was on. `peak_rss` is the highest sum of resident memory that was read, in bytes |
 | `functions` | `id, name, file, line, module` | |
 | `cpu` | `run, function, self_samples, total_samples, self_share, total_share, self_ns, total_ns` | Sampled. Shares and ns are of program code |
 | `lines` | `run, function, file, line, samples, share` | Sampled |
+| `allocs` | `run, function, count, total_count, bytes, total_bytes, count_share, total_count_share, bytes_share, total_bytes_share`, each with `_range`; `size_range, seen` | `--allocs` only. Estimated ("Allocations") |
 | `waits` | `id, call, place` | One row for each place. `place` is up to three of the program's own functions, innermost first |
 | `wait_times` | `run, wait, count, total_ns, max_ns, stack_is` | Times exact. `stack_is` is `exact` or `last sample before` |
 | `wait_lengths` | `run, wait, from_ns, to_ns, count, total_ns` | Exact |

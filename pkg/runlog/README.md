@@ -96,7 +96,7 @@ An `add_*` call that fails has still added its item.
 
 | Name | Holds |
 |---|---|
-| `stacks` | sections of kinds 1, 2, 4 to 12, 14 and 15 |
+| `stacks` | sections of kinds 1, 2, 4 to 12 and 14 to 16 |
 | `wakes` | sections of kind 13 only; made with the first row |
 | `events.0000`, `events.0001`, ... | sections of kind 3 only; a new file starts before one would pass 8 MiB |
 | `pending` | what has been added since the last flush (below); removed by `finish` |
@@ -199,6 +199,12 @@ list of `site`-coded process index (none 2^32-1: the sum over the processes), `d
 bytes.
 
 **15 peaks**: list of `int` process index, `int` bytes of resident memory. The last one for a process stands.
+
+**16 allocations** (of a run made with `--allocs`, once): `text` why there are no numbers ("" when there are); `text`
+what allocates besides the C library; `text` watched functions; `int` from_ns; `int` instructions no window could be used
+for; list of stacks, each a list of `diff(previous, address)` from 0, the allocator's function first; list of windows, each
+`int` instructions of its slot and a list of `int` stack number less the one after the previous, `int` count, `int` bytes
+(both estimates for the slot, in sixteenths).
 
 A page fault is an event and a site of kind 9. Its `dur_ns` is the number of faults the record stands for (1 when every
 fault is recorded), and it counts in totals and histograms as a sample does.

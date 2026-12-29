@@ -26,6 +26,7 @@ says why; `dir` is then "". The caller provides `bh_sys.Sys.Live`, `bh_sys.Raw`,
 | `names.blood`, `outside.blood` | `/proc` of a program just exec'd; stacks read from outside |
 | `limit.blood`, `disk.blood`, `govern.blood` | Cost and disk budgets, and the reductions |
 | `sink.blood` | State machine to `bh_runlog.Writer` |
+| `allocs.blood`, `image.blood`, `windows.blood` | `--allocs`: breakpoints in windows; where the allocator is; how long a window is (docs/profiler-design.md, "Allocations") |
 
 ## Tracing in windows
 

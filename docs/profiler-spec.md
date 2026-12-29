@@ -61,7 +61,7 @@ used as their manuals advise, at no higher cost, and it must take fewer steps to
 | Syscalls | `futex` and `wait4` by place, with timing; read/write totals for the whole program. With `--calls`, a wider set by place. Any other call is listed as not recorded | Every call, with timing, at lower cost | Exact |
 | Page faults, with address and code | Yes | Yes | Exact |
 | Disk and network delay per request | No | Yes | Exact |
-| Allocation calls | No | Opt-in, by hooking `malloc` | Exact |
+| Allocation calls | No | Opt-in (`run --allocs`): the C library's allocator, hardware breakpoints in windows | Estimated, with ranges |
 | Energy | No | Whole chip only, never split by program | Exact |
 
 The ordinary mode must be useful alone. Its report lists what it could not see and why.

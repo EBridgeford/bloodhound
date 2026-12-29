@@ -433,6 +433,31 @@ test "dropping keeps the first file, the newest and the blocks of the slowest wa
     }
 }
 
+test "allocations: round trip" {
+    provide { std.sys.Host, bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child } {
+        let tmp = scratch()?
+        let dir = "$tmp/a"
+        let stacks: Vec<Vec<u64>> = [[100u64, 90u64, 5000u64], [7u64]]
+        let windows: Vec<AllocWindow> = [
+            AllocWindow { instructions: 1000u64, entries: [AllocEntry { stack: 0u32, count: 16u64, bytes: 1u64 << 40u64 }, AllocEntry { stack: 1u32, count: 3u64, bytes: 9u64 }] },
+            AllocWindow { instructions: 0u64, entries: [] }
+        ]
+        with_writer(dir) { mut w =>
+            w.allocs(Allocs { why: "", own: "jemalloc", watched: "malloc, calloc", from_ns: 5u64, unseen: 7u64, stacks: stacks.clone(), windows: windows.clone() })?
+            finish_record(mut w)?
+        }?
+        let run = read(dir)?
+        assert run.cut == ""
+        assert run.allocs.is_some()
+        let a = run.allocs ?? Allocs { why: "none", own: "", watched: "", from_ns: 0u64, unseen: 0u64, stacks: [], windows: [] }
+        assert a.why == "" && a.own == "jemalloc" && a.watched == "malloc, calloc" && a.from_ns == 5u64 && a.unseen == 7u64
+        assert a.stacks.len() == 2u64 && a.stacks[0u64].len() == 3u64 && a.stacks[0u64][2u64] == 5000u64 && a.stacks[1u64][0u64] == 7u64
+        assert a.windows.len() == 2u64 && a.windows[0u64].instructions == 1000u64 && a.windows[1u64].entries.is_empty()
+        assert a.windows[0u64].entries[1u64].stack == 1u32 && a.windows[0u64].entries[0u64].bytes == 1u64 << 40u64
+        std.sys.Fs.remove_tree(tmp)?
+    }
+}
+
 test "empty runs" {
     provide { std.sys.Host, bh_sys.Sys.Live, bh_sys.Raw, bh_sys.Child } {
         let tmp = scratch()?

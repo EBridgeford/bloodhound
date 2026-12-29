@@ -359,6 +359,8 @@ def decode(path):
             c.list(lambda: [c.site(), c.int(), c.int()])
         elif kind == 15:
             c.list(lambda: [c.int(), c.int()])
+        elif kind == 16:    # allocations: bh_runlog's own tests read them
+            continue
         else:
             raise AssertionError(f"kind {kind} in stacks")
         c.done()
