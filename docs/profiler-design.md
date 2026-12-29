@@ -82,7 +82,8 @@ A number that was reduced, lost or partial is never printed as if it were whole.
 ## Cost limit
 
 The recorder keeps an estimate of what it costs the target: its own CPU time, plus a measured price for each kernel record by kind. It
-compares the total with the target's CPU time as it goes, after 10 ms of allowance. The first 30 ms of its own CPU time are not held against the target.
+compares the total with the target's CPU time as it goes, after 10 ms of allowance. Its limits leave out the first 30 ms of the recorder's own CPU
+time, which every run has once; the estimate that is reported (`est_cost_ns`) holds all of it.
 It wakes at least every 5 ms, on `epoll`. Each CPU has a ring of 64 pages for samples and switches and one of 128 for traced calls alone,
 so that a storm of calls can lose only calls and never a stop or a sample.
 
@@ -109,11 +110,15 @@ the last sample before them or an outside read. One `futex_partial` reduction co
 Every change is a reduction record: when, what, and why. Other kinds of reduction: `counters_multiplexed`, `calls_partial` (the kernel held
 traced calls back), `cut` (an unfinished run: what could not be read back). Stops and starts of threads are never reduced.
 
-**Page faults give way first.** A record costs about 1.5 us of the program's CPU time and 1 us of the recorder's. While all of
-them fit 0.3 % of the program's CPU time and 100 ms more, every fault is recorded. From then on one in 37 of each thread's on
-each CPU is, and stands for 37; once the records have cost 250 ms in all and are still over their share, only in random
-stretches of 50 ms (1 in 2 to 1 in 32), each record weighed up by the same factor. Their ring is 64 pages a CPU and their
-own, so a burst can lose faults and nothing else.
+**Page faults give way first.** A record costs about 1.5 us of the program's CPU time and 1 us of the recorder's (measured
+on short stacks: 1.2 to 1.4 us in all). While all of them fit 0.3 % of the program's CPU time and 10 ms more (4,000 records),
+every fault is recorded. From then on one in 37 of each thread's on each CPU is, and stands for 37. Once the records have cost
+25 ms in all and those since then are still over their share, one in 599 is, and stands for 599. Their ring is 64 pages a CPU
+and their own, so a burst can lose faults and nothing else.
+
+On a compiler's edit build (2.1 s of CPU, 167,000 faults, 55 threads, 16 CPUs) page faults add about 70 ms of CPU, medians of
+20 interleaved runs: about 40 ms for the three events, which every thread inherits on every CPU, and about 35 ms for 8,400
+records and what is made of them.
 
 ## Disk limit
 
@@ -233,7 +238,8 @@ Without an ID they mean `t1`, the main thread. It is part of `show` because it a
 `show memory` (`memory` stands where an ID does) gives the sum of resident memory over the range in about 20 rows, joined where
 it stayed level, each with its change and the faults taken in it, with the function that took most; then the functions by
 faults, the highest sum read with the processes holding it, and the kernel's peak of the largest single process. A function's
-library and compiler-made callees count for it, as in "in parts". `show fN` adds a line with the function's faults. The summary
+library and compiler-made callees count for it, as in "in parts". A library function is a row only for the stacks with no
+function of the program on them (the loader's, or a copy routine whose caller was not found), and the row says so. `show fN` adds a line with the function's faults. The summary
 adds one line, above 32 MB: the highest sum, when, and the function with most faults. `diff` compares the highest sum.
 
 **What a fault is.** The first touch of a page since it was mapped, or since `madvise` or `fork` took it away; a read from
@@ -242,11 +248,12 @@ system calls (a `read` into fresh memory) are not in this event: the output says
 are a noticeable part. A program that faults and ends before its ring is read loses the records; while every fault is to be
 recorded, the difference from the `page_faults` counter says how many, and `counted` is then `partial`.
 
-**Sampled faults.** Each record stands for the number of faults its event stands for, so sums are unbiased; the range of a
-share treats the records as that many fewer equal ones (the sum of weight times weight less one). Faults in random stretches
-come in clusters, so there the ranges are narrower than the truth. Each count of a thread on a CPU starts at its first fault,
-so up to 36 faults at its end have no record: the total falls short where there are many short threads, and they are
-under-represented. The period is prime, so only a pattern that repeats every 37 faults would be seen at one point of it.
+**Sampled faults.** Each record stands for the number of faults its event stands for. Each count of a thread on a CPU starts
+from nothing, so the faults after its last record (up to 36, or 598) have none: the records fall short of the counter where
+there are many short threads, and these are under-represented. A share's range is that of the sampling (the records taken as
+that many fewer equal ones, the sum of weight times weight less one) and, added to it, the share of the counter's faults that
+no record stands for, which could be anyone's; `show memory` says how many when over 1 %. Both periods are prime, so only a
+pattern that repeats with the period would be seen at one point of it.
 
 **Resident memory** is read from `statm` every 50 ms, further apart as the run goes on so that at most 2,048 readings are kept.
 With more than 48 live processes the 32 largest are read each time and the others in turn. Shared pages are counted in each

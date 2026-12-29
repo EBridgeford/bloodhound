@@ -18,18 +18,17 @@ pub const PRICE_ENTER_COPY: u64 = 1800u64
 /// a page fault record with its call chain: the kernel's part (1.2 us measured with 20 frames) and the recorder's
 pub const PRICE_FAULT: u64 = 1500u64
 pub const RECORDER_FAULT: u64 = 1000u64
-/// Page fault records may cost this share of the CPU time, in thousandths, after this much. While they fit, every fault
-/// is recorded; after, one in FAULT_PERIOD of each thread and CPU, and when that does not fit either, only in part of
-/// the run.
+/// Page fault records may cost this share of the CPU time, in thousandths, after this much (4,000 records). While they
+/// fit, every fault is recorded; after, one in FAULT_PERIOD of each thread and CPU, and when that does not fit either,
+/// one in FAULT_COARSE_PERIOD.
 pub const FAULT_SHARE: u64 = 3u64
-pub const FAULT_ALLOWANCE_NS: u64 = 100000000u64
-/// Only part of the time is recorded once the records have cost this much in all: windows of time are too coarse an
-/// estimate for a short run.
-const FAULT_WINDOWS_FROM_NS: u64 = 250000000u64
-/// prime, so that only a loop whose pattern of faults repeats every 37th could be seen at one point of it
+pub const FAULT_ALLOWANCE_NS: u64 = 10000000u64
+/// The coarse period waits until the records have cost this much in all: it misses up to 598 faults at the end of
+/// each thread's count on each CPU, so a short run is better without it.
+pub const FAULT_COARSE_FROM_NS: u64 = 25000000u64
+/// primes, so that only a loop whose pattern of faults repeats with the period could be seen at one point of it
 pub const FAULT_PERIOD: u64 = 37u64
-/// the least part of the time faults are recorded in: 1 in 2^FAULT_MOST_LEVEL
-const FAULT_MOST_LEVEL: u64 = 5u64
+pub const FAULT_COARSE_PERIOD: u64 = 599u64
 
 /// samples may cost this share of the target's CPU time, in thousandths, and everything together this
 pub const SAMPLE_SHARE: u64 = 9u64
@@ -79,8 +78,7 @@ pub struct Limit {
     /// what calls cost and the CPU time the program used while they were traced, the latest weighing most
     traced_cost: u64
     traced_cpu: u64
-    fault_sparse: bool    // one fault in FAULT_PERIOD is recorded from now on
-    fault_level: u64      // and only in 1 in 2^fault_level of the time
+    fault_period: u64     // one fault in this many is recorded from now on: 1, then the two periods
     fault_mark_cpu: u64
     fault_mark: u64
 }
@@ -89,7 +87,7 @@ pub fn Limit.new() -> Limit {
     Limit {
         level: 0u64, tracing: true, windowed: false, off: false, asked: false, copies: false, mark_cpu: 0u64, mark_samples: 0u64,
         last_cpu: 0u64, last_enters: 0u64, last_exits: 0u64, traced_cost: 0u64, traced_cpu: 0u64,
-        fault_sparse: false, fault_level: 0u64, fault_mark_cpu: 0u64, fault_mark: 0u64
+        fault_period: 1u64, fault_mark_cpu: 0u64, fault_mark: 0u64
     }
 }
 
@@ -100,41 +98,45 @@ fn Limit.call_price(l: Limit, enters: u64, exits: u64) -> u64 {
     enters * (if l.copies { PRICE_ENTER_COPY } else { PRICE_ENTER }) + exits * PRICE_EXIT
 }
 
+/// what recording cost the target, all of the recorder's own CPU time in it
 pub fn Limit.estimate(l: Limit, seen: Seen, own_ns: u64) -> u64 {
-    own_ns.saturating_sub(START_NS) + seen.samples * PRICE_SAMPLE_HIGH + seen.switches * PRICE_SWITCH
+    own_ns + seen.samples * PRICE_SAMPLE_HIGH + seen.switches * PRICE_SWITCH
         + l.call_price(seen.enters, seen.exits) + seen.faults * PRICE_FAULT
 }
 
-/// the estimate without the fault records every run may have, however short
-fn Limit.judged(l: Limit, seen: Seen, own_ns: u64) -> u64 {
-    l.estimate(seen, own_ns) - std.num.min(seen.faults * PRICE_FAULT, FAULT_ALLOWANCE_NS)
+/// What the limits are held against: the estimate without what every run has, however short, which is the recorder's
+/// first START_NS and the first fault records.
+pub fn Limit.judged(l: Limit, seen: Seen, own_ns: u64) -> u64 {
+    l.estimate(seen, own_ns) - std.num.min(own_ns, START_NS) - std.num.min(seen.faults * PRICE_FAULT, FAULT_ALLOWANCE_NS)
 }
 
-/// Whether every fault still fits: not once their ring has been found too small (`lost`). When not, one in FAULT_PERIOD is recorded from here on; true when that changed.
+/// Whether every fault still fits: not once their ring has been found too small (`lost`). When not, one in
+/// FAULT_PERIOD is recorded from here on; true when that changed.
 pub fn Limit.faults_spread(mut l: Limit, cpu_ns: u64, faults: u64, lost: u64) -> bool {
-    if l.off || l.fault_sparse { return false }
+    if l.off || l.fault_period != 1u64 { return false }
     if lost == 0u64 && faults * (PRICE_FAULT + RECORDER_FAULT) <= cpu_ns / 1000u64 * FAULT_SHARE + FAULT_ALLOWANCE_NS {
         return false
     }
-    l.fault_sparse = true
+    l.fault_period = FAULT_PERIOD
     l.fault_mark_cpu = cpu_ns
     l.fault_mark = faults
     true
 }
 
-/// Faults give way first: their part of the time is halved when their records since the last change are over their
-/// share, or when the total is over and they are a noticeable part of it.
+/// one fault in this many is recorded
+pub fn Limit.fault_period(l: Limit) -> u64 { l.fault_period }
+
+/// Faults give way first: their period grows when their records since the last change are over their share, or when
+/// the total is over and they are a noticeable part of it.
 priv fn Limit.faults_check(mut l: Limit, cpu_ns: u64, own_ns: u64, seen: Seen) {
     let _ = l.faults_spread(cpu_ns, seen.faults, 0u64)
-    if !l.fault_sparse || l.fault_level >= FAULT_MOST_LEVEL { return }
+    if l.fault_period != FAULT_PERIOD { return }
     let since = cpu_ns.saturating_sub(l.fault_mark_cpu)
-    if since < JUDGE_NS || seen.faults * (PRICE_FAULT + RECORDER_FAULT) < FAULT_WINDOWS_FROM_NS { return }
+    if since < JUDGE_NS || seen.faults * (PRICE_FAULT + RECORDER_FAULT) < FAULT_COARSE_FROM_NS { return }
     let cost = (seen.faults - l.fault_mark) * (PRICE_FAULT + RECORDER_FAULT)
     let over = l.judged(seen, own_ns) > allowed(cpu_ns, TOTAL_SHARE)
     if cost > since / 1000u64 * FAULT_SHARE || (over && cost > since / 1000u64) {
-        l.fault_level += 1u64
-        l.fault_mark_cpu = cpu_ns
-        l.fault_mark = seen.faults
+        l.fault_period = FAULT_COARSE_PERIOD
     }
 }
 

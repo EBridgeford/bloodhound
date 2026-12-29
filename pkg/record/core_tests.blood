@@ -378,7 +378,7 @@ priv fn Made.run(mut m: Made, checks: u64, calls: u64, samples: u64) -> u64 {
 }
 
 /// what was recorded cost this share of the CPU time, in thousandths
-priv fn Made.share(m: Made) -> u64 { m.limit.estimate(m.seen, START_NS) * 1000u64 / m.cpu }
+priv fn Made.share(m: Made) -> u64 { m.limit.judged(m.seen, START_NS) * 1000u64 / m.cpu }
 
 test "calls that fit are all traced" {
     let m = made()
@@ -496,9 +496,35 @@ test "tracing switched off ends what the kernel had held back" {
     assert !g.spans(20u64 * MS, 30u64 * MS)
 }
 
-test "the recorder's own time counts" {
-    assert Limit.new().estimate(Seen { samples: 1u64, switches: 2u64, enters: 3u64, exits: 4u64, faults: 0u64 }, START_NS + 100u64)
-        == 100u64 + PRICE_SAMPLE_HIGH + 2u64 * PRICE_SWITCH + 3u64 * PRICE_ENTER + 4u64 * PRICE_EXIT
+test "the estimate holds all of the recorder's time, the limits leave its start out" {
+    let l = Limit.new()
+    let seen = Seen { samples: 1u64, switches: 2u64, enters: 3u64, exits: 4u64, faults: 0u64 }
+    let records = PRICE_SAMPLE_HIGH + 2u64 * PRICE_SWITCH + 3u64 * PRICE_ENTER + 4u64 * PRICE_EXIT
+    assert l.estimate(seen, START_NS + 100u64) == START_NS + 100u64 + records
+    assert l.judged(seen, START_NS + 100u64) == 100u64 + records
+    assert l.estimate(seen, 100u64) == 100u64 + records && l.judged(seen, 100u64) == records
+}
+
+test "page faults: every one while few, then one in 37, then one in 599" {
+    let l = Limit.new()
+    let seen = Seen { samples: 0u64, switches: 0u64, enters: 0u64, exits: 0u64, faults: 4000u64 }
+    assert !l.faults_spread(0u64, seen.faults, 0u64)
+    assert l.faults_spread(0u64, seen.faults + 1u64, 0u64)
+    assert l.fault_period() == FAULT_PERIOD
+    // few records at this period, however long it goes on
+    seen.faults = 4500u64
+    l.check(1000u64 * MS, 0u64, seen, .None)
+    assert l.fault_period() == FAULT_PERIOD
+    // many of them, and more than their share of the time since
+    seen.faults = 20000u64
+    l.check(1100u64 * MS, 0u64, seen, .None)
+    assert l.fault_period() == FAULT_COARSE_PERIOD
+}
+
+test "page faults: a ring found too small ends the recording of every one" {
+    let l = Limit.new()
+    assert l.faults_spread(0u64, 10u64, 1u64)
+    assert l.fault_period() == FAULT_PERIOD
 }
 
 test "disk: the rate first, then blocks, and nothing when little is free" {

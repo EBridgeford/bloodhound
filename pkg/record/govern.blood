@@ -24,9 +24,8 @@ pub struct Governor {
     since: u64              // when tracing was last looked at
     windows: u64            // the stretches of tracing so far
     off_first: u64          // when tracing was first switched off, NOT_YET before
-    faults: u64             // which fault events count: 1 every fault, 2 one in FAULT_PERIOD, 0 neither
+    faults: u64             // the period of the fault events that count, 1 for every fault
     cpu_ns: u64             // the target's CPU time at the last check
-    fault_level_most: u64
     held: u64               // checks before tracing may be switched again
     list: Vec<bh_runlog.Reduction>
 }
@@ -36,7 +35,7 @@ const NOT_YET: u64 = 18446744073709551615u64
 pub fn Governor.new(start_ns: u64) -> Governor {
     Governor {
         limit: Limit.new(), disk_level: 0u64, level: 0u64, sampling: true, tracing: true, random: start_ns | 1u64,
-        start_ns, traced_ns: 0u64, since: 0u64, windows: 1u64, off_first: NOT_YET, faults: 1u64, cpu_ns: 0u64, fault_level_most: 0u64, held: 0u64, list: []
+        start_ns, traced_ns: 0u64, since: 0u64, windows: 1u64, off_first: NOT_YET, faults: 1u64, cpu_ns: 0u64, held: 0u64, list: []
     }
 }
 
@@ -180,29 +179,31 @@ pub fn Governor.check(
     }
 
     if s.traces.len() > 0u64 && g.limit.tracing != g.tracing { g.switch(mut s, mut core, mut d, g.limit.tracing) }
-    g.fault_events(mut s, mut d, t)
+    g.fault_events(mut s, t)
 }
 
 /// between checks: a burst of faults must not wait for the next one
-pub fn Governor.burst(mut g: Governor, mut s: Session, core: Core, mut d: Decoder, t: u64) needs { bh_sys.Sys } {
-    if g.faults == 1u64 && g.limit.faults_spread(g.cpu_ns, core.faults, 0u64) { g.fault_events(mut s, mut d, t) }
+pub fn Governor.burst(mut g: Governor, mut s: Session, core: Core, t: u64) needs { bh_sys.Sys } {
+    if g.faults == 1u64 && g.limit.faults_spread(g.cpu_ns, core.faults, 0u64) { g.fault_events(mut s, t) }
 }
 
-/// move the page fault events to what the limit says, in random windows of checks when only part of the time counts
-fn Governor.fault_events(mut g: Governor, mut s: Session, mut d: Decoder, t: u64) needs { bh_sys.Sys } {
-    if !s.has_faults() || !g.limit.fault_sparse { return }
-    let level = g.limit.fault_level
-    let on = level == 0u64 || (g.draw() & ((1u64 << level) - 1u64)) == 0u64
-    let want = if on { 2u64 } else { 0u64 }
-    if on { d.fault_windows(t, 1u64 << level) }
-    g.fault_level_most = std.num.max(g.fault_level_most, level)
-    if want == g.faults { return }
+/// move the page fault events to the period the limit says
+fn Governor.fault_events(mut g: Governor, mut s: Session, t: u64) needs { bh_sys.Sys } {
+    let period = g.limit.fault_period()
+    if !s.has_faults() || period == g.faults { return }
+    let first = FAULT_PERIOD
     if g.faults == 1u64 {
-        g.begin(t, FAULTS_SAMPLED, "every page fault until then, after it 1 in 37 of each thread's on each CPU")
+        g.begin(t, FAULTS_SAMPLED, "every page fault until then, after it 1 in $first of each thread's on each CPU")
+    } else {
+        g.end(t, FAULTS_SAMPLED)
+        g.begin(t, FAULTS_SAMPLED, "after it 1 in $period page faults of each thread's on each CPU")
     }
-    g.faults = want
-    s.faults(want)
+    g.faults = period
+    s.faults(period)
 }
+
+/// the largest period of the faults recorded, 1 while every one was
+pub fn Governor.fault_period(g: Governor) -> u64 { g.faults }
 
 /// when the sampling of faults began, 0 when every one was recorded
 pub fn Governor.faults_sampled_from(g: Governor) -> u64 {

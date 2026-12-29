@@ -464,7 +464,7 @@ priv fn watch(
         }
         fill(mut s, mut core, start_ns, now)
         merge(mut s, mut heads, now - LAG_NS, mut d, mut core, mut w, mut told, mut g, start_ns)
-        g.burst(mut s, core, mut d, t)
+        g.burst(mut s, core, t)
         if t >= memory.due() { memory.read(core, t) }
         hand_on(mut w, mut told, mut g, mut core, t)
         forget_gone(mut outside, mut d, mut core)
@@ -557,7 +557,8 @@ priv fn watch(
         counters.push(bh_runlog.Counter { name: "fault_records", value: core.faults })
         counters.push(bh_runlog.Counter { name: "fault_spread", value: core.fault_spread })
         counters.push(bh_runlog.Counter { name: "faults_sampled_from_ns", value: g.faults_sampled_from() })
-        counters.push(bh_runlog.Counter { name: "fault_level", value: g.fault_level_most })
+        counters.push(bh_runlog.Counter { name: "fault_period", value: g.fault_period() })
+        counters.push(bh_runlog.Counter { name: "fault_stood_for", value: core.fault_stood_for })
         counters.push(bh_runlog.Counter { name: "fault_lost", value: d.fault_lost })
     }
     // the kernel's own count and peak, of the program and the children it waited for

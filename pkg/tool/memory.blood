@@ -34,6 +34,8 @@ pub struct MemoryFacts {
     pub rows: Vec<MemoryRow>
     /// Faults the records in the range stand for; whether that is every fault.
     pub faults: u64, pub faults_recorded: bool, pub exact: bool, pub sampled_from_ns: Option<u64>, pub lost_records: u64
+    /// The faults of the whole run that no record stands for; the ranges allow for them.
+    pub unseen: u64
     /// For the whole run: faults in program code by the counter, and all the kernel counted.
     pub in_program: Option<u64>, pub in_all: Option<u64>
     pub functions: Vec<FaultRow>, pub more_functions: u64, pub more_functions_share: f64
@@ -43,14 +45,15 @@ pub struct MemoryFacts {
     pub cut: str
 }
 
-/// half the width of the 95 % range of a share of faults, 0 when every one was recorded
-pub fn fault_range(share: f64, faults: u64, spread: u64) -> f64 {
+/// Half the width of the 95 % range of a share of faults, 0 when every one was recorded. `unseen` is the share of
+/// faults that no record stands for and could be anyone's.
+pub fn fault_range(share: f64, faults: u64, spread: u64, unseen: f64) -> f64 {
     if spread == 0u64 || faults == 0u64 { return 0.0 }
     let n = faults.to_f64() * faults.to_f64() / spread.to_f64()
     // as spread_of, from as many equal records as would leave the share as uncertain
     let m = n + 4.0
     let p = (share * n + 2.0) / m
-    1.96 * std.f64.sqrt(p * (1.0 - p) / m)
+    1.96 * std.f64.sqrt(p * (1.0 - p) / m) + unseen
 }
 
 /// Faults by the function they count for: library and compiler-made functions count for the program's function
@@ -90,6 +93,13 @@ priv fn weights_of(moments: Vec<bh_store.Moment>, plain: Plain) -> Vec<f64> {
         out[k] = out[k] + m.ns.to_f64()
     }
     out
+}
+
+/// Where a row's function is. A library or compiler-made function is a row only for the stacks with no function of
+/// the program on them, such as the loader's, or a copy routine whose caller was not found.
+priv fn stands_for(functions: Functions, f: u32) -> str {
+    let at = functions.at(f, 40u64)
+    if functions.class(f) == .Program { at } else { "${at}, no caller of the program known" }
 }
 
 priv struct Joining { from_ns: u64, to_ns: u64, resident: Option<u64>, before: Option<u64>, kept: bool, at: Vec<bh_store.Moment> }
@@ -160,6 +170,7 @@ pub fn memory_facts(run: str, span: Span) -> MemoryFacts needs { Store } fails {
     let list = largest_first(sums.own)
     let whole = v.placed
     let listed = Vec.new<FaultRow>()
+    let unseen = if v.unseen == 0u64 { 0.0 } else { v.unseen.to_f64() / (v.in_program ?? v.unseen).to_f64() }
     let rest = whole
     for e in list {
         if listed.len() == MEMORY_FUNCTIONS { break }
@@ -168,9 +179,9 @@ pub fn memory_facts(run: str, span: Span) -> MemoryFacts needs { Store } fails {
         let own_share = n.to_f64() / whole.to_f64()
         let share = total.to_f64() / whole.to_f64()
         listed.push(FaultRow {
-            id: "f${f}", name: functions.name(f, 160u64), at: functions.at(f, 40u64), own: n
-            own_share, own_range: fault_range(own_share, whole, v.spread), with_callees_share: share
-            with_callees_range: fault_range(share, whole, v.spread)
+            id: "f${f}", name: functions.name(f, 160u64), at: stands_for(functions, f), own: n
+            own_share, own_range: fault_range(own_share, whole, v.spread, unseen), with_callees_share: share
+            with_callees_range: fault_range(share, whole, v.spread, unseen)
         })
         rest -= std.num.min(n, rest)
     }
@@ -187,7 +198,7 @@ pub fn memory_facts(run: str, span: Span) -> MemoryFacts needs { Store } fails {
         id: "memory", run: run.clone(), from_ns: v.from_ns, to_ns: v.to_ns, read_every_ns: v.interval_ns, rows
         faults: whole, faults_recorded: v.faults_recorded, exact: v.spread == 0u64 && v.lost == 0u64
         sampled_from_ns: if v.sampled_from_ns > 0u64 { Option.Some(v.sampled_from_ns) } else { Option.None }
-        lost_records: v.lost, in_program: v.in_program, in_all: v.in_all
+        lost_records: v.lost, unseen: v.unseen, in_program: v.in_program, in_all: v.in_all
         more_functions: list.len() - listed.len()
         more_functions_share: if whole > 0u64 { rest.to_f64() / whole.to_f64() } else { 0.0 }
         functions: listed
@@ -254,6 +265,9 @@ priv fn memory_lines(m: MemoryFacts, width: u64, functions: u64) -> str {
         let share = m.more_functions_share
         for i in shown..m.functions.len() { share = share + m.functions[i].own_share }
         if more > 0u64 { out.push("  ${amount(more, "more function", "more functions")}, ${pct(share)}") }
+        if !m.exact && m.in_program is .Some(all) && m.unseen > all / 100u64 {
+            out.push("in the whole run the records stand for ${count(all - std.num.min(m.unseen, all))} of ${count(all)} faults; the ranges allow for the rest")
+        }
         if inside_calls(m.in_program, m.in_all) is .Some(t) {
             out.push("in the whole run ${count(t.0)} of ${count(t.1)} faults were taken inside system calls; they are not above")
         }

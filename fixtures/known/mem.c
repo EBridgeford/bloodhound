@@ -2,6 +2,7 @@
 
    phases: three functions touch known numbers of pages in turn, then memory is given back by munmap and by free
            with malloc_trim; a pause after each step, so that resident memory is read there.
+           "phases small" and "tree small" touch a tenth, few enough that every fault is recorded.
    large:  four threads map, touch and unmap over and over, big_a three pages for each one of big_b.
    beat:   one page at a time, in a fixed cycle of functions: a period that shares a factor with the cycle would
            credit one of them.
@@ -27,6 +28,7 @@ TOUCH(child_fill)
 TOUCH(parent_fill)
 
 static uint64_t t0;
+static long part = 1;   // 10 for the small cases
 static int steps;
 static FILE *out;
 static void step(const char *name, long pause) {
@@ -46,23 +48,24 @@ static void in_pieces(void (*fill)(char *, long), char *p, long pages) {
 static void phases(void) {
     mallopt(M_MMAP_THRESHOLD, 1 << 30);
     mallopt(M_TOP_PAD, 0);
-    fprintf(out, "{\"program\":\"mem-phases\",\"faults\":{\"fill_a\":6000,\"fill_b\":10000,\"fill_c\":4000,"
-                 "\"heap_fill\":5000},\"steps\":[");
+    long na = 6000 / part, nb = 10000 / part, nc = 4000 / part, nh = 5000 / part;
+    fprintf(out, "{\"program\":\"mem-phases\",\"faults\":{\"fill_a\":%ld,\"fill_b\":%ld,\"fill_c\":%ld,"
+                 "\"heap_fill\":%ld},\"steps\":[", na, nb, nc, nh);
     step("start", 200);
-    char *a = region(6000);
-    in_pieces(fill_a, a, 6000);
+    char *a = region(na);
+    in_pieces(fill_a, a, na);
     step("a", 300);
-    char *b = region(10000);
-    in_pieces(fill_b, b, 10000);
+    char *b = region(nb);
+    in_pieces(fill_b, b, nb);
     step("b", 300);
-    char *c = region(4000);
-    in_pieces(fill_c, c, 4000);
+    char *c = region(nc);
+    in_pieces(fill_c, c, nc);
     step("c", 300);
-    munmap(b, 10000 * PAGE);
+    munmap(b, nb * PAGE);
     step("unmap b", 300);
-    char *h = malloc(5000 * PAGE + 64);
-    madvise((void *)(((uintptr_t)h + PAGE - 1) & ~(uintptr_t)(PAGE - 1)), 4999 * PAGE, MADV_NOHUGEPAGE);
-    in_pieces(heap_fill, h, 5000);
+    char *h = malloc(nh * PAGE + 64);
+    madvise((void *)(((uintptr_t)h + PAGE - 1) & ~(uintptr_t)(PAGE - 1)), (nh - 1) * PAGE, MADV_NOHUGEPAGE);
+    in_pieces(heap_fill, h, nh);
     step("heap", 300);
     free(h);
     malloc_trim(0);
@@ -115,23 +118,25 @@ static void beat(int cycle) {
 
 static void tree(void) {
     pause_ms(100);
-    char *a = region(3000);
-    in_pieces(parent_fill, a, 3000);
+    long np = 3000 / part, nc = 9000 / part;
+    char *a = region(np);
+    in_pieces(parent_fill, a, np);
     pid_t pid = fork();
     if (pid == 0) {
-        char *p = region(9000);
-        in_pieces(child_fill, p, 9000);
+        char *p = region(nc);
+        in_pieces(child_fill, p, nc);
         pause_ms(500);
         _exit(0);
     }
     waitpid(pid, 0, 0);
     pause_ms(200);
-    fprintf(out, "{\"program\":\"mem-tree\",\"faults\":{\"parent_fill\":3000,\"child_fill\":9000},\"resident\":%ld}\n",
-            resident());
+    fprintf(out, "{\"program\":\"mem-tree\",\"faults\":{\"parent_fill\":%ld,\"child_fill\":%ld},\"resident\":%ld}\n",
+            np, nc, resident());
 }
 
 int main(int argc, char **argv) {
     const char *which = argc > 1 ? argv[1] : "phases";
+    if (argc > 2 && !strcmp(argv[2], "small")) part = 10;
     t0 = now_ns();
     out = truth_file();
     if (!strcmp(which, "phases")) phases();

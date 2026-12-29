@@ -74,13 +74,22 @@ priv fn decode_tree(data: [u8], program_ns: Option<u64>) -> CallTree fails { std
 
 /// The page faults of a run as a tree of functions: `n` records ended exactly at an entry, standing for `ns` faults.
 /// `spread` is the sum over records of weight * (weight - 1), which the range of a share is worked out from; 0 when
-/// every fault was recorded.
-pub struct FaultTree { pub tree: CallTree, pub spread: u64 }
+/// every fault was recorded. `unseen` is the share of the run's faults that no record stands for: those left at the
+/// end of each count of a sampled run. A share is uncertain by that much besides.
+pub struct FaultTree { pub tree: CallTree, pub spread: u64, pub unseen: f64 }
 
-// _frames.data, fourth row: u64 spread, then the entries as in the third.
-priv fn encode_faults(t: TreeSum, fid: Vec<u32>, spread: u64) -> Vec<u8> {
+/// the faults of the counter that no record stands for
+pub fn unseen_faults(run: bh_runlog.Run) -> u64 {
+    let all = counted(run, "page_faults") ?? 0u64
+    let stood = counted(run, "fault_stood_for") ?? all
+    all.saturating_sub(stood)
+}
+
+// _frames.data, fourth row: u64 spread, u64 unseen in millionths, then the entries as in the third.
+priv fn encode_faults(t: TreeSum, fid: Vec<u32>, spread: u64, unseen: f64) -> Vec<u8> {
     let b = std.bytes.Bytes.new()
     b.push_u64_le(spread)
+    b.push_u64_le((unseen * 1000000.0 + 0.5).to_u64())
     let out = b.into_vec()
     out.append_move(t.encode(fid))
     out
@@ -94,14 +103,15 @@ pub fn Store.fault_tree(s: Store, run: str) -> FaultTree needs { std.sys.Fs, Run
     let kept = try { db.query("SELECT data FROM _frames LIMIT 1 OFFSET 3")? } catch {
         e => fail damaged(path, bsqlite.error_text(e))
     }
-    let none = FaultTree { tree: CallTree { parent: [0u32], func: [0u32], n: [0u64], ns: [0.0] }, spread: 0u64 }
+    let none = FaultTree { tree: CallTree { parent: [0u32], func: [0u32], n: [0u64], ns: [0.0] }, spread: 0u64, unseen: 0.0 }
     if kept.rows.is_empty() { return none }
     let row = kept.rows[0].vals[0].clone()
     let .Blob(b) = row else { return none }
-    if b.len() < 8u64 { fail damaged(path, "fault tree cut short") }
+    if b.len() < 16u64 { fail damaged(path, "fault tree cut short") }
     let spread = std.bytes.load_u64_le(b.view_of(), 0u64)
-    let tree = try { decode_tree(b.view_of()[8u64..b.len()], .None)? } catch { _ => fail damaged(path, "fault tree cut short") }
-    FaultTree { tree, spread }
+    let unseen = std.bytes.load_u64_le(b.view_of(), 8u64).to_f64() / 1000000.0
+    let tree = try { decode_tree(b.view_of()[16u64..b.len()], .None)? } catch { _ => fail damaged(path, "fault tree cut short") }
+    FaultTree { tree, spread, unseen }
 }
 
 /// The tree of a run saved before the totals held it.

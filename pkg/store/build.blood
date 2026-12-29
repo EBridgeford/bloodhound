@@ -173,12 +173,12 @@ priv fn build_rows(home: str, name: str, run: bh_runlog.Run, move b: Builder) ->
     rows.add(FRAMES, [bsqlite.OwnedVal.Blob(b.frames.encode())])
     rows.add(FRAMES, [bsqlite.OwnedVal.Blob(b.frames.encode_lines())])
     rows.add(FRAMES, [bsqlite.OwnedVal.Blob(b.tree.encode(fid))])
-    rows.add(FRAMES, [bsqlite.OwnedVal.Blob(encode_faults(b.fault_tree, fid, fault_spread(run, b)))])
+    rows.add(FRAMES, [bsqlite.OwnedVal.Blob(encode_faults(b.fault_tree, fid, fault_spread(run, b), unseen_share(run, b)))])
     rows
 }
 
 /// the value of a counter of the run's final record
-priv fn counted(run: bh_runlog.Run, name: str) -> Option<u64> {
+pub fn counted(run: bh_runlog.Run, name: str) -> Option<u64> {
     let .Some(e) = run.end else { return .None }
     for c in e.counters {
         if c.name == name { return .Some(c.value) }
@@ -187,24 +187,31 @@ priv fn counted(run: bh_runlog.Run, name: str) -> Option<u64> {
 }
 
 /// The sum over fault records of weight * (weight - 1). A run cut short does not say it, and it is taken to have
-/// been sampled at the rate of 1 in 37 for what its records stand for beyond one each.
+/// been sampled at the coarsest rate, 1 in 599, for what its records stand for beyond one each.
 priv fn fault_spread(run: bh_runlog.Run, b: Builder) -> u64 {
-    counted(run, "fault_spread") ?? ((b.faults.weight - std.num.min(b.faults.samples, b.faults.weight)) * 37u64)
+    counted(run, "fault_spread") ?? ((b.faults.weight - std.num.min(b.faults.samples, b.faults.weight)) * 599u64)
 }
 
-/// half the width of the 95 % range of `share`, from as many equal records as would leave it as uncertain
-priv fn fault_range(share: f64, weight: u64, spread: u64) -> f64 {
+priv fn unseen_share(run: bh_runlog.Run, b: Builder) -> f64 {
+    let u = unseen_faults(run)
+    if u == 0u64 { 0.0 } else { u.to_f64() / (u + b.faults.weight).to_f64() }
+}
+
+/// Half the width of the 95 % range of `share`: from as many equal records as would leave it as uncertain, and
+/// `unseen`, the share of faults that could be anyone's. 0 when every fault was recorded.
+priv fn fault_range(share: f64, weight: u64, spread: u64, unseen: f64) -> f64 {
     if spread == 0u64 || weight == 0u64 { return 0.0 }
     // Agresti and Coull
     let n = weight.to_f64() * weight.to_f64() / spread.to_f64()
     let m = n + 4.0
     let p = (share * n + 2.0) / m
-    1.96 * std.f64.sqrt(p * (1.0 - p) / m)
+    1.96 * std.f64.sqrt(p * (1.0 - p) / m) + unseen
 }
 
 priv fn fault_rows(name: str, run: bh_runlog.Run, b: Builder, fid: Vec<u32>, order: Vec<u32>, mut rows: Rows) {
     let weight = b.faults.weight
     let spread = fault_spread(run, b)
+    let unseen = unseen_share(run, b)
     let how = if (counted(run, "fault_lost") ?? 0u64) > 0u64 || run.end.is_none() {
         "partial"
     } else if spread > 0u64 { "SAMPLED" } else { "exact" }
@@ -215,8 +222,8 @@ priv fn fault_rows(name: str, run: bh_runlog.Run, b: Builder, fid: Vec<u32>, ord
         let total = b.faults.total_w[i]
         rows.add(FAULTS, [
             text(name), id_text("f", fid[i].to_u64()), int(own), int(total), share(own, weight), share(total, weight), text(how)
-            bsqlite.OwnedVal.Real(fault_range(own.to_f64() / weight.to_f64(), weight, spread))
-            bsqlite.OwnedVal.Real(fault_range(total.to_f64() / weight.to_f64(), weight, spread))
+            bsqlite.OwnedVal.Real(fault_range(own.to_f64() / weight.to_f64(), weight, spread, unseen))
+            bsqlite.OwnedVal.Real(fault_range(total.to_f64() / weight.to_f64(), weight, spread, unseen))
         ])
     }
 }

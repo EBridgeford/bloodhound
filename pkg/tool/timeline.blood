@@ -279,7 +279,7 @@ fn row_text(r: SliceRow, process: str, caps: TimelineCaps) -> str {
         beside.push("${r.beside[i].name}${many} ${dur(r.beside[i].running_ns)}")
     }
     let left = r.more_beside + (r.beside.len() - std.num.min(r.beside.len(), caps.beside))
-    if left > 0u64 && caps.beside > 0u64 { beside.push("${left} more programs") }
+    if left > 0u64 && caps.beside > 0u64 { beside.push(amount(left, "more program", "more programs")) }
     if beside.is_empty() { line } else { "${line}\n      meanwhile ran: ${std.text.join(beside, ", ")}" }
 }
 
