@@ -8,8 +8,8 @@
 //   W       computes (step_w) while A reads, and writes the byte: not part of what is known to lead to the end
 //   decoy   computes (step_decoy) all the time, and nothing waits for it
 //
-// So the chain, from the start, is main, B, A, child, A, main. Each boundary is read from CLOCK_MONOTONIC just
-// before the call that hands on.
+// So the chain, from the start, is main, B, A, child, A, main. CLOCK_MONOTONIC is read before and after each call
+// that hands on: the chain's boundary lies between the two, however busy the machine is.
 #include "known.h"
 #include <semaphore.h>
 #include <sys/mman.h>
@@ -22,6 +22,7 @@ static int pipe_fd[2];
 static struct { uint64_t child_end; uint64_t child_cpu; } *shared;
 static struct {
     uint64_t start, made, post_a, forked, child_back, sleep_from, sleep_to, read_from, read_to, post_main, end;
+    uint64_t made_done, post_a_done, forked_done, post_main_done;
 } at;
 static uint64_t cpu[8];
 static int tids[6];
@@ -79,6 +80,7 @@ static void *b_thread(void *u) {
     step_b();
     at.post_a = mono();
     sem_post(&to_a);
+    at.post_a_done = mono();
     for (;;) pause();
     return u;
 }
@@ -93,6 +95,7 @@ static void *a_thread(void *u) {
         shared->child_end = mono();
         _exit(0);
     }
+    at.forked_done = mono();
     if (child < 0) exit(1);
     tids[3] = child;
     if (waitpid(child, 0, 0) != child) exit(1);
@@ -109,6 +112,7 @@ static void *a_thread(void *u) {
     step_after();
     at.post_main = mono();
     sem_post(&to_main);
+    at.post_main_done = mono();
     for (;;) pause();
     return u;
 }
@@ -133,16 +137,20 @@ int main(void) {
     start(a_thread);
     at.made = mono();
     start(b_thread);
+    at.made_done = mono();
     sem_wait(&to_main);
     step_end();
     at.end = mono();
 
     truth_begin("chain");
     truth_add(",\"segments\":[");
-    const uint64_t edges[] = {at.start, at.made, at.post_a, at.forked, shared->child_end, at.post_main, at.end};
+    // each step's thread, and the two reads around the call or exit that ends it (0: the program's end has none after)
+    const uint64_t edges[][2] = {{at.made, at.made_done},          {at.post_a, at.post_a_done},
+                                 {at.forked, at.forked_done},      {shared->child_end, at.child_back},
+                                 {at.post_main, at.post_main_done}, {at.end, 0}};
     const int who[] = {tids[0], tids[2], tids[1], tids[3], tids[1], tids[0]};
     for (int i = 0; i < 6; i++)
-        truth_add("%s{\"tid\":%d,\"from\":%lu,\"to\":%lu}", i ? "," : "", who[i], edges[i], edges[i + 1]);
+        truth_add("%s{\"tid\":%d,\"end\":[%lu,%lu]}", i ? "," : "", who[i], edges[i][0], edges[i][1]);
     truth_add("],\"never\":[%d,%d]", tids[4], tids[5]);
     truth_add(",\"timer\":{\"from\":%lu,\"to\":%lu},\"gap\":{\"from\":%lu,\"to\":%lu}", at.sleep_from, at.sleep_to,
               at.read_from, at.read_to);

@@ -41,9 +41,9 @@ and lifetimes, the thread or process CPU clock for work.
 `chain` (C) and `chain-rs` check `show chain`: programs whose chain from the end of the main thread is known by
 construction (`fixtures/known/chain.c`, `chain.rs`): threads handing on by semaphore, lock and join, a child process, a
 sleep, a pipe read (the gap, C only), and threads that run all the time and are on no chain. Checked: the threads in
-order, each step's length and boundary within 10 ms (what a time slice on a busy machine can put between the program's
-clock read and the call that follows it), the states adding up to the length, the sleep and the gap, and each step's
-function against its thread CPU time.
+order; each boundary between the program's two clock reads around the call or exit that hands on (0.1 ms slack, one
+clock offset for all, so it holds on a busy machine); the states adding up to the length; the sleep and the gap inside
+their calls and, like each step's function against its thread CPU time, within 25 ms or a fifth.
 
 ## Who ended a wait
 

@@ -998,9 +998,10 @@ def case_contend():
 
 
 # ---- the chain of waits that leads to the end of the main thread ----
-# What limits a boundary: it lies between a clock read of the program and the call or exit that follows it, so it holds
-# whatever the kernel ran in between (a time slice on a busy machine), and an exit's work after the last read.
-CHAIN_MARGIN = 10_000_000  # ns
+# A boundary is graded against the two clock reads around the call that hands on, which holds however busy the machine
+# is. Times of whole calls and functions also hold what the kernel ran in between, a few time slices when it is busy.
+CHAIN_SLACK = 100_000       # ns, for the clock reads against the profiler's times
+CHAIN_MARGIN = 25_000_000   # ns
 CHAIN_STATES = ("running_ns", "pushed_off_ns", "waking_ns", "timer_ns", "unknown_ns")
 
 
@@ -1039,24 +1040,36 @@ def check_chain(label, res):
     if [s["tid"] for s in want] != [g[0] for g in got]:
         print(text)
         return
-    # the program's clock against the run's: one offset for all boundaries
-    apart = sorted([want[0]["from"] - got[0][1]] + [s["to"] - g[2] for s, g in zip(want, got)])
-    offset = apart[len(apart) // 2]
-    for i, (s, g) in enumerate(zip(want, got)):
-        near(f"{label}: length of step {i + 1}", s["to"] - s["from"], g[2] - g[1], CHAIN_MARGIN)
-    worst = max(abs(a - offset) for a in apart)
-    line(f"{label}: furthest boundary", "0", f"{worst / 1e6:.3f} ms", "-", "10 ms", worst <= CHAIN_MARGIN)
+    # A boundary lies between the program's two clock reads around the call or exit that hands on. One offset between
+    # the program's clock and the run's must hold for all of them.
+    ends = [(s["end"], g[2]) for s, g in zip(want, got)]
+    least = max(before - at for (before, _), at in ends)
+    most = min(after - at for (_, after), at in ends if after)
+    line(f"{label}: boundaries outside their calls' clock reads", "0", f"{max(0, least - most) / 1e3:.1f} us", "-",
+         f"{CHAIN_SLACK / 1e3:.0f} us", least - most <= CHAIN_SLACK)
+    offset = (least + most) // 2
+    width = max(after - before for (before, after), _ in ends if after)
+    line(f"{label}: widest pair of clock reads", "-", f"{width / 1e6:.3f} ms", "-", "-", None)
 
     def stayed(kind):
         return [p for p in pieces if p["kind"] == kind]
 
     def longest(kind):
-        return max((p["to_ns"] - p["from_ns"] for p in stayed(kind)), default=0)
+        return max(stayed(kind), key=lambda p: p["to_ns"] - p["from_ns"], default=None)
 
-    near(f"{label}: the sleep, as a timer", truth["timer"]["to"] - truth["timer"]["from"], longest("timer"), CHAIN_MARGIN)
+    def held(what, truth_, kind):
+        """The longest piece of `kind` lies inside the program's two reads around the call, and is nearly all of it."""
+        p, call = longest(kind), truth_["to"] - truth_["from"]
+        if p is None:
+            return line(f"{label}: {what}", f"{call} ns", "no piece", "-", "-", False)
+        over = max(truth_["from"] - (p["from_ns"] + offset), p["to_ns"] + offset - truth_["to"], 0)
+        near(f"{label}: {what}, outside its call", 0, over, CHAIN_SLACK)
+        near(f"{label}: {what}, length", call, p["to_ns"] - p["from_ns"], CHAIN_MARGIN)
+
+    held("the sleep, as a timer", truth["timer"], "timer")
     unknown = sum(p["to_ns"] - p["from_ns"] for p in stayed("not known"))
     if gap := truth["gap"]:
-        near(f"{label}: the pipe read, not known who ended it", gap["to"] - gap["from"], longest("not known"), CHAIN_MARGIN)
+        held("the pipe read, not known who ended it", gap, "not known")
         near(f"{label}: all that is not known", gap["to"] - gap["from"], unknown, CHAIN_MARGIN)
         line(f"{label}: the gap in the text", "named", "read" if " read " in text else "not named", "-", "-",
              "not known who ended the wait, so the chain stays" in text)
@@ -1074,6 +1087,7 @@ def check_chain(label, res):
 def case_chain():
     for program in ("chain", "chain-rs"):
         simple(program, [exe(program)], lambda res, p=program: check_chain(p, res), stdout="chain done\n")
+
 
 # ---- ends, signals, a killed profiler, a full disk, no program ----
 

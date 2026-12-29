@@ -17,7 +17,7 @@ static LOCK: Mutex<()> = Mutex::new(());
 static STARTED: AtomicBool = AtomicBool::new(false);
 static HELD: AtomicBool = AtomicBool::new(false);
 static CPU: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-static AT: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+static AT: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 static TIDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 #[repr(C)]
@@ -100,6 +100,7 @@ fn main() {
         step_b();
         stamp(2);
         drop(held);
+        stamp(7);
         loop {
             thread::park()
         }
@@ -107,6 +108,7 @@ fn main() {
     while !HELD.load(SeqCst) {
         std::hint::spin_loop();
     }
+    stamp(8);
     let a = thread::spawn(|| {
         me(1);
         drop(LOCK.lock().unwrap());
@@ -118,16 +120,18 @@ fn main() {
         stamp(3);
     });
     a.join().unwrap();
+    stamp(9);
     step_end();
     stamp(4);
 
     let at = |i: usize| AT[i].load(SeqCst);
     let tid = |i: usize| TIDS[i].load(SeqCst);
     let cpu = |i: usize| CPU[i].load(SeqCst);
+    // each step's thread, and the two reads around the call or exit that ends it
     let mut out = format!(
-        "{{\"prog\":\"chain\",\"segments\":[{{\"tid\":{},\"from\":{},\"to\":{}}},{{\"tid\":{},\"from\":{},\"to\":{}}},\
-         {{\"tid\":{},\"from\":{},\"to\":{}}},{{\"tid\":{},\"from\":{},\"to\":{}}}],\"never\":[{}]",
-        tid(0), at(0), at(1), tid(2), at(1), at(2), tid(1), at(2), at(3), tid(0), at(3), at(4), tid(3)
+        "{{\"prog\":\"chain\",\"segments\":[{{\"tid\":{},\"end\":[{},{}]}},{{\"tid\":{},\"end\":[{},{}]}},\
+         {{\"tid\":{},\"end\":[{},{}]}},{{\"tid\":{},\"end\":[{},0]}}],\"never\":[{}]",
+        tid(0), at(1), at(8), tid(2), at(2), at(7), tid(1), at(3), at(9), tid(0), at(4), tid(3)
     );
     out += &format!(",\"timer\":{{\"from\":{},\"to\":{}}},\"gap\":null", at(5), at(6));
     out += &format!(
