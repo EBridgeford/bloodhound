@@ -544,6 +544,15 @@ priv fn watch(
             detail: "rows of how waits ended took all their room; the sums are whole"
         })
     }
+    // A ring found too small says so only with the next record it takes, which may never come. While every fault is
+    // to be recorded, the count of them tells.
+    if s.has_faults() && g.faults_sampled_from() == 0u64 {
+        for c in counters {
+            if c.name == "page_faults" && c.value > core.faults + 2u64 {
+                d.fault_lost = std.num.max(d.fault_lost, c.value - core.faults)
+            }
+        }
+    }
     counters.push(bh_runlog.Counter { name: "stored_bytes", value: most_stored })
     if s.has_faults() {
         counters.push(bh_runlog.Counter { name: "fault_records", value: core.faults })

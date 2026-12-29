@@ -35,6 +35,14 @@ static void step(const char *name, long pause) {
             (unsigned long long)(now_ns() - t0), resident());
 }
 
+/* In pieces: a burst of thousands of faults can outrun the profiler's buffer, which the exact cases are not about. */
+static void in_pieces(void (*fill)(char *, long), char *p, long pages) {
+    for (long done = 0; done < pages; done += 500) {
+        fill(p + done * PAGE, pages - done < 500 ? pages - done : 500);
+        pause_ms(3);
+    }
+}
+
 static void phases(void) {
     mallopt(M_MMAP_THRESHOLD, 1 << 30);
     mallopt(M_TOP_PAD, 0);
@@ -42,19 +50,19 @@ static void phases(void) {
                  "\"heap_fill\":5000},\"steps\":[");
     step("start", 200);
     char *a = region(6000);
-    fill_a(a, 6000);
+    in_pieces(fill_a, a, 6000);
     step("a", 300);
     char *b = region(10000);
-    fill_b(b, 10000);
+    in_pieces(fill_b, b, 10000);
     step("b", 300);
     char *c = region(4000);
-    fill_c(c, 4000);
+    in_pieces(fill_c, c, 4000);
     step("c", 300);
     munmap(b, 10000 * PAGE);
     step("unmap b", 300);
     char *h = malloc(5000 * PAGE + 64);
     madvise((void *)(((uintptr_t)h + PAGE - 1) & ~(uintptr_t)(PAGE - 1)), 4999 * PAGE, MADV_NOHUGEPAGE);
-    heap_fill(h, 5000);
+    in_pieces(heap_fill, h, 5000);
     step("heap", 300);
     free(h);
     malloc_trim(0);
@@ -108,11 +116,11 @@ static void beat(int cycle) {
 static void tree(void) {
     pause_ms(100);
     char *a = region(3000);
-    parent_fill(a, 3000);
+    in_pieces(parent_fill, a, 3000);
     pid_t pid = fork();
     if (pid == 0) {
         char *p = region(9000);
-        child_fill(p, 9000);
+        in_pieces(child_fill, p, 9000);
         pause_ms(500);
         _exit(0);
     }
