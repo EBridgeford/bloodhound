@@ -27,15 +27,15 @@ pub struct CodeFacts {
 
 fn jumps(i: bh_store.Instruction) -> bool { i.flow == "jmp" || i.flow == "jcc" }
 
-// What is shown when everything fits: the instructions with two samples or more, calls, jumps and jump targets.
+// What is shown when everything fits: the instructions with `least` samples or more, calls, jumps and jump targets.
 // The line for what is left out says how many samples were on it.
-fn whole(code: bh_store.Code) -> Vec<bool> {
+fn whole(code: bh_store.Code, least: u64) -> Vec<bool> {
     let targets = Set.new<u64>()
     for i in code.instructions {
         if i.to is .Some(t) { targets.insert(t) }
     }
     let out = Vec.new<bool>()
-    for i in code.instructions { out.push(i.samples > 1u64 || jumps(i) || i.flow == "call" || targets.contains(i.at)) }
+    for i in code.instructions { out.push(i.samples >= least || jumps(i) || i.flow == "call" || targets.contains(i.at)) }
     // a line saying one instruction is left out is as long as the instruction
     for k in 1u64..std.num.max(out.len(), 1u64) - 1u64 {
         if !out[k] && out[k - 1u64] && out[k + 1u64] { out[k] = true }
@@ -48,7 +48,7 @@ struct Keeper { weight: u64, at: u64 }
 
 // What to keep first when it does not all fit: the instructions with the most samples, together with the calls
 // and the backward jumps of loops that hold a tenth of the samples or more; then the other calls.
-fn by_weight(code: bh_store.Code) -> Vec<Keeper> {
+fn by_weight(code: bh_store.Code, least: u64) -> Vec<Keeper> {
     let n = code.instructions.len()
     let upto = Vec.new<u64>()
     let sum = 0u64
@@ -78,7 +78,7 @@ fn by_weight(code: bh_store.Code) -> Vec<Keeper> {
         let i = code.instructions[k].clone()
         let w = if weight[k] != 0u64 { weight[k] }
             else if i.flow == "call" { if hot[k] { top } else { i.samples * 2u64 + 1u64 } }
-            else if i.samples > 1u64 { i.samples * 2u64 }
+            else if i.samples >= least { i.samples * 2u64 }
             else { 0u64 }
         if w > 0u64 { out.push(Keeper { weight: w, at: k }) }
     }
@@ -157,9 +157,11 @@ pub fn code_output(run: str, id: str, json: bool) -> str needs { Store } fails {
     let title = if f.len() > 0u64 { name(f.str_at(0u64, 0u64), 100u64) } else { "" }
     let code = Store.code(run, id_number(id))?
     let limit = if json { CODE_LIMIT } else { TEXT_LIMIT }
-    let all = rendered(run, id, title, code, whole(code), json)
+    // the text leaves out an instruction with one sample like one with none
+    let least = if json { 1u64 } else { 2u64 }
+    let all = rendered(run, id, title, code, whole(code, least), json)
     if all.len() <= limit { return all }
-    let ranked = by_weight(code)
+    let ranked = by_weight(code, least)
     // the most of the ranked instructions that fit
     let fits = 0u64
     let over = ranked.len() + 1u64
