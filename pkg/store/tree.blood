@@ -48,7 +48,8 @@ fn TreeSum.encode(t: TreeSum, fid: Vec<u32>) -> Vec<u8> {
     b.into_vec()
 }
 
-priv fn decode_tree(data: [u8], program_ns: u64) -> CallTree fails { std.Malformed } {
+/// With no `program_ns` the weights stay as recorded.
+priv fn decode_tree(data: [u8], program_ns: Option<u64>) -> CallTree fails { std.Malformed } {
     let t = CallTree { parent: [0u32], func: [0u32], n: [0u64], ns: [0.0] }
     let weight = 0u64
     let r = std.bytes.Reader.new(data)
@@ -64,9 +65,43 @@ priv fn decode_tree(data: [u8], program_ns: u64) -> CallTree fails { std.Malform
         t.ns.push(w.to_f64())
         weight += w
     }
-    let scale = if weight == 0u64 { 0.0 } else { program_ns.to_f64() / weight.to_f64() }
-    for i in 0u64..t.ns.len() { t.ns[i] = t.ns[i] * scale }
+    if program_ns is .Some(of) {
+        let scale = if weight == 0u64 { 0.0 } else { of.to_f64() / weight.to_f64() }
+        for i in 0u64..t.ns.len() { t.ns[i] = t.ns[i] * scale }
+    }
     t
+}
+
+/// The page faults of a run as a tree of functions: `n` records ended exactly at an entry, standing for `ns` faults.
+/// `spread` is the sum over records of weight * (weight - 1), which the range of a share is worked out from; 0 when
+/// every fault was recorded.
+pub struct FaultTree { pub tree: CallTree, pub spread: u64 }
+
+// _frames.data, fourth row: u64 spread, then the entries as in the third.
+priv fn encode_faults(t: TreeSum, fid: Vec<u32>, spread: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u64_le(spread)
+    let out = b.into_vec()
+    out.append_move(t.encode(fid))
+    out
+}
+
+/// The faults of `run`, empty for a run without any.
+pub fn Store.fault_tree(s: Store, run: str) -> FaultTree needs { std.sys.Fs, RunSource, Resolver } fails { Error } {
+    let path = s.totals(run)?
+    let db: bsqlite.Database = open_totals(path)?
+    defer bsqlite.Database.close(move db)
+    let kept = try { db.query("SELECT data FROM _frames LIMIT 1 OFFSET 3")? } catch {
+        e => fail damaged(path, bsqlite.error_text(e))
+    }
+    let none = FaultTree { tree: CallTree { parent: [0u32], func: [0u32], n: [0u64], ns: [0.0] }, spread: 0u64 }
+    if kept.rows.is_empty() { return none }
+    let row = kept.rows[0].vals[0].clone()
+    let .Blob(b) = row else { return none }
+    if b.len() < 8u64 { fail damaged(path, "fault tree cut short") }
+    let spread = std.bytes.load_u64_le(b.view_of(), 0u64)
+    let tree = try { decode_tree(b.view_of()[8u64..b.len()], .None)? } catch { _ => fail damaged(path, "fault tree cut short") }
+    FaultTree { tree, spread }
 }
 
 /// The tree of a run saved before the totals held it.
@@ -97,7 +132,7 @@ pub fn Store.tree(s: Store, run: str) -> CallTree needs { std.sys.Fs, RunSource,
     }
     if !kept.rows.is_empty() && kept.rows[0].vals[0] is .Blob(b) {
         let program = if kept.rows[0].vals[1] is .Int(x) { std.num.max(x, 0i64).to_u64() } else { 0u64 }
-        return try { decode_tree(b.view_of(), program)? } catch { _ => fail damaged(path, "call tree cut short") }
+        return try { decode_tree(b.view_of(), .Some(program))? } catch { _ => fail damaged(path, "call tree cut short") }
     }
     let stored = read_stored(path, mut db)?
     let dir = "${s.home}/runs/$run"

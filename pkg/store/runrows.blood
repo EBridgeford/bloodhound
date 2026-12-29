@@ -41,6 +41,15 @@ priv fn counter(run: bh_runlog.Run, name: str) -> bsqlite.OwnedVal {
     .Null
 }
 
+/// the highest sum of resident memory that was read, .None when none was
+priv fn peak_of_sum(run: bh_runlog.Run) -> Option<u64> {
+    let peak: Option<u64> = .None
+    for p in run.memory {
+        if p.process == bh_runlog.NO_PROCESS { peak = .Some(std.num.max(peak ?? 0u64, p.bytes)) }
+    }
+    peak
+}
+
 priv fn command(args: Vec<str>) -> bsqlite.OwnedVal { some_text(std.text.join(args, " ")) }
 
 priv fn run_row(name: str, run: bh_runlog.Run, totals: Totals, samples: u64, mut rows: Rows) {
@@ -86,7 +95,7 @@ priv fn run_row(name: str, run: bh_runlog.Run, totals: Totals, samples: u64, mut
         counter(run, "instructions"), counter(run, "cycles"), counter(run, "cache_misses"), counter(run, "branch_misses")
         counter(run, "page_faults"), counter(run, "read_calls"), counter(run, "read_bytes"), counter(run, "write_calls")
         counter(run, "write_bytes"), futex, int(short), int(short_ns), int(short_samples)
-        int(lost_records(run.losses)), if lost_records(run.losses) == 0 { int(0u64) } else { counter(run, "lost_call_records") }, opt_int(own), opt_int(cost), int(if complete { 1u64 } else { 0u64 })
+        int(lost_records(run.losses)), if lost_records(run.losses) == 0 { int(0u64) } else { counter(run, "lost_call_records") }, opt_int(own), opt_int(cost), int(if complete { 1u64 } else { 0u64 }), opt_int(peak_of_sum(run))
     ])
 }
 
@@ -175,6 +184,8 @@ priv fn thread_rows(name: str, run: bh_runlog.Run, mut rows: Rows) {
             number_or_null("t", ids.of_thread(t.creator))
         ])
     }
+    let peaks: Map<u32, u64> = Map.new()
+    for m in run.peaks { peaks.insert(m.process, m.bytes) }
     for k in 0..ids.processes.len() {
         let i = ids.processes[k].to_u64()
         let parent = ids.process_at(run, run.processes[i].ppid, run.processes[i].start_ns)
@@ -182,7 +193,7 @@ priv fn thread_rows(name: str, run: bh_runlog.Run, mut rows: Rows) {
         rows.add(PROCESSES, [
             text(name), id_text("p", k + 1), int(p.pid.to_u64())
             if parent is .Some(q) && q.to_u64() != k + 1 { id_text("p", q.to_u64()) } else { .Null }
-            text(p.name), command(p.args), int(p.start_ns), int(p.end_ns), int(count[k]), int(ran[k])
+            text(p.name), command(p.args), int(p.start_ns), int(p.end_ns), int(count[k]), int(ran[k]), opt_int(peaks.lookup(ids.processes[k]))
         ])
     }
 }

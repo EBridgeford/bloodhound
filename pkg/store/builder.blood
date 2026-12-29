@@ -89,6 +89,8 @@ struct Builder {
     credited: Vec<u64> = []           // by function: the last site that counted it, by `sites`
     sites: u64 = 0                    // sites counted so far, to number them across epochs
     cpu: Cpu = Cpu {}
+    faults: Cpu = Cpu {}             // the same sums of page faults: `weight` is faults
+    fault_tree: TreeSum = TreeSum {}
     place_keys: PairIds = PairIds {}
     places: Vec<PlaceKey> = []
     wait_at: Vec<u32> = []            // place * 2 + last -> index in `waits` plus one
@@ -169,6 +171,10 @@ priv fn Builder.name_addresses(mut b: Builder) needs { Resolver } {
         b.cpu.self_w.push(0u64)
         b.cpu.total_n.push(0u64)
         b.cpu.total_w.push(0u64)
+        b.faults.self_n.push(0u64)
+        b.faults.self_w.push(0u64)
+        b.faults.total_n.push(0u64)
+        b.faults.total_w.push(0u64)
         b.on.push(0u32)
         b.credited.push(0u64)
     }
@@ -253,7 +259,13 @@ priv fn Builder.count(mut b: Builder, move e: bh_runlog.Epoch, leaves: Vec<u32>)
         b.slow.push(Slow { t_ns: w.t_ns, dur_ns: w.dur_ns, thread: w.thread, kind: w.kind, place })
     }
     if b.slow.len() > 8192u64 { b.keep_slow() }
-    b.count_cpu(e, node_at, site_at)
+    b.count_cpu(e, node_at, site_at, bh_runlog.SAMPLE)
+    // the same walk over the faults' sites, into their own sums
+    std.mem.swap(mut b.cpu, mut b.faults)
+    std.mem.swap(mut b.tree, mut b.fault_tree)
+    b.count_cpu(e, node_at, site_at, bh_runlog.FAULT)
+    std.mem.swap(mut b.cpu, mut b.faults)
+    std.mem.swap(mut b.tree, mut b.fault_tree)
 }
 
 priv fn Builder.place(mut b: Builder, call: u16, funcs: Three) -> u32 {
@@ -306,7 +318,7 @@ priv fn Builder.keep_slow(mut b: Builder) {
 
 /// Self weight by function and line; total weight once for each function on a stack, by walking the tree from
 /// the root and crediting a node's whole subtree to the functions not yet on the way down.
-priv fn Builder.count_cpu(mut b: Builder, e: bh_runlog.Epoch, node_at: Vec<u32>, site_at: Vec<u32>) {
+priv fn Builder.count_cpu(mut b: Builder, e: bh_runlog.Epoch, node_at: Vec<u32>, site_at: Vec<u32>, what: u8) {
     let nodes = e.nodes.len()
     let site_head: Vec<u32> = Vec.filled(nodes, 0u32)     // site plus one, chained
     let site_next: Vec<u32> = Vec.filled(e.sites.len(), 0u32)
@@ -315,7 +327,7 @@ priv fn Builder.count_cpu(mut b: Builder, e: bh_runlog.Epoch, node_at: Vec<u32>,
     let any = false
     for i in 0u64..e.sites.len() {
         let s = e.sites[i]
-        if s.what != bh_runlog.SAMPLE || i >= e.counts.len() || e.counts[i].n == 0u64 { continue }
+        if s.what != what || i >= e.counts.len() || e.counts[i].n == 0u64 { continue }
         any = true
         let n = e.counts[i].n
         let w = e.counts[i].ns
@@ -351,7 +363,7 @@ priv fn Builder.count_cpu(mut b: Builder, e: bh_runlog.Epoch, node_at: Vec<u32>,
         if reached[i] { path[i] = b.tree.through(b.frames, node_at[i], path[e.nodes[i].parent.to_u64()]) }
     }
     for i in 0u64..e.sites.len() {
-        if e.sites[i].what != bh_runlog.SAMPLE || i >= e.counts.len() || e.counts[i].n == 0u64 { continue }
+        if e.sites[i].what != what || i >= e.counts.len() || e.counts[i].n == 0u64 { continue }
         let end = b.tree.through(b.frames, site_at[i], path[e.sites[i].node.to_u64()]).to_u64()
         b.tree.n[end] += e.counts[i].n
         b.tree.weight[end] += e.counts[i].ns

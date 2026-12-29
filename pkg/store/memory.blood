@@ -1,0 +1,139 @@
+namespace bh_store
+
+// Resident memory and page faults of a run over a range of it, in equal slices.
+
+/// Page faults of a slice at one stack: `path` is an entry of the tree, `n` records that stand for `ns` faults.
+/// `resident` is the sum at the slice's last reading, or the one before it; .None before the first reading.
+pub struct MemorySlice {
+    pub from_ns: u64, pub to_ns: u64, pub kept: bool
+    pub resident: Option<u64>, pub highest: Option<u64>
+    pub at: Vec<Moment>
+}
+
+/// What a process held at the reading of the highest sum. `process` is its ID number.
+@derive(Copy)
+pub struct AtPeak { pub process: u32, pub bytes: u64 }
+
+/// `parent` and `func` are a tree of function ID numbers as in `CallTree`.
+pub struct MemoryView {
+    pub from_ns: u64, pub to_ns: u64, pub wall_ns: u64
+    pub parent: Vec<u32>, pub func: Vec<u32>, pub slices: Vec<MemorySlice>
+    /// the sum of the resident memory at the reading before the range, for the change of the first slice
+    pub before: Option<u64>
+    pub peak: Option<u64>, pub peak_ns: u64, pub at_peak: Vec<AtPeak>, pub at_peak_left: u64
+    pub interval_ns: Option<u64>
+    pub faults_recorded: bool
+    /// faults the records in the range stand for, and the sum of weight * (weight - 1) over them
+    pub placed: u64, pub spread: u64
+    /// the run's own: faults in program code by the counter, all of them by the kernel's account, when sampling
+    /// began (0 for never) and records lost
+    pub in_program: Option<u64>, pub in_all: Option<u64>, pub sampled_from_ns: u64, pub lost: u64
+    pub largest_process: Option<u64>
+    pub cut: str
+}
+
+priv fn run_counter(run: bh_runlog.Run, name: str) -> Option<u64> {
+    let .Some(e) = run.end else { return .None }
+    for c in e.counters {
+        if c.name == name { return .Some(c.value) }
+    }
+    .None
+}
+
+/// The run from `from_ns` to `to_ns` (0 for its end) in `slices` equal parts.
+pub fn Store.memory(s: Store, run: str, from_ns: u64, to_ns: u64, slices: u64) -> MemoryView
+    needs { std.sys.Fs, RunSource, Resolver } fails { Error }
+{
+    let path = s.totals(run)?
+    let db: bsqlite.Database = open_totals(path)?
+    defer bsqlite.Database.close(move db)
+    let stored = read_stored(path, mut db)?
+    let dir = "${s.home}/runs/$run"
+    try {
+        let data = RunSource.run(dir)?
+        let wall = if data.end is .Some(e) { e.wall_ns } else {
+            let last = 0u64
+            for b in data.blocks { last = std.num.max(last, b.to_ns) }
+            last
+        }
+        let lo = std.num.min(from_ns, wall)
+        let hi = if to_ns == 0u64 { wall } else { std.num.min(to_ns, wall) }
+        let events = RunSource.events(data, lo, hi)?
+        memory_of(data, stored, events, Grid { lo, hi, n: std.num.max(std.num.min(slices, hi - lo), 1u64) }, wall)
+    } catch {
+        LoadError { message } => fail damaged(dir, message)
+    }
+}
+
+priv fn memory_of(run: bh_runlog.Run, stored: Stored, events: bh_runlog.Events, grid: Grid, wall: u64) -> MemoryView {
+    let tree = stacks_of(run, stored.frames)
+    let n = if grid.hi > grid.lo { grid.n } else { 0u64 }
+    let at: Vec<Moments> = [Moments {} for _ in 0u64..n]
+    let placed = 0u64
+    let spread = 0u64
+    for e in events.list {
+        if e.kind != bh_runlog.FAULT || e.t_ns < grid.lo || e.t_ns > grid.hi || n == 0u64 { continue }
+        let j = grid.at(std.num.min(e.t_ns, grid.hi - 1u64))
+        let known = e.site != bh_runlog.NO_SITE && e.site.to_u64() < run.sites.len()
+        let place = if known { tree.stacks[tree.of_site[e.site.to_u64()].to_u64()].path } else { 0u32 }
+        at[j].add(place, 0u32, 1u64, e.dur_ns)
+        placed += e.dur_ns
+        spread += e.dur_ns * (e.dur_ns - std.num.min(e.dur_ns, 1u64))
+    }
+
+    // the readings of the sum, in order of time, and the one of the highest
+    let sums: Vec<bh_runlog.MemPoint> = [p for p in run.memory if p.process == bh_runlog.NO_PROCESS]
+    sums.sort_by { (a: bh_runlog.MemPoint, b: bh_runlog.MemPoint) -> std.Ordering => a.t_ns.cmp(b.t_ns) }
+    let peak: Option<u64> = .None
+    let peak_ns = 0u64
+    let before: Option<u64> = .None
+    for p in sums {
+        if p.t_ns < grid.lo { before = .Some(p.bytes) }
+        if p.t_ns >= grid.lo && p.t_ns <= grid.hi && p.bytes > (peak ?? 0u64) {
+            peak = .Some(p.bytes)
+            peak_ns = p.t_ns
+        }
+    }
+    let out: Vec<MemorySlice> = []
+    let k = 0u64
+    let last = before
+    while k < sums.len() && sums[k].t_ns < grid.lo { k += 1u64 }
+    for j in 0u64..n {
+        let from = grid.edge(j)
+        let to = grid.edge(j + 1u64)
+        let highest: Option<u64> = .None
+        while k < sums.len() && (sums[k].t_ns < to || (j + 1u64 == n && sums[k].t_ns <= to)) {
+            last = .Some(sums[k].bytes)
+            highest = .Some(std.num.max(highest ?? 0u64, sums[k].bytes))
+            k += 1u64
+        }
+        let kept = true
+        for r in run.reductions {
+            if (r.what == "events_dropped" || r.what == "events_stopped") && r.t_ns < to && r.end_ns > from { kept = false }
+        }
+        let list = std.mem.replace(mut at[j].list, [])
+        out.push(MemorySlice { from_ns: from, to_ns: to, kept, resident: last, highest, at: list })
+    }
+
+    let ids = number_ids(run)
+    let at_peak: Vec<AtPeak> = []
+    for p in run.memory {
+        if p.process != bh_runlog.NO_PROCESS && peak.is_some() && p.t_ns == peak_ns {
+            at_peak.push(AtPeak { process: ids.process_number(p.process), bytes: p.bytes })
+        }
+    }
+    at_peak.sort_by { (a: AtPeak, b: AtPeak) -> std.Ordering => b.bytes.cmp(a.bytes).then(a.process.cmp(b.process)) }
+    let total_processes = 0u64
+    for p in run.processes {
+        if p.start_ns <= peak_ns && p.end_ns >= peak_ns { total_processes += 1u64 }
+    }
+    MemoryView {
+        from_ns: grid.lo, to_ns: grid.hi, wall_ns: wall, parent: tree.paths.parent, func: tree.paths.func, slices: out,
+        before, peak, peak_ns, at_peak_left: total_processes - std.num.min(total_processes, at_peak.len()), at_peak,
+        interval_ns: run_counter(run, "memory_interval_ns"),
+        faults_recorded: run_counter(run, "fault_records").is_some() || placed > 0u64,
+        placed, spread, in_program: run_counter(run, "page_faults"), in_all: run_counter(run, "kernel_faults"),
+        sampled_from_ns: run_counter(run, "faults_sampled_from_ns") ?? 0u64, lost: run_counter(run, "fault_lost") ?? 0u64,
+        largest_process: run_counter(run, "peak_resident_process"), cut: events.cut.clone()
+    }
+}

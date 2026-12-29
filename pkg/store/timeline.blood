@@ -33,7 +33,7 @@ priv fn overlap(a: u64, b: u64, lo: u64, hi: u64) -> u64 {
 
 /// Equal slices of [lo, hi): slice i begins at `edge(i)`.
 @derive(Copy)
-priv struct Grid { lo: u64, hi: u64, n: u64 }
+struct Grid { lo: u64, hi: u64, n: u64 }
 
 fn Grid.edge(g: Grid, i: u64) -> u64 { g.lo + (g.hi - g.lo) / g.n * i + (g.hi - g.lo) % g.n * i / g.n }
 
