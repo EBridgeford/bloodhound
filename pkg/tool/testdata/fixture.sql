@@ -100,6 +100,7 @@ ALTER TABLE events ADD COLUMN woken_by TEXT;
 ALTER TABLE events ADD COLUMN woken_at INTEGER;
 ALTER TABLE events ADD COLUMN waker_function TEXT;
 ALTER TABLE events ADD COLUMN lock TEXT;
+ALTER TABLE events ADD COLUMN pipe_closed_by TEXT;
 
 INSERT INTO functions VALUES ('f7','jobq::push','/x/jobq/src/queue.rs',20,'jobq');
 

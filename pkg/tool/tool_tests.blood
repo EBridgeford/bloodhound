@@ -80,17 +80,18 @@ fn made_chain() -> bh_store.Chain {
     bh_store.Chain {
         end_thread: 1u32, from_ns: 0u64, to_ns: second, kinds
         pieces: [
-            bh_store.ChainPiece { thread: 2u32, kind: bh_store.CHAIN_RUNNING, why: bh_store.WHY_NONE, from_ns: 0u64, to_ns: second / 2u64, wait: 0u32 }
-            bh_store.ChainPiece { thread: 1u32, kind: bh_store.CHAIN_TIMER, why: bh_store.WHY_NONE, from_ns: second / 2u64, to_ns: second * 6u64 / 10u64, wait: 1u32 }
-            bh_store.ChainPiece { thread: 1u32, kind: bh_store.CHAIN_UNKNOWN, why: bh_store.WHY_NOT_RECORDED, from_ns: second * 6u64 / 10u64, to_ns: second, wait: 1u32 }
+            bh_store.ChainPiece { thread: 2u32, kind: bh_store.CHAIN_RUNNING, why: bh_store.WHY_NONE, from_ns: 0u64, to_ns: second / 2u64, wait: 0u32, proved: true, observed: false }
+            bh_store.ChainPiece { thread: 1u32, kind: bh_store.CHAIN_TIMER, why: bh_store.WHY_NONE, from_ns: second / 2u64, to_ns: second * 6u64 / 10u64, wait: 1u32, proved: true, observed: false }
+            bh_store.ChainPiece { thread: 1u32, kind: bh_store.CHAIN_UNKNOWN, why: bh_store.WHY_NOT_RECORDED, from_ns: second * 6u64 / 10u64, to_ns: second, wait: 1u32, proved: true, observed: false }
         ]
         pieces_total: 3u64, threads_on: 2u64, processes_on: 1u64, samples: 100u64
         parent: [0u32, 0u32, 1u32], func: [0u32, 3u32, 1u32], at: [moment(2u32, 1u32, 100u64, second / 2u64)]
         rows: [
-            bh_store.ChainRow { from_ns: 0u64, to_ns: second / 2u64, threads: [(2u32, second / 2u64)], kinds: [second / 2u64, 0u64, 0u64, 0u64, 0u64, 0u64], at: [moment(2u32, 0u32, 100u64, second / 2u64)] }
-            bh_store.ChainRow { from_ns: second / 2u64, to_ns: second, threads: [(1u32, second / 2u64)], kinds: [0u64, 0u64, 0u64, 0u64, second / 10u64, second * 4u64 / 10u64], at: [moment(0u32, 1u32, 0u64, second / 2u64)] }
+            bh_store.ChainRow { from_ns: 0u64, to_ns: second / 2u64, threads: [(2u32, second / 2u64)], kinds: [second / 2u64, 0u64, 0u64, 0u64, 0u64, 0u64], at: [moment(2u32, 0u32, 100u64, second / 2u64)], unproved_ns: 0u64 }
+            bh_store.ChainRow { from_ns: second / 2u64, to_ns: second, threads: [(1u32, second / 2u64)], kinds: [0u64, 0u64, 0u64, 0u64, second / 10u64, second * 4u64 / 10u64], at: [moment(0u32, 1u32, 0u64, second / 2u64)], unproved_ns: 0u64 }
         ]
-        gaps: [bh_store.ChainGap { thread: 1u32, wait: 1u32, why: bh_store.WHY_NOT_RECORDED, count: 1u64, ns: second * 4u64 / 10u64, threads: 1u64, told: true, mates_ns: second / 10u64, ran: [] }]
+        gaps: [bh_store.ChainGap { thread: 1u32, wait: 1u32, why: bh_store.WHY_NOT_RECORDED, count: 1u64, ns: second * 4u64 / 10u64, threads: 1u64, told: true, mates_ns: second / 10u64, ran: [], not_proved: false }]
+        unproved: Vec.filled(bh_store.CHAIN_KINDS, 0u64), unproved_at: [], steps: []
         stopped: "", lost_records: 0u64, cut: ""
     }
 }
@@ -518,7 +519,7 @@ test "around a wait" {
 }
 
 // Waits of one place each: a thread that joins, a parent that waits for two children, and calls that have no rows.
-const OTHER_ENDS: str = "INSERT INTO events VALUES ('r1',70000000,'t3','blocked',4000000,'f3','w2','s4',NULL,NULL,NULL,NULL,NULL); INSERT INTO waits VALUES ('w3','futex','jobq::main'),('w4','wait4','jobq::main'),('w5','epoll_pwait2','jobq::serve'); INSERT INTO wait_times VALUES ('r1','w3',2,40000000,30000000,'exact'),('r1','w4',3,70000000,40000000,'exact'),('r1','w5',1,5000000,5000000,'exact'); INSERT INTO slowest VALUES ('r1','w3',100000000,'t1',30000000,'exact'),('r1','w4',200000000,'t1',40000000,'exact'),('r1','w5',300000000,'t1',5000000,'exact'); INSERT INTO processes VALUES ('r1','p2',200,'p1','sh','sh -c true',0,1,1,1,NULL),('r1','p3',201,'p1','cc1','cc1',0,1,1,1,NULL); INSERT INTO threads VALUES ('r1','t4',200,'p2','sh',220000000,241000000,0,0,0,0),('r1','t5',201,'p3','cc1',0,1,0,0,0,0); INSERT INTO wakes VALUES ('r1','w3','thread exit',NULL,NULL,NULL,2,40000000,30000000),('r1','w4','child exit',NULL,NULL,NULL,3,70000000,40000000); INSERT INTO events VALUES ('r1',100000000,'t1','blocked',30000000,'f3','w3','s4','thread exit','t3',129000000,NULL,NULL),('r1',200000000,'t1','blocked',40000000,'f3','w4','s4','child exit','t4',239000000,NULL,NULL),('r1',260000000,'t1','blocked',20000000,'f3','w4','s4','child exit','t4',279000000,NULL,NULL),('r1',290000000,'t1','blocked',10000000,'f3','w4','s4','child exit','t5',299000000,NULL,NULL),('r1',300000000,'t1','blocked',5000000,'f3','w5','s4',NULL,NULL,NULL,NULL,NULL)"
+const OTHER_ENDS: str = "INSERT INTO events VALUES ('r1',70000000,'t3','blocked',4000000,'f3','w2','s4',NULL,NULL,NULL,NULL,NULL,NULL); INSERT INTO waits VALUES ('w3','futex','jobq::main'),('w4','wait4','jobq::main'),('w5','epoll_pwait2','jobq::serve'); INSERT INTO wait_times VALUES ('r1','w3',2,40000000,30000000,'exact'),('r1','w4',3,70000000,40000000,'exact'),('r1','w5',1,5000000,5000000,'exact'); INSERT INTO slowest VALUES ('r1','w3',100000000,'t1',30000000,'exact'),('r1','w4',200000000,'t1',40000000,'exact'),('r1','w5',300000000,'t1',5000000,'exact'); INSERT INTO processes VALUES ('r1','p2',200,'p1','sh','sh -c true',0,1,1,1,NULL),('r1','p3',201,'p1','cc1','cc1',0,1,1,1,NULL); INSERT INTO threads VALUES ('r1','t4',200,'p2','sh',220000000,241000000,0,0,0,0),('r1','t5',201,'p3','cc1',0,1,0,0,0,0); INSERT INTO wakes VALUES ('r1','w3','thread exit',NULL,NULL,NULL,2,40000000,30000000),('r1','w4','child exit',NULL,NULL,NULL,3,70000000,40000000); INSERT INTO events VALUES ('r1',100000000,'t1','blocked',30000000,'f3','w3','s4','thread exit','t3',129000000,NULL,NULL,NULL),('r1',200000000,'t1','blocked',40000000,'f3','w4','s4','child exit','t4',239000000,NULL,NULL,NULL),('r1',260000000,'t1','blocked',20000000,'f3','w4','s4','child exit','t4',279000000,NULL,NULL,NULL),('r1',290000000,'t1','blocked',10000000,'f3','w4','s4','child exit','t5',299000000,NULL,NULL,NULL),('r1',300000000,'t1','blocked',5000000,'f3','w5','s4',NULL,NULL,NULL,NULL,NULL,NULL)"
 
 test "how the waits of a place ended" {
     provide { std.sys.Host } {
@@ -552,7 +553,7 @@ test "waking threads are named up to three, and not at all when events were drop
         defer std.r#test.TempDir.close(move dir)?
         let more = std.bytes.Bytes.new()
         more.push_str("DELETE FROM wakes WHERE place='jobq::push < jobq::worker';")
-        for i in 4u64..9u64 { more.push_str("INSERT INTO events VALUES ('r1',${i}00000000,'t2','blocked',1,'f5','w1','s3','thread','t${i}',1,'f7','k1');") }
+        for i in 4u64..9u64 { more.push_str("INSERT INTO events VALUES ('r1',${i}00000000,'t2','blocked',1,'f5','w1','s3','thread','t${i}',1,'f7','k1',NULL);") }
         let path = made(dir.path(), more.to_str() ?? "")?
         assert_has(ran(path, ["show", "r1", "w1"]), "600.0 ms; threads t3, t4, t5 and 3 more\n")
         let lost = std.r#test.TempDir.with_prefix("bh-tool")?

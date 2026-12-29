@@ -8,7 +8,7 @@ priv const NOT_A_LOCK: u32 = 4294967295u32
 priv fn how_name(how: u8) -> str {
     match how {
         0u8 => "thread", 1u8 => "thread exit", 2u8 => "child exit", 3u8 => "timeout"
-        4u8 => "signal", 5u8 => "one of several", 6u8 => "not traced", 7u8 => "not seen", _ => "unknown"
+        4u8 => "signal", 5u8 => "one of several", 6u8 => "not traced", 7u8 => "not seen", 8u8 => "pipe closed (not proved)", _ => "unknown"
     }
 }
 

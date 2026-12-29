@@ -32,7 +32,7 @@ pub fn ending_of(run: str, id: str, thread: str, t: u64, d: u64) -> WaitEnding n
         how: "", not_recorded: "", over_ns: t + d, by: "", process: "", at_ns: .None, function: "", name: "", place: "", places: 0u64
         lock: "", doing: .None, doing_note: ""
     }
-    let sql = "SELECT how,woken_by,woken_at,waker_function,lock FROM events WHERE run=${at} AND wait=${quote(id)} AND thread=${quote(thread)} AND t_ns=${t}"
+    let sql = "SELECT how,woken_by,woken_at,waker_function,lock,pipe_closed_by FROM events WHERE run=${at} AND wait=${quote(id)} AND thread=${quote(thread)} AND t_ns=${t}"
     let e = Store.query([run.clone()], t, t + 1u64, sql, ALL_ROWS)?
     let how = if e.len() > 0u64 { e.str_at(0u64, 0u64) } else { "" }
     if how.is_empty() {
@@ -58,6 +58,12 @@ pub fn ending_of(run: str, id: str, thread: str, t: u64, d: u64) -> WaitEnding n
         let p = ask(run, "SELECT DISTINCT place FROM wakes WHERE run=${at} AND wait=${quote(id)} AND how='thread' AND function=${quote(function)} AND ${same}")?
         out.places = p.len()
         if p.len() == 1u64 { out.place = name(p.str_at(0u64, 0u64), 120u64) }
+    }
+    // observed, not a waker: `by` stays empty and only the line names the thread
+    let closer = e.str_at(0u64, 5u64)
+    if !closer.is_empty() {
+        let p = ask(run, "SELECT p.name FROM threads t JOIN processes p ON p.run=t.run AND p.id=t.process WHERE t.run=${at} AND t.id=${quote(closer)}")?
+        out.process = "${name(closer, 12u64)} ${if p.len() > 0u64 { name(p.str_at(0u64, 0u64), 40u64) } else { "" }}"
     }
     if by.is_empty() { return out }
     if how == "child exit" {
@@ -164,6 +170,8 @@ pub fn ending_lines(e: WaitEnding, mut out: Vec<str>) {
         "the wait was for child process ${e.process} to exit, which it did at ${at}; its first thread is ${e.by}"
     } else if e.how == "timeout" {
         "its timeout, at ${dur(e.over_ns)}${on}"
+    } else if e.how == "pipe closed (not proved)" {
+        "its pipe closed during the wait (not proved): that of ${e.process}; over at ${dur(e.over_ns)}"
     } else if e.how == "signal" {
         "a signal interrupted it, at ${dur(e.over_ns)}${on}"
     } else {

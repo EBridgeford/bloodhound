@@ -129,7 +129,7 @@ test "events say how each wait ended, and conditions on it pushed to the loader 
         }
         let waker = ask_woken("/h", [], "SELECT id FROM functions WHERE name = 'deep'")?.trim()
         expect(ask_woken("/h", [], "SELECT t_ns FROM events WHERE waker_function = '$waker'")?, "1000\n2000\n")
-        expect(ask_woken("/h", [], "SELECT * FROM events WHERE how = 'not seen'")?, "r1|50000|t2|blocked|900|f6|w1|s3|not seen|-|-|-|-\n")
+        expect(ask_woken("/h", [], "SELECT * FROM events WHERE how = 'not seen'")?, "r1|50000|t2|blocked|900|f6|w1|s3|not seen|-|-|-|-|-\n")
     }
 }
 

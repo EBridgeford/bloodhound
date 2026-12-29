@@ -8,7 +8,7 @@ priv const CHAIN_FUNCTIONS: u64 = 6u64
 priv const CHAIN_WAITS: u64 = 3u64
 
 @derive(std.Json)
-pub struct ChainFunction { pub id: str, pub name: str, pub program: str, pub ns: u64, pub share: f64, pub range: f64 }
+pub struct ChainFunction { pub id: str, pub name: str, pub program: str, pub ns: u64, pub share: f64, pub range: f64, pub not_proved_ns: u64 }
 
 /// Waits of one place where the chain stayed on the thread, for one reason. `thread` is the first of them.
 /// `meanwhile` is what ran during them: `own_threads_ns` in other threads of its process. Both are given for the
@@ -16,7 +16,7 @@ pub struct ChainFunction { pub id: str, pub name: str, pub program: str, pub ns:
 @derive(std.Json)
 pub struct ChainUnknown {
     pub wait: str, pub call: str, pub place: str, pub why: str
-    pub count: u64, pub ns: u64
+    pub count: u64, pub ns: u64, pub not_proved: bool
     pub thread: str, pub program: str, pub threads: u64
     pub own_threads_ns: Option<u64>, pub meanwhile: Vec<BesideRow>, pub more_meanwhile: u64
 }
@@ -32,19 +32,30 @@ pub struct ChainStretch {
     pub running_ns: u64, pub pushed_off_ns: u64, pub waking_ns: u64, pub timer_ns: u64, pub unknown_ns: u64
     pub functions: Vec<SlicePart>
     pub wait: Option<SliceWait>
+    pub not_proved_ns: u64
 }
 
 /// `kind` is "running", "pushed off CPU", "starting" (made and waiting for its first CPU), "waking up", "timer" or
 /// "not known"; `why` says why it is not known.
 @derive(std.Json)
-pub struct ChainPieceFacts { pub from_ns: u64, pub to_ns: u64, pub thread: str, pub kind: str, pub why: str, pub wait: str }
+pub struct ChainPieceFacts {
+    pub from_ns: u64, pub to_ns: u64, pub thread: str, pub kind: str, pub why: str, pub wait: str
+    pub not_proved: bool, pub observed: str
+}
+
+/// Steps from `from` into `into` that are only observed: `observed` says what was seen.
+@derive(std.Json)
+pub struct ChainStepFacts { pub from: str, pub into: str, pub program: str, pub count: u64, pub observed: str }
 
 /// The times from `running_ns` to `unknown_ns` add up to `to_ns - from_ns`. `pushed_off_ns` holds starting too.
+/// So do `proved_ns`, `not_proved_ns` (reached through a step that is only observed) and `unknown_ns`.
 @derive(std.Json)
 pub struct ChainFacts {
     pub id: str, pub run: str, pub end_thread: str
     pub from_ns: u64, pub to_ns: u64
     pub running_ns: u64, pub pushed_off_ns: u64, pub waking_ns: u64, pub timer_ns: u64, pub unknown_ns: u64
+    pub proved_ns: u64, pub not_proved_ns: u64
+    pub steps: Vec<ChainStepFacts>, pub more_steps: u64
     pub pieces_total: u64, pub threads: u64, pub processes: u64, pub samples: u64
     pub functions: Vec<ChainFunction>
     /// the share of the running time on the chain that is in none of `functions`
@@ -69,6 +80,10 @@ priv fn why_word(why: u8) -> str {
         7u8 => "the call is not known", _ => ""
     }
 }
+
+/// What is seen of a step that is not proved.
+pub const PIPE_CLOSED_SEEN: str = "its pipe closed during the wait (not proved)"
+priv const CHAIN_STEPS: u64 = 3u64
 
 priv fn plain_weights(moments: Vec<bh_store.Moment>, plain: Plain) -> Vec<f64> {
     let out: Vec<f64> = Vec.filled(plain.parent.len(), 0.0)
@@ -193,7 +208,7 @@ priv fn stretch_of(r: bh_store.ChainRow, plain: Plain, wide: Vec<bool>, function
         pushed_off_ns: r.kinds[bh_store.CHAIN_PUSHED.to_u64()] + r.kinds[bh_store.CHAIN_STARTING.to_u64()]
         waking_ns: r.kinds[bh_store.CHAIN_WAKING.to_u64()], timer_ns: r.kinds[bh_store.CHAIN_TIMER.to_u64()]
         unknown_ns: r.kinds[bh_store.CHAIN_UNKNOWN.to_u64()]
-        functions: named_parts(parts, whole, functions), wait
+        functions: named_parts(parts, whole, functions), wait, not_proved_ns: r.unproved_ns
     }
 }
 
@@ -225,6 +240,11 @@ pub fn chain_facts(run: str, span: Span) -> ChainFacts needs { Store } fails { Q
         let key = (row.to_u64() << 32u64) | m.wait.to_u64()
         by.insert(key, (by.lookup(key) ?? 0u64) + m.ns)
     }
+    let marked = Map.new<u64, u64>()
+    for m in c.unproved_at {
+        let row = tree.row[plain.to[m.path.to_u64()].to_u64()]
+        if row != NO_ROW { marked.insert(row.to_u64(), (marked.lookup(row.to_u64()) ?? 0u64) + m.ns) }
+    }
     let rows = Vec.new<ChainFunction>()
     for p in parts {
         if rows.len() == CHAIN_FUNCTIONS || running == 0u64 { break }
@@ -239,7 +259,7 @@ pub fn chain_facts(run: str, span: Span) -> ChainFacts needs { Store } fails { Q
         let share = std.num.min(p.time / running.to_f64(), 1.0)
         rows.push(ChainFunction {
             id: "f${p.func}", name: functions.name(p.func, 160u64), program: name(who.programs.lookup(process) ?? "", 24u64)
-            ns: (p.time + 0.5).to_u64(), share, range: spread_of(share, c.samples)
+            ns: (p.time + 0.5).to_u64(), share, range: spread_of(share, c.samples), not_proved_ns: marked.lookup(p.func.to_u64()) ?? 0u64
         })
     }
 
@@ -256,7 +276,7 @@ pub fn chain_facts(run: str, span: Span) -> ChainFacts needs { Store } fails { Q
         let (meanwhile, more) = by_program(g.ran, who)
         not_known.push(ChainUnknown {
             wait: if g.wait == 0u32 { "" } else { "w${g.wait}" }, call, place, why: why_word(g.why)
-            count: g.count, ns: g.ns, thread: "t${g.thread}", program: who.program(g.thread), threads: g.threads
+            count: g.count, ns: g.ns, not_proved: g.not_proved, thread: "t${g.thread}", program: who.program(g.thread), threads: g.threads
             own_threads_ns: if g.told { .Some(g.mates_ns) } else { .None }, meanwhile, more_meanwhile: more
         })
     }
@@ -268,14 +288,27 @@ pub fn chain_facts(run: str, span: Span) -> ChainFacts needs { Store } fails { Q
         pieces.push(ChainPieceFacts {
             from_ns: p.from_ns, to_ns: p.to_ns, thread: "t${p.thread}", kind: kind_word(p.kind), why: why_word(p.why)
             wait: if p.wait == 0u32 { "" } else { "w${p.wait}" }
+            not_proved: !p.proved, observed: if p.observed { PIPE_CLOSED_SEEN.clone() } else { "" }
         })
     }
+    let steps = Vec.new<ChainStepFacts>()
+    for x in c.steps {
+        if steps.len() == CHAIN_STEPS { break }
+        steps.push(ChainStepFacts { from: "t${x.from}", into: "t${x.into}", program: who.program(x.into), count: x.count, observed: PIPE_CLOSED_SEEN.clone() })
+    }
+    let not_proved = 0u64
+    for k in 0u64..bh_store.CHAIN_KINDS {
+        if k != bh_store.CHAIN_UNKNOWN.to_u64() { not_proved += c.unproved[k] }
+    }
+    let unknown = c.kinds[bh_store.CHAIN_UNKNOWN.to_u64()]
     ChainFacts {
         id: "chain", run: run.clone(), end_thread: "t${c.end_thread}", from_ns: c.from_ns, to_ns: c.to_ns
         running_ns: running
         pushed_off_ns: c.kinds[bh_store.CHAIN_PUSHED.to_u64()] + c.kinds[bh_store.CHAIN_STARTING.to_u64()]
         waking_ns: c.kinds[bh_store.CHAIN_WAKING.to_u64()], timer_ns: c.kinds[bh_store.CHAIN_TIMER.to_u64()]
-        unknown_ns: c.kinds[bh_store.CHAIN_UNKNOWN.to_u64()]
+        unknown_ns: unknown
+        proved_ns: (c.to_ns - c.from_ns).saturating_sub(not_proved + unknown), not_proved_ns: not_proved
+        steps, more_steps: c.steps.len() - std.num.min(c.steps.len(), CHAIN_STEPS)
         pieces_total: c.pieces_total, threads: c.threads_on, processes: c.processes_on, samples: c.samples
         other_share: if running == 0u64 { 0.0 } else { std.num.max(1.0 - listed, 0.0) }, functions: rows, more_not_known: c.gaps.len() - not_known.len(), more_not_known_ns: more_ns, not_known
         rows: stretches, pieces_left_out: c.pieces_total - pieces.len(), pieces
@@ -303,6 +336,26 @@ priv fn totals_text(c: ChainFacts) -> str {
     out.push("timer ${state_time(c.timer_ns, length)}")
     out.push("not known who ended the wait ${state_time(c.unknown_ns, length)}")
     std.text.join(out, ", ")
+}
+
+/// Three shares that add up to 100 %.
+priv fn proof_text(c: ChainFacts) -> str {
+    let length = (c.to_ns - c.from_ns).to_f64()
+    let proved = (c.proved_ns.to_f64() * 100.0 / length + 0.5).to_u64()
+    let through = std.num.min((c.not_proved_ns.to_f64() * 100.0 / length + 0.5).to_u64(), 100u64 - proved)
+    "proved ${proved}%, not proved ${through}%, not known ${100u64 - proved - through}%"
+}
+
+priv fn steps_text(c: ChainFacts) -> str {
+    let each: Vec<str> = []
+    for s in c.steps { each.push("into ${s.into} ${s.program}${if s.count > 1u64 { " x${count(s.count)}" } else { "" }}") }
+    if c.more_steps > 0u64 { each.push("${count(c.more_steps)} more") }
+    "steps not proved, ${std.text.join(each, ", ")}: ${PIPE_CLOSED_SEEN}"
+}
+
+/// what a row says of a part of `ns` of which `not_proved` is not proved
+priv fn mark(not_proved: u64, ns: u64) -> str {
+    if not_proved == 0u64 { "" } else if not_proved * 10u64 >= ns * 9u64 { "  [not proved]" } else { "  [part not proved]" }
 }
 
 priv fn thread_label(thread: str, named: str, program: str) -> str {
@@ -337,13 +390,14 @@ priv fn stretch_text(r: ChainStretch, unit: Unit, caps: ChainCaps) -> str {
     if r.wait.is_none() && r.timer_ns * 10u64 >= length { what.push("timer ${part_pct(r.timer_ns, length)}") }
     if r.wait.is_none() && r.unknown_ns * 10u64 >= length { what.push("not known ${part_pct(r.unknown_ns, length)}") }
     if what.is_empty() { what.push("running ${part_pct(r.running_ns, length)}") }
-    "  ${in_unit(r.from_ns.to_f64(), unit)}-${in_unit(r.to_ns.to_f64(), unit)}  ${std.text.join(who, " ")}: ${std.text.join(what, ", ")}"
+    "  ${in_unit(r.from_ns.to_f64(), unit)}-${in_unit(r.to_ns.to_f64(), unit)}  ${std.text.join(who, " ")}: ${std.text.join(what, ", ")}${mark(r.not_proved_ns, length)}"
 }
 
 priv fn chain_unknown_text(u: ChainUnknown, caps: ChainCaps) -> str {
     let place = if u.wait.is_empty() { "at no known place" } else { "${u.wait} ${u.call} ${middle(u.place, caps.width + 20u64)}" }
     let more = if u.threads > 1u64 { " and ${count(u.threads - 1u64)} more threads" } else { "" }
-    let line = "  ${dur(u.ns)}, ${count(u.count)} times, ${u.thread} ${u.program}${more}: ${place}  [${u.why}]"
+    let reached = if u.not_proved { " [not proved]" } else { "" }
+    let line = "  ${dur(u.ns)}, ${count(u.count)} times, ${u.thread} ${u.program}${more}: ${place}  [${u.why}]${reached}"
     let beside = Vec.new<str>()
     if u.own_threads_ns is .Some(ns) && ns > 0u64 && caps.beside > 0u64 { beside.push("${u.program}'s other threads ${dur(ns)}") }
     for i in 0u64..std.num.min(u.meanwhile.len(), caps.beside) {
@@ -364,6 +418,10 @@ priv fn chain_lines(c: ChainFacts, caps: ChainCaps) -> str {
     if !c.stopped.is_empty() { out.push("it starts at ${dur(c.from_ns)}: ${c.stopped}") }
     if c.lost_records > 0u64 { out.push("${count(c.lost_records)} records were lost in this range: a wait among them counts as running") }
     out.push(totals_text(c))
+    if c.not_proved_ns > 0u64 {
+        out.push(proof_text(c))
+        out.push(steps_text(c))
+    }
     if !c.functions.is_empty() {
         out.push("running on the chain by function, in parts (${count(c.samples)} samples; ± in points):")
         let rest = c.other_share
@@ -371,7 +429,7 @@ priv fn chain_lines(c: ChainFacts, caps: ChainCaps) -> str {
         for i in 0u64..c.functions.len() {
             let f = c.functions[i]
             if i < caps.functions && !unresolved(f.share, f.range, c.samples) {
-                out.push("  ${whole_pct(f.share)} ±${(f.range * 100.0 + 0.5).to_u64()}  ${f.id} ${function_name(f.name, caps.width)}  ${f.program}")
+                out.push("  ${whole_pct(f.share)} ±${(f.range * 100.0 + 0.5).to_u64()}  ${f.id} ${function_name(f.name, caps.width)}  ${f.program}${mark(f.not_proved_ns, f.ns)}")
             } else {
                 rest = rest + f.share
                 if i < caps.functions { small = small + 1u64 }
