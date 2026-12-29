@@ -4,6 +4,9 @@ The plan of stage E, written before any of its runs. Results go in another file.
 the programs below and used `perf` and `strace` to check the programs' own answers ([profiler-results.md](profiler-results.md)).
 Sections 3 and 6 are fixed now; section 8 says how they may change.
 
+**Status, 29 December 2026: not run.** Work stopped before any tool was measured. Still to do: a review of these rules by someone who has
+not worked on bloodhound, unseen cases, and the harness of section 7.
+
 ## 1. Areas and questions
 
 One area is one kind of question. Each is scored apart. There is no overall score.

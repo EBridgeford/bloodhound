@@ -35,7 +35,7 @@ used as their manuals advise, at no higher cost, and it must take fewer steps to
 | P1 | Complete | For each thread, running + waiting for a CPU + blocked equals its lifetime within 1% |
 | P2 | Accurate | Each function's share is within 2 points of the known answer on the programs in section 8 |
 | P3 | Ordered | Every recorded stop, start and wait appears once, in order, with nanosecond times |
-| P4 | Cheap | On ordinary programs, counting the profiler's own CPU: at most 1% for CPU samples and counts, and at most 5% with waits traced. Lower is always better. Above 5%, reduce detail and say so |
+| P4 | Cheap | On ordinary programs, counting the profiler's own CPU: at most 1% for CPU samples and counts, and at most 5% with waits traced. For runs of about a second (reference: the compiler's edit build, 1.0 s of wall and 2.05 s of CPU time) about 10% is accepted: the user's decision of 29 December 2026, since most of that cost is samples, names and fixed work, and the savings left are small. It does not cover programs that pass 5% for other reasons, such as constant thread switches. Lower is always better. Above 5%, reduce detail and say so |
 | P5 | Small | At most 16 MB of memory for stored data. Disk averages at most 250 MB an hour, with the first 250 MB available at once |
 | P6 | Fast | Report ready within 100 ms of exit for a 10-second run |
 | P7 | Honest | Every number is marked exact or sampled, with its precision. Nothing is inferred. Every loss or reduction is recorded and shown |

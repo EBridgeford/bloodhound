@@ -194,7 +194,7 @@ taken in turn. Added CPU, median of the paired differences [range]; for `true` t
 | split-c, 10 s | 7 | +1.5% [1.0-2.0] | +1.4% [1.2-1.9] | +1.4% [1.1-2.1] | +1.7% [1.3-3.0] |
 | Compiler, cold, 179 s of CPU | 6 | +3.7% | +3.8% | +3.9% | +2.9% |
 
-**The aim of 5% on the edit build is missed**, by half. In the cold build one plain run took 24% longer than the others, so the ranges reach
+**The aim of 5% on the edit build is missed**, by half. About 10% has since been accepted for runs of about a second (P4 in the spec). In the cold build one plain run took 24% longer than the others, so the ranges reach
 from -17 to +9% and the four ways cannot be told apart; 5 rounds of nearly the same tool in another session gave +4.2% [4.0-4.5].
 
 **Where it goes.** Parts switched off one after another on the edit build (11 rounds, medians, noise about 15 ms):
