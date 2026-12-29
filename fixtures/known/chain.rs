@@ -14,6 +14,7 @@ const UNIT: u64 = 1 << 18;
 const UNITS: u64 = 300;
 
 static LOCK: Mutex<()> = Mutex::new(());
+static STARTED: AtomicBool = AtomicBool::new(false);
 static HELD: AtomicBool = AtomicBool::new(false);
 static CPU: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static AT: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
@@ -51,12 +52,17 @@ fn spin(units: u64) {
     }
     black_box(x);
 }
+// each step has a loop of its own, so that its samples are under its own name
 macro_rules! step {
     ($name:ident, $units:expr, $slot:expr) => {
         #[inline(never)]
         fn $name() {
             let t0 = clock(3);
-            spin($units);
+            let mut x = 1u64;
+            for i in 0..$units * UNIT {
+                x = black_box(x.wrapping_mul(6364136223846793005).wrapping_add(i));
+            }
+            black_box(x);
             CPU[$slot].fetch_add(clock(3) - t0, SeqCst);
         }
     };
@@ -79,8 +85,13 @@ fn main() {
     step_setup();
     thread::spawn(|| {
         me(3);
+        STARTED.store(true, SeqCst);
         step_decoy()
     });
+    // the decoy's start holds up nobody later
+    while !STARTED.load(SeqCst) {
+        std::hint::spin_loop();
+    }
     stamp(1);
     thread::spawn(|| {
         me(2);

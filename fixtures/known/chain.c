@@ -25,11 +25,23 @@ static struct {
 } at;
 static uint64_t cpu[8];
 static int tids[6];
+// the threads that are on no chain say that they have started, so that starting them holds up nobody later
+static _Atomic int started;
 
+// each step has a loop of its own, so that its samples are under its own name
+#define LOOP(units)                                                      \
+    do {                                                                 \
+        uint64_t x = sink;                                               \
+        for (uint64_t i = 0; i < (uint64_t)(units) * UNIT; i++) {        \
+            x = x * 6364136223846793005u + i;                            \
+            __asm__ volatile("" : "+r"(x));                              \
+        }                                                                \
+        sink += x;                                                       \
+    } while (0)
 #define STEP(name, units, slot)                                          \
     NOINLINE void name(void) {                                           \
         uint64_t t0 = tcpu();                                            \
-        sink += spin(units, sink);                                       \
+        LOOP(units);                                                     \
         cpu[slot] += tcpu() - t0;                                        \
     }
 STEP(step_setup, UNITS, 0)
@@ -40,20 +52,22 @@ STEP(step_end, UNITS, 4)
 STEP(step_w, UNITS, 5)
 NOINLINE void step_child(void) {
     uint64_t t0 = tcpu();
-    sink += spin(3 * UNITS / 2, sink);
+    LOOP(3 * UNITS / 2);
     shared->child_cpu = tcpu() - t0;
 }
 NOINLINE void step_decoy(void) {
-    for (;;) sink += spin(1, sink);
+    for (;;) LOOP(1);
 }
 
 static void *decoy(void *u) {
     tids[4] = tid();
+    started++;
     step_decoy();
     return u;
 }
 static void *writer(void *u) {
     tids[5] = tid();
+    started++;
     sem_wait(&to_w);
     step_w();
     if (write(pipe_fd[1], "x", 1) != 1) exit(1);
@@ -115,6 +129,7 @@ int main(void) {
     step_setup();
     start(decoy);
     start(writer);
+    while (started < 2) sched_yield();
     start(a_thread);
     at.made = mono();
     start(b_thread);
