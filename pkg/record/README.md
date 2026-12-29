@@ -24,7 +24,7 @@ says why; `dir` is then "". The caller provides `bh_sys.Sys.Live`, `bh_sys.Raw`,
 | `wakes.blood`, `ends.blood`, `places.blood` | Who ended each wait (no I/O); its rows, sums and locks; where a shared word is |
 | `decode.blood`, `wrappers.blood` | Records to calls on the state machine; frames libc's walk skips |
 | `names.blood`, `outside.blood` | `/proc` of a program just exec'd; stacks read from outside |
-| `limit.blood`, `disk.blood`, `govern.blood` | Cost and disk budgets, and the reductions |
+| `limit.blood`, `disk.blood`, `govern.blood` | Cost and disk budgets, the estimate that is reported, and the reductions |
 | `sink.blood` | State machine to `bh_runlog.Writer` |
 | `allocs.blood`, `image.blood`, `windows.blood` | `--allocs`: breakpoints in windows; where the allocator is; how long a window is (docs/profiler-design.md, "Allocations") |
 
@@ -120,8 +120,9 @@ call is not exact. Every measured first frame needed 8 or 16 bytes.
 - A frame larger than the copy cuts every stack below it.
 - By default each thread inherits 11 events for each CPU (switches, exec names, samples, 5 trace events and three page
   fault events: every one, one in 37 and one in 599), and five counters. On 16 CPUs starting and ending a thread then
-  costs about 0.8 ms of CPU more, most of it the trace events: about 6 us each, against about 1 us for the others
-  (measured with a program that opens such events on itself).
+  costs about 0.7 ms of CPU more, most of it the trace events: 6 to 9 us each, against about 1 us for the others,
+  enabled or not (measured with a program that opens such events on itself). The limits do not count it, since closing
+  windows does not give it back; the reported estimate does.
 - Exact counters are reprogrammed at switches: a program that mostly switches threads pays for them.
 - The thread and process lists grow with the run; past a few tens of thousands of threads stored data passes 16 MB.
 - A program that ends within about a millisecond of `exec` may have no arguments recorded.

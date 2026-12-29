@@ -55,6 +55,7 @@ pub struct Core {
     fault_spread: u64    // the sum over records of weight * (weight - 1), for the range of a share
     fault_stood_for: u64 // the sum of the records' weights
     switches: u64
+    execs: u64          // execs after the first program's
     enters: u64
     leaves: u64
     lost: u64
@@ -68,7 +69,7 @@ pub fn Core.new(main_pid: u32, name: str, exe: str, args: Vec<str>, outside_on: 
     let c = Core {
         stacks: Stacks.new(), wakes: Wakes.new(), ends: Ends.new(), threads: Threads.new(), procs: Procs.new(), out: Vec.with_capacity(HELD_EVENTS), slow: Slowest.new()
         gaps: Gaps.new(), cache: Tab.new(CACHE_SLOTS), wants: [], wants_at: 0u64, described: Map.new(), losses: [], ended: []
-        addrs: Vec.with_capacity(HEADROOM), main_pid, latest: 0u64, main_exec_seen: false, check, outside_on, samples: 0u64, sample_weight: 0u64, faults: 0u64, fault_spread: 0u64, fault_stood_for: 0u64, switches: 0u64
+        addrs: Vec.with_capacity(HEADROOM), main_pid, latest: 0u64, main_exec_seen: false, check, outside_on, samples: 0u64, sample_weight: 0u64, faults: 0u64, fault_spread: 0u64, fault_stood_for: 0u64, switches: 0u64, execs: 0u64
         enters: 0u64, leaves: 0u64, lost: 0u64, lost_calls: 0u64, unmatched: 0u64, same: 0u64, differ: 0u64
     }
     let p = c.procs.add(main_pid, 0u32, 0u64)
@@ -358,6 +359,14 @@ pub fn Core.exit(mut c: Core, t: u64, tid: u32) {
     if c.threads.find(tid) is .Some(slot) { c.end_thread(slot, t) }
 }
 
+/// the threads, processes and execs seen after the first program's
+pub fn Core.started(c: Core) -> Started {
+    Started {
+        threads: c.threads.count.to_u64().saturating_sub(1u64), processes: c.procs.count.to_u64().saturating_sub(1u64),
+        execs: c.execs
+    }
+}
+
 pub fn Core.fork(mut c: Core, t: u64, pid: u32, ppid: u32, tid: u32, ptid: u32) {
     // a thread id used again: whatever had it is over
     if c.threads.find(tid) is .Some(old) { c.end_thread(old, t) }
@@ -403,6 +412,7 @@ pub fn Core.comm(mut c: Core, t: u64, pid: u32, tid: u32, name: str, exec: bool)
         c.procs.slots[proc.to_u64()].gen += 1u32
         c.procs.recs[proc.to_u64()].name = name.clone()
     } else {
+        c.execs += 1u64
         c.procs.exec(proc, name)
     }
     c.procs.slots[proc.to_u64()].exec_t = t
