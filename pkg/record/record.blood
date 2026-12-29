@@ -82,8 +82,10 @@ fn start(o: Options, exe: str, args: Vec<str>, signals: i32) -> Outcome
         }
     }
     allocs.close()
-    session.close()
-    // closing a trace event nobody else holds is slow, so this comes last
+    // closing a trace event nobody else holds is slow: a child made here is left holding them all, so that the wait
+    // is its own
+    let held_ids = bh_traceid.Ids.held(ids)
+    session.close(held_ids.view_of())
     bh_traceid.Ids.release(move ids)
     out
 }
@@ -442,6 +444,7 @@ priv fn watch(
     let nrs: Vec<u16> = []
     for c in s.calls { nrs.push(c.nr.to_u16()) }
     let d = Decoder.new(s.kinds.clone(), nrs, 0u64)
+    d.program = bh_sys.realpath(exe)
     if s.deep { d.deep = Deep.new(true) }
     if !s.deep { d.leaf = Deep.new(true) }
     let names = Names.new()

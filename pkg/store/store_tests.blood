@@ -180,6 +180,17 @@ test "a run without totals.db is built on first use, and unnamed rows say so" {
     }
 }
 
+test "a totals.db that a power cut emptied or zeroed is built again" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/h/runs/r1")?
+        std.sys.write_text("/h/runs/r1/stacks", "x")?
+        for left in ["", "\0\0\0\0"] {
+            std.sys.write_text("/h/runs/r1/totals.db", left)?
+            expect(ask("/h", ["r1"], "SELECT count(*) > 0 FROM functions")?, "1\n")
+        }
+    }
+}
+
 fn refusal(home: str, sql: str) -> str needs { std.sys.Fs } {
     provide { RunSource.Fake(small_run(), small_events()), Resolver.Small } {
         try {

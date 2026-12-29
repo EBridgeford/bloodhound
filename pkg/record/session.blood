@@ -106,7 +106,7 @@ fn map_ring(fd: i32, pages: u64) -> Option<Ring> needs { bh_sys.Sys } {
     let got = bh_sys.Sys.mmap(fd, size + PAGE, bh_sys.PROT_READ + bh_sys.PROT_WRITE, bh_sys.MAP_SHARED, 0u64)
     if got < 0i64 { return .None }
     .Some(Ring {
-        fd, base: got.to_u64(), size, stage: std.bytes.Bytes.zeroed(size * 2u64), lo: 0u64, hi: 0u64,
+        fd, base: got.to_u64(), size, stage: std.bytes.Bytes.new(), lo: 0u64, hi: 0u64,
         tail: 0u64, calls: false, faults: false, last: 0u64
     })
 }
@@ -585,13 +585,19 @@ pub fn Session.counts(s: Session, mut out: Vec<bh_runlog.Counter>, mut multiplex
     }
 }
 
-pub fn Session.close(mut s: Session) needs { bh_sys.Sys } {
+/// `also` are other descriptors of trace events that the caller closes after this: the wait for them is moved out of
+/// sight the same way.
+pub fn Session.close(mut s: Session, also: [i32]) needs { bh_sys.Sys } {
     // Trace events are opened one after another, above everything the caller gave us, so the child holds no other file.
     let first = std.i32.MAX
     let last = -1i32
     for fd in s.traces {
         first = std.num.min(first, fd)
         last = std.num.max(last, fd)
+    }
+    for i in 0u64..also.len() {
+        first = std.num.min(first, also[i])
+        last = std.num.max(last, also[i])
     }
     if first > 2i32 && last >= first { let _ = bh_sys.Sys.hold_in_child(first, last) }
     s.unmap()

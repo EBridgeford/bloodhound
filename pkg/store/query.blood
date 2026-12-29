@@ -42,6 +42,20 @@ priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { Error } {
     }
 }
 
+/// Whether the file is empty or starts with zeros, as one is left when power fails before its bytes reach the disk:
+/// it is not synced. No database starts so.
+priv fn lost_to_power_cut(path: str) -> bool needs { std.sys.Fs } fails { Error } {
+    try {
+        let file = std.sys.Fs.open(path, .Read)?
+        let head = std.bytes.Bytes.new()
+        let got = try std.sys.Fs.read_at(file, 0u64, 1u64, mut head)
+        std.sys.Fs.close_quiet(move file)
+        got? == 0u64 || head.view_of()[0u64] == 0u8
+    } catch {
+        e => fail io_error(e)
+    }
+}
+
 /// The path of a run's totals.db, which must be there.
 fn Store.totals(s: Store, run: str) -> str needs { std.sys.Fs, RunSource, Resolver } fails { Error } {
     if run_number(run).is_none() { fail Error.NoRun { run: run.clone() } }
@@ -49,7 +63,7 @@ fn Store.totals(s: Store, run: str) -> str needs { std.sys.Fs, RunSource, Resolv
     let path = "$dir/totals.db"
     if !exists(dir)? { fail Error.NoRun { run: run.clone() } }
     // the profiler did not get to write it
-    if !exists(path)? { s.build(run)? }
+    if !exists(path)? || lost_to_power_cut(path)? { s.build(run)? }
     path
 }
 
