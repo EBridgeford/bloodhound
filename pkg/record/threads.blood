@@ -54,14 +54,14 @@ pub fn Threads.find(t: Threads, tid: u32) -> Option<u32> { t.by_tid.lookup(tid) 
 
 pub fn Threads.live_count(t: Threads) -> u64 { t.by_tid.len() }
 
-/// a thread that starts at `now`, on a CPU unless `off`
-pub fn Threads.add(mut t: Threads, tid: u32, pid: u32, proc: u32, name: str, now: u64, off: bool) -> u32 {
+/// a thread that starts at `now`, on a CPU unless `off`; `creator` is the index of the thread that made it
+pub fn Threads.add(mut t: Threads, tid: u32, pid: u32, proc: u32, name: str, now: u64, off: bool, creator: u32) -> u32 {
     let id = t.count
     t.count += 1u32
     t.born.push((id, tid, pid))
     let rec = bh_runlog.Thread {
         tid, pid, name: name.clone(), start_ns: now, end_ns: 0u64, run_ns: 0u64, blocked_ns: 0u64, pushed_ns: 0u64,
-        samples: 0u64, stops: 0u64
+        samples: 0u64, stops: 0u64, creator
     }
     let th = Th {
         id, tid, pid, proc, off, preempted: true, since: now, call: bh_runlog.NO_CALL, call_t: 0u64, call_blocked: 0u64,

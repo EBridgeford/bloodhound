@@ -997,6 +997,98 @@ def case_contend():
     wake_case("contend")
 
 
+# ---- the chain of waits that leads to the end of the main thread ----
+# A boundary is graded against the two clock reads around the call that hands on, which holds however busy the machine
+# is. Times of whole calls and functions also hold what the kernel ran in between, a few time slices when it is busy.
+CHAIN_SLACK = 100_000       # ns, for the clock reads against the profiler's times
+CHAIN_MARGIN = 25_000_000   # ns
+CHAIN_STATES = ("running_ns", "pushed_off_ns", "waking_ns", "timer_ns", "unknown_ns")
+
+
+def show(home, *args):
+    p = subprocess.run([*bloodhound(), "show", *args], env={**os.environ, "BLOODHOUND_HOME": str(home)},
+                       capture_output=True, text=True, timeout=120)
+    if p.returncode:
+        raise RuntimeError(f"show {' '.join(args)}: exit {p.returncode}: {p.stderr.strip()[:200]}")
+    return p.stdout
+
+
+def check_chain(label, res):
+    truth = res.truth[0]
+    text = show(res.home, "chain")
+    c = json.loads(show(res.home, "chain", "--json"))
+    pieces, length = c["pieces"], c["to_ns"] - c["from_ns"]
+    exact(f"{label}: pieces left out", 0, c["pieces_left_out"])
+    exact(f"{label}: the states add up to the length, ns", length, sum(c[k] for k in CHAIN_STATES))
+    edges = [c["from_ns"], *(p["to_ns"] for p in pieces)]
+    exact(f"{label}: {len(pieces)} pieces cover the range once, in order", [],
+          [(a, p["from_ns"]) for a, p in zip(edges, pieces) if a != p["from_ns"]][:3])
+    line(f"{label}: text size", "<= 3000 B", f"{len(text.encode())} B", "-", 3000, len(text.encode()) <= 3000)
+
+    tids = {str(t["id"]): t["tid"] for t in res.tables["threads"]}
+    got = []
+    for p in pieces:
+        tid = tids[p["thread"]]
+        if got and got[-1][0] == tid:
+            got[-1][2] = p["to_ns"]
+        else:
+            got.append([tid, p["from_ns"], p["to_ns"]])
+    want = truth["segments"]
+    exact(f"{label}: threads of the chain in order", [s["tid"] for s in want], [g[0] for g in got])
+    exact(f"{label}: threads on the chain that nothing waited for", [],
+          sorted(set(truth["never"]) & {g[0] for g in got}))
+    if [s["tid"] for s in want] != [g[0] for g in got]:
+        print(text)
+        return
+    # A boundary lies between the program's two clock reads around the call or exit that hands on. One offset between
+    # the program's clock and the run's must hold for all of them.
+    ends = [(s["end"], g[2]) for s, g in zip(want, got)]
+    least = max(before - at for (before, _), at in ends)
+    most = min(after - at for (_, after), at in ends if after)
+    line(f"{label}: boundaries outside their calls' clock reads", "0", f"{max(0, least - most) / 1e3:.1f} us", "-",
+         f"{CHAIN_SLACK / 1e3:.0f} us", least - most <= CHAIN_SLACK)
+    width = max(after - before for (before, after), _ in ends if after)
+    line(f"{label}: widest pair of clock reads", "-", f"{width / 1e6:.3f} ms", "-", "-", None)
+
+    def stayed(kind):
+        return [p for p in pieces if p["kind"] == kind]
+
+    def longest(kind):
+        return max(stayed(kind), key=lambda p: p["to_ns"] - p["from_ns"], default=None)
+
+    def held(what, truth_, kind):
+        """The longest piece of `kind` lies inside the program's two reads around the call, and is nearly all of it."""
+        p, call = longest(kind), truth_["to"] - truth_["from"]
+        if p is None:
+            return line(f"{label}: {what}", f"{call} ns", "no piece", "-", "-", False)
+        # by how much no offset that the boundaries allow puts the piece inside
+        over = max(max(least, truth_["from"] - p["from_ns"]) - min(most, truth_["to"] - p["to_ns"]), 0)
+        near(f"{label}: {what}, outside its call", 0, over, CHAIN_SLACK)
+        near(f"{label}: {what}, length", call, p["to_ns"] - p["from_ns"], CHAIN_MARGIN)
+
+    held("the sleep, as a timer", truth["timer"], "timer")
+    unknown = sum(p["to_ns"] - p["from_ns"] for p in stayed("not known"))
+    if gap := truth["gap"]:
+        held("the pipe read, not known who ended it", gap, "not known")
+        near(f"{label}: all that is not known", gap["to"] - gap["from"], unknown, CHAIN_MARGIN)
+        line(f"{label}: the gap in the text", "named", "read" if " read " in text else "not named", "-", "-",
+             "not known who ended the wait, so the chain stays" in text)
+    else:
+        near(f"{label}: all that is not known", 0, unknown, CHAIN_MARGIN)
+
+    listed = {f["name"]: f["ns"] for f in c["functions"]}
+    for short, cpu in truth["functions"].items():
+        mine = [ns for name, ns in listed.items() if is_function(name, short)]
+        near(f"{label}: {short} running on the chain", cpu, sum(mine), max(CHAIN_MARGIN, cpu // 5))
+    exact(f"{label}: functions of threads not on the chain", [],
+          [f for f in truth["not_on_chain"] if any(is_function(n, f) for n in listed)])
+
+
+def case_chain():
+    for program in ("chain", "chain-rs"):
+        simple(program, [exe(program)], lambda res, p=program: check_chain(p, res), stdout="chain done\n")
+
+
 # ---- ends, signals, a killed profiler, a full disk, no program ----
 
 def masked(text):
@@ -1234,6 +1326,7 @@ CASES = {
     "memory": case_memory, "recurse": case_recurse, "shorts": case_shorts, "deaths": case_deaths, "io": case_io,
     "nofp": case_nofp, "tree": case_tree, "calls_more": case_calls_more, "full_disk": case_full_disk,
     "missing": case_missing, "leaf": case_leaf, "wakers": case_wakers, "contend": case_contend, "phases": case_phases,
+    "chain": case_chain,
 }
 
 

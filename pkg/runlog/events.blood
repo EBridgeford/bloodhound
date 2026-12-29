@@ -94,3 +94,17 @@ pub fn events(run: Run, from_ns: u64, to_ns: u64) -> Events needs { std.sys.Fs }
     }
     Events { list: out, cut: std.text.join(notes, "; ") }
 }
+
+/// The events of block `i` of `run.blocks`, for a reader that goes through a run a block at a time: as written, and
+/// with sites as in `events`.
+pub fn events_of_block(run: Run, i: u64) -> Events needs { std.sys.Fs } fails { std.sys.IoError } {
+    let want: Vec<BlockInfo> = [run.blocks[i]]
+    let out: Vec<Event> = []
+    let notes = each_block(run.dir, want.view_of()) { b, list, _ =>
+        for k in 0u64..list.len() {
+            let e = list[k]
+            out.push(Event { site: site_of(run.site_map, b.epoch, e.site), ..e })
+        }
+    }?
+    Events { list: out, cut: std.text.join(notes, "; ") }
+}

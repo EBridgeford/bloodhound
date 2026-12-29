@@ -130,7 +130,7 @@ fit, or content that does not parse to exactly its end.
 
 ## Kinds
 
-**1 meta** (first section of `stacks`): `int` version (4; 3, which has no kinds 11 to 13, is also read; others are refused); list of `text` args; `text` cwd; `int` started_unix_ns;
+**1 meta** (first section of `stacks`): `int` version (5; 4, whose threads name no creator, and 3, which also has no kinds 11 to 13, are read too; others are refused); list of `text` args; `text` cwd; `int` started_unix_ns;
 `text` sampler; `int` period; `int` outside_after_ns; list of `int` traced; list of `text` missing.
 
 **2 table**: `int` epoch; `byte` restart; list of files (`text` path, `text` build_id, `int` size, `int` mtime_ns);
@@ -165,7 +165,7 @@ u times gap (site number minus one more than the previous one's, the first from 
 `diff(previous site, site)` starting from 0, b `byte` bucket, b times n, b times ns.
 
 **5 threads**: list of `int` index, `int` tid, `int` pid, `text` name, `int` start_ns, end_ns, run_ns, blocked_ns, pushed_ns,
-samples, stops.
+samples, stops, `site`-coded creator (from version 5: the index of the thread that made it, none 2^32-1).
 
 **6 processes**: list of `int` index, `int` pid, `int` ppid, `text` name, `text` exe, list of `text` args, `int` start_ns, end_ns.
 

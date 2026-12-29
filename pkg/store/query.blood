@@ -109,11 +109,13 @@ fn value_number(v: bsqlite.OwnedVal) -> u32 {
     (std.num.parse_u64(s[1..s.len()].clone()) ?? NONE.to_u64()).to_u32()
 }
 
-/// Whether the file has table `t`: one made before there were wakes and locks has neither.
+/// Whether the file has table `t` as it is now: one made before there were wakes and locks has neither, and one made
+/// before threads named their creator lacks that column.
 priv fn has_table(path: str, mut db: bsqlite.Database, t: u64) -> bool needs { std.sys.Fs } fails { Error } {
-    if t != WAKES && t != LOCKS { return true }
+    if t != WAKES && t != LOCKS && t != THREADS { return true }
     let name = table_name(t)
-    let found = try { db.query("SELECT 1 FROM sqlite_master WHERE name = '$name'")? } catch {
+    let column = if t == THREADS { "creator TEXT" } else { "" }
+    let found = try { db.query("SELECT 1 FROM sqlite_master WHERE name = '$name' AND instr(sql, '$column') >= 0")? } catch {
         e => fail damaged(path, bsqlite.error_text(e))
     }
     !found.rows.is_empty()
@@ -121,14 +123,16 @@ priv fn has_table(path: str, mut db: bsqlite.Database, t: u64) -> bool needs { s
 
 /// Copies table `t` of one run's file, if it has it. A function or wait already there is not repeated.
 priv fn copy_table(path: str, mut db: bsqlite.Database, t: u64, mut seen: Set<str>, mut rows: Rows) needs { std.sys.Fs } fails { Error } {
-    if !has_table(path, mut db, t)? { return }
+    if t != THREADS && !has_table(path, mut db, t)? { return }
     let set = read_table(path, mut db, t)?
     for row in set.rows {
         if (t == FUNCTIONS || t == WAITS) && !row.vals.is_empty() {
             let key = value_text(row.vals[0])
             if !seen.insert(key) { continue }
         }
-        rows.add(t, row.vals.clone())
+        let vals = row.vals.clone()
+        if t == THREADS && vals.len() < column_count(THREADS) { vals.push(.Null) }
+        rows.add(t, vals)
     }
 }
 
@@ -258,7 +262,7 @@ pub fn Store.query(
         defer bsqlite.Database.close(move db)
         // a table an older file lacks is read as empty, below
         let whole = true
-        for t in [WAKES, LOCKS] {
+        for t in [WAKES, LOCKS, THREADS] {
             if named[t] && !has_table(path, mut db, t)? { whole = false }
         }
         if whole { return run_select(mut db, sql, limit)? }

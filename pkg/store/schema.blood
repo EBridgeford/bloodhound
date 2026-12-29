@@ -56,7 +56,7 @@ priv fn long(t: u64) -> str {
         5 => "Times exact. stack_is: 'exact', or 'last sample before' when only the nearest known place is."
         6 => "Exact. How many waits of a place lasted from from_ns to to_ns."
         7 => "System calls by place. total_ns: time in the call; blocked_ns: the part spent blocked. counted: 'exact' or 'partial'."
-        8 => "Exact. running_ns + pushed_off_ns (ready, not running) + blocked_ns; samples: CPU samples taken in it."
+        8 => "Exact. running_ns + pushed_off_ns (ready, not running) + blocked_ns; samples: CPU samples taken in it. creator: the thread that made it, NULL when not known."
         9 => "Exact. parent is a process ID."
         10 => "What was recorded less than whole, and when. 'cut': what could not be read back."
         11 => "The 100 longest waits, exact. t_ns: when in the run it began."

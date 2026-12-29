@@ -59,7 +59,7 @@ fn Grid.spread(g: Grid, a: u64, b: u64, give: |u64, u64| -> ()) {
 }
 
 /// Sums of a slice by path and wait.
-priv struct Moments { keys: PairIds = PairIds {}, list: Vec<Moment> = [] }
+struct Moments { keys: PairIds = PairIds {}, list: Vec<Moment> = [] }
 
 fn Moments.add(mut m: Moments, path: u32, wait: u32, n: u64, ns: u64) {
     let k = m.keys.number(path.to_u64(), wait.to_u64())

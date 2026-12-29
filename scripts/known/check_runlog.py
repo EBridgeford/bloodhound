@@ -266,7 +266,8 @@ def decode(path):
     for kind, content in sections(stacks):
         c = Cur(content)
         if kind == 1:
-            assert c.int() in (3, 4), "version"
+            version = c.int()
+            assert version in (3, 4, 5), "version"
             r["args"] = c.list(c.text)
             r["cwd"], r["started"], r["sampler"] = c.text(), c.int(), c.text()
             c.int(), c.int()
@@ -337,7 +338,8 @@ def decode(path):
             e["totals"] = c.b[c.i:]
             continue
         elif kind == 5:
-            for x in c.list(lambda: [c.int(), c.int(), c.int(), c.text()] + [c.int() for _ in range(7)]):
+            for x in c.list(lambda: [c.int(), c.int(), c.int(), c.text()] + [c.int() for _ in range(7)]
+                            + [c.site() if version >= 5 else 0xFFFFFFFF]):
                 threads[x[0]] = x[1:]
         elif kind == 6:
             for x in c.list(lambda: [c.int(), c.int(), c.int(), c.text(), c.text(), c.list(c.text), c.int(), c.int()]):
@@ -467,7 +469,7 @@ def decode(path):
             r["threads"].append(threads[t])
             continue
         s = seen.get(t, dict(tid=0, pid=0, lo=0, hi=0, blocked=0, pushed=0, samples=0, stops=0))
-        r["threads"].append([s["tid"], s["pid"], "", s["lo"], s["hi"], 0, s["blocked"], s["pushed"], s["samples"], s["stops"]])
+        r["threads"].append([s["tid"], s["pid"], "", s["lo"], s["hi"], 0, s["blocked"], s["pushed"], s["samples"], s["stops"], 0xFFFFFFFF])
     listed = {p[0] for p in r["processes"]}
     extra = {}
     for t in r["threads"]:

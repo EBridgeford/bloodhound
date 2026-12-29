@@ -1,0 +1,726 @@
+namespace bh_store
+
+// The chain of waits behind the end of a thread: from there back through who woke whom. At each moment the chain is
+// on one thread: it ran or was pushed off its CPU, or it was blocked. A blocked stop whose end is known leads to the
+// thread that ended it, at the time of that call or exit; a thread's beginning leads to the thread that made it.
+// Every other stop stays on its thread. The pieces cover the range once, without overlap.
+//
+// The walk goes backwards in time and never forwards, so it reads events once, latest end first, and keeps one
+// interval for each thread.
+
+// what a piece of the chain is
+pub const CHAIN_RUNNING: u8 = 0u8
+pub const CHAIN_PUSHED: u8 = 1u8
+pub const CHAIN_STARTING: u8 = 2u8    // made, and waiting for its first CPU
+pub const CHAIN_WAKING: u8 = 3u8      // from the call that ended the wait, or the exit, until the waiter ran
+pub const CHAIN_TIMER: u8 = 4u8       // a timeout or a sleep
+pub const CHAIN_UNKNOWN: u8 = 5u8     // blocked, and who ended it is not known
+pub const CHAIN_KINDS: u64 = 6u64
+
+// why it is not known
+pub const WHY_NONE: u8 = 0u8
+pub const WHY_SIGNAL: u8 = 1u8
+pub const WHY_SEVERAL: u8 = 2u8
+pub const WHY_NOT_TRACED: u8 = 3u8
+pub const WHY_NOT_SEEN: u8 = 4u8
+pub const WHY_NOT_RECORDED: u8 = 5u8  // no row: a call for which this is not recorded, or not known to be one
+pub const WHY_NO_CREATOR: u8 = 6u8    // the thread's beginning, and who made it is not known
+pub const WHY_NO_CALL: u8 = 7u8       // the call it was blocked in is not known
+
+/// Pieces kept, those nearest the end first; further ones are counted.
+pub const CHAIN_PIECES: u64 = 10000u64
+/// Intervals kept to say what ran meanwhile; past this it is not said.
+priv const GAP_INTERVALS: u64 = 200000u64
+/// Groups of unknown waits that are told what ran meanwhile.
+priv const GAPS_TOLD: u64 = 3u64
+
+// the calls whose waits have rows while they are traced
+priv const SYS_WAIT4: u16 = 61u16
+priv const SYS_FUTEX: u16 = 202u16
+priv const SYS_WAITID: u16 = 247u16
+priv const SYS_NANOSLEEP: u16 = 35u16
+priv const SYS_CLOCK_NANOSLEEP: u16 = 230u16
+
+/// `thread` is a t number and `wait` a w number, 0 for none.
+@derive(Copy)
+pub struct ChainPiece { pub thread: u32, pub kind: u8, pub why: u8, pub from_ns: u64, pub to_ns: u64, pub wait: u32 }
+
+/// A stretch of the chain for the view over time. `threads` are t numbers with their time, `kinds` the time by kind of
+/// piece. `at` is the running time by path (`wait` 0) and the time of stops that stayed, by their wait number.
+pub struct ChainRow {
+    pub from_ns: u64, pub to_ns: u64
+    pub threads: Vec<(u32, u64)>
+    pub kinds: Vec<u64>
+    pub at: Vec<Moment>
+}
+
+/// The waits of one place where the chain could not go on to another thread, for one reason. `ran` is the running time
+/// of each process during them (`mates_ns` of the thread's own); `told` says whether that was worked out.
+pub struct ChainGap {
+    pub thread: u32, pub wait: u32, pub why: u8
+    pub count: u64, pub ns: u64
+    pub threads: u64
+    pub told: bool
+    pub mates_ns: u64
+    pub ran: Vec<Beside>
+}
+
+/// The chain that ends on thread `end_thread` at `to_ns`, back to `from_ns`. `kinds` sum to the difference.
+/// `parent` and `func` are a tree of function ID numbers as in `CallTree`; `at` holds the running time on the chain
+/// by path, its `wait` being the process (a p number). `samples` were taken while running on the chain.
+pub struct Chain {
+    pub end_thread: u32
+    pub from_ns: u64, pub to_ns: u64
+    pub kinds: Vec<u64>
+    pub pieces: Vec<ChainPiece>       // in order of time
+    pub pieces_total: u64
+    pub threads_on: u64, pub processes_on: u64
+    pub samples: u64
+    pub parent: Vec<u32>, pub func: Vec<u32>, pub at: Vec<Moment>
+    pub rows: Vec<ChainRow>           // in order of time; `join_rows` makes fewer of them
+    pub gaps: Vec<ChainGap>           // most time first
+    pub stopped: str                  // why the walk does not reach the start asked for, "" when it does
+    pub lost_records: u64
+    pub cut: str
+}
+
+/// `rows` with neighbours joined, the shortest pair first, until there are at most `most`. A joined row lists the
+/// entries of both in `at`.
+pub fn join_rows(rows: Vec<ChainRow>, most: u64) -> Vec<ChainRow> {
+    // the row a row is joined into, and each row's length with those joined to it
+    let ends: Vec<u64> = [i + 1u64 for i in 0u64..rows.len()]
+    let starts: Vec<u64> = [i for i in 0u64..rows.len()]
+    while starts.len() > std.num.max(most, 1u64) {
+        let best = 0u64
+        let least = std.u64.MAX
+        for i in 0u64..starts.len() - 1u64 {
+            let len = rows[ends[i + 1u64] - 1u64].to_ns - rows[starts[i]].from_ns
+            if len < least {
+                least = len
+                best = i
+            }
+        }
+        let starts_now: Vec<u64> = [starts[i] for i in 0u64..starts.len() if i != best + 1u64]
+        let ends_now: Vec<u64> = [ends[i] for i in 0u64..ends.len() if i != best]
+        starts = starts_now
+        ends = ends_now
+    }
+    let out: Vec<ChainRow> = []
+    for k in 0u64..starts.len() {
+        let first = starts[k]
+        let row = ChainRow {
+            from_ns: rows[first].from_ns, to_ns: rows[ends[k] - 1u64].to_ns, threads: rows[first].threads.clone()
+            kinds: rows[first].kinds.clone(), at: rows[first].at.clone()
+        }
+        for i in first + 1u64..ends[k] {
+            for t in rows[i].threads { add_thread(mut row.threads, t.0, t.1) }
+            for n in 0u64..CHAIN_KINDS { row.kinds[n] += rows[i].kinds[n] }
+            for m in rows[i].at { row.at.push(m) }
+        }
+        out.push(row)
+    }
+    out
+}
+
+/// The stretch being walked on one thread, and the group of short ones before it.
+priv struct Stretch {
+    from_ns: u64 = 0u64, to_ns: u64 = 0u64
+    thread: u32 = bh_runlog.NO_THREAD
+    kinds: Vec<u64>
+    at: Moments = Moments {}
+}
+
+priv struct Group {
+    from_ns: u64, to_ns: u64
+    threads: Vec<(u32, u64)>
+    kinds: Vec<u64>
+    at: Moments
+}
+
+priv fn popped<T>(mut v: Vec<T>) -> Option<T> {
+    try { .Some(v.pop()?) } catch { std.NotFound { .. } => .None }
+}
+
+priv fn no_kinds() -> Vec<u64> { Vec.filled(CHAIN_KINDS, 0u64) }
+
+priv fn Group.add(mut g: Group, o: Group) {
+    g.from_ns = std.num.min(g.from_ns, o.from_ns)
+    g.to_ns = std.num.max(g.to_ns, o.to_ns)
+    for t in o.threads { add_thread(mut g.threads, t.0, t.1) }
+    for k in 0u64..CHAIN_KINDS { g.kinds[k] += o.kinds[k] }
+    for m in o.at.list { g.at.add(m.path, m.wait, m.n, m.ns) }
+}
+
+priv fn add_thread(mut list: Vec<(u32, u64)>, thread: u32, ns: u64) {
+    for i in 0u64..list.len() {
+        if list[i].0 == thread {
+            list[i] = (thread, list[i].1 + ns)
+            return
+        }
+    }
+    list.push((thread, ns))
+}
+
+/// One group of unknown waits while the walk goes on. `threads` are the thread indexes seen.
+priv struct Unknown { thread: u32, wait: u32, why: u8, count: u64 = 0u64, ns: u64 = 0u64, threads: Set<u32> }
+
+/// What the walk asks of the run: the pieces of a site, numbered once.
+priv struct ChainSites {
+    of_site: Vec<u32>       // path of each site
+    wait_of_site: Vec<u32>  // w number of each waiting site, 0 for none
+    call_of_site: Vec<u16>
+}
+
+/// The walk. `x` and the threads in `held` and `exits` are indexes of the run's threads.
+struct Walker {
+    x: u32
+    t: u64                    // the chain is known from here to the end of the range
+    lo: u64
+    end: u64
+    done: bool = false
+    start: Vec<u64>, owner: Vec<u32>, creator: Vec<u32>, pid: Vec<u32>
+    held: Vec<bh_runlog.Event>    // of each thread, the earliest off-CPU interval read so far
+    has: Vec<bool>
+    exits: PairIds = PairIds {}   // (pid, end) of a thread ...
+    exit_thread: Vec<u32> = []    // ... and the thread
+    wakes: Vec<bh_runlog.Wake>
+    places: ChainSites
+    t_of: Vec<u32>                // t number of each thread
+    p_of: Vec<u32>                // p number of each thread's process
+    kinds: Vec<u64>
+    running: Moments = Moments {}     // samples of the running piece that ends at `t`
+    at: Moments = Moments {}
+    samples: u64 = 0u64
+    pieces: Vec<ChainPiece> = []      // latest first
+    pieces_total: u64 = 0u64
+    on: Set<u32>
+    stretch: Stretch
+    short: Vec<Group> = []            // none or one: stretches too short for a row of their own, being collected
+    rows: Vec<Group> = []             // latest first
+    least: u64 = 1u64                 // a stretch this long is a row of its own
+    unknown: Vec<Unknown> = []
+    keys: PairIds = PairIds {}
+    spans: Vec<(u64, u64, u32)> = []  // unknown pieces: from, to, group
+    spans_full: bool = false
+}
+
+/// The index of the thread that ended the wait at `e`, when the run says.
+priv fn Walker.row(w: Walker, e: bh_runlog.Event) -> Option<bh_runlog.Wake> {
+    let lo = 0u64
+    let hi = w.wakes.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        let r = w.wakes[mid]
+        if r.t_ns < e.t_ns || (r.t_ns == e.t_ns && r.thread < e.thread) { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo >= w.wakes.len() { return .None }
+    let r = w.wakes[lo]
+    if r.t_ns == e.t_ns && r.thread == e.thread && r.dur_ns == e.dur_ns { .Some(r) } else { .None }
+}
+
+priv fn Walker.wait_of(w: Walker, site: u32) -> u32 {
+    if site.to_u64() < w.places.wait_of_site.len() { w.places.wait_of_site[site.to_u64()] } else { 0u32 }
+}
+
+/// A piece of the chain on thread `x`, earlier than all emitted before.
+priv fn Walker.emit(mut w: Walker, kind: u8, why: u8, from: u64, to: u64, wait: u32) {
+    if to <= from { return }
+    let ns = to - from
+    let x = w.x.to_u64()
+    w.kinds[kind.to_u64()] += ns
+    let _ = w.on.insert(w.x)
+    w.pieces_total += 1u64
+    if w.pieces.len() < CHAIN_PIECES {
+        w.pieces.push(ChainPiece { thread: w.t_of[x], kind, why, from_ns: from, to_ns: to, wait })
+    }
+    if w.stretch.thread != w.x {
+        w.close_stretch()
+        w.stretch = Stretch { thread: w.x, from_ns: from, to_ns: to, kinds: no_kinds() }
+    }
+    w.stretch.from_ns = from
+    w.stretch.kinds[kind.to_u64()] += ns
+}
+
+priv fn Walker.close_stretch(mut w: Walker) {
+    if w.stretch.thread == bh_runlog.NO_THREAD { return }
+    let s = std.mem.replace(mut w.stretch, Stretch { kinds: no_kinds() })
+    let len = s.to_ns - s.from_ns
+    let Stretch { from_ns, to_ns, thread, kinds, at } = move s
+    let g = Group { from_ns, to_ns, threads: [(w.t_of[thread.to_u64()], len)], kinds, at }
+    if len >= w.least {
+        if popped(mut w.short) is .Some(before) { w.rows.push(before) }
+        w.rows.push(g)
+        return
+    }
+    let all = if popped(mut w.short) is .Some(before) {
+        let b = before
+        b.add(g)
+        b
+    } else {
+        g
+    }
+    if all.to_ns - all.from_ns >= w.least { w.rows.push(all) } else { w.short.push(all) }
+}
+
+/// The running piece from `from` to `t`, with its samples.
+priv fn Walker.run_to(mut w: Walker, from: u64) {
+    if w.t > from {
+        let ns = w.t - from
+        w.emit(CHAIN_RUNNING, WHY_NONE, from, w.t, 0u32)
+        let n = 0u64
+        for m in w.running.list { n += m.n }
+        let process = w.p_of[w.x.to_u64()]
+        let given = 0u64
+        for i in 0u64..w.running.list.len() {
+            let m = w.running.list[i]
+            // the samples share the time, the last one taking what division leaves
+            let part = if i + 1u64 == w.running.list.len() { ns - given } else { (ns.to_f64() * m.n.to_f64() / n.to_f64()).to_u64() }
+            given += part
+            w.at.add(m.path, process, m.n, part)
+            w.stretch.at.add(m.path, 0u32, m.n, part)
+        }
+        w.samples += n
+        w.t = from
+    }
+    if !w.running.list.is_empty() { w.running = Moments {} }
+}
+
+/// A stop on `x` that stays there.
+priv fn Walker.stays(mut w: Walker, kind: u8, why: u8, from: u64, site: u32) {
+    let to = w.t
+    if to <= from { return }
+    let wait = w.wait_of(site)
+    w.emit(kind, why, from, to, wait)
+    w.stretch.at.add(0u32, wait, 0u64, to - from)
+    if kind == CHAIN_UNKNOWN { w.note_unknown(wait, why, from, to) }
+    w.t = from
+}
+
+priv fn Walker.note_unknown(mut w: Walker, wait: u32, why: u8, from: u64, to: u64) {
+    let thread = w.t_of[w.x.to_u64()]
+    let k = w.keys.number(wait.to_u64(), why.to_u64())
+    if k == w.unknown.len() { w.unknown.push(Unknown { thread, wait, why, threads: Set.new() }) }
+    w.unknown[k].count += 1u64
+    w.unknown[k].ns += to - from
+    let _ = w.unknown[k].threads.insert(w.x)
+    if w.spans.len() < GAP_INTERVALS { w.spans.push((from, to, k.to_u32())) } else { w.spans_full = true }
+}
+
+/// The thread whose exit ended a wait for the child process that `first` was the first thread of: the one that ended
+/// last, at `at`.
+priv fn Walker.last_of(mut w: Walker, first: u32, at: u64) -> u32 {
+    let known = w.exit_thread.len()
+    let k = w.exits.number(w.pid[first.to_u64()].to_u64(), at)
+    if k < known { w.exit_thread[k] } else {
+        w.exit_thread.push(first)
+        first
+    }
+}
+
+/// The off-CPU interval `e` of `x` that begins before `t`: what ran after it, then the interval.
+priv fn Walker.stop(mut w: Walker, e: bh_runlog.Event) {
+    let back = std.num.max(std.num.min(bh_runlog.end_of(e), w.t), w.lo)
+    w.run_to(back)
+    if w.t <= w.lo { return }
+    let from = std.num.max(e.t_ns, w.lo)
+    if e.kind == bh_runlog.PUSHED {
+        let kind = if e.t_ns <= w.start[w.x.to_u64()] { CHAIN_STARTING } else { CHAIN_PUSHED }
+        w.emit(kind, WHY_NONE, from, w.t, 0u32)
+        w.t = from
+        return
+    }
+    let why = WHY_NOT_RECORDED
+    if w.row(e) is .Some(r) {
+        if r.how == bh_runlog.BY_THREAD || r.how == bh_runlog.BY_THREAD_EXIT || r.how == bh_runlog.BY_CHILD_EXIT {
+            let by = r.waker
+            if by.to_u64() < w.start.len() {
+                if r.how == bh_runlog.BY_CHILD_EXIT { by = w.last_of(by, r.wake_ns) }
+                if by != w.x {
+                    let at = std.num.max(std.num.min(r.wake_ns, w.t), w.lo)
+                    w.emit(CHAIN_WAKING, WHY_NONE, at, w.t, w.wait_of(e.site))
+                    w.t = at
+                    w.x = by
+                    return
+                }
+            }
+            why = WHY_NOT_SEEN
+        } else if r.how == bh_runlog.BY_TIMEOUT {
+            w.stays(CHAIN_TIMER, WHY_NONE, from, e.site)
+            return
+        } else if r.how == bh_runlog.BY_SIGNAL {
+            why = WHY_SIGNAL
+        } else if r.how == bh_runlog.BY_SEVERAL {
+            why = WHY_SEVERAL
+        } else if r.how == bh_runlog.NOT_TRACED {
+            why = WHY_NOT_TRACED
+        } else {
+            why = WHY_NOT_SEEN
+        }
+    } else if e.site.to_u64() < w.places.call_of_site.len() {
+        let call = w.places.call_of_site[e.site.to_u64()]
+        if call == SYS_NANOSLEEP || call == SYS_CLOCK_NANOSLEEP {
+            w.stays(CHAIN_TIMER, WHY_NONE, from, e.site)
+            return
+        }
+        // such a call not seen by the trace is one the tracing was off for
+        if (call == SYS_FUTEX || call == SYS_WAIT4 || call == SYS_WAITID) && e.kind != bh_runlog.WAIT_TRACED {
+            why = WHY_NOT_TRACED
+        } else if call == bh_runlog.NO_CALL {
+            why = WHY_NO_CALL
+        }
+    } else {
+        why = WHY_NO_CALL
+    }
+    w.stays(CHAIN_UNKNOWN, why, from, e.site)
+}
+
+/// `x` has no time before its beginning: go on with the thread that made it.
+priv fn Walker.begin(mut w: Walker) {
+    let x = w.x.to_u64()
+    w.run_to(std.num.max(w.start[x], w.lo))
+    if w.t <= w.lo { return }
+    let by = w.creator[x]
+    // a thread has a smaller index than those it makes
+    if by.to_u64() < x {
+        w.x = by
+        return
+    }
+    let to = w.t
+    w.emit(CHAIN_UNKNOWN, WHY_NO_CREATOR, w.lo, to, 0u32)
+    w.note_unknown(0u32, WHY_NO_CREATOR, w.lo, to)
+    w.t = w.lo
+}
+
+/// Go on as far as what has been read allows.
+priv fn Walker.settle(mut w: Walker) {
+    loop {
+        if w.done { return }
+        if w.t <= w.lo {
+            w.done = true
+            return
+        }
+        let x = w.x.to_u64()
+        if w.has[x] && w.held[x].t_ns < w.t {
+            w.has[x] = false
+            w.stop(w.held[x])
+            continue
+        }
+        if w.t <= w.start[x] {
+            w.begin()
+            continue
+        }
+        return
+    }
+}
+
+/// The next event, in order of its end, latest first. Events whose kind says nothing to the chain are passed over.
+fn Walker.take(mut w: Walker, e: bh_runlog.Event) {
+    let end = bh_runlog.end_of(e)
+    // no further event ends at or after the beginning of the thread the chain is on
+    while !w.done && end < w.start[w.x.to_u64()] && end >= w.lo {
+        w.begin()
+        w.settle()
+    }
+    if !w.done && end < w.lo { w.finish() }
+    let u = e.thread.to_u64()
+    if w.done || u >= w.start.len() { return }
+    if bh_runlog.is_wait(e.kind) || e.kind == bh_runlog.PUSHED {
+        w.held[u] = e
+        w.has[u] = true
+        w.settle()
+    } else if e.kind == bh_runlog.SAMPLE && e.thread == w.x && e.t_ns <= w.t && e.t_ns >= w.lo {
+        let path = if e.site.to_u64() < w.places.of_site.len() { w.places.of_site[e.site.to_u64()] } else { 0u32 }
+        w.running.add(path, 0u32, 1u64, 0u64)
+    }
+}
+
+/// No more events: what is left ran, back to the start of the range or through the beginnings of threads.
+fn Walker.finish(mut w: Walker) {
+    w.settle()
+    while !w.done {
+        let x = w.x.to_u64()
+        if w.start[x] > w.lo {
+            w.begin()
+        } else {
+            w.run_to(w.lo)
+        }
+        w.settle()
+    }
+}
+
+/// What the walk needs of a run before its events: the threads, the ends of waits in order of `t_ns` and thread, and
+/// for each site its path, wait number and call.
+priv fn walker(
+    run: bh_runlog.Run, ids: Ids, move wakes: Vec<bh_runlog.Wake>, move places: ChainSites, end_thread: u32, lo: u64, hi: u64, most: u64,
+) -> Walker {
+    let n = run.threads.len()
+    let w = Walker {
+        x: end_thread, t: hi, lo, end: hi
+        start: [t.start_ns for t in run.threads], owner: [], creator: [t.creator for t in run.threads], pid: [t.pid for t in run.threads]
+        held: Vec.filled(n, bh_runlog.Event { thread: 0u32, kind: 0u8, t_ns: 0u64, dur_ns: 0u64, site: 0u32 }), has: Vec.filled(n, false)
+        wakes, places, t_of: [], p_of: [], kinds: no_kinds(), on: Set.new(), stretch: Stretch { kinds: no_kinds() }
+        least: std.num.max((hi - lo) / std.num.max(most * 2u64, 1u64), 1u64)
+    }
+    for i in 0u64..n {
+        let t = run.threads[i]
+        w.t_of.push(ids.of_thread(i.to_u32()))
+        let p = ids.process_at(run, t.pid, t.start_ns) ?? 0u32
+        w.p_of.push(p)
+        w.owner.push(p)
+        let k = w.exits.number(t.pid.to_u64(), t.end_ns)
+        if k == w.exit_thread.len() { w.exit_thread.push(i.to_u32()) } else { w.exit_thread[k] = i.to_u32() }
+    }
+    w
+}
+
+/// The sum of the lengths of sorted spans that lies before `t`.
+priv struct Covered { from: Vec<u64> = [], to: Vec<u64> = [], before: Vec<u64> = [], sum: u64 = 0u64 }
+
+priv fn Covered.add(mut c: Covered, from: u64, to: u64) {
+    c.from.push(from)
+    c.to.push(to)
+    c.before.push(c.sum)
+    c.sum += to - from
+}
+
+priv fn Covered.at(c: Covered, t: u64) -> u64 {
+    let lo = 0u64
+    let hi = c.from.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if c.from[mid] < t { lo = mid + 1u64 } else { hi = mid }
+    }
+    if lo == 0u64 { return 0u64 }
+    c.before[lo - 1u64] + std.num.min(t, c.to[lo - 1u64]) - c.from[lo - 1u64]
+}
+
+priv fn Covered.of(c: Covered, a: u64, b: u64) -> u64 { if b > a { c.at(b) - c.at(a) } else { 0u64 } }
+
+/// The running time of each thread inside each of the told groups' spans: its life there less its time off the CPU.
+priv struct Meanwhile { covered: Vec<Covered>, ran: Vec<Vec<u64>>, lo: u64, hi: u64 }
+
+priv fn meanwhile(w: Walker, run: bh_runlog.Run, told: Vec<u32>) -> Meanwhile {
+    let m = Meanwhile { covered: [Covered {} for _ in 0u64..told.len()], ran: [Vec.filled(run.threads.len(), 0u64) for _ in 0u64..told.len()], lo: std.u64.MAX, hi: 0u64 }
+    // the spans were found latest first
+    let k = w.spans.len()
+    while k > 0u64 {
+        k -= 1u64
+        let (from, to, group) = w.spans[k]
+        for i in 0u64..told.len() {
+            if told[i] != group { continue }
+            m.covered[i].add(from, to)
+            m.lo = std.num.min(m.lo, from)
+            m.hi = std.num.max(m.hi, to)
+        }
+    }
+    for i in 0u64..told.len() {
+        for j in 0u64..run.threads.len() {
+            m.ran[i][j] = m.covered[i].of(run.threads[j].start_ns, run.threads[j].end_ns)
+        }
+    }
+    m
+}
+
+priv fn Meanwhile.take(mut m: Meanwhile, run: bh_runlog.Run, e: bh_runlog.Event) {
+    let u = e.thread.to_u64()
+    if u >= run.threads.len() || !(bh_runlog.is_wait(e.kind) || e.kind == bh_runlog.PUSHED) { return }
+    let end = std.num.min(bh_runlog.end_of(e), run.threads[u].end_ns)
+    if end <= m.lo || e.t_ns >= m.hi { return }
+    for i in 0u64..m.covered.len() {
+        m.ran[i][u] = m.ran[i][u].saturating_sub(m.covered[i].of(e.t_ns, end))
+    }
+}
+
+/// The blocks of a run from the last written to the first, as one stream of events, latest end first.
+struct Backwards {
+    order: Vec<u64>              // indexes of blocks, by the end of their time, latest first
+    next: u64 = 0u64
+    pool: Vec<bh_runlog.Event> = []    // read and not yet given, latest end last
+}
+
+fn backwards(run: bh_runlog.Run, lo: u64, hi: u64) -> Backwards {
+    let order: Vec<u64> = [i for i in 0u64..run.blocks.len() if run.blocks[i].from_ns <= hi && run.blocks[i].to_ns >= lo]
+    order.sort_by { (a: u64, b: u64) -> std.Ordering =>
+        run.blocks[b].to_ns.cmp(run.blocks[a].to_ns).then(b.cmp(a))
+    }
+    Backwards { order }
+}
+
+/// The number of the block to read before the next event can be given, if any.
+fn Backwards.wanted(mut b: Backwards, run: bh_runlog.Run) -> Option<u64> {
+    if b.next >= b.order.len() { return .None }
+    let i = b.order[b.next]
+    if !b.pool.is_empty() && bh_runlog.end_of(b.pool[b.pool.len() - 1u64]) > run.blocks[i].to_ns { return .None }
+    b.next += 1u64
+    .Some(i)
+}
+
+fn Backwards.add(mut b: Backwards, list: Vec<bh_runlog.Event>) {
+    for e in list { b.pool.push(e) }
+    b.pool.sort_by { (x: bh_runlog.Event, y: bh_runlog.Event) -> std.Ordering => bh_runlog.end_of(x).cmp(bh_runlog.end_of(y)) }
+}
+
+/// The chain that ends on thread `t1` of `run` at `to_ns` (0 for its end), back to `from_ns`. A stretch on one thread
+/// of half a `rows`th of the range or more is a row of its own; shorter ones are collected.
+pub fn Store.chain(s: Store, run: str, from_ns: u64, to_ns: u64, rows: u64) -> Chain
+    needs { std.sys.Fs, RunSource, Resolver } fails { Error }
+{
+    let path = s.totals(run)?
+    let db: bsqlite.Database = open_totals(path)?
+    defer bsqlite.Database.close(move db)
+    let stored = read_stored(path, mut db)?
+    let dir = "${s.home}/runs/$run"
+    try {
+        let data = RunSource.run(dir)?
+        walk_chain(data, stored, from_ns, to_ns, rows)?
+    } catch {
+        LoadError { message } => fail damaged(dir, message)
+    }
+}
+
+/// `Store.chain` of a run already read.
+priv fn walk_chain(run: bh_runlog.Run, stored: Stored, from_ns: u64, to_ns: u64, most: u64) -> Chain
+    needs { RunSource } fails { LoadError }
+{
+    let ids = number_ids(run)
+    let tree = stacks_of(run, stored.frames)
+    let empty = Chain {
+        end_thread: 1u32, from_ns, to_ns, kinds: no_kinds(), pieces: [], pieces_total: 0u64, threads_on: 0u64, processes_on: 0u64
+        samples: 0u64, parent: tree.paths.parent.clone(), func: tree.paths.func.clone(), at: [], rows: [], gaps: []
+        stopped: "", lost_records: 0u64, cut: ""
+    }
+    if ids.threads.is_empty() { return empty }
+    let end_thread = ids.threads[0u64]
+    let main = run.threads[end_thread.to_u64()]
+    let lo = std.num.max(from_ns, main.start_ns)
+    let hi = if to_ns == 0u64 { main.end_ns } else { std.num.min(to_ns, main.end_ns) }
+    empty.from_ns = lo
+    empty.to_ns = std.num.max(hi, lo)
+    if hi <= lo { return empty }
+    let stopped = ""
+    for r in run.reductions {
+        if (r.what == "events_dropped" || r.what == "events_stopped") && r.t_ns < hi && r.end_ns > lo {
+            lo = std.num.max(lo, std.num.min(r.end_ns, hi))
+            stopped = "events before this were dropped from the run"
+        }
+    }
+
+    let places = ChainSites { of_site: [], wait_of_site: Vec.filled(run.sites.len(), 0u32), call_of_site: [] }
+    let scratch: Vec<u32> = []
+    for i in 0u64..run.sites.len() {
+        places.of_site.push(tree.stacks[tree.of_site[i].to_u64()].path)
+        places.call_of_site.push(run.sites[i].call)
+        if bh_runlog.is_wait(run.sites[i].what) {
+            let n = wait_of(run, stored, run.sites[i], mut scratch)
+            places.wait_of_site[i] = if n == NONE { 0u32 } else { n }
+        }
+    }
+    let found = RunSource.wakes(run, lo, hi)?
+    let cut = found.cut.clone()
+    let bh_runlog.Wakes { list, .. } = move found
+    let w = walker(run, ids, move list, move places, end_thread, lo, hi, most)
+
+    let source = backwards(run, lo, hi)
+    while !w.done {
+        while source.wanted(run) is .Some(i) {
+            let got = RunSource.block(run, i)?
+            if !got.cut.is_empty() {
+                // what the block held is not known, so the walk cannot pass it
+                let bound = std.num.min(run.blocks[i].to_ns, w.t)
+                if bound > w.lo {
+                    w.lo = bound
+                    stopped = "events before this cannot be read"
+                }
+                cut = if cut.is_empty() { got.cut.clone() } else { "$cut; ${got.cut}" }
+            }
+            source.add(got.list)
+            w.settle()
+        }
+        let .Some(e) = popped(mut source.pool) else { break }
+        w.take(e)
+    }
+    w.finish()
+    w.close_stretch()
+    if popped(mut w.short) is .Some(g) { w.rows.push(g) }
+    let list: Vec<Group> = []
+    while popped(mut w.rows) is .Some(g) { list.push(g) }
+
+    // what ran during the largest groups of unknown waits
+    let order: Vec<u32> = [k.to_u32() for k in 0u64..w.unknown.len()]
+    order.sort_by { (a: u32, b: u32) -> std.Ordering => w.unknown[b.to_u64()].ns.cmp(w.unknown[a.to_u64()].ns).then(a.cmp(b)) }
+    let told: Vec<u32> = []
+    if !w.spans_full {
+        for k in order {
+            if told.len() < GAPS_TOLD && w.unknown[k.to_u64()].why != WHY_NO_CREATOR { told.push(k) }
+        }
+    }
+    let m = meanwhile(w, run, told)
+    if !told.is_empty() {
+        for i in 0u64..run.blocks.len() {
+            if run.blocks[i].from_ns > m.hi || run.blocks[i].to_ns < m.lo { continue }
+            for e in RunSource.block(run, i)?.list { m.take(run, e) }
+        }
+    }
+    let gaps: Vec<ChainGap> = []
+    for k in order {
+        let u = w.unknown[k.to_u64()].thread
+        let gap = ChainGap {
+            thread: u, wait: w.unknown[k.to_u64()].wait, why: w.unknown[k.to_u64()].why, count: w.unknown[k.to_u64()].count
+            ns: w.unknown[k.to_u64()].ns, threads: w.unknown[k.to_u64()].threads.len(), told: false, mates_ns: 0u64, ran: []
+        }
+        for i in 0u64..told.len() {
+            if told[i] != k { continue }
+            gap.told = true
+            // the process of the first thread seen waiting here
+            let mine = 0u32
+            for j in 0u64..run.threads.len() {
+                if w.t_of[j] == u { mine = w.p_of[j] }
+            }
+            let at: Map<u32, u64> = Map.new()
+            for j in 0u64..run.threads.len() {
+                let ns = m.ran[i][j]
+                if ns == 0u64 { continue }
+                let p = w.p_of[j]
+                if p == mine {
+                    gap.mates_ns += ns
+                } else {
+                    let k = match at.lookup(p) {
+                        .Some(k) => k
+                        .None => {
+                            at.insert(p, gap.ran.len())
+                            gap.ran.push(Beside { process: p, ns: 0u64 })
+                            gap.ran.len() - 1u64
+                        }
+                    }
+                    gap.ran[k].ns += ns
+                }
+            }
+        }
+        gaps.push(gap)
+    }
+
+    let rows: Vec<ChainRow> = []
+    for g in list {
+        rows.push(ChainRow { from_ns: g.from_ns, to_ns: g.to_ns, threads: g.threads.clone(), kinds: g.kinds.clone(), at: g.at.list.clone() })
+    }
+    let pieces: Vec<ChainPiece> = []
+    let k = w.pieces.len()
+    while k > 0u64 {
+        k -= 1u64
+        pieces.push(w.pieces[k])
+    }
+    let processes: Set<u32> = Set.new()
+    for j in 0u64..run.threads.len() {
+        if w.on.contains(j.to_u32()) { let _ = processes.insert(w.p_of[j]) }
+    }
+    let lost = 0u64
+    for l in run.losses {
+        if l.t_ns >= lo && l.t_ns <= hi { lost += l.records }
+    }
+    Chain {
+        end_thread: 1u32, from_ns: w.lo, to_ns: hi, kinds: w.kinds.clone(), pieces, pieces_total: w.pieces_total
+        threads_on: w.on.len(), processes_on: processes.len(), samples: w.samples
+        parent: tree.paths.parent.clone(), func: tree.paths.func.clone(), at: w.at.list.clone(), rows, gaps
+        stopped, lost_records: lost, cut
+    }
+}

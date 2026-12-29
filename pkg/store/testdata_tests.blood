@@ -33,7 +33,7 @@ fn counts(n: u64, ns: u64) -> bh_runlog.Counts { bh_runlog.Counts { n, ns, max_n
 fn site(node: u32, leaf: u64, what: u8, call: u16) -> bh_runlog.Site { bh_runlog.Site { node, leaf: at(leaf), what, call } }
 
 fn thread(tid: u32, pid: u32, start_ns: u64, run_ns: u64, samples: u64) -> bh_runlog.Thread {
-    bh_runlog.Thread { tid, pid, name: "t", start_ns, end_ns: 2_000_000_000u64, run_ns, blocked_ns: 100u64, pushed_ns: 10u64, samples, stops: 1u64 }
+    bh_runlog.Thread { tid, pid, name: "t", start_ns, end_ns: 2_000_000_000u64, run_ns, blocked_ns: 100u64, pushed_ns: 10u64, samples, stops: 1u64, creator: bh_runlog.NO_THREAD }
 }
 
 fn process(pid: u32, ppid: u32, start_ns: u64) -> bh_runlog.Process {
@@ -90,6 +90,9 @@ fn small_run() -> bh_runlog.Run {
 layer RunSource.Fake(run: bh_runlog.Run, events: Vec<bh_runlog.Event>): RunSource {
     fn run(dir: str) -> bh_runlog.Run fails { LoadError } { run.clone() }
     fn on_disk() -> bool { false }
+    fn block(_run: bh_runlog.Run, _index: u64) -> bh_runlog.Events fails { LoadError } {
+        bh_runlog.Events { list: [e for e in events], cut: "" }
+    }
     fn wakes(_run: bh_runlog.Run, _from_ns: u64, _to_ns: u64) -> bh_runlog.Wakes fails { LoadError } {
         bh_runlog.Wakes { list: [], cut: "" }
     }

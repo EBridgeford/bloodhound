@@ -48,6 +48,11 @@ pub layer Store.Home(move home: str): Store needs { std.sys.Fs, bh_store.RunSour
         }
         match move got { .Some(t) => t, .None => fail QueryError { msg: "no such id in ${run}: t${thread}" } }
     }
+    fn chain(run: str, from_ns: u64, to_ns: u64, rows: u64) -> bh_store.Chain fails { QueryError } {
+        try { bh_store.Store.open(home).chain(run, from_ns, to_ns, rows)? } catch {
+            e => fail QueryError { msg: refusal(e) }
+        }
+    }
     fn code(run: str, function: u32) -> bh_store.Code fails { QueryError } {
         try { bh_store.Store.open(home.clone()).code(run, function)? } catch {
             e => fail QueryError { msg: refusal(e) }

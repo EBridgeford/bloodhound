@@ -1,0 +1,193 @@
+namespace bh_store
+
+// The chain of waits, on runs made by hand whose chain is known.
+
+fn made_thread(tid: u32, start_ns: u64, end_ns: u64, creator: u32) -> bh_runlog.Thread {
+    bh_runlog.Thread { tid, pid: 100u32, name: "t", start_ns, end_ns, run_ns: 0u64, blocked_ns: 0u64, pushed_ns: 0u64, samples: 0u64, stops: 0u64, creator }
+}
+
+// Sites 6 (a nanosleep) and 7 (a read) besides those of `small_run`, whose site 2 is a futex wait.
+const FUTEX_SITE: u32 = 2u32
+const SLEEP_SITE: u32 = 6u32
+const READ_SITE: u32 = 7u32
+
+fn chained_run(threads: Vec<bh_runlog.Thread>, blocks: Vec<Vec<bh_runlog.Event>>) -> bh_runlog.Run {
+    let r = small_run()
+    r.sites.push(site(1u32, 4, bh_runlog.WAIT_OUTSIDE, 35u16))
+    r.counts.push(counts(1, 100))
+    r.sites.push(site(1u32, 4, bh_runlog.WAIT_OUTSIDE, 0u16))
+    r.counts.push(counts(1, 100))
+    r.threads = threads.clone()
+    r.blocks = []
+    for b in blocks {
+        let lo = std.u64.MAX
+        let hi = 0u64
+        for e in b {
+            lo = std.num.min(lo, e.t_ns)
+            hi = std.num.max(hi, bh_runlog.end_of(e))
+        }
+        r.blocks.push(bh_runlog.BlockInfo { file: 0u32, offset: 0u64, size: 0u32, epoch: 0u32, from_ns: lo, to_ns: hi, events: b.len().to_u32() })
+    }
+    r
+}
+
+layer RunSource.Chained(run: bh_runlog.Run, blocks: Vec<Vec<bh_runlog.Event>>, rows: Vec<bh_runlog.Wake>): RunSource {
+    fn run(_dir: str) -> bh_runlog.Run fails { LoadError } { run.clone() }
+    fn on_disk() -> bool { false }
+    fn events(_run: bh_runlog.Run, _from_ns: u64, _to_ns: u64) -> bh_runlog.Events fails { LoadError } {
+        bh_runlog.Events { list: [], cut: "" }
+    }
+    fn block(_run: bh_runlog.Run, index: u64) -> bh_runlog.Events fails { LoadError } {
+        bh_runlog.Events { list: blocks[index].clone(), cut: "" }
+    }
+    fn wakes(_run: bh_runlog.Run, _from_ns: u64, _to_ns: u64) -> bh_runlog.Wakes fails { LoadError } {
+        bh_runlog.Wakes { list: rows.clone(), cut: "" }
+    }
+}
+
+fn stop(thread: u32, from: u64, to: u64, site: u32) -> bh_runlog.Event {
+    let kind = if site == FUTEX_SITE { bh_runlog.WAIT_TRACED } else { bh_runlog.WAIT_OUTSIDE }
+    bh_runlog.Event { thread, kind, t_ns: from, dur_ns: to - from, site }
+}
+
+fn pushed(thread: u32, from: u64, to: u64) -> bh_runlog.Event {
+    bh_runlog.Event { thread, kind: bh_runlog.PUSHED, t_ns: from, dur_ns: to - from, site: bh_runlog.NO_SITE }
+}
+
+fn sample(thread: u32, t: u64) -> bh_runlog.Event { bh_runlog.Event { thread, kind: bh_runlog.SAMPLE, t_ns: t, dur_ns: 1u64, site: 0u32 } }
+
+fn ended(e: bh_runlog.Event, how: u8, waker: u32, wake_ns: u64) -> bh_runlog.Wake {
+    bh_runlog.Wake { thread: e.thread, t_ns: e.t_ns, dur_ns: e.dur_ns, how, waker, wake_ns, lock: bh_runlog.NO_LOCK, wait_site: e.site, waker_site: bh_runlog.NO_SITE }
+}
+
+/// "kind thread from-to" for each piece, in order of time, with the threads as t numbers.
+priv fn pieces_of(c: Chain) -> str {
+    let out = ""
+    for p in c.pieces { out.push("${p.kind}:t${p.thread} ${p.from_ns}-${p.to_ns};") }
+    out
+}
+
+priv fn covered(c: Chain) -> bool {
+    let sum = 0u64
+    for k in c.kinds { sum += k }
+    let at = c.from_ns
+    for p in c.pieces {
+        if p.from_ns != at { return false }
+        at = p.to_ns
+    }
+    sum == c.to_ns - c.from_ns && at == c.to_ns
+}
+
+priv fn chain_of(run: bh_runlog.Run, blocks: Vec<Vec<bh_runlog.Event>>, rows: Vec<bh_runlog.Wake>, from: u64, to: u64) -> Chain
+    needs { std.sys.Fs } fails { Error, std.sys.IoError }
+{
+    provide { RunSource.Chained(run.clone(), blocks, rows.clone()), Resolver.Small } {
+        let _ = store_small("/c", "r1", run)?
+        Store.open("/c").chain("r1", from, to, 20u64)?
+    }
+}
+
+// main (index 0) makes A (1), B (2) and a busy thread (3); main waits for A, A for B, and B sleeps first. The
+// threads are numbered t1 to t4 in the order made.
+priv fn handover() -> (bh_runlog.Run, Vec<Vec<bh_runlog.Event>>, Vec<bh_runlog.Wake>) {
+    let none = bh_runlog.NO_THREAD
+    let threads: Vec<bh_runlog.Thread> = [made_thread(100u32, 0u64, 1000u64, none), made_thread(101u32, 50u64, 1000u64, 0u32), made_thread(102u32, 60u64, 600u64, 0u32), made_thread(103u32, 70u64, 1000u64, 0u32)]
+    let main_waits = stop(0u32, 100u64, 800u64, FUTEX_SITE)
+    let a_waits = stop(1u32, 100u64, 500u64, FUTEX_SITE)
+    let b_sleeps = stop(2u32, 100u64, 200u64, SLEEP_SITE)
+    let blocks: Vec<Vec<bh_runlog.Event>> = [
+        [pushed(1u32, 50u64, 55u64), pushed(2u32, 60u64, 62u64), pushed(3u32, 70u64, 75u64), sample(2u32, 80u64), b_sleeps]
+        [sample(2u32, 300u64), sample(3u32, 400u64), a_waits, sample(1u32, 600u64), main_waits]
+        [sample(1u32, 795u64), sample(3u32, 900u64), sample(0u32, 900u64)]
+    ]
+    let rows: Vec<bh_runlog.Wake> = [ended(main_waits, bh_runlog.BY_THREAD, 1u32, 790u64), ended(a_waits, bh_runlog.BY_THREAD, 2u32, 495u64)]
+    (chained_run(threads, blocks), blocks, rows)
+}
+
+test "chain: from the end back through who woke whom, over blocks, without the busy thread" {
+    provide { std.sys.MemFs } {
+        let (run, blocks, rows) = handover()
+        let c = chain_of(run, blocks, rows, 0u64, 0u64)?
+        expect(pieces_of(c), "0:t1 0-60;2:t3 60-62;0:t3 62-100;4:t3 100-200;0:t3 200-495;3:t2 495-500;0:t2 500-790;3:t1 790-800;0:t1 800-1000;")
+        assert covered(c)
+        assert c.threads_on == 3u64
+        // the busy thread's samples are not the chain's: one of main, one of A after its wait, two of B
+        assert c.samples == 4u64
+        assert c.gaps.is_empty()
+    }
+}
+
+test "chain: a part of the run, ending while the first thread is blocked" {
+    provide { std.sys.MemFs } {
+        let (run, blocks, rows) = handover()
+        let c = chain_of(run, blocks, rows, 150u64, 700u64)?
+        // main is blocked at 700: the walk goes to the thread that ends that wait, as of 700
+        expect(pieces_of(c), "4:t3 150-200;0:t3 200-495;3:t2 495-500;0:t2 500-700;")
+        assert covered(c)
+    }
+}
+
+test "chain: a wait with no end stays on its thread as a gap, and a thread without a creator ends the walk" {
+    provide { std.sys.MemFs } {
+        let none = bh_runlog.NO_THREAD
+        let threads: Vec<bh_runlog.Thread> = [made_thread(100u32, 0u64, 1000u64, none), made_thread(101u32, 100u64, 900u64, none)]
+        let first = stop(0u32, 200u64, 300u64, READ_SITE)
+        let second = stop(0u32, 400u64, 900u64, FUTEX_SITE)
+        let third = stop(1u32, 500u64, 600u64, FUTEX_SITE)
+        let blocks: Vec<Vec<bh_runlog.Event>> = [[first, third, second]]
+        let rows: Vec<bh_runlog.Wake> = [ended(second, bh_runlog.BY_THREAD_EXIT, 1u32, 890u64), ended(third, bh_runlog.BY_SEVERAL, none, 0u64)]
+        let c = chain_of(chained_run(threads, blocks), blocks, rows, 0u64, 0u64)?
+        expect(pieces_of(c), "5:t2 0-100;0:t2 100-500;5:t2 500-600;0:t2 600-890;3:t1 890-900;0:t1 900-1000;")
+        assert covered(c)
+        assert c.gaps.len() == 2u64
+        // the thread of the gap: the creator of t2 is not known, and one of several threads could have ended its wait
+        assert c.gaps[0u64].ns == 100u64 && c.gaps[1u64].ns == 100u64
+        assert c.gaps[0u64].why + c.gaps[1u64].why == WHY_SEVERAL + WHY_NO_CREATOR
+
+        // the same without the exit: main's two stops are gaps of its own
+        let c = chain_of(chained_run(threads, blocks), blocks, [], 0u64, 0u64)?
+        expect(pieces_of(c), "0:t1 0-200;5:t1 200-300;0:t1 300-400;5:t1 400-900;0:t1 900-1000;")
+        assert covered(c)
+        assert c.gaps[0u64].why == WHY_NOT_RECORDED
+        // main was waiting while the other thread ran, but for its own stop
+        assert c.gaps[0u64].told && c.gaps[0u64].mates_ns == 400u64
+    }
+}
+
+test "chain: a child's exit leads to the thread of the process that ended last" {
+    provide { std.sys.MemFs } {
+        let none = bh_runlog.NO_THREAD
+        let threads: Vec<bh_runlog.Thread> = [made_thread(100u32, 0u64, 1000u64, none), made_thread(200u32, 10u64, 300u64, 0u32), made_thread(201u32, 20u64, 700u64, 1u32)]
+        threads[1u64].pid = 200u32
+        threads[2u64].pid = 200u32
+        let waits = stop(0u32, 100u64, 720u64, FUTEX_SITE)
+        let blocks: Vec<Vec<bh_runlog.Event>> = [[waits]]
+        let rows: Vec<bh_runlog.Wake> = [ended(waits, bh_runlog.BY_CHILD_EXIT, 1u32, 700u64)]
+        let c = chain_of(chained_run(threads, blocks), blocks, rows, 0u64, 0u64)?
+        expect(pieces_of(c), "0:t1 0-10;0:t2 10-20;0:t3 20-700;3:t1 700-720;0:t1 720-1000;")
+        assert covered(c)
+    }
+}
+
+test "chain: where events were dropped the walk ends and says so" {
+    provide { std.sys.MemFs } {
+        let (run, blocks, rows) = handover()
+        run.reductions = [bh_runlog.Reduction { t_ns: 100u64, end_ns: 550u64, what: "events_dropped", detail: "" }]
+        let c = chain_of(run, blocks, rows, 0u64, 0u64)?
+        assert c.from_ns == 550u64
+        assert !c.stopped.is_empty()
+        assert covered(c)
+    }
+}
+
+priv fn made_row(from: u64, to: u64, thread: u32) -> ChainRow {
+    ChainRow { from_ns: from, to_ns: to, threads: [(thread, to - from)], kinds: [to - from, 0u64, 0u64, 0u64, 0u64, 0u64], at: [] }
+}
+
+test "rows of a chain are joined, the shortest neighbours first" {
+    let joined = join_rows([made_row(0u64, 100u64, 1u32), made_row(100u64, 101u64, 2u32), made_row(101u64, 103u64, 1u32), made_row(103u64, 200u64, 3u32)], 2u64)
+    assert joined.len() == 2u64
+    assert joined[0u64].from_ns == 0u64 && joined[0u64].to_ns == 100u64 && joined[1u64].from_ns == 100u64
+    assert joined[1u64].kinds[0u64] == 100u64
+    assert joined[1u64].threads.len() == 3u64
+}

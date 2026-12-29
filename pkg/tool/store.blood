@@ -25,6 +25,8 @@ pub service Store {
     fn tree(run: str) -> bh_store.CallTree fails { QueryError };
     /// Thread number `thread` of `run` from `from_ns` to `to_ns` (0 for its end) in equal slices.
     fn timeline(run: str, thread: u32, from_ns: u64, to_ns: u64, slices: u64) -> bh_store.Timeline fails { QueryError };
+    /// The chain of waits that ends on the run's first thread at `to_ns` (0 for its end), back to `from_ns`.
+    fn chain(run: str, from_ns: u64, to_ns: u64, rows: u64) -> bh_store.Chain fails { QueryError };
     /// The machine code of function number `function` of `run` with the samples on each instruction.
     fn code(run: str, function: u32) -> bh_store.Code fails { QueryError };
 }

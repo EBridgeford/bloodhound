@@ -21,8 +21,9 @@ priv const WAKE_COUNTS: u8 = 11u8
 priv const LOCKS: u8 = 12u8
 priv const WAKES: u8 = 13u8        // in `wakes` only
 
-/// the format of the runs written. One of VERSION_READ on is read: 3 has no `wakes`, sums or locks.
-priv const VERSION: u64 = 4u64
+/// the format of the runs written. One of VERSION_READ on is read: 3 has no `wakes`, sums or locks, and 3 and 4 say
+/// nothing of a thread's creator.
+priv const VERSION: u64 = 5u64
 priv const VERSION_READ: u64 = 3u64
 
 /// buffers reused for every section written, so that writing does not allocate once they have grown
