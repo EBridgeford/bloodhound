@@ -263,7 +263,8 @@ static pthread_t joined[JOINED];
 static void *join_target(void *box_) {
     struct rec *r = fetch(box_);
     asleep(r, SYS_futex);
-    nap_us(5000);
+    // long enough that the thread's own wait is read, which says where its stack is
+    nap_us(12000);
     waking(r, 0);
     return 0;
 }
@@ -373,7 +374,8 @@ struct kids { mailbox box[BY_PID + BY_ANY]; };
 static void child_end(mailbox *m) {
     struct rec *r = fetch(m);
     asleep(r, SYS_wait4);
-    nap_us(3000);
+    // a wait4 is known only from a stop long enough to be read
+    nap_us(12000);
     waking(r, 0);
     _exit(0);
 }
@@ -409,7 +411,8 @@ static void wait_phases(void) {
             struct rec *r;
             while (!(r = atomic_exchange(&k->box[BY_PID + i], 0))) nap_us(200);
             asleep(r, SYS_wait4);
-            nap_us(3000);
+            // a wait4 is known only from a stop long enough to be read
+            nap_us(12000);
             waking(r, 0);
             _exit(0);
         }

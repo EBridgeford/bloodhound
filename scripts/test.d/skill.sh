@@ -38,6 +38,7 @@ while IFS= read -r span; do
         "bloodhound run PROGRAM ARGS...") args=(run "$RFX" noop) ;;
         "--calls") args=(run --calls "$RFX" noop) ;;
         "--allocs") args=(run --allocs "$RFX" noop) ;;
+        "--full") args=(run --full "$RFX" noop) ;;
         "bloodhound show [RUN...] [ID...]") args=(show) ;;
         "show r1 r2 f1 w1") args=(show r1 r2 f1 w1) ;;
         "show f1 --code") args=(show f1 --code) ;;

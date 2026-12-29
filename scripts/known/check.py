@@ -172,6 +172,11 @@ def names_in(text, short):
 
 # ---- running ----
 
+# Without --full a run opens its locks late, or never when it is short, and samples page faults from the start. The
+# cases about programs that are over in a second or two, and those that count every fault, run with it; their limits are
+# those they had. The default is the case "late".
+FULL = ("--full",)
+
 Result = collections.namedtuple("Result", "status stdout stderr truth tables home")
 
 
@@ -484,7 +489,7 @@ def check_waits(res):
 
 
 def case_waits():
-    simple("waits", [exe("waits")], check_waits, stdout="waits done\n")
+    simple("waits", [exe("waits")], check_waits, FULL, stdout="waits done\n")
 
 
 def check_crowd(res):
@@ -770,7 +775,7 @@ def clock_offset(waits, events):
     return first if second is None else second
 
 
-def match_waits(res, waits):
+def match_waits(res, waits, timed=None):
     """(offset to add to the program's clock, one event or None for each wait, waits whose events have no `how`)."""
     tids = {x["id"]: x["tid"] for x in res.tables["threads"]}
     word_of = {str(r["id"]): int(r["address"], 16) for r in res.tables["locks"]}
@@ -778,7 +783,7 @@ def match_waits(res, waits):
     for e in res.tables["events"]:
         if is_wait(e):
             events[tids[e["thread"]]].append((e["t_ns"], e["t_ns"] + e["dur_ns"], e))
-    off = clock_offset(waits, events)
+    off = clock_offset(timed or waits, events)
     found = [None] * len(waits)
     bare = set()
     if off is None:
@@ -987,7 +992,7 @@ def check_wakes(label, res, counts):
 def wake_case(program):
     def check(res):
         check_wakes(program, res, WAKE_COUNTS[program])
-    simple(program, [exe(program)], check,
+    simple(program, [exe(program)], check, FULL,
            stdout="contend done\n" if program == "contend" else "wakers done\n")
 
 
@@ -1123,12 +1128,12 @@ def case_held():
     else:
         print("known: held-py: skipped, no python3")
     for label, argv in programs:
-        simple(label, argv, lambda res, l=label: check_held(l, res), stdout="held done\n")
+        simple(label, argv, lambda res, l=label: check_held(l, res), FULL, stdout="held done\n")
 
 
 def case_chain():
     for program in ("chain", "chain-rs"):
-        simple(program, [exe(program)], lambda res, p=program: check_chain(p, res), stdout="chain done\n")
+        simple(program, [exe(program)], lambda res, p=program: check_chain(p, res), FULL, stdout="chain done\n")
 
 
 # ---- ends, signals, a killed profiler, a full disk, no program ----
@@ -1360,7 +1365,7 @@ def check_phases(label, steady):
 def case_phases():
     for args in ([], ["steady"]):
         label = " ".join(["phases", *args])
-        simple(label, [exe("phases"), *args], check_phases(label, bool(args)), stdout="phases done\n")
+        simple(label, [exe("phases"), *args], check_phases(label, bool(args)), FULL, stdout="phases done\n")
 
 
 # A fault of a page the program names may be one more or less for each region: its first byte, malloc's header.
@@ -1457,6 +1462,18 @@ def check_mem_tree(res, label="mem tree", faults=None):
     near(f"{label}: child's highest", sum(truth["faults"].values()) * 4096 / MB, peaks[-1] / MB, 3.0, "MB")
 
 
+def check_mem_default(res):
+    """Without --full: one fault in 37 from the start, never called exact, and the kernel's total whole."""
+    want = res.truth[0]["faults"]
+    sampled = json.loads(show(res.home, "memory", "--json"))
+    exact("mem default: sampled", False, sampled["exact"])
+    exact("mem default: faults never called exact", True,
+          all(f["counted"] != "exact" for f in faults_by_name(res).values()))
+    near("mem default: faults counted by the kernel", sum(want.values()), res.tables.run()["page_faults"],
+         0.05 * sum(want.values()), "faults")
+    check_mem_shares("mem default", res)
+
+
 def case_mem():
     for args, check in (
         (["phases", "small"], lambda res: check_mem_phases(res, "mem phases small", "exact")),
@@ -1468,8 +1485,84 @@ def case_mem():
         (["tree"], check_mem_tree),
         (["procs"], check_mem_procs),
     ):
-        simple(" ".join(["mem", *args]), [exe("mem"), *args], check)
-    simple("mem rust", [exe("mem-rs")], lambda res: check_mem_phases(res, "mem rust"))
+        simple(" ".join(["mem", *args]), [exe("mem"), *args], check, FULL)
+    simple("mem rust", [exe("mem-rs")], lambda res: check_mem_phases(res, "mem rust"), FULL)
+    simple("mem phases, default", [exe("mem"), "phases"], check_mem_default)
+
+
+# ---- locks opened during the run (late.c): the default, without --full ----
+
+# a wait that began this long after the locks were opened is answered
+LATE_SETTLED = 100_000_000
+
+
+def late_opened(res):
+    """When the locks were opened, on the run's clock; None when they never were."""
+    found = [r for r in res.tables["reductions"] if r["what"] == "futex_late"]
+    return found[0]["from_ns"] if found else None
+
+
+def check_late(label, res, by):
+    """No wait has a wrong answer; those begun after the locks were opened have one; calls since then are those made."""
+    truth = res.truth[0]
+    waits, opened = truth["waits"], late_opened(res)
+    line(f"{label}: locks opened", f"within {by / 1e9:.1f} s",
+         "never" if opened is None else f"after {opened / 1e9:.2f} s", "-", "-", opened is not None and opened <= by)
+    if opened is None:
+        return
+    # the clocks are matched by the threads that wait for nothing else: the others also nap in loops
+    off, found, _ = match_waits(res, waits, [w for w in waits if w["phase"] in ("worker", "pair")])
+    names = res.tables.function_names()
+    tids = {str(x["id"]): x["tid"] for x in res.tables["threads"]}
+    wrong, unanswered, answered, late = collections.defaultdict(list), collections.Counter(), 0, 0
+    for w, e in zip(waits, found):
+        after = w["from"] + off >= opened + LATE_SETTLED
+        if after:
+            late += 1
+        if e is None or e["how"] is None:
+            if after:
+                unanswered[f"{w['phase']}: no event" if e is None else f"{w['phase']}: no how"] += 1
+            continue
+        for kind, detail in grade_wait(res, w, e, off, names, tids):
+            wrong[kind].append(f"{w['phase']}: {detail}")
+        if e["how"] in UNANSWERED:
+            if after:
+                unanswered[f"{w['phase']}: {e['how']}"] += 1
+        elif after:
+            answered += 1
+    for kind in ("thread", "how", "woken_at", "waker_function"):
+        line(f"{label}: wrong {kind}", 0, len(wrong[kind]), "; ".join(wrong[kind][:3]) or "-", "0", not wrong[kind])
+    # the wait of a thread that had not left its CPU when it was woken has no event
+    line(f"{label}: waits answered of those begun after the locks were opened", late, answered,
+         dict(unanswered) or "-", "95 %", answered >= 0.95 * late)
+    called = sorted(t + off for t in truth["calls"])
+    since = opened + LATE_SETTLED
+    want = len(called) - bisect.bisect_left(called, since)
+    got = sum(e["kind"] == "call" and e["t_ns"] >= since and str(names.get(str(e.get("function")))) in
+              ("late_wait", "late_wake") for e in res.tables["events"])
+    if not got:  # events name their place through sites
+        got = sum(r["count"] for r in res.tables["calls"] if str(r["name"]) in ("late_wait", "late_wake"))
+        want = len(called) - bisect.bisect_left(called, opened)
+    near(f"{label}: futex calls since the locks were opened (never counted twice)", want, got, max(3, want // 100), "calls")
+
+
+def check_late_short(res):
+    label = "late short"
+    exact(f"{label}: locks opened", None, late_opened(res))
+    exact(f"{label}: share of the run traced", None, res.tables.run()["futex_traced"])
+    exact(f"{label}: futex calls counted", 0, sum(r["call"] == "futex" for r in res.tables["calls"]))
+    exact(f"{label}: waits with a waker", 0, sum(e["how"] is not None for e in res.tables["events"]))
+    exact(f"{label}: summary says they are not recorded", True,
+          "Locks and wake-ups are not recorded" in res.stderr and "--full" in res.stderr)
+
+
+def case_late():
+    for mode, check in (("churn", lambda res: check_late("late churn", res, 1_500_000_000)),
+                        ("race", lambda res: check_late("late race", res, 1_200_000_000)),
+                        ("idle", lambda res: check_late("late idle", res, 1_500_000_000)),
+                        ("tree", lambda res: check_late("late tree", res, 1_500_000_000)),
+                        ("short", check_late_short)):
+        simple(f"late {mode}", [exe("late"), mode], check, stdout="late done\n")
 
 
 # ---- run --allocs: estimates with a 95 % range, so each is held against twice its range (4 standard errors) ----
@@ -1733,7 +1826,7 @@ CASES = {
     "memory": case_memory, "recurse": case_recurse, "shorts": case_shorts, "deaths": case_deaths, "io": case_io,
     "nofp": case_nofp, "tree": case_tree, "calls_more": case_calls_more, "full_disk": case_full_disk,
     "missing": case_missing, "leaf": case_leaf, "wakers": case_wakers, "contend": case_contend, "phases": case_phases,
-    "chain": case_chain, "held": case_held, "mem": case_mem,
+    "chain": case_chain, "held": case_held, "mem": case_mem, "late": case_late,
 }
 
 
