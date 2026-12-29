@@ -394,7 +394,7 @@ priv fn own_cpu() -> u64 needs { bh_sys.Sys } { bh_sys.Sys.clock_ns(PROCESS_CPU_
 
 /// Look up the trace IDs and start opening the events of futex on the running program. .Some says why it cannot be.
 priv fn begin_late(home: str, mut late: Late, mut s: Session, t: u64) -> Option<str>
-    needs { std.sys.Fs, bh_sys.Sys, bh_traceid.Probe }
+    needs { std.sys.Fs, bh_traceid.Probe }
 {
     let wanted = wanted_calls(false)
     let ids = bh_traceid.find(home, wanted.view_of())
@@ -537,7 +537,7 @@ priv fn watch(
             next_check = t + CHECK_EVERY
             if late.waiting() && late_pays(cpu, t, core.threads.live_count(), core.started().threads, s.events_to_follow()) {
                 let before = own_cpu()
-                if begin_late(o.home.clone(), mut late, mut s, t) is .Some(why) { why_untraced = why }
+                if begin_late(o.home, mut late, mut s, t) is .Some(why) { why_untraced = why }
                 opening_ns += own_cpu() - before
             }
         }

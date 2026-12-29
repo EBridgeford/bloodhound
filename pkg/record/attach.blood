@@ -70,7 +70,7 @@ priv fn tasks_of(pid: u32) -> Vec<u32> needs { std.sys.Fs } {
     let out: Vec<u32> = []
     let listed = std.sys.Fs.list("/proc/$pid/task") ?? []
     for e in listed {
-        let n = std.num.parse_u64(e.name.clone()) ?? 0u64
+        let n = std.num.parse_u64(e.name) ?? 0u64
         if n > 0u64 { out.push(n.to_u32()) }
     }
     out
