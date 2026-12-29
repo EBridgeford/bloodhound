@@ -114,6 +114,81 @@ Smaller things:
 One fault was fixed on the way, outside this work: about 1 sample in 40,000 had a wrong caller, because the sampled address and the registers
 were of different moments. A caller is now kept only if the call in it can have led to the sampled function.
 
+## Stage F on Blood 0.0.26: waits, memory, repeated runs
+
+December 2026, same machine. The compiler is 0.0.26 from its tag, built with `--release --symbols`. Work: a fixed copy of this repository, cold
+(`--release --symbols`, empty cache) and after a one-line edit (`--dev`, warm cache). **`BLOOD_JOBS=8` everywhere**, but for the 2 in question 4.
+Only the profiler and its output were used. Nothing was changed in the compiler. "Before" is the tool as it was after stage D.
+
+| Question | Before | Now |
+|---|---|---|
+| 1. What does the build's length depend on? | not answerable: waits were listed, not who ended them | in part: `show chain` |
+| 2. Who keeps the worker pool waiting? | not answerable | `show w1` |
+| 3. When is memory highest, and who touches it? | the number of page faults only | `show memory` |
+| 4. Do more jobs help an edit? | a loop by hand and `diff` | one command |
+| 5. Where does the compiler allocate? | not answerable | **still not**: Blood's runtime hands out memory itself |
+
+**1. `show r1 chain` and `show r7 chain`.** From the end of the main thread back through whoever ended each wait.
+
+```
+cold: running 7.14 s 27%, pushed off CPU 35.0 ms 0%, waking up 29.3 ms 0%, timer 0, not known who ended the wait 19.16 s 73%
+  14.49 s, 503 times, t1 blood: w3 epoll_pwait2 blood.emit.emit_run_batch_leased ..  [not recorded for this call]
+      meanwhile ran: blood's other threads 1.8 ms, clang x532 113.91 s, mktemp x245 319.9 ms, rm x190 219.0 ms
+  3.37 s, 226 times, t11 blood and 6 more threads: w1 futex blood_rt_run_job  [not traced]
+edit: running 711.0 ms 70%, pushed off CPU 1.5 ms 0%, waking up 963.9 us 0%, timer 0, not known who ended the wait 298.6 ms 30%
+  151.2 ms, 15 times, t1 blood: w11 epoll_pwait2 blood.drive_core.link_run_process ..  [not recorded for this call]
+```
+
+- Cold: from 10.6 s to 26.0 s of 26.4 s the main thread waits while `clang` runs and the compiler's other threads do next to nothing.
+- Edit: 70% of the length is the compiler running on one thread at a time, 15% passes while the linker runs.
+- **Where it stops:** the main thread waits for its children in `epoll_pwait2`. Which child ended such a wait cannot be proved from outside, so
+  the chain does not go on inside `clang` (see [profiler-results.md](profiler-results.md), stage F).
+
+| Share of the chain that is known | Before | Now |
+|---|---|---|
+| Cold, 1 build here; 3 builds in another session | no chain | 27%; median 32% [26-35] |
+| Edit, 6 builds here; 10 in another session | no chain | median 69% [54-70]; median 68% [50-69] |
+| Lost to gaps in the tracing of `futex`, cold | | 13% here |
+| the same, edit | | 0% in 4 builds of 6, 13% and 36% in the others |
+
+**2. `show r1 w1`**, the pool's idle wait in the cold build, 403.51 s over all threads:
+
+```
+  woken by a call from f8803  blood_rt_run_job: 3,291 waits, 138.05 s
+  woken by a call from f14383  blood.emit.emit_receipt_release_ir < blood.emit.emit_receipt_cold < ..: 10 waits, 47.75 s; threads t1
+  woken by a call from f8813  blood.query.frontier_share < blood.query.frontier_batch < ..: 2,800 waits, 22.57 s; threads t1
+  not known for 7,303 waits, 13.95 s: 4,351 one of several threads, 2,952 not traced
+```
+
+The waits without a known waker are many but short: 3.5% of the time.
+
+**3. `show r4 memory`**, an edit:
+
+```
+  0.36-0.41 s  381.1 MB  +142.5 MB  40,922, 38% f6546 blood.bind_Pack_for_Unit
+  0.41-0.46 s  505.3 MB  +124.1 MB  21,053, 38% f6546 blood.bind_Pack_for_Unit
+  0.83-0.88 s  583.5 MB  +162.3 MB  7,844, 25% f15200 ..elf::SymbolTable::insert(..)
+highest sum read: 617.9 MB at 909.4 ms: p1 blood 416.5 MB, p18 ld.lld 131.1 MB, p17 clang 65.4 MB, 1 more
+```
+
+The cold build is highest at 1,894 MB at 10.3 s, all of it in the compiler, just before the `clang` phase.
+
+**4. `diff --runs 5 'edit-build 8' 'edit-build 2'`** (a small script that changes one line and builds with that many jobs):
+
+```
+A r7,r10,r11,r14,r15 (5 runs), B r8,r9,r12,r13,r16 (5 runs): A -> B (B-A), medians; [lowest-highest]
+  wall: 1.05 s [1.04-1.08] -> 1.12 s [1.11-1.16] (+75.0 ms; ranges apart)
+  running: 2.18 s [2.16-2.28] -> 2.10 s [2.05-2.13] (-79.9 ms; ranges apart)
+```
+
+Six more jobs shorten an edit by 75 ms, 7%, which agrees with the chain: most of it runs on one thread at a time.
+
+**What an experiment could be chosen from now.** For the edit: the functions on the chain (in r4, another edit, `QuerySession.check` is the largest in two stretches)
+rather than those with most CPU time over all threads. For the cold build: what happens between 10.6 s and 26.0 s. These are places to look, not causes.
+
+**Limits seen.** Recording an edit build costs about a fifth more CPU, so its absolute times are too high. A cold build loses about 187,000 records of
+`futex` calls in a burst. A single edit recording can lose a third of its chain to a gap: record several and compare.
+
 ## Running it again
 
 The patch is not in this repository. With the two compilers in folders `base` and `new`, each with its own `std-store` (made by
