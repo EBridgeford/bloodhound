@@ -66,7 +66,6 @@ pub enum Place {
 @derive(Copy)
 pub struct Caller { thread: u32, uid: u32, pid: u32, proc: u64 }
 
-@derive(Copy)
 pub struct Futex {
     op: u32
     addr: u64
@@ -87,7 +86,6 @@ pub struct Stop { t: u64, dur: u64, stack: Stack, what: u8, call: u16 }
 pub const NO_STOP: Stop = Stop { t: 0u64, dur: 0u64, stack: NO_STACK, what: 0u8, call: 0u16 }
 
 /// how one wait ended
-@derive(Copy)
 pub struct Answer {
     who: Caller
     stop: Stop
@@ -253,7 +251,9 @@ priv fn take_out(mut v: Vec<u32>, x: u32) {
     let i = 0u64
     while i < v.len() {
         if v[i] == x {
-            let _ = try v.remove(i)
+            // the rest keep their order: the oldest is first
+            for j in i + 1u64..v.len() { v[j - 1u64] = v[j] }
+            v.truncate(v.len() - 1u64)
             return
         }
         i += 1u64
@@ -693,7 +693,7 @@ priv fn Wakes.wait_done(mut w: Wakes, i: u32, t: u64, ret: Option<i64>, gaps: Ga
             j += 1u64
             continue
         }
-        let _ = try w.waits[n].calls.remove(j)
+        take_out(mut w.waits[n].calls, c)
         take_out(mut w.calls[c.to_u64()].holders, i)
         w.drop_call(c)
     }

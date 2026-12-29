@@ -54,7 +54,7 @@ fn start(o: Options, exe: str, args: Vec<str>, signals: i32) -> Outcome
     let search = std.sys.Env.var("LD_LIBRARY_PATH") ?? ""
     let deep = !keeps_frame_pointers(exe.clone(), search)
     let session = Session.open(held.pid, ids.found.clone(), deep, o.stops)
-    for m in ids.missing { session.missing.push(untraced(m.name.clone(), m.reason.clone())) }
+    for m in ids.missing { session.missing.push(untraced(m.name, m.reason)) }
     let odd = session.missing.clone()
     if !o.calls { session.missing.push("System calls other than futex, wait4 and waitid are not recorded.") }
     session.missing.push("Kernel code is not recorded.")

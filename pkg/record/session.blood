@@ -289,11 +289,11 @@ fn Session.call_rings(mut s: Session, pid: i32, cpus: Vec<i32>, pages: u64, at: 
             let attr = if nr == SYS_EXIT {
                 thread_exit_attr(s.calls[i].enter, pages * PAGE / 4u64)
             } else {
-                enter_attr(s.calls[i].enter, pages * PAGE / 4u64, s.deep, carries_args(nr))
+                enter_attr(s.calls[i].enter, pages * PAGE / 4u64, s.deep, nr)
             }
             let enter = open_event(attr, pid, cpu)
             // `exit` never returns
-            let exit = if nr == SYS_EXIT { -1i64 } else { open_event(exit_attr(s.calls[i].exit, carries_args(nr)), pid, cpu) }
+            let exit = if nr == SYS_EXIT { -1i64 } else { open_event(exit_attr(s.calls[i].exit, nr), pid, cpu) }
             let ok_enter = false
             if owner < 0i32 && enter >= 0i64 {
                 if map_ring(enter.to_i32(), pages) is .Some(r) {
@@ -319,7 +319,7 @@ fn Session.call_rings(mut s: Session, pid: i32, cpus: Vec<i32>, pages: u64, at: 
             if ok_exit && nr != SYS_EXIT { s.traces.push(exit.to_i32()) }
             if !ok_enter || !ok_exit {
                 let _ = refused.insert(name.clone())
-                s.missing.push(untraced(name.clone(), "The kernel refused the event."))
+                s.missing.push(untraced(name, "The kernel refused the event."))
             }
         }
         if !room { break }

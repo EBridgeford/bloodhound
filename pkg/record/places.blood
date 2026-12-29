@@ -38,7 +38,7 @@ priv fn mapping_of(line: str, pid: u32, read: u64) -> Option<Mapping> {
     let end = hex_at(w[0u64], mut at)
     at = 0u64
     let offset = hex_at(w[2u64], mut at)
-    let inode = std.num.parse_u64(w[4u64]) catch { _ => 0u64 }
+    let inode = std.num.parse_u64(w[4u64]) ?? 0u64
     let id = mix(inode, 0u64)
     for i in 0u64..w[3u64].len() { id = mix(id, w[3u64].byte(i).to_u64()) }
     .Some(Mapping { pid, start, end, offset, id, shared: w[1u64].byte(3u64) == 's', read })
@@ -68,7 +68,7 @@ pub fn Places.of(mut p: Places, pid: u32, addr: u64, t: u64) -> Place needs { st
     }
     if p.reads.len() >= KEPT { p.reads = Map.new() }
     p.reads.insert(pid, t)
-    let text = std.sys.Fs.read_text("/proc/$pid/maps") catch { _ => "" }
+    let text = std.sys.Fs.read_text("/proc/$pid/maps") ?? ""
     for line in text.lines() {
         if mapping_of(line, pid, t) is .Some(m) {
             if m.start <= addr && addr < m.end {
